@@ -269,6 +269,55 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await client.get_catalog_data_fields("cat", "obt"))[0]["id"], "field")
         self.assertEqual(calls, [("search", "PUBG", 24, None)])
 
+    async def test_obtaining_types_403_retries_as_seller_ui_persisted_get(self):
+        import contextlib
+        import json
+        from types import SimpleNamespace
+        from core.connections import ClientForbidden
+        from playerok.client import PlayerokClient
+
+        calls = []
+
+        async def obtaining_types(category_id):
+            raise ClientForbidden("SDK POST denied")
+
+        async def request(method, url, *, params, headers):
+            calls.append((method, url, params, headers))
+            body = {
+                "data": {
+                    "gameCategoryObtainingTypes": {
+                        "edges": [{"node": {"id": "obt-real-1", "name": "ID игрока",
+                                              "description": "Передача по ID"}}],
+                        "pageInfo": {"endCursor": None, "hasNextPage": False},
+                    }
+                }
+            }
+            # Match the real httpx.AsyncClient.request() contract.
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None,
+                                   json=lambda: body)
+
+        account = SimpleNamespace(
+            games=SimpleNamespace(obtaining_types=obtaining_types),
+            http=SimpleNamespace(request=request),
+        )
+        result = await PlayerokClient(account, contextlib.AsyncExitStack()).get_catalog_obtaining_types("cat-uc")
+
+        self.assertEqual(result, [{"id": "obt-real-1", "name": "ID игрока",
+                                   "description": "Передача по ID"}])
+        self.assertEqual(len(calls), 1)
+        method, url, params, headers = calls[0]
+        self.assertEqual((method, url), ("GET", "https://playerok.com/graphql"))
+        self.assertEqual(params["operationName"], "gameCategoryObtainingTypes")
+        self.assertEqual(json.loads(params["variables"]), {
+            "pagination": {"first": 16}, "filter": {"gameCategoryId": "cat-uc"}
+        })
+        persisted = json.loads(params["extensions"])["persistedQuery"]
+        self.assertEqual(persisted["version"], 1)
+        self.assertEqual(persisted["sha256Hash"],
+                         "94fbe1956ea1fc83c1645494b955456fa4f6d29df2d9d90482b1aef0cb27c46a")
+        self.assertEqual(headers["Referer"], "https://playerok.com/sell")
+        self.assertEqual(headers["x-gql-path"], "/sell")
+
     async def test_obtaining_types_403_prefers_sellers_own_items_before_public_items(self):
         import contextlib
         from types import SimpleNamespace

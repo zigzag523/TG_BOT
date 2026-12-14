@@ -32,6 +32,11 @@ from core.connections import (ClientAuthError, ClientError, ClientForbidden, Cli
 
 PREFLIGHT_HEADERS = {"Apollo-Require-Preflight": "true"}
 
+# Persisted query observed in the official Playerok seller UI (/sell) HAR.
+# SDK 0.3.0 sends this operation as an unpersisted POST; the web client uses GET + APQ.
+_GRAPHQL_URL = "https://playerok.com/graphql"
+_OBTAINING_TYPES_PERSISTED_HASH = "94fbe1956ea1fc83c1645494b955456fa4f6d29df2d9d90482b1aef0cb27c46a"
+
 _RECREATE_EXTRAS_QUERY = """
 query RecreateItemExtras($id: UUID) {
     item(id: $id) {
@@ -884,6 +889,121 @@ class PlayerokClient:
         return {"id": type_id, "name": name[:160],
                 "description": str(_value(obtaining, "description", "") or "")[:1000]}
 
+    async def _obtaining_types_via_persisted_query(self, category_id: str) -> list[dict[str, Any]]:
+        """Read the obtaining catalog using the same persisted GET as Playerok /sell."""
+        http = getattr(self._account, "http", None)
+        request = getattr(http, "request", None)
+        if not callable(request):
+            return []
+
+        headers = {
+            "Accept": "*/*",
+            "Content-Type": "application/json",
+            "Referer": "https://playerok.com/sell",
+            "Apollo-Require-Preflight": "true",
+            "x-gql-op": "gameCategoryObtainingTypes",
+            "x-gql-path": "/sell",
+            "x-timezone-offset": "-360",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+        }
+        extensions = {
+            "persistedQuery": {
+                "version": 1,
+                "sha256Hash": _OBTAINING_TYPES_PERSISTED_HASH,
+            }
+        }
+        result: dict[str, dict[str, str]] = {}
+        cursor: str | None = None
+
+        # The seller UI requests 16 rows per page. Keep the same page size and
+        # impose a finite cap in case Playerok returns a very large catalog.
+        for _ in range(3):
+            pagination: dict[str, Any] = {"first": 16}
+            if cursor:
+                pagination["after"] = cursor
+            variables = {
+                "pagination": pagination,
+                "filter": {"gameCategoryId": str(category_id)},
+            }
+            response = await self._api_call(
+                request,
+                "GET",
+                _GRAPHQL_URL,
+                params={
+                    "operationName": "gameCategoryObtainingTypes",
+                    "variables": json.dumps(variables, ensure_ascii=False, separators=(",", ":")),
+                    "extensions": json.dumps(extensions, separators=(",", ":")),
+                },
+                headers=headers,
+            )
+
+            # httpx.AsyncClient.request() returns Response, not decoded JSON.
+            # Check HTTP status explicitly: request() does not raise on 403/500.
+            if not isinstance(response, dict):
+                raise_for_status = getattr(response, "raise_for_status", None)
+                if callable(raise_for_status):
+                    try:
+                        raise_for_status()
+                    except Exception as error:  # noqa: BLE001
+                        raise _translate(error) from None
+                json_method = getattr(response, "json", None)
+                if not callable(json_method):
+                    logger.warning(
+                        "Playerok obtaining persisted query invalid_response response_type=%s",
+                        type(response).__name__,
+                    )
+                    return []
+                try:
+                    payload = json_method()
+                except Exception as error:  # noqa: BLE001
+                    logger.warning(
+                        "Playerok obtaining persisted query invalid_json response_type=%s error=%s",
+                        type(response).__name__, type(error).__name__,
+                    )
+                    return []
+            else:
+                payload = response
+
+            if not isinstance(payload, dict):
+                return []
+            if payload.get("errors"):
+                error_codes = [
+                    str((row.get("extensions") or {}).get("code") or "UNKNOWN")
+                    for row in payload["errors"] if isinstance(row, dict)
+                ][:5]
+                logger.warning(
+                    "Playerok obtaining persisted query graphql_errors codes=%s",
+                    ",".join(error_codes) or "UNKNOWN",
+                )
+                return []
+            data = payload.get("data")
+            connection = data.get("gameCategoryObtainingTypes") if isinstance(data, dict) else None
+            if not isinstance(connection, dict):
+                return []
+
+            for edge in connection.get("edges") or []:
+                node = edge.get("node") if isinstance(edge, dict) else None
+                if not isinstance(node, dict):
+                    continue
+                type_id = str(node.get("id") or "").strip()
+                name = str(node.get("name") or "").strip()
+                if type_id and name:
+                    result.setdefault(type_id, {
+                        "id": type_id,
+                        "name": name[:160],
+                        "description": str(node.get("description") or "")[:1000],
+                    })
+
+            page_info = connection.get("pageInfo") or {}
+            next_cursor = str(page_info.get("endCursor") or "").strip()
+            if not page_info.get("hasNextPage") or not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+
+        return list(result.values())[:48]
+
     async def _obtaining_types_from_my_items(self, category_id: str) -> list[dict[str, Any]]:
         """Recover methods from seller cards, including a bounded seller-wide fallback."""
         list_items = getattr(self._account, "get_my_items", None)
@@ -1163,9 +1283,26 @@ class PlayerokClient:
                 try:
                     raw_result = await self._api_call(method, str(category_id))
                 except ClientForbidden:
-                    # A 403 is an endpoint-level denial. Try only documented reads that the seller
-                    # is allowed to access: own listings first, then publicly available category items.
+                    # The website uses a persisted GET for this operation, while SDK 0.3.0
+                    # sends an unpersisted POST. Try the observed web request before item fallbacks.
                     fallback_errors: list[ClientForbidden] = []
+                    try:
+                        web_rows = await self._obtaining_types_via_persisted_query(str(category_id))
+                    except ClientForbidden as web_error:
+                        fallback_errors.append(web_error)
+                    except (ClientTransientError, ClientValidationError) as web_error:
+                        logging.getLogger(__name__).warning(
+                            "Playerok obtaining persisted query unavailable error=%s",
+                            type(web_error).__name__,
+                        )
+                    else:
+                        if web_rows:
+                            logging.getLogger(__name__).info(
+                                "Playerok obtaining types recovered from persisted_query count=%s",
+                                len(web_rows),
+                            )
+                            return web_rows
+                    # Still no catalog: recover real IDs only from seller/public listing records.
                     for loader in (self._obtaining_types_from_my_items,
                                    self._obtaining_types_from_public_items):
                         try:
