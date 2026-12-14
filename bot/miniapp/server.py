@@ -292,6 +292,13 @@ def create_app(config: Config, service) -> web.Application:
                      "message": "Playerok запретил получение параметров этой категории. Повторите попытку позже."},
                     status=403,
                 )
+            if (request.path.startswith("/api/listing-catalog/categories/")
+                    and request.path.endswith("/data-fields")):
+                return web.json_response(
+                    {"error": "playerok_category_data_fields_forbidden",
+                     "message": "Playerok запретил получение обязательных полей товара для этого способа получения. Повторите попытку позже."},
+                    status=403,
+                )
             if request.path == "/api/seller/transactions":
                 return web.json_response(
                     {"error": "playerok_wallet_history_forbidden",
@@ -314,6 +321,9 @@ def create_app(config: Config, service) -> web.Application:
                 safe_messages = {
                     "invalid_template_selection": "Игра, категория или способ получения устарели. Выберите их заново.",
                     "invalid_template_options": "Выбранные параметры категории некорректны. Выберите их заново.",
+                    "invalid_template_data_fields": "Значения обязательных полей товара некорректны. Заполните их заново.",
+                    "Некорректные данные обязательных полей товара.": "Некорректные данные обязательных полей товара.",
+                    "Список полей товара устарел. Выберите способ получения заново.": "Список полей товара устарел. Выберите способ получения заново.",
                     "Выберите игру, категорию и способ получения из списков.": "Выберите игру, категорию и способ получения из списков.",
                     "Категория не относится к выбранной игре. Выберите её заново.": "Категория не относится к выбранной игре. Выберите её заново.",
                     "Способ получения недоступен в выбранной категории. Выберите его заново.": "Способ получения недоступен в выбранной категории. Выберите его заново.",
@@ -323,7 +333,8 @@ def create_app(config: Config, service) -> web.Application:
                 }
                 if detail in safe_messages:
                     message = safe_messages[detail]
-                elif detail.startswith("Выберите параметр «") or detail.startswith("Для параметра «"):
+                elif (detail.startswith("Выберите параметр «") or detail.startswith("Для параметра «")
+                      or detail.startswith("Заполните обязательное поле «")):
                     message = detail[:180]
                 else:
                     message = "Не удалось сформировать Excel-шаблон. Обновите выбор игры, категории и способа получения."
@@ -1040,7 +1051,8 @@ def create_app(config: Config, service) -> web.Application:
         current = identity(request)
         body = await json_body(request)
         required_keys = {"mode", "game_id", "category_id", "obtaining_id"}
-        if (set(body) not in (required_keys, required_keys | {"option_ids"})
+        allowed_keys = required_keys | {"option_ids", "data_fields"}
+        if (not required_keys.issubset(body) or set(body) - allowed_keys
                 or body.get("mode") not in {"create", "recreate"}
                 or not all(isinstance(body.get(key), str) and body[key].strip()
                            for key in ("game_id", "category_id", "obtaining_id"))):
@@ -1050,9 +1062,16 @@ def create_app(config: Config, service) -> web.Application:
                 or any(not isinstance(value, str) or not value.strip() or len(value) > 128
                        for value in option_ids)):
             raise ValueError("invalid_template_options")
+        data_fields = body.get("data_fields", {})
+        if (not isinstance(data_fields, dict) or len(data_fields) > 48
+                or any(not isinstance(field_id, str) or not field_id.strip() or len(field_id) > 128
+                       or not isinstance(value, str) or len(value) > 10_000
+                       for field_id, value in data_fields.items())):
+            raise ValueError("invalid_template_data_fields")
         mode = body["mode"]
         content = await service.miniapp_listing_template(
-            current.telegram_id, mode, body["game_id"], body["category_id"], body["obtaining_id"], option_ids
+            current.telegram_id, mode, body["game_id"], body["category_id"], body["obtaining_id"],
+            option_ids, data_fields,
         )
         now = time.monotonic()
         for key, ticket in list(template_tickets.items()):
@@ -1807,6 +1826,13 @@ def create_app(config: Config, service) -> web.Application:
         return web.json_response(await service.miniapp_listing_catalog_obtaining(
             current.telegram_id, request.match_info.get("category_id", ""), mode))
 
+    async def listing_catalog_data_fields(request: web.Request) -> web.Response:
+        current = identity(request)
+        mode = request.query.get("mode", "create")
+        obtaining_id = request.query.get("obtaining_id", "")
+        return web.json_response(await service.miniapp_listing_catalog_data_fields(
+            current.telegram_id, request.match_info.get("category_id", ""), obtaining_id, mode))
+
     async def listing_rules(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(await service.miniapp_listing_rules(current.telegram_id))
@@ -2092,6 +2118,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/listing-catalog/games/{game_id}/categories", listing_catalog_categories)
     app.router.add_get("/api/listing-catalog/categories/{category_id}/obtaining", listing_catalog_obtaining)
     app.router.add_get("/api/listing-catalog/categories/{category_id}/options", listing_catalog_options)
+    app.router.add_get("/api/listing-catalog/categories/{category_id}/data-fields", listing_catalog_data_fields)
     app.router.add_get("/api/listing-rules", listing_rules)
     app.router.add_post("/api/listing-rules/preview", listing_rule_preview)
     app.router.add_post("/api/listing-rules/confirm", listing_rule_confirm)
