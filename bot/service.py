@@ -1842,6 +1842,39 @@ class BotService:
                           "value_range_limit": limit})
         return {"items": items[:100]}
 
+    async def miniapp_listing_catalog_data_fields(
+        self, telegram_id: int, category_id: str, obtaining_id: str, mode: str = "create",
+    ) -> dict:
+        feature = Feature.RECREATE_ITEMS if mode == "recreate" else Feature.EXCEL_IMPORT_LISTING
+        if mode not in {"create", "recreate"}:
+            raise ValueError("invalid_listing_mode")
+        _ctx, _connection_id, client = await self._api(telegram_id, feature)
+        category_key = str(category_id or "").strip()
+        obtaining_key = str(obtaining_id or "").strip()
+        if not category_key or len(category_key) > 128 or not obtaining_key or len(obtaining_key) > 128:
+            raise ValueError("Выберите категорию и способ получения из списков.")
+        obtaining_types = await client.get_catalog_obtaining_types(category_key)
+        if not any(str(row.get("id") or "") == obtaining_key for row in obtaining_types):
+            raise ValueError("Способ получения не относится к выбранной категории. Выберите его заново.")
+        raw_fields = await client.get_catalog_data_fields(category_key, obtaining_key)
+        items = []
+        for raw in raw_fields:
+            if not isinstance(raw, dict):
+                continue
+            field_id = str(raw.get("id") or "").strip()
+            label = str(raw.get("label") or "").strip()[:160]
+            field_type = str(raw.get("type") or "").upper()
+            input_type = str(raw.get("input_type") or "INPUT").upper()
+            if (not field_id or not label or field_type != "ITEM_DATA"
+                    or input_type not in {"INPUT", "TEXTAREA"}):
+                continue
+            items.append({
+                "id": field_id, "label": label, "type": "ITEM_DATA", "input_type": input_type,
+                "copyable": bool(raw.get("copyable")), "hidden": bool(raw.get("hidden")),
+                "required": bool(raw.get("required")),
+            })
+        return {"items": items[:48]}
+
     async def miniapp_listing_catalog_obtaining(self, telegram_id: int, category_id: str, mode: str = "create") -> dict:
         feature = Feature.RECREATE_ITEMS if mode == "recreate" else Feature.EXCEL_IMPORT_LISTING
         if mode not in {"create", "recreate"}:
@@ -2540,7 +2573,7 @@ class BotService:
 
     async def miniapp_listing_template(
         self, telegram_id: int, mode: str, game_id: str = "", category_id: str = "", obtaining_id: str = "",
-        option_ids: list[str] | None = None,
+        option_ids: list[str] | None = None, data_fields: dict[str, str] | None = None,
     ) -> bytes:
         mode = str(mode or "")
         if mode not in {"create", "recreate"}:
@@ -2613,6 +2646,42 @@ class BotService:
                 if not bool(group_rows[0].get("multiple")) and len(chosen) != 1:
                     raise ValueError(f"Для параметра «{group_name}» можно выбрать только одно значение.")
             selected_options = [option for option in available_options if str(option["id"]) in selected_set]
+
+            raw_data_fields = await client.get_catalog_data_fields(category_key, obtaining_key)
+            available_data_fields: dict[str, dict] = {}
+            for raw in raw_data_fields:
+                if not isinstance(raw, dict):
+                    continue
+                field_id = str(raw.get("id") or "").strip()
+                label = str(raw.get("label") or "").strip()[:160]
+                field_type = str(raw.get("type") or "").upper()
+                input_type = str(raw.get("input_type") or "INPUT").upper()
+                if (field_id and label and field_type == "ITEM_DATA"
+                        and input_type in {"INPUT", "TEXTAREA"}):
+                    available_data_fields[field_id] = {
+                        "id": field_id, "label": label, "type": "ITEM_DATA",
+                        "input_type": input_type, "copyable": bool(raw.get("copyable")),
+                        "hidden": bool(raw.get("hidden")), "required": bool(raw.get("required")),
+                    }
+
+            if data_fields is None:
+                data_fields = {}
+            if (not isinstance(data_fields, dict) or len(data_fields) > 48
+                    or any(not isinstance(field_id, str) or not field_id.strip() or len(field_id) > 128
+                           or not isinstance(value, str) or len(value) > 10_000
+                           for field_id, value in data_fields.items())):
+                raise ValueError("Некорректные данные обязательных полей товара.")
+            unknown_fields = set(data_fields) - available_data_fields.keys()
+            if unknown_fields:
+                raise ValueError("Список полей товара устарел. Выберите способ получения заново.")
+            selected_data_fields = []
+            for field_id, definition in available_data_fields.items():
+                value = data_fields.get(field_id, "")
+                if definition["required"] and not value.strip():
+                    raise ValueError(f"Заполните обязательное поле «{definition['label']}».")
+                if value.strip():
+                    selected_data_fields.append({**definition, "value": value})
+
             prefill = {
                 "game_name": str(game.get("name") or game.get("title") or ""),
                 "category_id": category_key,
@@ -2620,6 +2689,7 @@ class BotService:
                 "obtaining_id": obtaining_key,
                 "obtaining_name": str(obtaining.get("name") or obtaining.get("title") or ""),
                 "options": selected_options,
+                "data_fields": selected_data_fields,
             }
         else:
             # Backward-compatible generic template; UI uses the named catalog selectors above.
