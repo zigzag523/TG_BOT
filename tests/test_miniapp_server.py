@@ -55,6 +55,12 @@ class FakeService:
                             "type": "SELECTOR", "field": "place", "value": "brookhaven",
                             "multiple": False}]}
 
+    async def miniapp_listing_catalog_data_fields(
+        self, telegram_id: int, category_id: str, obtaining_id: str, mode: str = "create",
+    ):
+        self.calls.append(("listing_data_fields", telegram_id, category_id, obtaining_id, mode))
+        return {"items": [{"id": "region-1", "label": "Регион аккаунта", "required": True}]}
+
     async def miniapp_analytics(self, telegram_id: int):
         self.calls.append(("analytics", telegram_id))
         return {"items_count": 0, "top_items": []}
@@ -117,9 +123,10 @@ class FakeService:
         return {"success": True, "message": "queued"}
 
     async def miniapp_listing_template(self, telegram_id: int, mode: str, game_id: str = "",
-                                       category_id: str = "", obtaining_id: str = "", option_ids=None):
+                                       category_id: str = "", obtaining_id: str = "", option_ids=None,
+                                       data_fields=None):
         self.calls.append(("listing_template", telegram_id, mode, game_id, category_id, obtaining_id,
-                           option_ids or []))
+                           option_ids or [], data_fields or {}))
         return b"xlsx"
 
     async def miniapp_listing_prepare(self, telegram_id: int, mode: str, payload: bytes):
@@ -505,6 +512,17 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["items"][0]["group"], "Плейс")
         self.assertEqual(self.service.calls[-1], ("listing_options", 777, "category-1", "create"))
 
+    async def test_listing_catalog_data_fields_uses_verified_identity(self):
+        response = await self.client.get(
+            "/api/listing-catalog/categories/category-1/data-fields?obtaining_id=obtaining-1&mode=create",
+            headers={"Authorization": "tma " + signed_init_data()},
+        )
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["items"][0]["label"], "Регион аккаунта")
+        self.assertEqual(self.service.calls[-1],
+                         ("listing_data_fields", 777, "category-1", "obtaining-1", "create"))
+
     async def test_playerok_forbidden_is_returned_as_403_not_generic_502(self):
         from core.connections import ClientForbidden
 
@@ -614,7 +632,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["filename"], "playerok_create_template.xlsx")
         self.assertEqual(payload["expires_in"], 900)
         self.assertEqual(self.service.calls[-1],
-                         ("listing_template", 777, "create", "game-1", "category-1", "obtaining-1", ["place-1"]))
+                         ("listing_template", 777, "create", "game-1", "category-1", "obtaining-1", ["place-1"], {}))
 
         # Telegram/Android WebViews can issue HEAD before the actual download.
         # The probe must not consume the one-time ticket.
