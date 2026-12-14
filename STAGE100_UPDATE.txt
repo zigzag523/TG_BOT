@@ -1,0 +1,64 @@
+STAGE 100 — SUPPLIER CATALOG WORKSPACE + LAZY CATEGORY LOADING (READ-ONLY)
+
+WHY STAGE99 LOOKED LIKE A HUGE LIST
+- The Stage99 Mini App started fetching all connected supplier catalogues as soon as the Plugins page opened.
+- ReSellCodes `game_catalog()` queried five games and then fetched offers for up to 25 categories sequentially. The per-account limiter reserves roughly one request every 2.05 seconds to respect the documented 30 requests/minute limit. A full scan could therefore exceed the Mini App / reverse-proxy request lifetime and surface as the browser's generic `Failed to Fetch`.
+- The exact runtime error from the owner's instance was not captured, so the timeout is the code-supported likely cause, not a verified server log diagnosis.
+
+RESELLCODES CHANGES
+- Replaced the Mini App's full-catalog crawl with on-demand catalogue navigation:
+  1. Select one game.
+  2. GET `/top-ups/brands?q=<selected game>` to list only that game's region / Auto / Fast categories.
+  3. Select one category.
+  4. GET `/top-ups/categories/{id}/offers` to load only its nominal values and USD prices.
+- Roblox gift cards are a separate catalogue family and use `/gift-cards/categories?q=Roblox` followed by `/gift-cards/categories/{id}/cards`.
+- Category metadata and selected category offers are cached per user in the existing encrypted-independent SQLite provider catalogue cache. No API key is stored in this cache.
+- Cache freshness: 5 minutes. An explicit refresh bypasses the cache.
+- Category IDs are validated and selected categories must belong to the current user's cached category tree.
+- ReSellCodes integration still uses Bearer auth server-side. Only GET calls are exposed. No order / payment / balance-mutating API was introduced.
+
+FOXRELOAD CHANGES
+- Replaced full five-game product crawling in the Mini App with selected-game -> categories -> selected-category products.
+- Category request fetches only the selected game's category list. Product pages are fetched only after a subcategory is selected.
+- Category and product snapshots are cached per user for 10 minutes.
+- No create-order, payment, or purchase API is added.
+
+MINI APP / UX
+- Supplier sections are collapsed by default; opening the Plugins page no longer starts every provider catalogue request.
+- YuPay, FoxReload and G2Bulk long tables are paginated (30 rows per page).
+- FoxReload and ReSellCodes have game/category selectors. ReSellCodes separates direct top-ups from Roblox gift-card codes and keeps regions and Auto/Fast categories distinct.
+- Added a separate "Сравнение цен поставщиков" workspace.
+- The comparison currently accepts only strict matches on game, parsed denomination+unit, explicit region, delivery type, and (for direct top-ups) explicit Auto/Fast variant. Gift-card codes use their own matching fulfillment class. Similar names alone do not match.
+- USD/RUB pairs are compared only when the owner explicitly enters a USD→RUB bank/exchange rate in the Mini App. Manual per-provider extra-cost percentages (ReSellCodes, FoxReload, YuPay) can be added; unknown fees are not guessed.
+- Only rows with explicitly confirmed positive stock are eligible for comparison. YuPay rows without an explicit region and G2Bulk rows without currency/stock/region are excluded from automatic matching. These rows remain visible in their supplier catalogues.
+- YuPay now has game and product/subcategory selectors instead of a single flat unbounded list. The Mini App now translates browser fetch/network failures into a clear server/proxy connectivity message instead of the raw English `Failed to Fetch` string. Static asset cache-busters were bumped to v=100 so Telegram reloads the new JS/CSS. Upstream provider errors are returned with safe structured messages and HTTP status.
+
+API ROUTES ADDED / CHANGED
+- GET `/api/plugins/foxreload/catalog?game=...`
+- GET `/api/plugins/foxreload/catalog/{category_id}/products`
+- GET `/api/plugins/resellcodes/catalog?game=...&family=topups|gift_cards`
+- GET `/api/plugins/resellcodes/catalog/{category_id}/offers?family=topups|gift_cards`
+- GET with no game on the ReSellCodes catalog route returns supported-game metadata only; it does not crawl the supplier catalogue.
+
+SECURITY / DOMAIN RULES
+- API keys remain in user-scoped encrypted SecretStore and are never sent to browser after connection.
+- Mini App handlers continue to use existing service authorization path and per-user `UserContext`/scope.
+- Provider modules still do not call Playerok directly.
+- Real supplier purchase/order/payment actions remain disabled.
+- No ORM introduced; SQLite/dataclass architecture retained.
+
+VALIDATION
+- Python compileall passed.
+- Node `--check` passed for Mini App JavaScript.
+- Focused provider + Mini App/security regression suite: 121 passed, 1 existing aiohttp deprecation warning, 4 subtests passed.
+- Tests use mocked provider HTTP responses. No real supplier API keys are present or used in these tests.
+- Full repository test suite was not run; the previous full run exceeded its execution window.
+- Stage97 file-presence check: all 266 non-cache Stage97 source files are present in this archive. This update adds 7 Stage99-era files and modifies the existing integration/UI/service files; no Stage97 file is removed.
+
+OWNER CHECK AFTER DEPLOY
+1. Open Plugins; supplier sections should start collapsed and no full catalogue download should begin automatically.
+2. Open ReSellCodes, choose one game, select one region/mode category, then load its offers.
+3. Repeat for FoxReload: choose a game, then category.
+4. Load YuPay / G2Bulk only when needed.
+5. In the comparison panel choose the same game. Enter an authoritative USD→RUB rate only when comparing USD and RUB catalogues.
+6. If ReSellCodes still fails, use the displayed structured message / HTTP status and the server log timestamp to distinguish invalid API access, 429 rate-limit, upstream failure, or server/proxy timeout. Do not send API keys in chat or logs.

@@ -1,0 +1,956 @@
+"""Read-only comparison of persisted supplier catalogues.
+
+The comparison deliberately runs against per-user SQLite snapshots through UserContext.
+It never accesses provider credentials and never creates supplier orders.
+"""
+from __future__ import annotations
+
+import re
+from decimal import Decimal, InvalidOperation
+from datetime import datetime, timezone
+from typing import Any
+
+from core.permissions import UserContext
+
+SUPPORTED_GAMES = ("PUBG Mobile", "Mobile Legends", "Free Fire", "Roblox", "Genshin Impact")
+_UNIT_ALIASES = (
+    # Product-specific currencies must be checked before broad/default context.
+    ("world of wonder coins", "wow_coin"), ("world of wonder coin", "wow_coin"),
+    ("wow coins", "wow_coin"), ("wow coin", "wow_coin"),
+    ("unknown cash", "uc"), ("unknowncash", "uc"),
+    ("genesis crystals", "genesis_crystal"), ("genesiscrystals", "genesis_crystal"),
+    ("genesis crystal", "genesis_crystal"), ("genesiscrystal", "genesis_crystal"),
+    ("primogems", "primogem"), ("primogem", "primogem"),
+    ("crystals", "crystal"), ("crystal", "crystal"),
+    ("diamonds", "diamond"), ("diamond", "diamond"),
+    ("robux", "robux"), ("uc", "uc"), ("usd", "usd"),
+    ("gems", "gem"), ("gem", "gem"),
+)
+_UNIT_LABELS = {
+    "uc": "UC", "wow_coin": "WOW Coins", "diamond": "Diamonds",
+    "robux": "Robux", "crystal": "Crystals", "genesis_crystal": "Genesis Crystals",
+    "primogem": "Primogems", "gem": "Gems", "usd": "USD",
+}
+_PASS_MARKERS = ("elite pass", "royale pass", "battle pass", "monthly pass", "season pass",
+                 "pass lv", "pass lvl", "welkin moon", "blessing of the welkin", "membership",
+                 "subscription", "подписка", "элитный пропуск", "пропуск")
+
+
+def normalize_game(value: Any) -> str | None:
+    text = re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+    compact = text.replace(" ", "")
+    # Supplier catalogues often shorten the brand to `PUBG`; in this comparison
+    # context PUBG unambiguously means PUBG Mobile (desktop PUBG is not supported).
+    if "pubg" in text and ("mobile" in text or compact in {"pubg", "pubgm", "pubgmobile"}):
+        return "PUBG Mobile"
+    if "mobile legends" in text or "mlbb" in compact:
+        return "Mobile Legends"
+    if "free fire" in text or "freefire" in compact:
+        return "Free Fire"
+    if "roblox" in text:
+        return "Roblox"
+    if "genshin" in text:
+        return "Genshin Impact"
+    return None
+
+
+def _first_text(row: dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, (str, int, float)) and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def _numbers(text: str) -> list[Decimal]:
+    pattern = re.compile(r"(?<![A-Za-z0-9])\d{1,3}(?:[\s,]\d{3})+(?:[.,]\d+)?|(?<![A-Za-z0-9])\d+(?:[.,]\d+)?")
+    found: list[Decimal] = []
+    for match in pattern.finditer(text):
+        raw = match.group(0).replace(" ", "").replace(",", ".")
+        # Comma between groups of three is a thousands separator, not decimal.
+        if re.fullmatch(r"\d{1,3}(?:,\d{3})+", match.group(0)):
+            raw = match.group(0).replace(",", "")
+        try:
+            value = Decimal(raw)
+        except InvalidOperation:
+            continue
+        if value.is_finite() and value > 0:
+            found.append(value)
+    return found
+
+
+def _units_in_text(text: str) -> set[str]:
+    normalized = str(text or "").casefold().replace("_", " ").replace("-", " ")
+    found = {canonical for alias, canonical in _UNIT_ALIASES
+             if re.search(rf"(?<![a-z]){re.escape(alias)}(?![a-z])", normalized)}
+    # The generic `crystal` alias also matches the tail of `genesis crystals`.
+    if "genesis_crystal" in found:
+        found.discard("crystal")
+    return found
+
+
+def _unit_in_text(text: str) -> str | None:
+    units = _units_in_text(text)
+    return next(iter(units)) if len(units) == 1 else None
+
+
+def _is_named_pass(title: str) -> bool:
+    folded = str(title or "").casefold().replace("_", " ").replace("-", " ")
+    return any(marker in folded for marker in _PASS_MARKERS)
+
+
+def parse_denomination(game: str, title: Any, context: str = "", *, delivery: str | None = None) -> tuple[str, str] | None:
+    """Extract a currency denomination only when the unit is explicit.
+
+    A game default is deliberately not enough: PUBG's Elite Pass and WOW Coins
+    are different products from UC. Context may supply a unit only for a numeric
+    title (e.g. `60`) and never overrides a unit or product type in the title.
+    """
+    title_text = str(title or "").strip()
+    if not title_text or _is_named_pass(title_text):
+        return None
+    title_unit = _unit_in_text(title_text)
+    if title_unit:
+        unit = title_unit
+    else:
+        # A title such as "60 WOW Coins" must never inherit UC from the parent
+        # product/category context. Only bare numeric SKU titles may inherit a unit.
+        if _is_named_pass(str(context or "")):
+            return None
+        compact_title = re.sub(r"[\s.,+:/_-]", "", title_text)
+        if not compact_title.isdigit():
+            return None
+        unit = _unit_in_text(context)
+    nums = _numbers(title_text)
+    if not nums:
+        return None
+    if not unit:
+        return None
+    total = nums[0]
+    if len(nums) > 1 and ("+" in title_text or "bonus" in f"{title_text} {context}".casefold()
+                         or "бонус" in f"{title_text} {context}".casefold()):
+        total = sum(nums)
+    return format(total.normalize(), "f"), unit
+
+
+def _slug_product(value: str) -> str:
+    text = str(value or "").casefold()
+    text = re.sub(r"\b(pubg\s*mobile|pubgm|mobile\s*legends|mlbb|free\s*fire|genshin\s*impact|roblox)\b", " ", text)
+    text = re.sub(r"[^a-z0-9а-яё]+", "_", text, flags=re.IGNORECASE).strip("_")
+    return re.sub(r"_+", "_", text)[:100]
+
+
+def _product_identity(game: str, title: Any, context: str = "", *, delivery: str | None = None) -> dict[str, str] | None:
+    title_text = str(title or "").strip()
+    denomination = parse_denomination(game, title_text, context, delivery=delivery)
+    if denomination:
+        quantity, unit = denomination
+        unit_label = _UNIT_LABELS.get(unit, unit.replace("_", " ").title())
+        kind = "gift_card" if unit == "usd" and normalize_delivery(delivery) == "gift_card_code" else "currency"
+        return {"product_type": kind, "product_key": f"{kind}:{unit}:{quantity}",
+                "quantity": quantity, "unit": unit, "nominal": f"{quantity} {unit_label}"}
+
+    pass_source = title_text if _is_named_pass(title_text) else str(context or "").strip()
+    if _is_named_pass(pass_source):
+        folded_pass = pass_source.casefold()
+        level_match = re.search(r"(?:lv|lvl|level)\s*\.?\s*([0-9]+)\s*(?:[-–]|to)\s*([0-9]+)",
+                                folded_pass)
+        if "elite pass" in folded_pass:
+            slug = (f"elite_pass_lv{level_match.group(1)}_{level_match.group(2)}"
+                    if level_match else "elite_pass")
+        elif "royale pass" in folded_pass:
+            slug = "royale_pass"
+        elif "battle pass" in folded_pass:
+            slug = "battle_pass"
+        elif "welkin moon" in folded_pass or "blessing of the welkin" in folded_pass:
+            slug = "welkin_moon"
+        else:
+            slug = _slug_product(pass_source)
+        return {"product_type": "pass", "product_key": f"pass:{slug}",
+                "quantity": "", "unit": "", "nominal": (title_text if _is_named_pass(title_text) else pass_source)[:120]}
+
+    return None
+
+
+def normalize_region(value: Any) -> str | None:
+    text = f" {str(value or '').casefold()} "
+    groups = {
+        "GLOBAL": (r"\bglobal\b", r"\bworldwide\b", "глобал", "глобальн", "весь мир"),
+        "EUROPE": (r"\beurope\b", r"\beu\b", "европ"),
+        "TURKEY": (r"\bturkey\b", r"\bturkiye\b", r"\btr\b", "турц"),
+        "USA": (r"\busa\b", r"\bunited states\b", r"\bus\b", "сша", "америк"),
+        "RUSSIA": (r"\brussia\b", r"\brussian\b", r"\bru\b", "росси", "рф"),
+        "CIS": (r"\bcis\b", r"\bsng\b", "снг"),
+        "ASIA": (r"\basia\b", r"\bsea\b", r"southeast asia", "ази"),
+        "MENA": (r"\bmena\b", r"middle east", r"\buae\b", "ближн.*восток", "оаэ"),
+    }
+    matches = [name for name, patterns in groups.items()
+               if any(re.search(pattern, text) is not None for pattern in patterns)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def normalize_delivery(value: Any, context: str = "") -> str | None:
+    text = f"{str(value or '').casefold()} {str(context or '').casefold()}".replace("-", "_")
+    if "login_topup" in text or "login topup" in text or "по логину" in text:
+        return "login_topup"
+    if "banking_card_topup" in text:
+        return "banking_card_topup"
+    if "banking_card" in text or "виртуальная карта" in text:
+        return "banking_card"
+    if re.search(r"\besim\b", text):
+        return "esim"
+    if any(token in text for token in ("gift_card", "gift card", "giftcard", "подарочн")):
+        return "gift_card_code"
+    if ("redeem_code" in text or "redeemcode" in text
+            or re.search(r"\b(code|codes|redeem|код|коды)\b", text)
+            or "игровая валюта (коды)" in text):
+        return "redeem_code"
+    if any(token in text for token in ("direct_topup", "top_up", "topup", "player_id", "player id", "пополнен")):
+        return "direct_topup"
+    return None
+
+
+def normalize_variant(value: Any) -> str | None:
+    # Slugs such as `pubg_mobile_auto` are provider metadata too; underscores
+    # otherwise prevent the word-boundary check from recognizing AUTO.
+    text = str(value or "").casefold().replace("_", " ").replace("-", " ")
+    if re.search(r"\b(auto|авто|автомат)\b", text):
+        return "auto"
+    if re.search(r"\b(fast|быстр)\b", text):
+        return "fast"
+    return None
+
+
+def _price_and_currency(row: dict[str, Any], default_currency: str | None) -> tuple[Decimal | None, str | None]:
+    raw = row.get("price")
+    currency = row.get("currency") or default_currency
+    if isinstance(raw, dict):
+        currency = raw.get("currency") or currency
+        raw = raw.get("amount", raw.get("value", raw.get("price")))
+    if raw is None:
+        for key in ("price_usd", "wholesale_price", "unit_price", "amount"):
+            if row.get(key) is not None:
+                raw = row[key]
+                if key.endswith("_usd"):
+                    currency = "USD"
+                break
+    try:
+        price = Decimal(str(raw))
+    except (InvalidOperation, TypeError, ValueError):
+        return None, str(currency or "").upper() or None
+    currency = str(currency or "").upper()
+    if not price.is_finite() or price <= 0 or price.adjusted() > 12 or currency not in {"USD", "RUB"}:
+        return None, currency or None
+    return price, currency
+
+
+def _stock(row: dict[str, Any]) -> tuple[bool, bool]:
+    raw = next((row.get(key) for key in ("stock", "quantity", "available", "is_available")
+                if row.get(key) is not None and row.get(key) != ""), None)
+    if raw is None:
+        return False, False
+    if isinstance(raw, bool):
+        return True, raw
+    if isinstance(raw, (int, float, Decimal)):
+        return True, raw > 0
+    text = str(raw).casefold().strip()
+    if text in {"available", "in_stock", "true", "есть", "в наличии"}:
+        return True, True
+    if text in {"unavailable", "out_of_stock", "false", "нет", "нет в наличии"}:
+        return True, False
+    try:
+        return True, Decimal(text) > 0
+    except InvalidOperation:
+        return False, False
+
+
+def _infer_yupay_delivery(required_fields: Any) -> tuple[str | None, str | None]:
+    """Infer fulfilment only from exact buyer-input field identifiers."""
+    if not isinstance(required_fields, list):
+        return None, None
+    keys: set[str] = set()
+    for field in required_fields:
+        if not isinstance(field, dict):
+            continue
+        raw = field.get("key")
+        if isinstance(raw, str):
+            keys.add(re.sub(r"[^a-z0-9]+", "_", raw.casefold()).strip("_"))
+    credential_keys = {"password", "account_password", "account_login", "login_password",
+                       "credentials", "account_credentials"}
+    player_id_keys = {"player_id", "userid", "user_id", "uid", "role_id", "game_id"}
+    if keys & credential_keys:
+        return "login_topup", "Определено по required_fields: обязательные данные доступа к аккаунту"
+    if keys & player_id_keys:
+        return "direct_topup", "Определено по required_fields: ID игрока/персонажа"
+    return None, None
+
+
+def _catalog_freshness(raw_timestamp: Any, *, max_age_minutes: int = 30) -> tuple[bool | None, int | None]:
+    if not isinstance(raw_timestamp, str) or not raw_timestamp.strip():
+        return None, None
+    try:
+        loaded = datetime.fromisoformat(raw_timestamp.replace("Z", "+00:00"))
+        if loaded.tzinfo is None:
+            loaded = loaded.replace(tzinfo=timezone.utc)
+        age_seconds = max(0, int((datetime.now(timezone.utc) - loaded.astimezone(timezone.utc)).total_seconds()))
+    except (TypeError, ValueError, OverflowError):
+        return None, None
+    age_minutes = age_seconds // 60
+    return age_minutes <= max_age_minutes, age_minutes
+
+
+def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provider: str,
+               game_value: Any, title: Any, price_row: dict[str, Any], default_currency: str | None,
+               region_text: str = "", delivery_value: Any = None, delivery_context: str = "",
+               variant_text: str = "", extra_context: str = "", source_id: Any = None,
+               category_text: str = "", currency_assumed: bool = False,
+               sku_kind: Any = None, raw_delivery_value: Any = None,
+               delivery_evidence: str = "", stock_override: tuple[bool, bool, str] | None = None,
+               category_slug: str | None = None, cache_loaded_at: Any = None) -> None:
+    game = normalize_game(game_value)
+    if game is None:
+        diagnostic["other_game"] += 1
+        return
+    delivery_context = f"{delivery_context or ''} {category_text or ''}"
+    delivery = normalize_delivery(delivery_value, delivery_context)
+    identity = _product_identity(game, title, extra_context, delivery=delivery)
+    if identity is None:
+        diagnostic["unparsed_denomination"] += 1
+        if len(diagnostic.setdefault("unparsed_samples", [])) < 12:
+            diagnostic["unparsed_samples"].append(str(title or source_id or "—")[:120])
+        return
+    price, currency = _price_and_currency(price_row, default_currency)
+    if price is None or currency is None:
+        diagnostic["invalid_price"] += 1
+        if not currency:
+            diagnostic["missing_currency"] += 1
+        return
+    stock_known, available = _stock(price_row)
+    raw_stock = next((price_row.get(key) for key in ("stock", "quantity", "available", "is_available")
+                      if price_row.get(key) is not None and price_row.get(key) != ""), None)
+    stock_value = str(raw_stock)[:48] if isinstance(raw_stock, (str, int, float, bool)) else ""
+    stock_mode = "reported" if stock_known else "unknown"
+    if stock_override is not None:
+        stock_known, available, stock_value = stock_override
+        stock_mode = "on_demand" if stock_value == "по запросу" else "inferred"
+    cache_fresh, cache_age_minutes = _catalog_freshness(cache_loaded_at)
+    out.append({
+        "provider": provider, "game": game, **identity,
+        "title": str(title or "")[:180], "price": format(price, "f"), "currency": currency,
+        "region": normalize_region(region_text), "delivery": delivery,
+        "raw_delivery": str((delivery_value if raw_delivery_value is None else raw_delivery_value) or "")[:80],
+        "delivery_evidence": str(delivery_evidence or "")[:120],
+        "sku_kind": str(sku_kind or "")[:40],
+        "variant": normalize_variant(variant_text), "stock_known": stock_known,
+        "available": available, "stock_value": stock_value, "stock_mode": stock_mode,
+        "category": str(category_text or "")[:160], "category_slug": str(category_slug or "")[:80],
+        "currency_assumed": bool(currency_assumed),
+        "cache_fresh": cache_fresh, "cache_age_minutes": cache_age_minutes,
+        "cache_loaded_at": str(cache_loaded_at or "")[:64],
+        "updated_at": _first_text(price_row, "updated_at", "updatedAt", "last_updated")[:64],
+        "source_id": str(source_id or "")[:120],
+    })
+    diagnostic["candidates"] += 1
+
+
+def _metadata_conflict(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    for field in ("region", "delivery", "variant"):
+        a, b = left.get(field), right.get(field)
+        if a is not None and b is not None and a != b:
+            return True
+    return False
+
+
+def _pair_reasons(left: dict[str, Any], right: dict[str, Any]) -> list[str]:
+    reasons: list[str] = []
+    for field, label in (("region", "регион"), ("delivery", "способ выдачи"), ("variant", "режим Auto/Fast")):
+        if left.get(field) is None or right.get(field) is None:
+            reasons.append(f"{label} не подтверждён у обоих поставщиков")
+    for offer in (left, right):
+        if not offer["stock_known"]:
+            reasons.append(f"{offer['provider']}: API не передаёт остаток")
+        elif not offer["available"]:
+            reasons.append(f"{offer['provider']}: товара нет в наличии")
+    return reasons
+
+
+def _group_reasons(offers: list[dict[str, Any]]) -> list[str]:
+    """Explain which catalogue attributes prevent a safe price comparison."""
+    reasons: list[str] = []
+    for field, label in (("region", "регион"), ("delivery", "способ выдачи")):
+        values = [offer.get(field) for offer in offers]
+        if any(value is None for value in values):
+            reasons.append(f"{label} не подтверждён у всех поставщиков")
+        elif len(set(values)) > 1:
+            reasons.append(f"{label} различается у поставщиков")
+    variants = [offer.get("variant") for offer in offers]
+    if any(value is not None for value in variants):
+        if any(value is None for value in variants):
+            reasons.append("режим Auto/Fast не подтверждён у всех поставщиков")
+        elif len(set(variants)) > 1:
+            reasons.append("режим Auto/Fast различается у поставщиков")
+    for offer in offers:
+        if offer.get("cache_fresh") is False:
+            reasons.append(f"{offer['provider']}: снимок цен старше 30 минут, обнови каталог")
+        elif offer.get("cache_fresh") is None:
+            reasons.append(f"{offer['provider']}: время загрузки каталога неизвестно")
+        if offer.get("currency_assumed"):
+            reasons.append(f"{offer['provider']}: валюта цены задана вручную")
+        if not offer["stock_known"]:
+            reasons.append(f"{offer['provider']}: API не передаёт остаток")
+        elif not offer["available"]:
+            reasons.append(f"{offer['provider']}: товара нет в наличии")
+    return list(dict.fromkeys(reasons))
+
+
+def _identity_confirmed(offers: list[dict[str, Any]]) -> bool:
+    """Require identical, explicit region and fulfilment; Auto/Fast if specified."""
+    if len(offers) < 2:
+        return False
+    for field in ("region", "delivery"):
+        values = [offer.get(field) for offer in offers]
+        if any(value is None for value in values) or len(set(values)) != 1:
+            return False
+    variants = [offer.get("variant") for offer in offers]
+    if any(value is not None for value in variants):
+        if any(value is None for value in variants) or len(set(variants)) != 1:
+            return False
+    return True
+
+
+def _metadata_specificity(offer: dict[str, Any]) -> int:
+    return sum(offer.get(field) is not None for field in ("region", "delivery", "variant"))
+
+
+def _metadata_similarity(left: dict[str, Any], right: dict[str, Any]) -> int:
+    return sum(left.get(field) is not None and left.get(field) == right.get(field)
+               for field in ("region", "delivery", "variant"))
+
+
+def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, int]:
+    """Build one comparison row per compatible SKU cluster, supporting 2+ providers.
+
+    Known metadata conflicts never get merged. Missing metadata may be grouped as a
+    candidate, but such a group is never price-ranked. A comparable group requires an
+    explicit matching region and fulfilment method; Auto/Fast must match when present.
+    Duplicate offers from the same
+    provider and exact variant are reduced to the lower price in that provider's currency.
+    """
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for offer in candidates:
+        grouped.setdefault((offer["game"], offer["product_key"]), []).append(offer)
+
+    pairs: list[dict[str, Any]] = []
+    single_source_groups = 0
+    incompatible_pairs = 0
+    for (game, product_key), offers in grouped.items():
+        identity = offers[0]
+        quantity, unit = identity.get("quantity", ""), identity.get("unit", "")
+        providers = {offer["provider"] for offer in offers}
+        if len(providers) < 2:
+            single_source_groups += 1
+            continue
+
+        clusters: list[list[dict[str, Any]]] = []
+        ordered = sorted(offers, key=lambda row: (
+            -_metadata_specificity(row), row["provider"], row["region"] or "",
+            row["delivery"] or "", row["variant"] or "", row["title"],
+        ))
+        for offer in ordered:
+            compatible: list[tuple[int, int, list[dict[str, Any]]]] = []
+            duplicate_cluster: list[dict[str, Any]] | None = None
+            for cluster in clusters:
+                if any(_metadata_conflict(offer, existing) for existing in cluster):
+                    continue
+                same_provider = next((existing for existing in cluster
+                                      if existing["provider"] == offer["provider"]), None)
+                if same_provider is not None:
+                    same_variant = all(same_provider.get(field) == offer.get(field)
+                                       for field in ("region", "delivery", "variant"))
+                    explicit_service_match = (
+                        same_provider.get("region") is not None
+                        and offer.get("region") is not None
+                        and same_provider.get("delivery") is not None
+                        and offer.get("delivery") is not None
+                    )
+                    if (same_variant and explicit_service_match
+                            and same_provider.get("currency") == offer.get("currency")
+                            and same_provider.get("category_slug") == offer.get("category_slug")):
+                        duplicate_cluster = cluster
+                    continue
+                compatible.append((
+                    sum(_metadata_similarity(offer, existing) for existing in cluster),
+                    -len(cluster), cluster,
+                ))
+            if duplicate_cluster is not None:
+                existing = next(row for row in duplicate_cluster if row["provider"] == offer["provider"])
+                if Decimal(offer["price"]) < Decimal(existing["price"]):
+                    duplicate_cluster[duplicate_cluster.index(existing)] = offer
+                continue
+            if compatible:
+                compatible.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                # An offer with missing region/delivery may fit several distinct
+                # clusters equally well. Never attach it arbitrarily to one region
+                # or fulfillment method: keep it standalone and show it as unmatched.
+                best_score = compatible[0][0]
+                equally_good = [item for item in compatible if item[0] == best_score]
+                if len(equally_good) == 1:
+                    equally_good[0][2].append(offer)
+                else:
+                    clusters.append([offer])
+            else:
+                clusters.append([offer])
+
+        sku_has_pair = False
+        for cluster in clusters:
+            cluster_providers = {offer["provider"] for offer in cluster}
+            if len(cluster_providers) < 2:
+                continue
+            sku_has_pair = True
+            reasons = _group_reasons(cluster)
+            identity_confirmed = _identity_confirmed(cluster)
+            sorted_offers = sorted(cluster, key=lambda item: (item["provider"], item["title"]))
+            pairs.append({
+                "game": game, "quantity": quantity, "unit": unit,
+                "product_type": identity.get("product_type", "currency"),
+                "product_key": product_key,
+                "nominal": identity.get("nominal") or f"{quantity} {unit}",
+                "region": sorted({row.get("region") for row in cluster if row.get("region")})[0]
+                    if all(row.get("region") is not None for row in cluster)
+                    and len({row.get("region") for row in cluster}) == 1 else None,
+                "delivery": sorted({row.get("delivery") for row in cluster if row.get("delivery")})[0]
+                    if all(row.get("delivery") is not None for row in cluster)
+                    and len({row.get("delivery") for row in cluster}) == 1 else None,
+                "offers": sorted_offers,
+                "prices_fresh": all(row.get("cache_fresh") is True for row in cluster),
+                "identity_confirmed": identity_confirmed,
+                "confirmed": identity_confirmed and not reasons,
+                "reasons": reasons,
+            })
+
+        if not sku_has_pair:
+            single_source_groups += 1
+        for index, left in enumerate(offers):
+            for right in offers[index + 1:]:
+                if left["provider"] != right["provider"] and _metadata_conflict(left, right):
+                    incompatible_pairs += 1
+
+    pairs.sort(key=lambda row: (not row["confirmed"], row["game"], row["product_type"],
+                                Decimal(row["quantity"]) if row.get("quantity") else Decimal("0"),
+                                row["nominal"].casefold(), tuple(offer["provider"] for offer in row["offers"])))
+    return pairs, single_source_groups, incompatible_pairs
+
+
+def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
+                                     g2bulk_currency_override: str | None = None) -> dict[str, Any]:
+    """Compare cached user-scoped catalogs; optional G2Bulk currency is an explicit UI assumption."""
+    if selected_game not in SUPPORTED_GAMES:
+        raise ValueError("Неизвестная игра для сравнения поставщиков.")
+    currency_override = str(g2bulk_currency_override or "").strip().upper() or None
+    if currency_override not in {None, "USD", "RUB"}:
+        raise ValueError("Для G2Bulk можно выбрать только USD или RUB.")
+    candidates: list[dict[str, Any]] = []
+    stats: dict[str, dict[str, Any]] = {}
+    diagnostic_fields = ("categories", "offer_categories", "raw_offers", "candidates",
+                         "unparsed_denomination", "invalid_price", "other_game", "missing_currency",
+                         "currency_assumed", "variable_price_skus")
+    diagnostics = {provider: {key: 0 for key in diagnostic_fields}
+                   for provider in ("ReSellCodes", "FoxReload", "YuPay", "G2Bulk")}
+    provider_cache_keys = {
+        "ReSellCodes": "resellcodes_rest", "FoxReload": "foxreload_rest", "YuPay": "yupay_reseller",
+        "G2Bulk": "g2bulk_public",
+    }
+
+    cached = ctx.scope.get_provider_catalog_cache("resellcodes_rest") or {}
+    payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
+    diag = diagnostics["ReSellCodes"]
+    categories_map = payload.get("categories_by_game") if isinstance(payload.get("categories_by_game"), dict) else {}
+    offers_map = payload.get("offers_by_category") if isinstance(payload.get("offers_by_category"), dict) else {}
+    for entry in categories_map.values():
+        if not isinstance(entry, dict):
+            continue
+        categories = entry.get("categories", [])
+        for category in categories if isinstance(categories, list) else []:
+            if not isinstance(category, dict):
+                continue
+            game_value = category.get("game") or category.get("brand")
+            if normalize_game(game_value) != selected_game:
+                continue
+            diag["categories"] += 1
+            category_id = str(category.get("category_id") or "")
+            family = "gift_cards" if category.get("fulfillment_type") == "gift_card_code" else "topups"
+            offer_entry = offers_map.get(f"{family}:{category_id}")
+            offer_data = offer_entry.get("data") if isinstance(offer_entry, dict) else None
+            offers = offer_data.get("offers", []) if isinstance(offer_data, dict) else []
+            if isinstance(offer_data, dict):
+                diag["offer_categories"] += 1
+            category_region = category.get("region")
+            if not category_region and family == "topups":
+                # ReSellCodes documents GLOBAL as the default region for game top-up
+                # subcategories when the API omits region.
+                category_region = "GLOBAL"
+            category_context = " ".join(str(value) for value in (
+                category.get("name"), category.get("note"), category_region,
+                category.get("variant"), category.get("category_id")
+            ) if value)
+            for offer in offers if isinstance(offers, list) else []:
+                if not isinstance(offer, dict):
+                    continue
+                diag["raw_offers"] += 1
+                _candidate(candidates, diag, provider="ReSellCodes", game_value=game_value,
+                           title=_first_text(offer, "name", "title", "offer_name", "offer_id"),
+                           price_row=offer, default_currency="USD", region_text=category_region or category.get("region_name") or (category_context if family == "gift_cards" else ""),
+                           delivery_value=category.get("fulfillment_type"), delivery_context=category_context,
+                           variant_text=category.get("variant") or category_context,
+                           extra_context=category_context, source_id=offer.get("offer_id"),
+                           category_text=category.get("name") or category.get("category_id"),
+                           cache_loaded_at=(offer_entry.get("loaded_at") if isinstance(offer_entry, dict) else None)
+                           or cached.get("last_success_at"))
+    # Compatibility with the previous full-catalog snapshot format used before lazy category loading.
+    legacy_offers = payload.get("offers")
+    if diag["raw_offers"] == 0 and isinstance(legacy_offers, list):
+        legacy_categories = payload.get("categories") if isinstance(payload.get("categories"), list) else []
+        category_by_id = {str(row.get("category_id")): row for row in legacy_categories
+                          if isinstance(row, dict) and row.get("category_id") is not None}
+        diag["categories"] += sum(
+            1 for row in legacy_categories if isinstance(row, dict)
+            and normalize_game(row.get("game") or row.get("brand")) == selected_game
+        )
+        for offer in legacy_offers:
+            if not isinstance(offer, dict):
+                continue
+            category = category_by_id.get(str(offer.get("category_id")), {})
+            game_value = offer.get("game") or category.get("game") or offer.get("brand") or category.get("brand")
+            if normalize_game(game_value) != selected_game:
+                continue
+            diag["raw_offers"] += 1
+            legacy_fulfillment = offer.get("fulfillment_type") or category.get("fulfillment_type")
+            legacy_region = offer.get("region") or category.get("region")
+            if not legacy_region and legacy_fulfillment == "direct_topup":
+                legacy_region = "GLOBAL"
+            context = " ".join(str(value) for value in (
+                offer.get("category_name"), category.get("name"), legacy_region,
+                offer.get("variant"), category.get("variant")
+            ) if value)
+            _candidate(candidates, diag, provider="ReSellCodes", game_value=game_value,
+                       title=_first_text(offer, "name", "title", "offer_name", "offer_id"),
+                       price_row=offer, default_currency="USD", region_text=legacy_region,
+                       delivery_value=legacy_fulfillment,
+                       delivery_context=context, variant_text=offer.get("variant") or category.get("variant") or context,
+                       extra_context=context, source_id=offer.get("offer_id"),
+                       category_text=category.get("name") or category.get("category_id"),
+                       cache_loaded_at=cached.get("last_success_at"))
+
+    cached = ctx.scope.get_provider_catalog_cache("foxreload_rest") or {}
+    payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
+    diag = diagnostics["FoxReload"]
+    categories_map = payload.get("categories_by_game") if isinstance(payload.get("categories_by_game"), dict) else {}
+    products_map = payload.get("products_by_category") if isinstance(payload.get("products_by_category"), dict) else {}
+    category_lookup: dict[str, dict[str, Any]] = {}
+    for game_entry in categories_map.values():
+        if not isinstance(game_entry, dict):
+            continue
+        categories = game_entry.get("categories", [])
+        for category in categories if isinstance(categories, list) else []:
+            if isinstance(category, dict) and category.get("id") is not None:
+                category_lookup[str(category["id"])] = category
+                if normalize_game(category.get("game")) == selected_game:
+                    diag["categories"] += 1
+    for category_id, product_entry in products_map.items():
+        if not isinstance(product_entry, dict):
+            continue
+        data = product_entry.get("data") if isinstance(product_entry.get("data"), dict) else {}
+        category = category_lookup.get(str(category_id))
+        if category is None:
+            category = data.get("category") if isinstance(data.get("category"), dict) else {}
+        game_value = category.get("game") or data.get("game")
+        if normalize_game(game_value) != selected_game:
+            continue
+        diag["offer_categories"] += 1
+        data_category = data.get("category") if isinstance(data.get("category"), dict) else {}
+        category_name = str(category.get("name") or data_category.get("name") or "")
+        products = data.get("products", [])
+        for product in products if isinstance(products, list) else []:
+            if not isinstance(product, dict):
+                continue
+            diag["raw_offers"] += 1
+            attrs = product.get("attributes") if isinstance(product.get("attributes"), dict) else {}
+            region_attrs = [str(value) for key, value in attrs.items()
+                            if str(key).casefold() in {"region", "region_name", "region_code", "country", "country_code"}
+                            and isinstance(value, (str, int, float))]
+            attr_text = " ".join(f"{key} {value}" for key, value in attrs.items())
+            product_category_id = product.get("categoryId") or product.get("category_id")
+            product_category = category_lookup.get(str(product_category_id)) if product_category_id is not None else None
+            product_category = product_category or {}
+            category_path = product.get("_pa_category_path") or product_category.get("path") or product.get("_pa_category") or category_name
+            category_tags = product.get("_pa_category_tags") if isinstance(product.get("_pa_category_tags"), list) else product_category.get("tags", [])
+            tag_text = " ".join(str(tag) for tag in category_tags if isinstance(tag, (str, int, float)))
+            region_context = " ".join(str(value) for value in (
+                category_path, product.get("_pa_region"), product_category.get("region"),
+                product.get("region"), *region_attrs, tag_text
+            ) if value)
+            context = " ".join(str(value) for value in (category_path, tag_text, attr_text) if value)
+            title = " ".join(str(value) for value in (
+                _first_text(product, "name", "title", "product_name", "sku_name"),
+                _first_text(product, "description"),
+            ) if value)
+            _candidate(candidates, diag, provider="FoxReload", game_value=game_value, title=title,
+                       price_row=product, default_currency=data.get("currency") or product.get("currency") or "RUB",
+                       region_text=region_context, delivery_value=product.get("deliveryType") or product.get("delivery_type"),
+                       delivery_context=context, variant_text=context, extra_context=context,
+                       source_id=product.get("id") or product.get("slug"),
+                       category_text=category_path,
+                       cache_loaded_at=product_entry.get("loaded_at") or cached.get("last_success_at"))
+    # Compatibility with the legacy flat FoxReload catalogue cached by earlier releases.
+    legacy_products = payload.get("products")
+    if diag["raw_offers"] == 0 and isinstance(legacy_products, list):
+        matched_categories = payload.get("matched_categories") if isinstance(payload.get("matched_categories"), list) else []
+        matched_by_id = {str(row.get("id")): row for row in matched_categories
+                         if isinstance(row, dict) and row.get("id") is not None}
+        diag["categories"] += sum(
+            1 for row in matched_categories if isinstance(row, dict)
+            and normalize_game(row.get("game")) == selected_game
+        )
+        for product in legacy_products:
+            if not isinstance(product, dict):
+                continue
+            category = matched_by_id.get(str(product.get("category_id")), {})
+            game_value = product.get("_pa_game") or category.get("game")
+            if normalize_game(game_value) != selected_game:
+                continue
+            diag["raw_offers"] += 1
+            context = " ".join(str(value) for value in (
+                product.get("_pa_category"), category.get("name"), product.get("region")
+            ) if value)
+            _candidate(candidates, diag, provider="FoxReload", game_value=game_value,
+                       title=" ".join(str(value) for value in (
+                           _first_text(product, "name", "title", "product_name", "sku_name"),
+                           _first_text(product, "description")) if value),
+                       price_row=product, default_currency=product.get("currency") or payload.get("currency") or "RUB",
+                       region_text=context, delivery_value=product.get("deliveryType") or product.get("delivery_type"),
+                       delivery_context=context, variant_text=context, extra_context=context,
+                       source_id=product.get("id") or product.get("slug"),
+                       category_text=product.get("_pa_category") or category.get("name"),
+                       cache_loaded_at=cached.get("last_success_at"))
+
+    cached = ctx.scope.get_provider_catalog_cache("yupay_reseller") or {}
+    payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
+    diag = diagnostics["YuPay"]
+    brands = payload.get("brands", [])
+    for brand in brands if isinstance(brands, list) else []:
+        if not isinstance(brand, dict):
+            continue
+        brand_text = " ".join(str(value) for value in (brand.get("name"), brand.get("slug")) if value)
+        for product in brand.get("products", []) if isinstance(brand.get("products"), list) else []:
+            if not isinstance(product, dict):
+                continue
+            product_text = " ".join(str(value) for value in (product.get("name"), product.get("slug")) if value)
+            game_value = normalize_game(brand_text) and brand_text or normalize_game(f"{brand_text} {product_text}") and f"{brand_text} {product_text}"
+            if normalize_game(game_value) != selected_game:
+                continue
+            diag["categories"] += 1
+            skus = product.get("skus", [])
+            if isinstance(skus, list) and skus:
+                diag["offer_categories"] += 1
+            for sku in skus if isinstance(skus, list) else []:
+                if not isinstance(sku, dict):
+                    continue
+                diag["raw_offers"] += 1
+                if str(sku.get("kind") or "").casefold() in {"unit", "amount"}:
+                    # unit/amount rows expose a rate, not the final SKU total.
+                    # No arbitrary quantity/amount is assumed for comparison.
+                    diag["variable_price_skus"] += 1
+                    if len(diag.setdefault("unparsed_samples", [])) < 12:
+                        diag["unparsed_samples"].append(
+                            f"{sku.get('name') or sku.get('sku_code') or 'YuPay SKU'} — итог зависит от количества/суммы"
+                        )
+                    continue
+                # YuPay category_slug documents the delivery channel. SKU kind is
+                # only a pricing model and must never be interpreted as fulfilment.
+                category_slug = str(product.get("category_slug") or brand.get("category_slug")
+                                    or sku.get("category_slug") or "").casefold().strip()
+                raw_explicit_delivery = (sku.get("delivery_type") or sku.get("fulfillment_type")
+                                         or product.get("delivery_type") or product.get("fulfillment_type")
+                                         or brand.get("delivery_type") or brand.get("fulfillment_type"))
+                explicit_delivery = raw_explicit_delivery
+                if not explicit_delivery and category_slug == "top-ups":
+                    explicit_delivery = "direct_topup"
+                elif not explicit_delivery and category_slug == "gift-cards":
+                    explicit_delivery = "gift_card_code"
+                inferred_delivery, inferred_delivery_evidence = _infer_yupay_delivery(product.get("required_fields"))
+                delivery_value = explicit_delivery or inferred_delivery
+                variant_value = (sku.get("variant") or product.get("variant") or brand.get("variant"))
+                # Region is only taken from dedicated structured fields. Product/brand
+                # names and descriptions are not region evidence.
+                region_context = " ".join(str(value) for value in (
+                    brand.get("region"), product.get("region"), sku.get("region"),
+                    brand.get("region_name"), product.get("region_name"), sku.get("region_name"),
+                    brand.get("region_code"), product.get("region_code"), sku.get("region_code"),
+                ) if value)
+                context = " ".join(str(value) for value in (
+                    brand_text, product_text, category_slug, sku.get("description")
+                ) if value)
+                title = " ".join(str(value) for value in (
+                    _first_text(sku, "name", "title", "sku_name", "sku_code"),
+                    _first_text(sku, "description"),
+                ) if value)
+                _candidate(candidates, diag, provider="YuPay", game_value=game_value, title=title,
+                           price_row=sku, default_currency="USD", region_text=region_context,
+                           delivery_value=delivery_value, delivery_context="",
+                           variant_text=variant_value or "", extra_context=f"{context} {product_text}",
+                           source_id=sku.get("sku_code") or sku.get("id"), category_text=product_text,
+                           sku_kind=sku.get("kind"), raw_delivery_value=raw_explicit_delivery or "",
+                           delivery_evidence=("Поле category_slug API" if category_slug in {"top-ups", "gift-cards"}
+                                              else "Поле способа выдачи API" if explicit_delivery
+                                              else inferred_delivery_evidence or ""),
+                           stock_override=((True, True, "по запросу")
+                                           if category_slug == "top-ups" and sku.get("stock") is None else None),
+                           category_slug=category_slug,
+                           cache_loaded_at=cached.get("last_success_at"))
+
+    # G2Bulk has two read-only catalogues: game top-ups and voucher products.
+    # Prices may omit currency; only an explicit API field or a user-selected
+    # manual assumption can make them comparable.
+    cached = ctx.scope.get_provider_catalog_cache("g2bulk_public") or {}
+    payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
+    diag = diagnostics["G2Bulk"]
+    categories = payload.get("categories", [])
+    if isinstance(categories, list):
+        diag["categories"] += sum(1 for row in categories if isinstance(row, dict)
+                                   and normalize_game(row.get("title") or row.get("name")) == selected_game)
+    games = payload.get("games", [])
+    for game_entry in games if isinstance(games, list) else []:
+        if not isinstance(game_entry, dict):
+            continue
+        game_value = game_entry.get("target_game") or game_entry.get("name")
+        if normalize_game(game_value) != selected_game:
+            continue
+        diag["categories"] += 1
+        catalogues = game_entry.get("catalogues", [])
+        if isinstance(catalogues, list) and catalogues:
+            diag["offer_categories"] += 1
+        game_currency = game_entry.get("currency") or payload.get("currency")
+        for item in catalogues if isinstance(catalogues, list) else []:
+            if not isinstance(item, dict):
+                continue
+            diag["raw_offers"] += 1
+            item_currency = item.get("currency") or game_currency
+            currency_assumed = False
+            if not item_currency and currency_override:
+                item_currency = currency_override
+                currency_assumed = True
+                diag["currency_assumed"] += 1
+            if not item_currency:
+                diag["missing_currency"] += 1
+                if len(diag.setdefault("unparsed_samples", [])) < 12:
+                    diag["unparsed_samples"].append(f"{item.get('name') or item.get('id') or 'SKU'} — валюта API не указана")
+                continue
+            price_row = {**item, "price": item.get("amount", item.get("price")), "currency": item_currency}
+            context = " ".join(str(value) for value in (
+                item.get("deliveryType"), item.get("variant")
+            ) if value)
+            product_context = " ".join(str(value) for value in (
+                game_entry.get("name"), game_entry.get("code"),
+                item.get("product_type"), item.get("productType"),
+                item.get("category"), item.get("category_name"),
+            ) if value)
+            _candidate(candidates, diag, provider="G2Bulk", game_value=game_value,
+                       title=_first_text(item, "name", "title", "sku", "code"), price_row=price_row,
+                       default_currency=None, region_text=item.get("region"),
+                       delivery_value=item.get("deliveryType") or "direct_topup",
+                       delivery_context=context, variant_text=item.get("variant") or "",
+                       extra_context=product_context, source_id=item.get("id") or item.get("code"),
+                       category_text=game_entry.get("name") or game_entry.get("code"),
+                       currency_assumed=currency_assumed,
+                       cache_loaded_at=cached.get("last_success_at"))
+
+    public_products = payload.get("products", [])
+    products_currency = payload.get("products_currency") or payload.get("currency")
+    for product in public_products if isinstance(public_products, list) else []:
+        if not isinstance(product, dict):
+            continue
+        category_title = str(product.get("category_title") or product.get("category_name") or "")
+        product_title = _first_text(product, "title", "name", "product_name")
+        category_meta = next((row for row in categories if isinstance(row, dict)
+                              and str(row.get("id")) == str(product.get("category_id"))), {}) if isinstance(categories, list) else {}
+        category_title = category_title or str(category_meta.get("title") or category_meta.get("name") or "")
+        game_value = product.get("game") or category_title
+        if normalize_game(game_value) != selected_game:
+            continue
+        diag["raw_offers"] += 1
+        item_currency = product.get("currency") or products_currency
+        currency_assumed = False
+        if not item_currency and currency_override:
+            item_currency = currency_override
+            currency_assumed = True
+            diag["currency_assumed"] += 1
+        if not item_currency:
+            diag["missing_currency"] += 1
+            if len(diag.setdefault("unparsed_samples", [])) < 12:
+                diag["unparsed_samples"].append(f"{product_title or product.get('id') or 'SKU'} — валюта API не указана")
+            continue
+        price_row = {**product, "price": product.get("unit_price", product.get("price", product.get("amount"))),
+                     "currency": item_currency}
+        context = " ".join(str(value) for value in (category_title, product.get("description")) if value)
+        _candidate(candidates, diag, provider="G2Bulk", game_value=game_value,
+                   title=product_title, price_row=price_row, default_currency=None,
+                   region_text=product.get("region"), delivery_value=product.get("deliveryType") or "code",
+                   delivery_context=context, variant_text=product.get("variant") or context,
+                   extra_context=context, source_id=product.get("id"),
+                   category_text=category_title or "G2Bulk voucher product",
+                   currency_assumed=currency_assumed,
+                   cache_loaded_at=cached.get("last_success_at"))
+
+    for provider, cache_key in provider_cache_keys.items():
+        cache = ctx.scope.get_provider_catalog_cache(cache_key) or {}
+        connection = ctx.scope.get_plugin_connection(cache_key) if cache_key != "g2bulk_public" else None
+        stats[provider] = {
+            **diagnostics[provider],
+            "loaded": bool(cache.get("last_success_at")),
+            "connected": bool(connection and connection.get("status") == "active"),
+            "available": provider == "G2Bulk",
+            "last_success_at": cache.get("last_success_at"),
+            "sync_status": cache.get("sync_status", "never"),
+            "last_error_code": cache.get("last_error_code"),
+        }
+
+    selected_candidates = [row for row in candidates if row["game"] == selected_game]
+    groups, single_source_groups, incompatible_pairs = _build_pairs(selected_candidates)
+    paired_sources = {(offer["provider"], offer["source_id"]) for group in groups for offer in group["offers"]}
+    unmatched: dict[str, list[dict[str, str]]] = {}
+    for provider in provider_cache_keys:
+        provider_rows = [row for row in selected_candidates if row["provider"] == provider]
+        recognized_units = sorted({
+            _UNIT_LABELS.get(row.get("unit", ""), str(row.get("unit", "")).replace("_", " ").title())
+            for row in provider_rows if row.get("unit")
+        })
+        stats[provider]["recognized_units"] = recognized_units
+        stats[provider]["recognized_nominals"] = [row["nominal"] for row in provider_rows[:12]]
+        unpaired = [row for row in provider_rows if (provider, row["source_id"]) not in paired_sources]
+        stats[provider]["unpaired_candidates"] = len(unpaired)
+        unmatched[provider] = [{"title": row["title"], "nominal": row["nominal"],
+                                "reason": "Нет подтверждённого товара того же типа/номинала у второго поставщика.",
+                                "region": row["region"], "delivery": row["delivery"]}
+                               for row in unpaired[:8]]
+
+    # Rentals are time-based products; report their status separately instead of
+    # silently omitting them from a consumables comparison.
+    kosell_cache = ctx.scope.get_provider_catalog_cache("kosell_rentals") or {}
+    stats["KOSell Rentals"] = {
+        "loaded": bool(kosell_cache.get("last_success_at")),
+        "connected": bool((ctx.scope.get_plugin_connection("kosell_rentals") or {}).get("status") == "active"),
+        "sync_status": kosell_cache.get("sync_status", "never"),
+        "last_success_at": kosell_cache.get("last_success_at"),
+        "last_error_code": kosell_cache.get("last_error_code"),
+        "excluded_reason": "Аренда по времени не сравнивается с UC/кристаллами/кодами. Для неё нужен отдельный раздел сравнения аренды.",
+    }
+    return {
+        "game": selected_game, "groups": groups, "stats": stats, "unmatched": unmatched,
+        "candidate_count": len(selected_candidates), "matched_groups": len(groups),
+        "unique_skus_with_pairs": len({row["product_key"] for row in groups}),
+        "recognized_units": sorted({_UNIT_LABELS.get(row.get("unit", ""), row.get("unit", ""))
+                                    for row in selected_candidates if row.get("unit")}),
+        "single_source_groups": single_source_groups, "incompatible_pairs": incompatible_pairs,
+        "note": "Сравнение объединяет только одинаковый тип товара и номинал. Неоднозначные предложения не прикрепляются к региону/выдаче автоматически. KOSell Rentals показан отдельно от расходников.",
+        "g2bulk_currency_override": currency_override,
+    }

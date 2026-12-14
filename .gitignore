@@ -1,0 +1,15 @@
+.env
+*.env
+config.py
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.session
+*.log
+backups/
+*.zip

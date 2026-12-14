@@ -1,0 +1,24 @@
+STAGE 98 — YuPay Reseller (read-only)
+
+- YuPay API integration uses the documented GET /merchant/v1/me and GET /merchant/v1/catalog endpoints.
+- API keys use Authorization: Bearer, are held only in the encrypted per-user SecretStore, and are never returned to Mini App or logs.
+- YuPay is exposed through the ProviderPlugin read-only adapter. Unsupported actions, including orders, are rejected.
+- The catalog is persisted per user in SQLite with last attempt/success timestamps, sync status and a sanitized error code.
+- Explicit refresh runs one catalog GET. Mini App filtering operates on the in-memory/saved snapshot and no longer calls the supplier per keystroke.
+- Catalog parsing validates brands/products/SKUs. Supplier documents the catalog as a single complete list; no pagination parameters are documented.
+- No purchase/order, player validation, balance mutation or webhook actions are wired into this integration.
+- Migration 042 is applied by the existing automatic migration runner.
+
+IMPORTANT LIMITS
+- Live provider account verification requires the owner's own key in Mini App. Never send the key in chat.
+- No live API key was used for this source review; API behavior was checked against current public YuPay documentation and mocked tests.
+- No automatic YuPay/FoxReload SKU matching is enabled in this stage. Exact equivalence must consider region and fulfillment kind.
+- Keep .env, assistant.db and secret_store when updating; back up the database and SecretStore first.
+
+VALIDATION / FIXES IN THIS PATCH
+- YuPay SKU validation uses explicit loops and rejects non-object SKU entries with a stable error code.
+- Added focused mocked API, read-only action, migration and per-user cache isolation tests.
+- Validation run: `pytest -q tests/test_yupay_client.py` — 7 passed; Python compileall passed; `node --check bot/miniapp/static/app.js` passed.
+- The official YuPay schema describes `category_slug` as delivery channel (`top-ups` / `gift-cards`), not region. No dedicated region field is documented in the returned brand/product/SKU models.
+- FoxReload export has 44,891 data rows across 8 sheets and six RUB price columns per item. It has no stock or per-row update timestamp.
+- Consequently, exact cross-provider price comparison is deliberately not activated until region + denomination + delivery type can be positively mapped. Similar product names are not treated as proof of equivalence.
