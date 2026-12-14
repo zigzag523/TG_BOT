@@ -639,11 +639,12 @@ def build_import_template_workbook(*, recreate: bool = False, prefill: dict | No
     ws.append(list(headers))
 
     options_json = json.dumps(prefill.get("options", []), ensure_ascii=False)
+    data_fields_json = json.dumps(prefill.get("data_fields", []), ensure_ascii=False)
     if user_friendly:
         display_category = str(prefill.get("category_name") or "Выбрана в Mini App")[:120]
         display_obtaining = str(prefill.get("obtaining_name") or "Выбран в Mini App")[:120]
-        first = ([None, display_category, display_obtaining, None, None, None, options_json, "[]"]
-                 if recreate else [display_category, display_obtaining, None, None, None, options_json, "[]"])
+        first = ([None, display_category, display_obtaining, None, None, None, options_json, data_fields_json]
+                 if recreate else [display_category, display_obtaining, None, None, None, options_json, data_fields_json])
         # Hidden metadata is shared by all rows; sellers never need to discover Playerok IDs.
         setup = wb.create_sheet("_PA_SETUP")
         setup.append(["key", "value"])
@@ -653,16 +654,17 @@ def build_import_template_workbook(*, recreate: bool = False, prefill: dict | No
             ("category_name", display_category),
             ("obtaining_id", str(prefill.get("obtaining_id") or "")[:128]),
             ("obtaining_name", display_obtaining), ("options_json", options_json),
+            ("data_fields_json", data_fields_json),
         ]
         for key, value in setup_rows:
             setup.append([key, value])
         setup.sheet_state = "veryHidden"
     elif recreate:
         first = [None, prefill.get("category_id"), prefill.get("obtaining_id"), None, None, None,
-                 options_json, "[]"]
+                 options_json, data_fields_json]
     else:
         first = [prefill.get("category_id"), prefill.get("obtaining_id"), None, None, None,
-                 options_json, "[]"]
+                 options_json, data_fields_json]
     ws.append(first if prefill else [None] * len(headers))
     ws.freeze_panes = "A2"
     row_limit = MAX_RECREATE_ROWS if recreate else MAX_CREATE_ROWS
@@ -750,8 +752,8 @@ def _parse_json_objects(raw, *, row_no: int, field_name: str, kind: str) -> list
                 raise ExcelInputError(f"Строка {row_no}: поле данных №{index} — отсутствуют {', '.join(missing)}.")
             if str(row["type"]).upper() != "ITEM_DATA":
                 raise ExcelInputError(f"Строка {row_no}: поле данных №{index} должно иметь type=ITEM_DATA. OBTAINING_DATA заполняет покупатель.")
-            if str(row["input_type"]).upper() != "INPUT":
-                raise ExcelInputError(f"Строка {row_no}: поле данных №{index} должно иметь input_type=INPUT.")
+            if str(row["input_type"]).upper() not in {"INPUT", "TEXTAREA"}:
+                raise ExcelInputError(f"Строка {row_no}: поле данных №{index} должно иметь input_type=INPUT или TEXTAREA.")
             for key in ("copyable", "hidden", "required"):
                 if not isinstance(row[key], bool):
                     raise ExcelInputError(f"Строка {row_no}: {key} в поле данных №{index} должен быть true или false.")
@@ -798,6 +800,7 @@ def _load_creation_sheet(payload: bytes, *, recreate: bool):
         metadata_category = setup.get("category_id", "")
         metadata_obtaining = setup.get("obtaining_id", "")
         metadata_options = setup.get("options_json", "")
+        metadata_data_fields = setup.get("data_fields_json", "")
         aliases = {
             "category": ("id категории playerok", "id категории", "game_category_id", "category_id"),
             "obtaining": ("id способа получения playerok", "id способа получения", "obtaining_type_id"),
@@ -863,7 +866,10 @@ def _load_creation_sheet(payload: bytes, *, recreate: bool):
                 row_errors.append(str(error).replace(f"Строка {row_no}: ", ""))
                 options = []
             try:
-                data_fields = _parse_json_objects(cell("fields"), row_no=row_no, field_name="Данные товара (JSON)", kind="fields")
+                fields_raw = cell("fields")
+                if fields_raw in (None, "") and metadata_data_fields:
+                    fields_raw = metadata_data_fields
+                data_fields = _parse_json_objects(fields_raw, row_no=row_no, field_name="Данные товара (JSON)", kind="fields")
             except ExcelInputError as error:
                 row_errors.append(str(error).replace(f"Строка {row_no}: ", ""))
                 data_fields = []
