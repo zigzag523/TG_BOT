@@ -146,3 +146,60 @@ class TestMiniAppServiceAuthorization(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMiniAppListingTemplateOptions(unittest.IsolatedAsyncioTestCase):
+    async def test_selected_category_options_are_validated_and_embedded_in_template(self):
+        import json
+        from io import BytesIO
+        from unittest.mock import AsyncMock
+        import openpyxl
+
+        place_a = {"id": "place-a", "group": "Плейс", "label": "Brookhaven",
+                   "type": "SELECTOR", "field": "place", "value": "brookhaven", "multiple": False}
+        place_b = {"id": "place-b", "group": "Плейс", "label": "Blox Fruits",
+                   "type": "SELECTOR", "field": "place", "value": "blox-fruits", "multiple": False}
+        single_region = {"id": "region-global", "group": "Регион", "label": "Global",
+                         "type": "SELECTOR", "field": "region", "value": "global", "multiple": False}
+        client = SimpleNamespace(
+            get_catalog_game=AsyncMock(return_value={
+                "id": "roblox", "name": "Roblox", "categories": [{"id": "cat", "name": "Game Pass"}],
+            }),
+            get_catalog_obtaining_types=AsyncMock(return_value=[{"id": "obt", "name": "Продажа"}]),
+            get_catalog_category=AsyncMock(return_value={"options": [place_a, place_b, single_region]}),
+        )
+        service = object.__new__(BotService)
+        service._api = AsyncMock(return_value=(None, 1, client))
+
+        payload = await service.miniapp_listing_template(
+            777, "create", "roblox", "cat", "obt", ["place-b"],
+        )
+        workbook = openpyxl.load_workbook(BytesIO(payload), data_only=True)
+        setup = {key: value for key, value in workbook["_PA_SETUP"].iter_rows(
+            min_row=2, max_col=2, values_only=True) if key}
+        options = json.loads(setup["options_json"])
+
+        self.assertEqual([row["id"] for row in options], ["place-b", "region-global"])
+        self.assertEqual(options[0]["value"], "blox-fruits")
+        self.assertEqual(options[1]["value"], "global")
+
+    async def test_template_rejects_unknown_category_option_id(self):
+        from unittest.mock import AsyncMock
+
+        client = SimpleNamespace(
+            get_catalog_game=AsyncMock(return_value={
+                "id": "roblox", "name": "Roblox", "categories": [{"id": "cat", "name": "Game Pass"}],
+            }),
+            get_catalog_obtaining_types=AsyncMock(return_value=[{"id": "obt", "name": "Продажа"}]),
+            get_catalog_category=AsyncMock(return_value={"options": [
+                {"id": "place-a", "group": "Плейс", "label": "Brookhaven",
+                 "type": "SELECTOR", "field": "place", "value": "brookhaven", "multiple": False},
+                {"id": "place-b", "group": "Плейс", "label": "Blox Fruits",
+                 "type": "SELECTOR", "field": "place", "value": "blox-fruits", "multiple": False},
+            ]}),
+        )
+        service = object.__new__(BotService)
+        service._api = AsyncMock(return_value=(None, 1, client))
+
+        with self.assertRaisesRegex(ValueError, "устарели"):
+            await service.miniapp_listing_template(777, "create", "roblox", "cat", "obt", ["fake-place"])

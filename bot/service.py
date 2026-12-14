@@ -1813,6 +1813,35 @@ class BotService:
         categories.sort(key=lambda row: row["label"].casefold())
         return {"game": {"id": game.get("id"), "name": game.get("name")}, "items": categories}
 
+    async def miniapp_listing_catalog_options(self, telegram_id: int, category_id: str, mode: str = "create") -> dict:
+        feature = Feature.RECREATE_ITEMS if mode == "recreate" else Feature.EXCEL_IMPORT_LISTING
+        if mode not in {"create", "recreate"}:
+            raise ValueError("invalid_listing_mode")
+        _ctx, _connection_id, client = await self._api(telegram_id, feature)
+        key = str(category_id or "").strip()
+        if not key or len(key) > 128:
+            raise ValueError("Выберите категорию из списка.")
+        category = await client.get_catalog_category(key)
+        items = []
+        for raw in category.get("options") or []:
+            if not isinstance(raw, dict):
+                continue
+            option_id = str(raw.get("id") or "").strip()
+            group = str(raw.get("group") or "Дополнительные параметры").strip()[:120]
+            label = str(raw.get("label") or "").strip()[:160]
+            option_type = str(raw.get("type") or "").upper()
+            field = str(raw.get("field") or "").strip()[:120]
+            value = raw.get("value")
+            if not option_id or not label or not field or value is None or option_type not in {"SELECTOR", "SWITCH"}:
+                continue
+            limit = raw.get("value_range_limit")
+            if not isinstance(limit, dict):
+                limit = None
+            items.append({"id": option_id, "group": group, "label": label, "type": option_type,
+                          "field": field, "value": str(value), "multiple": bool(raw.get("multiple")),
+                          "value_range_limit": limit})
+        return {"items": items[:100]}
+
     async def miniapp_listing_catalog_obtaining(self, telegram_id: int, category_id: str, mode: str = "create") -> dict:
         feature = Feature.RECREATE_ITEMS if mode == "recreate" else Feature.EXCEL_IMPORT_LISTING
         if mode not in {"create", "recreate"}:
@@ -2511,6 +2540,7 @@ class BotService:
 
     async def miniapp_listing_template(
         self, telegram_id: int, mode: str, game_id: str = "", category_id: str = "", obtaining_id: str = "",
+        option_ids: list[str] | None = None,
     ) -> bytes:
         mode = str(mode or "")
         if mode not in {"create", "recreate"}:
@@ -2537,20 +2567,59 @@ class BotService:
             if obtaining is None:
                 raise ValueError("Способ получения недоступен в выбранной категории. Выберите его заново.")
             category_details = await client.get_catalog_category(category_key)
-            options = []
+            available_options = []
             for option in category_details.get("options") or []:
+                if not isinstance(option, dict):
+                    continue
                 required = ("id", "group", "label", "type", "field", "value")
-                if all(option.get(key) is not None for key in required):
-                    if str(option.get("type") or "").upper() in {"SELECTOR", "SWITCH"}:
-                        options.append({key: option.get(key) for key in (*required, "value_range_limit")
-                                        if key in option})
+                if (all(option.get(key) is not None for key in required)
+                        and str(option.get("type") or "").upper() in {"SELECTOR", "SWITCH"}):
+                    normalized = {key: option.get(key) for key in required}
+                    normalized["multiple"] = bool(option.get("multiple"))
+                    limit = option.get("value_range_limit")
+                    if isinstance(limit, dict):
+                        normalized["value_range_limit"] = {
+                            key: limit.get(key) for key in ("min", "max") if limit.get(key) is not None
+                        }
+                    available_options.append(normalized)
+
+            if option_ids is None:
+                option_ids = []
+            if (not isinstance(option_ids, list) or len(option_ids) > 100
+                    or any(not isinstance(value, str) or not value.strip() or len(value) > 128
+                           for value in option_ids)):
+                raise ValueError("Некорректный выбор параметров категории.")
+            if len(set(option_ids)) != len(option_ids):
+                raise ValueError("Одна из опций категории выбрана несколько раз.")
+            options_by_id = {str(option["id"]): option for option in available_options}
+            unknown_options = set(option_ids) - options_by_id.keys()
+            if unknown_options:
+                raise ValueError("Параметры категории устарели. Выберите категорию и параметры заново.")
+            selected_set = set(option_ids)
+            option_groups: dict[str, list[dict]] = {}
+            for option in available_options:
+                group_key = str(option.get("field") or option.get("group") or option.get("id"))
+                option_groups.setdefault(group_key, []).append(option)
+            for group_rows in option_groups.values():
+                if str(group_rows[0].get("type") or "").upper() != "SELECTOR":
+                    continue
+                chosen = [row for row in group_rows if str(row["id"]) in selected_set]
+                group_name = str(group_rows[0].get("group") or group_rows[0].get("label") or "параметр")
+                if not chosen and len(group_rows) == 1:
+                    selected_set.add(str(group_rows[0]["id"]))
+                    chosen = [group_rows[0]]
+                if not chosen:
+                    raise ValueError(f"Выберите параметр «{group_name}» перед скачиванием шаблона.")
+                if not bool(group_rows[0].get("multiple")) and len(chosen) != 1:
+                    raise ValueError(f"Для параметра «{group_name}» можно выбрать только одно значение.")
+            selected_options = [option for option in available_options if str(option["id"]) in selected_set]
             prefill = {
                 "game_name": str(game.get("name") or game.get("title") or ""),
                 "category_id": category_key,
                 "category_name": str(category.get("name") or category.get("title") or ""),
                 "obtaining_id": obtaining_key,
                 "obtaining_name": str(obtaining.get("name") or obtaining.get("title") or ""),
-                "options": options,
+                "options": selected_options,
             }
         else:
             # Backward-compatible generic template; UI uses the named catalog selectors above.
