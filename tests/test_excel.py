@@ -146,14 +146,17 @@ class TestExcelWorkbook(unittest.TestCase):
 
     def test_miniapp_template_uses_names_and_hidden_ids_for_all_rows(self):
         import openpyxl
+        selected_place = [{"id": "place-1", "group": "Плейс", "label": "Brookhaven",
+                           "type": "SELECTOR", "field": "place", "value": "brookhaven",
+                           "multiple": False}]
         payload = build_import_template_workbook(prefill={
-            "game_name": "PUBG Mobile", "category_id": "cat-123", "category_name": "Global UC",
-            "obtaining_id": "obt-456", "obtaining_name": "Прямое пополнение", "options": [],
+            "game_name": "Roblox", "category_id": "cat-123", "category_name": "Game Pass",
+            "obtaining_id": "obt-456", "obtaining_name": "Продажа", "options": selected_place,
         })
         wb = openpyxl.load_workbook(BytesIO(payload), data_only=True)
         ws = wb["Импорт"]
         self.assertEqual(ws.cell(1, 1).value, "Категория (выбрана в Mini App)")
-        self.assertEqual(ws.cell(2, 1).value, "Global UC")
+        self.assertEqual(ws.cell(2, 1).value, "Game Pass")
         self.assertEqual(wb["_PA_SETUP"].sheet_state, "veryHidden")
         # Fill two rows without entering or copying technical IDs.
         for row, name, price in ((2, "UC 60", 100), (3, "UC 325", 450)):
@@ -163,6 +166,8 @@ class TestExcelWorkbook(unittest.TestCase):
         self.assertEqual(len(items), 2)
         self.assertEqual({row["game_category_id"] for row in items}, {"cat-123"})
         self.assertEqual({row["obtaining_type_id"] for row in items}, {"obt-456"})
+        self.assertEqual(items[0]["options"], selected_place)
+        self.assertEqual(items[1]["options"], selected_place)
 
     def test_import_template_is_blank_and_does_not_create_sample_row(self):
         with self.assertRaisesRegex(ExcelInputError, "нет заполненных строк"):

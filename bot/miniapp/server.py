@@ -285,6 +285,13 @@ def create_app(config: Config, service) -> web.Application:
                      "message": "Playerok запретил получение списка способов для этой категории. Бот проверил собственные карточки продавца и доступные публичные карточки, но восстановить варианты не удалось. Это ограничение API Playerok, а не ошибка Mini App."},
                     status=403,
                 )
+            if (request.path.startswith("/api/listing-catalog/categories/")
+                    and request.path.endswith("/options")):
+                return web.json_response(
+                    {"error": "playerok_category_options_forbidden",
+                     "message": "Playerok запретил получение параметров этой категории. Повторите попытку позже."},
+                    status=403,
+                )
             if request.path == "/api/seller/transactions":
                 return web.json_response(
                     {"error": "playerok_wallet_history_forbidden",
@@ -1007,14 +1014,20 @@ def create_app(config: Config, service) -> web.Application:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if (set(body) != {"mode", "game_id", "category_id", "obtaining_id"}
+        required_keys = {"mode", "game_id", "category_id", "obtaining_id"}
+        if (set(body) not in (required_keys, required_keys | {"option_ids"})
                 or body.get("mode") not in {"create", "recreate"}
                 or not all(isinstance(body.get(key), str) and body[key].strip()
                            for key in ("game_id", "category_id", "obtaining_id"))):
             raise ValueError("invalid_template_selection")
+        option_ids = body.get("option_ids", [])
+        if (not isinstance(option_ids, list) or len(option_ids) > 100
+                or any(not isinstance(value, str) or not value.strip() or len(value) > 128
+                       for value in option_ids)):
+            raise ValueError("invalid_template_options")
         mode = body["mode"]
         content = await service.miniapp_listing_template(
-            current.telegram_id, mode, body["game_id"], body["category_id"], body["obtaining_id"]
+            current.telegram_id, mode, body["game_id"], body["category_id"], body["obtaining_id"], option_ids
         )
         now = time.monotonic()
         for key, ticket in list(template_tickets.items()):
@@ -1757,6 +1770,12 @@ def create_app(config: Config, service) -> web.Application:
         return web.json_response(await service.miniapp_listing_catalog_categories(
             current.telegram_id, request.match_info.get("game_id", ""), mode))
 
+    async def listing_catalog_options(request: web.Request) -> web.Response:
+        current = identity(request)
+        mode = request.query.get("mode", "create")
+        return web.json_response(await service.miniapp_listing_catalog_options(
+            current.telegram_id, request.match_info.get("category_id", ""), mode))
+
     async def listing_catalog_obtaining(request: web.Request) -> web.Response:
         current = identity(request)
         mode = request.query.get("mode", "create")
@@ -2047,6 +2066,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/listing-catalog/games", listing_catalog_games)
     app.router.add_get("/api/listing-catalog/games/{game_id}/categories", listing_catalog_categories)
     app.router.add_get("/api/listing-catalog/categories/{category_id}/obtaining", listing_catalog_obtaining)
+    app.router.add_get("/api/listing-catalog/categories/{category_id}/options", listing_catalog_options)
     app.router.add_get("/api/listing-rules", listing_rules)
     app.router.add_post("/api/listing-rules/preview", listing_rule_preview)
     app.router.add_post("/api/listing-rules/confirm", listing_rule_confirm)

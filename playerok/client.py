@@ -854,7 +854,13 @@ class PlayerokClient:
             options = []
             for option in (_value(raw, "options", None) or []):
                 item = {key: _value(option, key, None) for key in
-                        ("id", "group", "label", "field", "value", "value_range_limit", "multiple")}
+                        ("id", "group", "label", "field", "value", "multiple")}
+                limit = _value(option, "value_range_limit", None)
+                if limit is not None:
+                    item["value_range_limit"] = {
+                        "min": _value(limit, "min", None),
+                        "max": _value(limit, "max", None),
+                    }
                 item["type"] = self._catalog_enum(_value(option, "type", ""))
                 if item.get("id") and item.get("field"):
                     options.append(item)
