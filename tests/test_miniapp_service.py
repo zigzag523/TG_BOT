@@ -167,6 +167,7 @@ class TestMiniAppListingTemplateOptions(unittest.IsolatedAsyncioTestCase):
             }),
             get_catalog_obtaining_types=AsyncMock(return_value=[{"id": "obt", "name": "Продажа"}]),
             get_catalog_category=AsyncMock(return_value={"options": [place_a, place_b, single_region]}),
+            get_catalog_data_fields=AsyncMock(return_value=[]),
         )
         service = object.__new__(BotService)
         service._api = AsyncMock(return_value=(None, 1, client))
@@ -183,6 +184,38 @@ class TestMiniAppListingTemplateOptions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(options[0]["value"], "blox-fruits")
         self.assertEqual(options[1]["value"], "global")
 
+    async def test_template_includes_required_item_data_fields(self):
+        import json
+        from io import BytesIO
+        from unittest.mock import AsyncMock
+        import openpyxl
+
+        region = {"id": "region-id", "label": "Регион аккаунта", "type": "ITEM_DATA",
+                  "input_type": "INPUT", "copyable": False, "hidden": False, "required": True}
+        client = SimpleNamespace(
+            get_catalog_game=AsyncMock(return_value={
+                "id": "game", "name": "Game", "categories": [{"id": "cat", "name": "Category"}],
+            }),
+            get_catalog_obtaining_types=AsyncMock(return_value=[{"id": "obt", "name": "Продажа"}]),
+            get_catalog_category=AsyncMock(return_value={"options": []}),
+            get_catalog_data_fields=AsyncMock(return_value=[region]),
+        )
+        service = object.__new__(BotService)
+        service._api = AsyncMock(return_value=(None, 1, client))
+
+        payload = await service.miniapp_listing_template(
+            777, "create", "game", "cat", "obt", [], {"region-id": "Europe"},
+        )
+        workbook = openpyxl.load_workbook(BytesIO(payload), data_only=True)
+        setup = {key: value for key, value in workbook["_PA_SETUP"].iter_rows(
+            min_row=2, max_col=2, values_only=True) if key}
+        fields = json.loads(setup["data_fields_json"])
+        self.assertEqual(fields[0]["id"], "region-id")
+        self.assertEqual(fields[0]["value"], "Europe")
+
+        with self.assertRaisesRegex(ValueError, "Регион аккаунта"):
+            await service.miniapp_listing_template(777, "create", "game", "cat", "obt", [], {})
+
     async def test_template_rejects_unknown_category_option_id(self):
         from unittest.mock import AsyncMock
 
@@ -197,6 +230,7 @@ class TestMiniAppListingTemplateOptions(unittest.IsolatedAsyncioTestCase):
                 {"id": "place-b", "group": "Плейс", "label": "Blox Fruits",
                  "type": "SELECTOR", "field": "place", "value": "blox-fruits", "multiple": False},
             ]}),
+            get_catalog_data_fields=AsyncMock(return_value=[]),
         )
         service = object.__new__(BotService)
         service._api = AsyncMock(return_value=(None, 1, client))
