@@ -308,7 +308,32 @@ def create_app(config: Config, service) -> web.Application:
                 {"error": "playerok_connection_required", "message": "Подключите или переподключите аккаунт Playerok в Telegram-боте."},
                 status=409,
             )
-        except (ValueError, TypeError):
+        except (ValueError, TypeError) as error:
+            if request.path == "/api/listings/template-ticket":
+                detail = str(error).strip()
+                safe_messages = {
+                    "invalid_template_selection": "Игра, категория или способ получения устарели. Выберите их заново.",
+                    "invalid_template_options": "Выбранные параметры категории некорректны. Выберите их заново.",
+                    "Выберите игру, категорию и способ получения из списков.",
+                    "Категория не относится к выбранной игре. Выберите её заново.",
+                    "Способ получения недоступен в выбранной категории. Выберите его заново.",
+                    "Некорректный выбор параметров категории.",
+                    "Одна из опций категории выбрана несколько раз.",
+                    "Параметры категории устарели. Выберите категорию и параметры заново.",
+                }
+                if detail in safe_messages:
+                    message = safe_messages[detail]
+                elif detail.startswith("Выберите параметр «") or detail.startswith("Для параметра «"):
+                    message = detail[:180]
+                else:
+                    message = "Не удалось сформировать Excel-шаблон. Обновите выбор игры, категории и способа получения."
+                if isinstance(error, TypeError):
+                    log.exception("miniapp_template_ticket_type_error")
+                else:
+                    log.warning("miniapp_template_ticket_rejected exception=%s", type(error).__name__)
+                return web.json_response(
+                    {"error": "template_parameters_invalid", "message": message}, status=400
+                )
             return web.json_response({"error": "invalid_request", "message": "Проверьте параметры запроса."}, status=400)
         except web.HTTPException as error:
             return web.json_response({"error": "http_error", "message": error.reason}, status=error.status)
