@@ -735,8 +735,11 @@ def _parse_json_objects(raw, *, row_no: int, field_name: str, kind: str) -> list
         parsed = json.loads(text)
     except (json.JSONDecodeError, TypeError):
         raise ExcelInputError(f"Строка {row_no}: {field_name} должен быть корректным JSON.")
-    if not isinstance(parsed, list) or len(parsed) > 30 or any(not isinstance(x, dict) for x in parsed):
-        raise ExcelInputError(f"Строка {row_no}: {field_name} должен быть массивом объектов (до 30).")
+    max_items = 100 if kind == "options" else 48
+    if not isinstance(parsed, list) or len(parsed) > max_items or any(not isinstance(x, dict) for x in parsed):
+        raise ExcelInputError(
+            f"Строка {row_no}: {field_name} должен быть массивом объектов (до {max_items})."
+        )
     for index, row in enumerate(parsed, start=1):
         if kind == "options":
             required = ("id", "group", "label", "type", "field", "value")
