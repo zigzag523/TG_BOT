@@ -1,0 +1,53 @@
+from __future__ import annotations
+
+from database.models import Plan
+from modules.profit import commission_rate, net_summary
+from tests.base import A, B, Base
+
+
+class CommissionTests(Base):
+    def test_net_profit_per_item_rates(self):
+        rows = [{"item_id": "i1", "price": 1000.0, "cost_price": 500.0},    # 20% -> 1000-200-500 = 300
+                {"item_id": "i2", "price": 1000.0, "cost_price": 500.0},    # 10% -> 400
+                {"item_id": "i3", "price": 1000.0, "cost_price": 500.0},    # ставка не задана
+                {"item_id": "i1", "price": 1000.0, "cost_price": None}]     # нет себестоимости — пропуск
+        settings = {"commission_by_item": {"i1": 20, "i2": 10}}
+        r = net_summary(rows, settings)
+        self.assertEqual((r["net_profit"], r["commission"], r["net_count"], r["no_commission"]), (700.0, 300.0, 2, 1))
+        self.assertEqual(net_summary(rows, {**settings, "commission_default": 20})["no_commission"], 0)
+
+    def test_invalid_rate_ignored(self):
+        self.assertIsNone(commission_rate({"commission_by_item": {"i": 15}}, "i"))
+
+    def test_command_validates_and_is_per_user(self):
+        from bot.service import BotService
+        self.give(A, Plan.PRO)
+        self.give(B, Plan.PRO)
+        from core.connections import ConnectionManager
+        svc = BotService.__new__(BotService)
+        svc.perms, svc.repo = self.perms, self.repo
+        self.assertIn("Формат", svc.set_commission(A, "i1 15").text)
+        self.assertIn("сохранена", svc.set_commission(A, "i1 20").text)
+        self.assertIn("i1: 20%", svc.set_commission(A, "").text)
+        self.assertNotIn("i1", svc.set_commission(B, "").text.split("Формат")[0])
+        svc.set_commission(A, "del i1")
+        self.assertNotIn("i1: 20%", svc.set_commission(A, "").text)
+
+
+class CommissionReportTests(Base):
+    def test_report_shows_net_profit_and_missing_commission(self):
+        from modules.profit import build_profit_report
+        self.give(A, Plan.PRO)
+        ctx = self.perms.authorize_basic(A)
+        for i, (item, price) in enumerate((("i1", 1000.0), ("i2", 1000.0))):
+            ts = "2026-12-01T10:00:00Z"
+            with self.db.tx() as c:
+                c.execute("INSERT INTO deals(user_id, playerok_deal_id, item_id, item_name, status, category, price, "
+                          "success_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                          (ctx.user_id, f"d{i}", item, "T", "CONFIRMED", "success", price, ts, ts, ts))
+            deal = ctx.scope.get_deal_by_playerok_id(f"d{i}")
+            ctx.scope.set_profit(deal.id, 500.0)
+        ctx.scope.update_settings({"commission_by_item": {"i1": 20}})
+        text = build_profit_report(ctx.scope, "month", self.now)
+        self.assertIn("Чистая прибыль: 300", text)          # 1000 - 200 - 500
+        self.assertIn("Без комиссии: 1", text)               # i2 без ставки

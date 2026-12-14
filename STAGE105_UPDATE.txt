@@ -1,0 +1,33 @@
+STAGE105 — STRICT REGION/FULFILMENT PRICE MATCHING
+
+Root cause addressed from the reported 660 WOW Coins result:
+- The prior UI calculated and labeled a cheapest supplier even when the candidate pair had unknown region or an unmatched Auto/Fast mode.
+- YuPay SKU kind="fixed" was exposed in the UI beside fulfilment metadata, making a pricing model look like a delivery method.
+- Matching on game/product/nominal alone was too permissive for price ranking.
+
+Changes:
+- YuPay kind=fixed/unit/amount is stored and displayed as SKU pricing kind, never as delivery.
+- YuPay delivery is read from explicit delivery/fulfilment fields when present. Otherwise it is inferred only from documented required_fields: player/user ID fields -> direct top-up; account credentials -> login top-up. The UI states when the inference came from required_fields.
+- Region is never inferred from the YuPay brand or a game/mode label. Missing region stays unknown.
+- A comparable price group requires the same explicit region and fulfilment method. If any provider declares Auto/Fast, every provider in that cluster must declare the same variant.
+- Same product type and nominal with incomplete region/fulfilment are shown as candidate offers for inspection, but no cheapest supplier, minimum full cost, or saving is calculated.
+- For incomplete candidates, offers are not ordered by price and no provider receives a lowest-price badge.
+- Currency conversion and user-entered fees remain visible per offer as reference calculations, clearly labelled as not comparable while identity metadata is incomplete.
+- Static asset cache-buster advanced to v=106.
+
+Regression fixture added for the reported 660 WOW Coins case:
+ReSellCodes: PUBG Mobile / Global / Auto / direct top-up.
+YuPay: PUBG Mobile / 660 WOW Coins / kind=fixed / player_id required_fields / region and Auto/Fast unavailable.
+Expected result: candidate group only; no confirmed match, no ranking, no false "lowest cost" output.
+
+Validation performed:
+- Provider and integration tests: 73 passed, 3 subtests passed.
+- Python compileall: passed.
+- Mini App JavaScript node --check: passed.
+- ZIP integrity checked after packaging.
+
+Upgrade:
+- Replace source files from this archive.
+- Preserve .env, SQLite database, secret_store and SecretStore encryption key.
+- Restart bot and reopen Telegram Mini App to load static assets v=106.
+- Read-only provider integrations only; no purchase/order actions added.

@@ -1,0 +1,33 @@
+STAGE 97 — Playerok catalog, reusable cost defaults
+
+WHAT'S NEW
+- Added a Playerok catalog browser to the listing wizard.
+- Searches Playerok games/apps by name and loads results cursor-by-cursor.
+- Displays a maximum of 8 results per Telegram screen; the Playerok API page is limited to 24 records.
+- Loads the selected game's categories, category options, obtaining types and seller-side ITEM_DATA schema.
+- Seller fields are collected one by one and stored with the existing SecretStore-backed encrypted draft.
+- OBTAINING_DATA fields are not sent as seller data when creating a listing; the buyer fills them during checkout.
+- Added a per-connection "Popular" list based only on catalog products that the account has successfully created; selected options are kept separate (for example, EU and USA variants).
+
+PURCHASE COST / PROFIT
+- Playerok's public catalog API does not provide supplier purchase prices.
+- Purchase cost is entered manually in RUB or as USDT multiplied by an explicitly supplied RUB/USDT rate.
+- The cost is remembered for the catalog combination (game + category + obtaining type + selected options (for example region/platform)), so it is prefilled for later listings.
+- After successful listing creation, the same cost is also attached to the new Playerok item ID and can be applied to confirmed-sale profit calculations.
+- A missing purchase cost remains unknown; no zero/default supplier price is fabricated.
+- Cost values, cache and popularity are isolated by the active Playerok connection.
+
+DATABASE
+- Added migrations 039, 040 and 041 (catalog cache, item cost defaults and catalog usage).
+- Migrations run through the existing migration runner.
+- No ORM added; SQLite repository methods remain scoped to UserScope.
+
+LIMITS
+- This is the real Playerok games/categories catalog, not an imported third-party supplier's private 3,000-SKU database.
+- Search and cursor pagination are used rather than fetching thousands of entries in one request.
+- No new external integrations were added.
+
+UPDATE
+- Keep your current .env and database file.
+- Stop the bot, replace project files with this archive, install requirements if prompted, then start the bot.
+- Migration runner applies the new catalog tables automatically.

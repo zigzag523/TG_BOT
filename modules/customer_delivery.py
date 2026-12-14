@@ -1,0 +1,422 @@
+"""Автовыдача цифрового содержимого товаров клиента; секреты находятся только в SecretStore.
+
+Не смешивать с modules.auto_delivery: тот модуль выдаёт лицензии самого сервиса его клиентам.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+from datetime import timedelta
+from typing import Any
+
+from core.permissions import Feature, UserContext
+from core.secret_store import SecretStoreError
+from playerok.ports import PlayerokWritePort
+from database.repository import DeliveryStockEmpty, iso
+
+DEFAULT_TEMPLATE = "*"          # общий шаблон: для товаров без собственного
+NAME_PREFIX = "name:"           # правило по названию: ключ «name:часть названия» (нижний регистр)
+MAX_BULK_IDS = 200
+MAX_PAYLOAD = 8000
+MAX_ATTEMPTS = 5
+MAX_STOCK = 100000
+DEFAULT_ALERT_AT, MAX_ALERT_AT = 3, 1000
+
+
+class CustomerDeliveryError(ValueError):
+    pass
+
+
+def norm_name(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text).casefold()).strip()
+
+
+async def resolve_template(ctx: UserContext, item_id: str, item_name: str) -> dict | None:
+    """1) шаблон по ID (даже выключенный = «не выдавать»), 2) по названию — самое длинное совпадение, 3) общий «*»."""
+    own = await asyncio.to_thread(ctx.scope.get_customer_delivery_item, item_id) if item_id else None
+    if own:
+        return own
+    name = norm_name(item_name)
+    if name:
+        rows = await asyncio.to_thread(ctx.scope.list_customer_delivery_items)
+        hits = [r["item_id"] for r in rows if str(r["item_id"]).startswith(NAME_PREFIX) and r["enabled"]
+                and str(r["item_id"])[len(NAME_PREFIX):] in name]
+        if hits:
+            return await asyncio.to_thread(ctx.scope.get_customer_delivery_item, max(hits, key=len))
+    return await asyncio.to_thread(ctx.scope.get_customer_delivery_item, DEFAULT_TEMPLATE)
+
+
+class CustomerDelivery:
+    def __init__(self, secret_store, repo, notify=None):
+        self.secrets, self.repo = secret_store, repo
+        self.notify = notify          # async (telegram_id, text); предупреждения об остатке лимита
+
+    async def _alert(self, ctx: UserContext, event_type: str, key: str, text: str) -> None:
+        """Одно предупреждение на (тип, ключ); сбой Telegram не влияет на выдачу."""
+        if self.notify is None or not await asyncio.to_thread(ctx.scope.claim_event, event_type, key):
+            return
+        try:
+            await self.notify(ctx.telegram_id, text)
+        except asyncio.CancelledError:
+            await asyncio.to_thread(ctx.scope.release_event, event_type, key)
+            raise
+        except Exception:   # noqa: BLE001
+            await asyncio.to_thread(ctx.scope.release_event, event_type, key)
+
+    async def set_limit(self, ctx: UserContext, item_id: str, left: int | None, alert_at: int | None = None) -> bool:
+        """Лимит выдач по шаблону (None — без лимита) и порог предупреждения (остаток ≤ порога)."""
+        self._require(ctx)
+        if left is not None and not 0 <= int(left) <= MAX_STOCK:
+            raise CustomerDeliveryError(f"Лимит — от 0 до {MAX_STOCK}.")
+        if alert_at is not None and not 0 <= int(alert_at) <= MAX_ALERT_AT:
+            raise CustomerDeliveryError(f"Порог предупреждения — от 0 до {MAX_ALERT_AT}.")
+        changed = await asyncio.to_thread(ctx.scope.set_customer_delivery_stock, str(item_id), None if left is None else int(left))
+        if changed:
+            if alert_at is not None:
+                await asyncio.to_thread(ctx.scope.update_settings, {"stock_alert_at": int(alert_at)})
+            await asyncio.to_thread(ctx.scope.log, "customer_delivery_limit", "ok", f"item={item_id};left={left}")
+        return changed
+
+    @staticmethod
+    def _require(ctx: UserContext) -> None:
+        if Feature.AUTO_DELIVERY not in ctx.enabled_features:
+            raise PermissionError("Автовыдача не включена для подписки.")
+
+    async def add_item(self, ctx: UserContext, client: PlayerokWritePort, item_id: str, payload: str) -> None:
+        self._require(ctx)
+        item_id, payload = str(item_id).strip(), str(payload).strip()
+        if not item_id or len(item_id) > 128:
+            raise CustomerDeliveryError("Некорректный ID товара.")
+        if not payload or len(payload) > MAX_PAYLOAD:
+            raise CustomerDeliveryError(f"Содержимое должно быть от 1 до {MAX_PAYLOAD} символов.")
+        # Адаптер get_item проверяет принадлежность карточки подключённому аккаунту.
+        # Одновременно сохраняем только публичные метаданные карточки в items_cache:
+        # Mini App использует имя, а не служебный ID шаблона. Содержимое шаблона
+        # по-прежнему живёт исключительно в SecretStore.
+        if item_id != DEFAULT_TEMPLATE and not item_id.startswith(NAME_PREFIX):
+            item = await client.get_item(item_id)
+            if isinstance(item, dict):
+                returned_id = str(item.get("id") or "").strip()
+                if returned_id and returned_id != item_id:
+                    raise CustomerDeliveryError("Playerok вернул другую карточку для этого ID.")
+                name = str(item.get("name") or "").strip()
+                if name:
+                    await asyncio.to_thread(ctx.scope.items_cache_upsert, [{
+                        "id": item_id, "name": name[:180], "price": item.get("price"),
+                        "status": item.get("status"), "created_at": item.get("created_at"),
+                        "approval_date": item.get("approval_date"),
+                    }])
+        secret_ref = await asyncio.to_thread(self.secrets.put, ctx.user_id, payload)
+        try:
+            old = await asyncio.to_thread(ctx.scope.get_customer_delivery_item, item_id)
+            await asyncio.to_thread(ctx.scope.set_customer_delivery_item, item_id, secret_ref)
+        except BaseException:
+            await asyncio.to_thread(self.secrets.delete, secret_ref, ctx.user_id)
+            raise
+        if old and old.get("secret_ref") != secret_ref:
+            try:
+                await asyncio.to_thread(self.secrets.delete, old["secret_ref"], ctx.user_id)
+            except SecretStoreError:
+                pass
+        await asyncio.to_thread(ctx.scope.log, "customer_delivery_template", "ok", f"item={item_id}")
+
+    async def add_stock(self, ctx: UserContext, item_id: str, entries: list[str]) -> dict:
+        """Stores unique delivery payloads encrypted; each pool entry can be consumed once."""
+        self._require(ctx)
+        key = await self._key(ctx, str(item_id).strip())
+        template = await asyncio.to_thread(ctx.scope.get_customer_delivery_item, key)
+        if template is None:
+            raise CustomerDeliveryError("Сначала создайте шаблон автовыдачи для этого товара/правила.")
+        values = [str(value).strip() for value in entries if str(value).strip()]
+        if not values:
+            raise CustomerDeliveryError("Добавьте хотя бы одну позицию склада.")
+        if len(values) > 500:
+            raise CustomerDeliveryError("За один импорт можно добавить не более 500 позиций.")
+        if any(len(value) > MAX_PAYLOAD for value in values):
+            raise CustomerDeliveryError(f"Каждая позиция должна быть не длиннее {MAX_PAYLOAD} символов.")
+        refs: list[str] = []
+        try:
+            for value in values:
+                refs.append(await asyncio.to_thread(self.secrets.put, ctx.user_id, value))
+            added = await asyncio.to_thread(ctx.scope.customer_delivery_stock_add, key, refs)
+        except BaseException:
+            for ref in refs:
+                try:
+                    await asyncio.to_thread(self.secrets.delete, ref, ctx.user_id)
+                except SecretStoreError:
+                    pass
+            raise
+        await asyncio.to_thread(ctx.scope.log, "customer_delivery_stock_import", "ok",
+                                f"template={key};count={added}")
+        counts = await asyncio.to_thread(ctx.scope.customer_delivery_stock_summary)
+        stock = next((row for row in counts if row["item_id"] == key), {})
+        return {"item_id": key, "added": int(added), "available": int(stock.get("available", 0))}
+
+    async def clear_stock(self, ctx: UserContext, item_id: str) -> int:
+        """Deletes only available pool entries; reserved/sent/unknown inventory is retained."""
+        self._require(ctx)
+        key = await self._key(ctx, str(item_id).strip())
+        template = await asyncio.to_thread(ctx.scope.get_customer_delivery_item, key)
+        if template is None or template.get("stock_mode") != "pool":
+            raise CustomerDeliveryError("Для этого шаблона одноразовый склад не настроен.")
+        refs = await asyncio.to_thread(ctx.scope.customer_delivery_stock_clear_available, key)
+        deleted = 0
+        for ref in refs:
+            try:
+                await asyncio.to_thread(self.secrets.delete, ref, ctx.user_id)
+                deleted += 1
+            except SecretStoreError:
+                # DB row is gone; an orphan remains encrypted and cannot be read without the user's key.
+                continue
+        await asyncio.to_thread(ctx.scope.log, "customer_delivery_stock_clear", "ok",
+                                f"template={key};count={deleted}")
+        return deleted
+
+    async def remove_stock(self, ctx: UserContext, stock_id: int) -> bool:
+        self._require(ctx)
+        ref = await asyncio.to_thread(ctx.scope.customer_delivery_stock_remove, int(stock_id))
+        if not ref:
+            return False
+        try:
+            await asyncio.to_thread(self.secrets.delete, ref, ctx.user_id)
+        except SecretStoreError:
+            pass
+        await asyncio.to_thread(ctx.scope.log, "customer_delivery_stock_remove", "ok", f"stock_id={int(stock_id)}")
+        return True
+
+    async def add_by_name(self, ctx: UserContext, client: PlayerokWritePort, name_part: str, payload: str) -> str:
+        part = norm_name(name_part)
+        if not 3 <= len(part) <= 100:
+            raise CustomerDeliveryError("Часть названия — от 3 до 100 символов.")
+        await self.add_item(ctx, client, NAME_PREFIX + part, payload)
+        return part
+
+    async def add_many(self, ctx: UserContext, client: PlayerokWritePort, ids_text: str, payload: str) -> dict:
+        """Один текст — много товаров. Секрет у каждого свой, чтобы удаление одного не ломало остальных."""
+        self._require(ctx)
+        ids = list(dict.fromkeys(i for i in re.split(r"[\s,;]+", str(ids_text).strip()) if i))
+        if len(ids) > MAX_BULK_IDS:
+            raise CustomerDeliveryError(f"За раз не больше {MAX_BULK_IDS} товаров.")
+        ok: list[str] = []
+        failed: list[tuple[str, str]] = []
+        for item_id in ids:
+            try:
+                await self.add_item(ctx, client, item_id, payload)
+                ok.append(item_id)
+            except (CustomerDeliveryError, SecretStoreError) as error:
+                failed.append((item_id, str(error)[:80]))
+            except PermissionError:
+                raise
+            except Exception as error:   # noqa: BLE001 — один плохой ID не должен рвать остальные
+                if type(error).__name__ in ("ClientAuthError", "ClientRateLimited"):
+                    raise
+                failed.append((item_id, "не удалось проверить товар"))
+        return {"ok": ok, "failed": failed}
+
+    async def list_items(self, ctx: UserContext) -> list[dict]:
+        self._require(ctx)
+        return await asyncio.to_thread(ctx.scope.list_customer_delivery_items)
+
+    async def _key(self, ctx: UserContext, item_id: str) -> str:
+        """Принимает ID, «*», «name:часть» или просто часть названия (+888)."""
+        item_id = str(item_id).strip()
+        if item_id == DEFAULT_TEMPLATE or item_id.startswith(NAME_PREFIX):
+            return item_id
+        if await asyncio.to_thread(ctx.scope.get_customer_delivery_item, item_id):
+            return item_id
+        alt = NAME_PREFIX + norm_name(item_id)
+        return alt if await asyncio.to_thread(ctx.scope.get_customer_delivery_item, alt) else item_id
+
+    async def remove_item(self, ctx: UserContext, item_id: str) -> bool:
+        self._require(ctx)
+        key = await self._key(ctx, item_id)
+        unused_refs = await asyncio.to_thread(ctx.scope.customer_delivery_stock_clear_available, key)
+        ref = await asyncio.to_thread(ctx.scope.delete_customer_delivery_item, key)
+        if not ref:
+            return False
+        for secret_ref in [ref, *unused_refs]:
+            try:
+                await asyncio.to_thread(self.secrets.delete, secret_ref, ctx.user_id)
+            except SecretStoreError:
+                # Ссылка удалена из БД; сиротский зашифрованный файл не раскрывает содержимое.
+                pass
+        await asyncio.to_thread(ctx.scope.log, "customer_delivery_template_remove", "ok", f"item={item_id}")
+        return True
+
+    async def toggle_item(self, ctx: UserContext, item_id: str, enabled: bool) -> bool:
+        self._require(ctx)
+        item_id = await self._key(ctx, item_id)
+        changed = await asyncio.to_thread(ctx.scope.toggle_customer_delivery_item, item_id, enabled)
+        if changed:
+            await asyncio.to_thread(ctx.scope.log, "customer_delivery_template_toggle", "ok",
+                                    f"item={item_id};enabled={bool(enabled)}")
+        return changed
+
+    async def handle(self, ctx: UserContext, client: PlayerokWritePort, deal: dict[str, Any]) -> str:
+        self._require(ctx)
+        if deal.get("direction") != "OUT" or deal.get("status") not in ("PAID", "SENT"):
+            return "skipped"
+        deal_id, item_id, chat_id = (str(deal.get(k) or "") for k in ("id", "item_id", "chat_id"))
+        if not deal_id or not item_id or not chat_id:
+            return "incomplete"
+        name = deal.get("item_name") or (await client.get_deal(deal_id)).get("item_name", "")
+        template = await resolve_template(ctx, item_id, name)
+        if not template or not template.get("enabled"):
+            return "not_configured"
+        stock_key = str(template["item_id"])
+        fresh = await client.get_deal(deal_id)
+        if (fresh.get("direction") != "OUT" or fresh.get("status") not in ("PAID", "SENT")
+                or str(fresh.get("item_id") or "") != item_id
+                or (fresh.get("chat_id") and str(fresh["chat_id"]) != chat_id)):
+            return "stale"
+        try:
+            delivery_id, created = await asyncio.to_thread(
+                self.repo.begin_customer_delivery, ctx.user_id, deal_id, item_id, chat_id, template["secret_ref"],
+                stock_key, connection_id=ctx.scope.connection_id)
+        except DeliveryStockEmpty:
+            await asyncio.to_thread(ctx.scope.log, "customer_delivery", "fail", f"deal={deal_id};no_stock")
+            await self._alert(ctx, "stock_out_deal", deal_id,
+                              f"⛔ Лимит выдач ({'общий шаблон' if stock_key == DEFAULT_TEMPLATE else 'товар ' + item_id}) исчерпан. Сделка {deal_id} оплачена, но выдача НЕ выполнена. "
+                              "Выдайте вручную или увеличьте лимит: /client_delivery_limit ID_ТОВАРА N")
+            return "no_stock"
+        if created:
+            await self._after_consume(ctx, stock_key)
+        if not created:
+            # The queue snapshot is intentionally immutable: no changing payload after a deal starts.
+            current = await asyncio.to_thread(self.repo.get_customer_delivery, ctx.user_id, deal_id,
+                                               ctx.scope.connection_id)
+            if current and current.get("status") in ("sent", "sending", "unknown", "abandoned"):
+                return str(current["status"])
+        record = await asyncio.to_thread(self.repo.claim_customer_delivery, delivery_id, ctx.user_id,
+                                         MAX_ATTEMPTS, ctx.scope.connection_id)
+        if record is None:
+            return "already_claimed"
+        try:
+            payload = await asyncio.to_thread(self.secrets.get, record["secret_ref"], ctx.user_id)
+            await client.send_message(chat_id, payload)
+        except asyncio.CancelledError:
+            await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
+                                    "unknown", "cancelled_during_send", connection_id=ctx.scope.connection_id)
+            raise
+        except Exception as error:
+            # Не повторяем автоматически: сетевой сбой может произойти уже после отправки.
+            await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
+                                    "unknown", type(error).__name__, connection_id=ctx.scope.connection_id)
+            await asyncio.to_thread(ctx.scope.log, "customer_delivery", "unknown", f"deal={deal_id}")
+            return "unknown"
+        await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id, "sent",
+                                connection_id=ctx.scope.connection_id)
+        await asyncio.to_thread(ctx.scope.log, "customer_delivery", "ok", f"deal={deal_id};item={item_id}")
+        return "sent"
+
+    async def _after_consume(self, ctx: UserContext, item_id: str) -> None:
+        template = await asyncio.to_thread(ctx.scope.get_customer_delivery_item, item_id)
+        if not template:
+            return
+        settings = await asyncio.to_thread(ctx.scope.get_settings)
+        alert_at = settings.get("stock_alert_at", DEFAULT_ALERT_AT)
+        if not isinstance(alert_at, int) or isinstance(alert_at, bool):
+            alert_at = DEFAULT_ALERT_AT
+        if template.get("stock_mode") == "pool":
+            rows = await asyncio.to_thread(ctx.scope.customer_delivery_stock_summary)
+            pool = next((row for row in rows if row["item_id"] == item_id), {})
+            left = int(pool.get("available", 0))
+            noun = "одноразовых позиций"
+            command = "Пополните склад в Mini App → Автовыдача."
+        else:
+            left = template.get("stock_left")
+            noun = "выдач"
+            command = "Пополнить: /client_delivery_limit ID_ТОВАРА N"
+        if left is None:
+            return
+        if left == 0 and settings.get("stock_auto_pause") is True and bool(template.get("enabled")):
+            paused = await asyncio.to_thread(ctx.scope.toggle_customer_delivery_item, item_id, False)
+            if paused:
+                await asyncio.to_thread(
+                    ctx.scope.log, "customer_delivery_auto_pause", "ok", f"item_id={item_id}"
+                )
+                await self._alert(
+                    ctx, "stock_auto_paused", item_id,
+                    f"⏸ Автовыдача для правила {item_id} автоматически приостановлена: остаток равен нулю. "
+                    "Карточка Playerok остаётся опубликованной — при необходимости остановите продажи отдельно в Playerok. "
+                    "Пополните склад и включите шаблон снова в Mini App → Автовыдача."
+                )
+        if left <= alert_at:
+            text = (f"⚠️ Автовыдача: по правилу {item_id} осталось {noun}: {left}."
+                    + (" Следующие покупатели автоматически ничего не получат." if left == 0 else "")
+                    + f"\n{command}")
+            await self._alert(ctx, "stock_low", f"{item_id}:{left}", text)
+
+    async def recover(self, ctx: UserContext, client: PlayerokWritePort, *, force_stale: bool = False) -> dict:
+        """После рестарта переводит прерванные отправки в unknown и повторяет только failed."""
+        self._require(ctx)
+        cutoff = iso(self.repo.clock() if force_stale else self.repo.clock() - timedelta(minutes=10))
+        interrupted = await asyncio.to_thread(ctx.scope.recover_stale_customer_sending, cutoff)
+        sent = await self.retry_failed(ctx, client)
+        return {"interrupted": interrupted, "sent": sent}
+
+    async def retry_failed(self, ctx: UserContext, client: PlayerokWritePort) -> int:
+        """Повторяет лишь failed после новой проверки сделки; unknown никогда не отправляет."""
+        self._require(ctx)
+        ids = await asyncio.to_thread(self.repo.due_customer_deliveries, ctx.user_id, MAX_ATTEMPTS,
+                                      ctx.scope.connection_id)
+        count = 0
+        for delivery_id in ids:
+            attempt_id = await asyncio.to_thread(ctx.scope.operation_attempt_begin,
+                                                 "customer_delivery", str(delivery_id))
+            record = await asyncio.to_thread(self.repo.claim_customer_delivery, delivery_id, ctx.user_id,
+                                             MAX_ATTEMPTS, ctx.scope.connection_id)
+            if record is None:
+                await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "skipped", "already_claimed")
+                continue
+            try:
+                fresh = await client.get_deal(str(record["playerok_deal_id"]))
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 — сообщение ещё не отправлялось
+                delay = self.repo.clock() + timedelta(minutes=5)
+                await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id, "failed",
+                                        type(error).__name__, iso(delay), ctx.scope.connection_id)
+                await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "failed", type(error).__name__)
+                if type(error).__name__ in {"ClientAuthError", "ClientRateLimited"}:
+                    break
+                continue
+            valid = (
+                fresh.get("direction") == "OUT"
+                and fresh.get("status") in ("PAID", "SENT")
+                and str(fresh.get("item_id") or "") == str(record.get("item_id") or "")
+                and (not fresh.get("chat_id") or str(fresh.get("chat_id")) == str(record.get("chat_id") or ""))
+            )
+            if not valid:
+                await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
+                                        "abandoned", "deal_changed_before_retry", None, ctx.scope.connection_id)
+                await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "skipped", "deal_changed")
+                continue
+            try:
+                payload = await asyncio.to_thread(self.secrets.get, record["secret_ref"], ctx.user_id)
+            except SecretStoreError as error:
+                await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
+                                        "abandoned", "secret_unavailable", None, ctx.scope.connection_id)
+                await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "failed", type(error).__name__)
+                continue
+            try:
+                await client.send_message(record["chat_id"], payload)
+            except asyncio.CancelledError:
+                await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
+                                        "unknown", "cancelled_during_send", connection_id=ctx.scope.connection_id)
+                raise
+            except Exception as error:  # noqa: BLE001 — API мог принять сообщение до сетевой ошибки
+                await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
+                                        "unknown", type(error).__name__, connection_id=ctx.scope.connection_id)
+                await asyncio.to_thread(ctx.scope.log, "customer_delivery", "unknown",
+                                        f"deal={record['playerok_deal_id']}")
+                await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "unknown", type(error).__name__)
+            else:
+                await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id, "sent",
+                                        connection_id=ctx.scope.connection_id)
+                await asyncio.to_thread(ctx.scope.log, "customer_delivery", "ok",
+                                        f"deal={record['playerok_deal_id']};item={record['item_id']}")
+                await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "succeeded")
+                count += 1
+        return count
+

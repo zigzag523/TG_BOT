@@ -1,0 +1,46 @@
+STAGE 99 — Multi-provider digital goods catalog (READ-ONLY)
+
+WHAT'S INCLUDED
+- YuPay: GET /merchant/v1/me and GET /merchant/v1/catalog. Uses the current ypk_ Bearer key format. Profile/catalog are read-only.
+- FoxReload: GET-only adapter for account profile, target game categories and product pages. Follows nextCursor pagination, preserves provider region/category hints, deliveryType, price and stock fields, and observes a process-wide request interval for the documented IP limit.
+- ReSellCodes: GET-only adapter for PUBG Mobile, Mobile Legends, Free Fire, Roblox top-ups and Roblox gift cards. Preserves USD prices, category region, Auto/Fast variant, fulfillment type, buyer input schema and stock where returned. Per-account requests are throttled to stay below the documented new-account limit.
+- G2Bulk: public GET-only game catalog for the target games; no API key is needed for these public catalog reads. Its catalogue response does not expose an explicit currency or stock field, so the Mini App marks both as unknown.
+- All four providers are listed in the existing ProviderRegistry and use the existing ProviderPlugin contract.
+- The Mini App has connect/profile/catalog/refresh/disconnect controls where applicable. Filters run locally over saved catalog snapshots.
+- API credentials are stored only in the encrypted per-user SecretStore. They are never sent back to the Mini App after saving and are not included in operation logs.
+- Catalog snapshots and sync status use the existing per-user SQLite provider_catalog_cache. Last successful snapshots are retained when a refresh fails.
+- Provider access is authorized through PermissionService.authorize(telegram_id, Feature.PLUGINS); provider modules receive UserContext.
+
+STRICT SAFETY BOUNDARY
+- These integrations expose only profile/catalog reads. No provider order, purchase, checkout, payment, top-up, or balance-changing endpoint is implemented or called.
+- Connecting a provider validates the key/profile only. It does not create an order.
+- The G2Bulk public adapter has no write capability. Unknown actions are rejected by every read-only provider adapter.
+- Do not turn on automatic cheapest-provider selection yet. Exact matching still needs a positive match on game, denomination, region, fulfillment method and stock semantics. YuPay's documented SKU model does not provide a standalone region field; G2Bulk's public catalogue response omits currency and stock; FoxReload category/attributes need account-specific inspection. Similar names alone are not proof of SKU equivalence.
+- Currency conversion and fees should be applied only after the owner confirms the actual account tariffs and the exchange-rate source. No guessed FX rate is used.
+
+SUPPLIER ACCESS NOTES (CHECKED AGAINST PUBLIC DOCUMENTATION ON 2026-12-12)
+- YuPay: use the new ypk_ API key with Bearer authentication. Legacy ypm_/ypms_ keys use a different signing scheme and are not accepted by this adapter.
+- FoxReload: partner verification may be required. Its onboarding pages contain inconsistent stated minimum balances ($100 in one step and $500 in an FAQ); get written confirmation from the supplier before funding. This adapter does not deposit or spend funds.
+- ReSellCodes: the current docs state no subscription/setup/per-call fee, but a minimum $3 USDT balance top-up is required before the first API call. The API key is issued in Dashboard → API. Do not send it in chat.
+- G2Bulk: public catalogue reads are documented without an API key; authenticated purchase endpoints are not used.
+
+FOXRELOAD XLSX REVIEW
+- The provided workbook contains 44,891 data rows across 8 sheets and six RUB price columns (wholesale + five tariffs).
+- The workbook has no stock column or per-SKU last-updated timestamp. The five tariff columns are not assumed to be the logged-in account's actual API price.
+- The workbook contains region/mode splits for Free Fire and Mobile Legends and many Roblox country variants. Genshin Impact was not found in the workbook; this does not prove it is absent from FoxReload's live API.
+
+VALIDATION
+- Focused mocked provider and permission/regression set: 131 passed; one existing aiohttp deprecation warning; 4 subtests passed.
+- Python compileall and Node syntax checks passed.
+- A full repository pytest run did not complete within the 120-second execution window. Do not interpret that timed-out run as a complete suite pass.
+- No live supplier credentials were used. Mocked tests verify the client contracts and that the new provider adapters make GET requests only; owner-side live API validation is still required.
+- Stage97 source ZIP was not present in the handoff, so a full Stage97-to-Stage99 file regression comparison could not be performed.
+
+OWNER ACTIONS
+1. Upload the Stage97 ZIP if you want a verified file-by-file regression comparison.
+2. In Mini App → Плагины, enter provider API keys yourself; never paste them into chat.
+3. ReSellCodes may require at least $3 USDT before its first API call. Confirm terms before funding.
+4. Ask FoxReload to confirm its deposit threshold in writing before funding.
+5. After real catalogs are fetched, manually verify region + nominal + fulfillment combinations before enabling any price comparison/selection logic.
+
+Migration 042 (`database/migrations/042_provider_catalog_cache.sql`) was added relative to Stage97. It creates the per-user provider catalog cache and is applied by the existing automatic migration runner.

@@ -1,0 +1,79 @@
+ЭТАП 76 — НАДЁЖНОСТЬ И ВОССТАНОВЛЕНИЕ ОПЕРАЦИЙ
+
+Изменения относительно Stage 75:
+
+1. Безопасная автовыдача лицензий
+- license_deliveries со статусом unknown исключены из due_deliveries и claim_delivery_for_send.
+- Повтор события по сделке со статусом unknown больше не запускает отправку; владелец получает требование проверить чат.
+- reset_delivery по умолчанию разрешает только failed/abandoned. Разрешение unknown требует явного allow_unknown=True.
+- /deliver ID для unknown не отправляет код. После проверки чата владелец может выполнить /deliver ID CONFIRM.
+- Перед любым ручным повтором существующей выдачи заново проверяются актуальный статус сделки, направление, товар, чат и покупатель.
+- Таймауты, сетевые/5xx ошибки и неожиданные исключения после вызова send_message классифицируются как unknown.
+- Явные отказы авторизации, rate limit, ClientNotSent и ClientForbidden остаются failed и могут повторяться с backoff.
+- Повтор использует прежний code_ref; новый лицензионный код не генерируется.
+
+2. Аудит
+- Исходы отправки лицензий записываются через Repository.log в operation_logs.
+- В журнал попадают только ID сделки, номер попытки и безопасный тип результата/ошибки.
+- Коды лицензий, тексты сообщений и сырые ответы Playerok не журналируются.
+
+3. Совместимость
+- Новая миграция не требуется: используется существующая таблица operation_logs.
+- Остальные очереди и таблицы Stage 75 не переименовывались и не переносились.
+- Pricing сохраняет read-before-retry и проверку фактической цены.
+- Relist сохраняет проверку статуса карточки перед повтором.
+- Recreate сохраняет reconcile_unknown и защиту оригинала.
+
+Изменённые файлы:
+- modules/auto_delivery.py
+- database/repository.py
+- bot/service.py
+- tests/test_delivery_owner.py
+
+Проверки:
+- compileall: успешно.
+- 99 целевых тестов по автовыдаче, Operations Health, Seller Radar, relist, recreate и listing rules: успешно.
+- Дополнительно повторно выполнены 19 тестов test_delivery_owner: успешно.
+
+Ограничения:
+- Внешнее поведение Playerok API не проверялось на реальном аккаунте.
+- Повтор unknown по-прежнему требует ручной проверки чата человеком: API отправки сообщений не предоставляет здесь гарантии exactly-once.
+
+4. Recovery orchestration (Stage 76 Final)
+- Добавлен `modules/recovery.py`: `RecoveryService.recover(ctx: UserContext, client, startup=False)`.
+- На старте после захвата process-level instance lock выполняется recovery до запуска listeners; дальше recovery запускается scheduler каждые 180 секунд.
+- Каждый проход привязан к `UserContext` и `UserScope` конкретного пользователя/подключения.
+- Межпроцессная SQLite lease-блокировка `operations_recovery` исключает параллельное восстановление одной области; просроченный lease можно безопасно перехватить после аварии.
+- Отдельные фичи восстанавливаются только если они входят в `ctx.enabled_features`; заблокированные/неавторизованные пользователи не попадают в проход.
+
+5. Журнал попыток и защита от дублей
+- Миграция `026_operation_recovery.sql` добавляет `operation_attempts` и `recovery_locks`.
+- Попытка хранит user/connection scope, тип и ключ операции, номер попытки, состояние `started/succeeded/failed/unknown/skipped` и UTC ISO timestamps.
+- В `error_code` допускаются только короткие идентификаторы; произвольный текст ошибки заменяется `unspecified_error`. Секреты и ответы Playerok не сохраняются.
+- `Pricing` восстанавливает только зависшие `applying`: сначала перечитывает цену, затем при необходимости применяет изменение и проверяет результат.
+- `Relist` только сверяет текущий статус карточки. Автоматическая повторная публикация при восстановлении не выполняется.
+- `Recreate` продолжает с уже сохранённой копией и её `new_item_id`; неизвестный исход создания сверяется по DRAFT. Новая копия вслепую не создаётся.
+- Пользовательская автовыдача (`CustomerDelivery`) переводит прерванный `sending` в `unknown`; повтор разрешён только для `failed` после повторной проверки направления, статуса, товара и чата.
+- Сервисная выдача лицензий (`AutoDelivery`) также переводит зависшую отправку в `unknown`; повторы используют прежний зашифрованный `code_ref`, а не создают новый код. Каждая повторная выдача имеет отдельную запись `operation_attempts`.
+
+6. Seller Radar
+- Снимок `/health` включает последние неуспешные, неизвестные и прерванные recovery-попытки.
+- Добавлены инциденты `recovery_failed`, `recovery_unknown`, `recovery_interrupted` с read-only диагностикой.
+- Фоновый `seller_radar` запускается сразу и далее каждые 180 секунд; уведомления отправляются по активным инцидентам и дедуплицируются.
+
+Изменённые/добавленные файлы Stage 76 Final:
+- `modules/recovery.py`, `modules/contracts.py`, `modules/pricing.py`, `modules/relist.py`, `modules/recreate.py`
+- `modules/customer_delivery.py`, `modules/auto_delivery.py`, `modules/operations_health.py`
+- `database/migrations/026_operation_recovery.sql`, `database/models.py`, `database/repository.py`
+- `main.py`, `bot/service.py`, `tests/test_recovery.py`
+- `docs/OPERATIONS_HEALTH.md`, `docs/SELLER_RADAR_DIAGNOSIS.md`
+
+Итоговые проверки:
+- `python -m compileall -q .`: успешно.
+- Все 50 модулей `tests/test_*.py`: успешно (586 тестов), запускались отдельными группами.
+- Корневой `test_sales_stats.py`: 16 тестов успешно.
+- Итого: 602 теста успешно; целевые recovery + owner AutoDelivery: 31 тест успешно после последнего изменения.
+
+Ограничения:
+- Playerok API не проверялся на живом аккаунте; восстановление проверено mock-клиентами и SQLite после повторного открытия БД.
+- Exactly-once для отправки сообщений не гарантируется API. При `unknown` повтор заблокирован до проверки фактического чата/сделки человеком.

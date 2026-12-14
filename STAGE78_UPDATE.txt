@@ -1,0 +1,21 @@
+PLAYEROK ASSISTANT — STAGE 78
+Cyber Panel Fulfillment & Finance
+
+- Added customer AutoDelivery template management to Mini App.
+- Added enable/disable, stock limits, and template removal.
+- Added attention view for failed/unknown/abandoned delivery records.
+- Added active Playerok account switching with ownership validation.
+- Added rolling 7/30/90-day finance endpoint and UI; includes gross and commission-adjusted profit where data is configured.
+- Kept secrets in SecretStore; template contents are not returned to the Mini App or logged.
+- No DB migration required.
+- BOT_VERSION: stage78-miniapp-fulfillment
+
+See docs/STAGE78_MINIAPP_FULFILLMENT.md.
+
+Validation
+- 269 distinct automated tests passed in grouped runs (304 successful test executions; 35 BotService tests were deliberately repeated after the final async-I/O adjustment).
+- Mini App/auth/finance/delivery/Recovery/multi-account/profit/migration regressions included.
+- Python compileall: passed.
+- Node.js syntax check for Mini App app.js: passed.
+- No production Playerok API calls were made during tests.
+- A separate oversized mixed test command exceeded the execution limit and is not counted.

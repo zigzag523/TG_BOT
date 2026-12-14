@@ -1,0 +1,801 @@
+"""Слушатели событий Playerok: по одному на пользователя; сделки пишутся в БД ТОЛЬКО этого пользователя.
+
+Владелец события определяется подключением, на котором оно пришло, а не содержимым события.
+Поведение переподключения взято из good37 (run_listener_forever): пауза 5 с, удвоение до 300 с,
+отклонённая авторизация — остановка и просьба войти заново (/reauth).
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from decimal import Decimal, InvalidOperation
+from typing import Awaitable, Callable
+
+from core.connections import (ClientAuthError, ClientError, ClientRateLimited, ClientTransientError, ConnectionManager, ConnectionNotFound)
+from modules.chat_resolver import resolve_chat_id
+from core.permissions import Feature, PermissionService, UserContext
+from database.repository import Repository, UserScope
+from datetime import datetime, timezone
+
+log = logging.getLogger(__name__)
+FIRST_DELAY, MAX_DELAY, RATE_LIMIT_DELAY, HEALTHY_SECONDS = 5.0, 300.0, 60.0, 60.0
+BALANCE_TTL = 60.0          # не чаще раза в минуту на пользователя: Playerok не нужно долбить запросами
+BALANCE_PARALLEL = 3
+DEAL_SYNC_PAGE_SIZE = 20
+DEAL_SYNC_PAGE_PAUSE = 0.2
+
+
+def _safe_error_detail(error: Exception) -> str:
+    """Сообщение наших ClientError безопасно нормализовано в Playerok-адаптере."""
+    if isinstance(error, ClientError):
+        return str(error).strip()[:240] or type(error).__name__
+    return type(error).__name__
+
+
+def ingest_deal(scope: UserScope, deal: dict, *, historical: bool = False) -> str:
+    """Исходящие сделки -> БД; у истории неизвестное время возврата не подменяется временем импорта."""
+    if deal.get("direction") != "OUT":
+        return "ignored"
+    result = scope.record_deal(
+        deal.get("id"), deal.get("status"), deal.get("item_name", ""), deal.get("item_price"),
+        item_id=deal.get("item_id"), success_at=deal.get("completed_at"), paid_at=deal.get("paid_at") or deal.get("created_at"),
+        refund_at=deal.get("refund_at"), cancel_at=deal.get("cancel_at"), historical=historical,
+        buyer_id=deal.get("buyer_id"),
+    )
+    buyer_id = str(deal.get("buyer_id") or "").strip()
+    if buyer_id and (deal.get("buyer_name") or deal.get("buyer_username")):
+        # Имя/ник уже присутствуют в публичной модели сделки; отдельный запрос не нужен.
+        scope.save_buyer_public_profile(
+            buyer_id, username=deal.get("buyer_username"), display_name=deal.get("buyer_name")
+        )
+    return result
+
+
+ITEMS_SYNC_EVERY = 1800
+ONLINE_PING_EVERY = 120         # «Вечный онлайн»: лёгкий запрос get_me, пока включено и слушатель жив
+AUTO_CONFIRM_RECOVERY_EVERY = 60.0
+SELLER_REVIEW_SYNC_EVERY = 900.0
+SELLER_REVIEW_SYNC_PAGE_SIZE = 24
+SELLER_REVIEW_SYNC_MAX_PAGES = 8
+
+
+class ListenerManager:
+    def __init__(self, repo: Repository, connections: ConnectionManager, perms: PermissionService,
+                 notify: Callable[[int, str], Awaitable[None]] | None = None, delivery=None, notifier=None,
+                 auto_replies=None, customer_delivery=None, auto_confirm=None, item_sync=None,
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep, clock: Callable[[], float] = time.monotonic,
+                 sync_page_pause: float = DEAL_SYNC_PAGE_PAUSE, plugin_manager=None, event_workflows=None):
+        self.repo, self.connections, self.perms = repo, connections, perms
+        self.notify, self._sleep, self._clock = notify, sleep, clock
+        self.notifier = notifier          # EventNotifier | None — уведомления о продажах и сообщениях
+        self.delivery = delivery          # AutoDelivery | None — выдача лицензий сервиса
+        self.auto_replies = auto_replies  # AutoReplies | None — пользовательские правила чата
+        self.customer_delivery = customer_delivery  # CustomerDelivery | None — цифровые товары пользователя
+        self.item_sync = item_sync                  # ItemSync | None — кэш товаров при подключении
+        self.auto_confirm = auto_confirm            # AutoConfirm | None — после статуса SENT и явного opt-in
+        self.plugin_manager = plugin_manager        # PluginManager | None — external integrations/auto-fulfillment
+        self.event_workflows = event_workflows  # EventWorkflowRunner | None — безопасные сценарии событий
+        self._tasks: dict[int, tuple[int, asyncio.Task, UserContext]] = {}   # connection_id -> (connection_id, задача, контекст)
+        self._balance_at: dict[int, float] = {}                              # connection_id -> время последнего снимка
+        self._chat_cache: dict[tuple[int, str], str] = {}     # (user_id, deal_id) -> chat_id, ограниченный размер
+        self._sync_page_pause = max(0.0, float(sync_page_pause))
+        self._history_sync_sem = asyncio.Semaphore(2)  # не более двух параллельных исторических обходов
+
+    async def start(self, ctx: UserContext, connection_id: int) -> bool:
+        """Запускает слушатель; повторный вызов для работающего — ничего не делает."""
+        current = self._tasks.get(connection_id)
+        if current and not current[1].done():
+            return False
+        ctx = ctx.for_connection(connection_id)       # сделки и баланс пишутся именно в этот аккаунт
+        self._tasks[connection_id] = (connection_id, asyncio.create_task(self._run(ctx, connection_id)), ctx)
+        return True
+
+    async def ensure_running(self, ctx: UserContext) -> bool:
+        """Запускает слушатель, если он не работает (упал/не стартовал); вызывается при открытии статистики."""
+        rows = [c for c in await asyncio.to_thread(ctx.scope.list_connections) if c.status in ("pending", "active", "error")]
+        if not rows or not self.perms.has_access(ctx.user_id):
+            return False
+        for row in rows:                              # слушатель нужен каждому аккаунту, а не только активному
+            await self.start(ctx, row.id)
+        return any(not t[1].done() for t in (self._tasks.get(r.id) for r in rows) if t)
+
+    @staticmethod
+    async def _sync_mark(ctx: UserContext, **fields) -> None:
+        """Прогресс загрузки истории для экрана статистики; готовая история не откатывается в «загружается»."""
+        settings = await asyncio.to_thread(ctx.scope.get_settings)
+        state = dict(settings.get("sales_sync") or {})
+        if state.get("state") == "done" and fields.get("state") != "done":
+            return
+        state.update(fields)
+        await asyncio.to_thread(ctx.scope.update_settings, {"sales_sync": state})
+
+    async def start_all(self) -> int:
+        """При запуске бота: слушатели для всех подключений с действующим доступом."""
+        started = 0
+        for connection_id, user_id, telegram_id in self.repo.list_retryable_connections():
+            try:
+                ctx = self.perms.authorize_basic(telegram_id)
+            except Exception:   # noqa: BLE001 — заблокирован/удалён
+                continue
+            if self.perms.has_access(user_id) and await self.start(ctx, connection_id):
+                started += 1
+        return started
+
+    async def stop_connection(self, connection_id: int) -> None:
+        entry = self._tasks.pop(connection_id, None)
+        self._balance_at.pop(connection_id, None)
+        if entry and not entry[1].done():
+            entry[1].cancel()
+            await asyncio.gather(entry[1], return_exceptions=True)
+
+    async def stop(self, user_id: int) -> None:
+        """Останавливает слушатели ВСЕХ аккаунтов пользователя."""
+        for connection_id, (_cid, _task, ctx) in list(self._tasks.items()):
+            if ctx.user_id == user_id:
+                await self.stop_connection(connection_id)
+
+    async def stop_all(self) -> None:
+        for connection_id in list(self._tasks):
+            await self.stop_connection(connection_id)
+
+    async def sweep(self) -> list[int]:
+        """Останавливает слушатели тех, у кого закончилась подписка или кто заблокирован."""
+        stopped = [(cid, entry[2].user_id) for cid, entry in list(self._tasks.items())
+                   if not self.perms.has_access(entry[2].user_id)]
+        for connection_id, _user_id in stopped:
+            await self.stop_connection(connection_id)
+        return [user_id for _cid, user_id in stopped]
+
+    async def refresh_balance(self, ctx: UserContext, connection_id: int, force: bool = False) -> bool:
+        """Снимок баланса в настройки пользователя. При ошибке/лимите остаётся прежний снимок (с его временем)."""
+        ctx = ctx.for_connection(connection_id)
+        if not force and self._clock() - self._balance_at.get(connection_id, -BALANCE_TTL) < BALANCE_TTL:
+            return False
+        # A failed upstream read also gets a short cooldown; otherwise every Mini App
+        # bootstrap could immediately repeat a failing Playerok request.
+        self._balance_at[connection_id] = self._clock()
+        try:
+            client = await self.connections.get_client(ctx, connection_id)
+            raw_balance = await client.get_balance()
+            if (not isinstance(raw_balance, dict) or raw_balance.get("available") is None
+                    or raw_balance.get("frozen") is None):
+                log.warning("Баланс user_id=%s: неполный ответ (поля: %s)", ctx.user_id,
+                            sorted(raw_balance) if isinstance(raw_balance, dict) else type(raw_balance).__name__)
+                return False
+            parsed_balance: dict[str, str] = {}
+            for field in ("value", "available", "frozen", "withdrawable", "pending_income"):
+                raw_value = raw_balance.get(field)
+                if raw_value is None:
+                    continue
+                try:
+                    amount = Decimal(str(raw_value))
+                except (InvalidOperation, TypeError, ValueError):
+                    log.warning("Баланс user_id=%s: поле %s не число", ctx.user_id, field)
+                    if field == "available":
+                        return False
+                    continue
+                if not amount.is_finite() or amount < 0:
+                    if field in {"available", "frozen"}:
+                        return False
+                    continue
+                parsed_balance[field] = format(amount, "f")
+            if not {"available", "frozen"}.issubset(parsed_balance):
+                return False
+        except asyncio.CancelledError:
+            raise
+        except ClientAuthError:
+            await self._safe_auth_failed(ctx, connection_id)
+            return False
+        except (InvalidOperation, KeyError, TypeError):
+            return False
+        except Exception as error:   # noqa: BLE001 — лимит/сеть: оставляем прежний снимок
+            log.warning("Баланс user_id=%s connection_id=%s: %s",
+                        ctx.user_id, connection_id, _safe_error_detail(error))
+            return False
+        parsed_balance["at"] = self.repo.now_iso()
+        await asyncio.to_thread(ctx.scope.update_settings, {"balance": parsed_balance})
+        self._balance_at[connection_id] = self._clock()
+        return True
+
+    async def refresh_all(self) -> int:
+        """Резервный опрос (события могут потеряться): не более BALANCE_PARALLEL одновременно."""
+        sem, done = asyncio.Semaphore(BALANCE_PARALLEL), 0
+
+        async def one(connection_id: int, ctx: UserContext) -> None:
+            nonlocal done
+            async with sem:
+                refreshed = await self.refresh_balance(ctx, connection_id)   # сначала ждём, потом прибавляем
+                done += int(refreshed)
+
+        await asyncio.gather(*(one(c, ctx) for c, task, ctx in list(self._tasks.values()) if not task.done()))
+        return done
+
+    async def _sync_sales_history(self, ctx: UserContext, client) -> tuple[int, int]:
+        """Восстанавливает историю OUT-сделок из API с курсором, хранимым отдельно для каждого user_id.
+
+        Возвращает (страниц, изменённых записей). При временной ошибке курсор остаётся в настройках,
+        поэтому следующая попытка продолжит с последней успешно обработанной страницы.
+        Исторический обход не запускает уведомления и автовыдачу повторно.
+        """
+        if not hasattr(client, "list_my_deals"):
+            return 0, 0
+
+        async with self._history_sync_sem:
+            settings = await asyncio.to_thread(ctx.scope.get_settings)
+            cursor = settings.get("sales_sync_cursor")
+            if cursor is not None and not isinstance(cursor, str):
+                cursor = None
+                await asyncio.to_thread(ctx.scope.update_settings, {"sales_sync_cursor": None})
+            seen_cursors = {cursor} if cursor else set()
+            pages = changed = processed = 0
+            await self._sync_mark(ctx, state="running", pages=0, changed=0, processed=0)
+
+            while True:
+                page = await client.list_my_deals(cursor=cursor, first=DEAL_SYNC_PAGE_SIZE)
+                if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+                    raise ClientTransientError("Playerok вернул некорректную страницу сделок.")
+
+                for deal in page["items"]:
+                    if not isinstance(deal, dict) or deal.get("direction") != "OUT":
+                        continue
+                    result = await asyncio.to_thread(ingest_deal, ctx.scope, deal, historical=True)
+                    changed += int(result in ("new", "updated"))
+                    processed += 1
+                    if processed % 5 == 0:
+                        await self._sync_mark(ctx, state="running", pages=pages,
+                                              changed=changed, processed=processed)
+
+                pages += 1
+                await self._sync_mark(ctx, state="running", pages=pages, changed=changed, processed=processed)
+                has_next = bool(page.get("has_next"))
+                next_cursor = page.get("end_cursor")
+                if not has_next:
+                    await asyncio.to_thread(ctx.scope.update_settings, {"sales_sync_cursor": None})
+                    await self._sync_mark(ctx, state="done", pages=pages, changed=changed,
+                                          processed=processed,
+                                          at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+                    break
+                if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor or next_cursor in seen_cursors:
+                    raise ClientTransientError("Playerok вернул повторяющийся курсор истории сделок.")
+
+                # Сохраняем только после успешной записи всей страницы — сбой не пропустит сделки.
+                await asyncio.to_thread(ctx.scope.update_settings, {"sales_sync_cursor": next_cursor})
+                cursor = next_cursor
+                seen_cursors.add(cursor)
+                if self._sync_page_pause:
+                    await asyncio.sleep(self._sync_page_pause)
+
+            if pages:
+                log.info("История сделок сверена (user_id=%s, pages=%s, changed=%s)",
+                         ctx.user_id, pages, changed)
+            return pages, changed
+
+    async def _sync_sales_history_until_success(self, ctx: UserContext, client) -> tuple[int, int]:
+        """Повторяет временно неудачную сверку, пока WebSocket работает или задачу не отменили."""
+        delay = FIRST_DELAY
+        while True:
+            try:
+                return await self._sync_sales_history(ctx, client)
+            except ClientAuthError:
+                raise
+            except ClientRateLimited:
+                wait = max(RATE_LIMIT_DELAY, delay)
+                log.warning("Playerok ограничил сверку истории (user_id=%s)", ctx.user_id)
+            except ClientTransientError as error:
+                wait = delay
+                log.warning("Временная ошибка сверки истории user_id=%s: %s", ctx.user_id, str(error)[:240] or type(error).__name__)
+            await self._sleep(wait)
+            delay = min(max(delay * 2, FIRST_DELAY), MAX_DELAY)
+
+    async def _sync_seller_reviews_loop(self, ctx: UserContext, client, connection_id: int) -> None:
+        """Периодически забирает отзывы в локальное хранилище; уникальность обеспечивает БД."""
+        while True:
+            try:
+                review_ctx = self.perms.authorize(
+                    ctx.telegram_id, Feature.SALES_STATS, audit=False
+                ).for_connection(connection_id)
+                # A bounded cycle must resume where the previous one stopped. The
+                # explicit partial flag makes old/unknown cursor values fail closed:
+                # only cursors written by this resumable sync are reused.
+                settings = await asyncio.to_thread(review_ctx.scope.get_settings)
+                settings = settings if isinstance(settings, dict) else {}
+                saved_cursor = settings.get("seller_review_sync_cursor")
+                cursor = (
+                    saved_cursor
+                    if settings.get("seller_review_sync_partial") is True
+                    and isinstance(saved_cursor, str)
+                    and 1 <= len(saved_cursor) <= 512
+                    else None
+                )
+                pages = inserted = 0
+                completed = False
+                while pages < SELLER_REVIEW_SYNC_MAX_PAGES:
+                    page = await client.list_my_reviews(
+                        cursor=cursor if isinstance(cursor, str) and cursor else None,
+                        first=SELLER_REVIEW_SYNC_PAGE_SIZE,
+                    )
+                    rows = page.get("items") if isinstance(page, dict) else []
+                    rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+                    inserted += await asyncio.to_thread(review_ctx.scope.upsert_seller_reviews, rows)
+                    pages += 1
+                    has_next = bool(page.get("has_next")) if isinstance(page, dict) else False
+                    next_cursor = page.get("end_cursor") if isinstance(page, dict) else None
+                    reported_total = page.get("total") if isinstance(page, dict) else None
+                    try:
+                        reported_total = max(0, int(reported_total)) if reported_total is not None else None
+                    except (TypeError, ValueError, OverflowError):
+                        reported_total = None
+                    stored_count = await asyncio.to_thread(review_ctx.scope.seller_review_count)
+
+                    # Playerok может вернуть hasNextPage=False при наличии следующего
+                    # курсора. Продолжаем, если totalCount больше числа сохранённых
+                    # уникальных отзывов; если totalCount отсутствует — полный пакет
+                    # вместе с новым курсором также указывает на следующую страницу.
+                    cursor_returned = (isinstance(next_cursor, str) and bool(next_cursor)
+                                       and len(next_cursor) <= 512)
+                    cursor_is_valid = cursor_returned and next_cursor != cursor
+                    if (not has_next and cursor_returned and not cursor_is_valid
+                            and len(rows) >= SELLER_REVIEW_SYNC_PAGE_SIZE):
+                        raise ClientTransientError("Playerok не продвинул курсор отзывов.")
+                    if (not has_next and cursor_is_valid
+                            and ((reported_total is not None and stored_count < reported_total)
+                                 or len(rows) >= SELLER_REVIEW_SYNC_PAGE_SIZE)):
+                        has_next = True
+                    if not has_next:
+                        if reported_total is not None and stored_count < reported_total:
+                            raise ClientTransientError(
+                                "Playerok сообщил об оставшихся отзывах, но не вернул новый курсор."
+                            )
+                        cursor = None
+                        completed = True
+                        break
+                    if (not isinstance(next_cursor, str) or not next_cursor
+                            or len(next_cursor) > 512 or next_cursor == cursor):
+                        raise ClientTransientError("Playerok вернул некорректный курсор отзывов.")
+                    cursor = next_cursor
+                    # Save progress after every successful page. If the process is
+                    # stopped or the next API call fails, the next cycle can resume
+                    # without repeatedly downloading the same first 192 reviews.
+                    await asyncio.to_thread(review_ctx.scope.update_settings, {
+                        "seller_review_sync_cursor": cursor,
+                        "seller_review_sync_partial": True,
+                        "seller_review_sync_error": None,
+                    })
+                    await self._sleep(0.25)
+                if completed:
+                    await asyncio.to_thread(review_ctx.scope.update_settings, {
+                        "seller_review_sync_cursor": None,
+                        "seller_review_sync_partial": False,
+                        "seller_review_sync_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "seller_review_sync_error": None,
+                    })
+                if pages:
+                    log.info("Синхронизация отзывов user_id=%s pages=%s new=%s complete=%s",
+                             review_ctx.user_id, pages, inserted, completed)
+            except asyncio.CancelledError:
+                raise
+            except ClientAuthError:
+                return
+            except Exception as error:  # noqa: BLE001 — сбой синхронизации не роняет WebSocket
+                try:
+                    await asyncio.to_thread(ctx.scope.update_settings, {
+                        "seller_review_sync_error": type(error).__name__[:80]
+                    })
+                except Exception:
+                    pass
+                log.warning("Синхронизация отзывов user_id=%s: %s", ctx.user_id, type(error).__name__)
+            await self._sleep(SELLER_REVIEW_SYNC_EVERY)
+
+    async def _sync_items_loop(self, ctx: UserContext, client, connection_id: int) -> None:
+        """Сразу при подключении и далее раз в ITEMS_SYNC_EVERY секунд обновляет кэш товаров; сбой не рвёт слушатель."""
+        while True:
+            try:
+                await self.item_sync.run(ctx, client)
+            except asyncio.CancelledError:
+                raise
+            except ClientAuthError:
+                return                                        # вход обработает основной цикл
+            except Exception as error:   # noqa: BLE001
+                log.warning("Синхронизация товаров user_id=%s connection_id=%s: %s",
+                            ctx.user_id, connection_id, _safe_error_detail(error))
+            await self._sleep(ITEMS_SYNC_EVERY)
+
+    async def _online_keepalive_loop(self, ctx: UserContext, client) -> None:
+        """«Вечный онлайн»: пока слушатель жив и настройка включена, раз в ONLINE_PING_EVERY секунд вызывает whoami().
+        Флаг читается каждый цикл — переключение действует без перезапуска; сбой пинга не рвёт слушатель."""
+        while True:
+            wait = float(ONLINE_PING_EVERY)
+            try:
+                settings = await asyncio.to_thread(ctx.scope.get_settings)
+                if settings.get("eternal_online") is True:
+                    self.perms.authorize(ctx.telegram_id, Feature.NEW_MESSAGES, audit=False)
+                    await client.whoami()
+            except asyncio.CancelledError:
+                raise
+            except ClientAuthError:
+                return                                        # вход обработает основной цикл
+            except ClientRateLimited:
+                wait = RATE_LIMIT_DELAY
+                log.warning("Пинг онлайна user_id=%s: лимит запросов", ctx.user_id)
+            except Exception as error:   # noqa: BLE001 — доступ снят/временная ошибка: попробуем в следующий цикл
+                log.warning("Пинг онлайна user_id=%s: %s", ctx.user_id, type(error).__name__)
+            await self._sleep(wait)
+
+    async def _auto_confirm_recovery_loop(self, ctx: UserContext, client, connection_id: int) -> None:
+        """Периодически добирает SENT-сделки, если WebSocket-событие подтверждения потерялось."""
+        while True:
+            await asyncio.sleep(AUTO_CONFIRM_RECOVERY_EVERY)
+            if self.auto_confirm is None:
+                return
+            try:
+                confirm_ctx = self.perms.authorize(
+                    ctx.telegram_id, Feature.AUTO_CONFIRM, audit=False
+                ).for_connection(connection_id)
+                # Перед общим recovery сначала восстанавливаем признак KOSell-заказов:
+                # такой товар нельзя подтверждать, пока провайдер не вернул sent.
+                if self.plugin_manager is not None:
+                    try:
+                        # Обнаружение сохранённой KOSell-привязки не должно зависеть от
+                        # текущего доступа к плагину: при отключённом тарифе всё равно нельзя
+                        # ошибочно подтвердить заказ как обычный товар.
+                        plugin_ctx = None
+                        try:
+                            plugin_ctx = self.perms.authorize(
+                                ctx.telegram_id, Feature.PLUGINS, audit=False
+                            ).for_connection(connection_id)
+                            self.perms.authorize(ctx.telegram_id, Feature.AUTO_DELIVERY, audit=False)
+                        except Exception:
+                            plugin_ctx = None
+                        candidates = await asyncio.to_thread(ctx.scope.list_auto_confirm_candidates, 20)
+                        for candidate in candidates:
+                            deal_id = str(candidate.playerok_deal_id or "")
+                            if not deal_id:
+                                continue
+                            fresh_candidate = await client.get_deal(deal_id)
+                            if fresh_candidate.get("direction") != "OUT" or fresh_candidate.get("status") not in {"PAID", "SENT"}:
+                                continue
+                            if await self.plugin_manager.is_kosell_mapped(confirm_ctx, fresh_candidate):
+                                await asyncio.to_thread(ctx.scope.claim_event,
+                                                        "auto_confirm_external_required", deal_id)
+                                if plugin_ctx is not None and fresh_candidate.get("status") == "PAID":
+                                    plugin_result = await self.plugin_manager.kosell_auto_fulfill(
+                                        plugin_ctx, client, fresh_candidate
+                                    )
+                                    if plugin_result.get("status") in {"sent", "duplicate"}:
+                                        await asyncio.to_thread(ctx.scope.claim_event,
+                                                                "auto_confirm_delivery_verified", deal_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as plugin_error:  # noqa: BLE001 — plugin failure must not enable confirmation
+                        log.warning("KOSell recovery user_id=%s: %s", ctx.user_id, type(plugin_error).__name__)
+                confirmed_ids = await self.auto_confirm.recover_pending(confirm_ctx, client, limit=20)
+                synced = 0
+                for deal_id in confirmed_ids:
+                    try:
+                        fresh = await client.get_deal(deal_id)
+                        if fresh.get("direction") == "OUT" and fresh.get("status") == "CONFIRMED":
+                            await asyncio.to_thread(ingest_deal, confirm_ctx.scope, fresh)
+                            synced += 1
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:  # noqa: BLE001 — подтверждение уже проверено в модуле
+                        log.warning("auto confirm recovery sync user_id=%s: %s",
+                                    ctx.user_id, type(error).__name__)
+                if synced:
+                    await self.refresh_balance(confirm_ctx, connection_id, force=True)
+                    log.info("Автоподтверждение восстановлено (user_id=%s, count=%s)", ctx.user_id, synced)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 — восстановление не должно ронять WebSocket
+                if type(error).__name__ not in {"AccessDenied", "PermissionError"}:
+                    log.warning("auto confirm recovery user_id=%s connection_id=%s: %s",
+                                ctx.user_id, connection_id, type(error).__name__)
+
+    async def _run_events_with_history(self, ctx: UserContext, client, on_deal,
+                                       connection_id: int | None = None) -> None:
+        """Поднимает WebSocket и одновременно выполняет сверку истории, чтобы уменьшить окно пропуска событий."""
+        async def listen() -> None:
+            if self.notifier is None and self.auto_replies is None:
+                await client.run_deal_events(on_deal)
+                return
+
+            async def on_message(message: dict) -> None:
+                if self.notifier is not None:
+                    try:
+                        await self.notifier.on_message(ctx, message)
+                    except Exception as error:  # noqa: BLE001
+                        log.error("message notifier: %s", type(error).__name__)
+                if self.auto_replies is not None:
+                    try:
+                        auto_ctx = self.perms.authorize(ctx.telegram_id, Feature.AUTOREPLY)
+                    except Exception:
+                        auto_ctx = None
+                    if auto_ctx is not None:
+                        try:
+                            await self.auto_replies.handle_incoming(auto_ctx, client, message)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as error:  # noqa: BLE001
+                            log.error("auto reply: %s", type(error).__name__)
+            await client.run_deal_events(on_deal, on_message=on_message)
+
+        event_task = asyncio.create_task(listen())
+        sync_task = asyncio.create_task(self._sync_sales_history_until_success(ctx, client))
+        items_task = (asyncio.create_task(self._sync_items_loop(ctx, client, connection_id))
+                      if self.item_sync is not None and connection_id is not None else None)
+        online_task = asyncio.create_task(self._online_keepalive_loop(ctx, client))
+        auto_confirm_task = (asyncio.create_task(self._auto_confirm_recovery_loop(ctx, client, connection_id))
+                             if self.auto_confirm is not None and connection_id is not None else None)
+        review_task = None
+        if connection_id is not None and callable(getattr(client, "list_my_reviews", None)):
+            try:
+                self.perms.authorize(ctx.telegram_id, Feature.SALES_STATS, audit=False)
+            except Exception:
+                pass
+            else:
+                review_task = asyncio.create_task(
+                    self._sync_seller_reviews_loop(ctx, client, connection_id)
+                )
+        try:
+            done, _ = await asyncio.wait((event_task, sync_task), return_when=asyncio.FIRST_COMPLETED)
+            # Если WebSocket завершился первым — не продолжаем бесполезный обход истории.
+            if event_task in done:
+                await event_task
+                return
+            try:
+                await sync_task
+            except ClientAuthError:
+                raise
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 — WebSocket продолжает принимать новые события
+                log.warning("Сверка истории user_id=%s: %s", ctx.user_id, type(error).__name__)
+            await event_task
+        finally:
+            extra = tuple(t for t in (items_task, online_task, auto_confirm_task, review_task) if t is not None)
+            for task in (event_task, sync_task, *extra):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(event_task, sync_task, *extra, return_exceptions=True)
+
+    async def _run(self, ctx: UserContext, connection_id: int) -> None:
+        delay = FIRST_DELAY
+        while self.perms.has_access(ctx.user_id):
+            started = self._clock()
+            try:
+                client = await self.connections.get_client(ctx, connection_id)
+                await self.refresh_balance(ctx, connection_id)
+
+                async def on_deal(deal: dict) -> None:
+                    result = await asyncio.to_thread(ingest_deal, ctx.scope, deal)
+                    log.info("Сделка записана (user_id=%s): %s", ctx.user_id, result)
+                    if self.event_workflows is not None and deal.get("direction") == "OUT":
+                        try:
+                            workflow_ctx = self.perms.authorize(
+                                ctx.telegram_id, Feature.AUTOMATION_REPEAT, audit=False
+                            ).for_connection(connection_id)
+                            await self.event_workflows.handle_deal(workflow_ctx, deal)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as error:  # noqa: BLE001 — сценарии не должны ронять WebSocket
+                            log.warning("event workflows user_id=%s: %s", ctx.user_id, type(error).__name__)
+                    if (deal.get("direction") == "OUT"
+                            and deal.get("status") in ("PAID", "SENT", "CONFIRMED", "ROLLED_BACK", "REFUNDED", "REFUND", "FAILED", "CANCELLED", "CANCELED")
+                            and not deal.get("chat_id")):
+                        chat_id = await self._resolve_chat(ctx, client, deal)
+                        if chat_id:
+                            deal = {**deal, "chat_id": chat_id}
+                    # Отдельный текстовый ответ после оплаты — не считается фактом выдачи товара.
+                    if self.auto_replies is not None and isinstance(deal.get("review"), dict):
+                        try:
+                            review_ctx = self.perms.authorize(ctx.telegram_id, Feature.AUTOREPLY).for_connection(connection_id)
+                        except Exception:
+                            review_ctx = None
+                        if review_ctx is not None:
+                            try:
+                                await self.auto_replies.handle_review(review_ctx, client, deal)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as error:  # noqa: BLE001
+                                log.error("review auto reply: %s", type(error).__name__)
+                    if self.auto_replies is not None and deal.get("status") == "PAID":
+                        try:
+                            paid_ctx = self.perms.authorize(ctx.telegram_id, Feature.AUTOREPLY).for_connection(connection_id)
+                        except Exception:
+                            paid_ctx = None
+                        if paid_ctx is not None:
+                            try:
+                                await self.auto_replies.handle_paid(paid_ctx, client, deal)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as error:  # noqa: BLE001
+                                log.error("paid auto reply: %s", type(error).__name__)
+                    if self.auto_replies is not None and deal.get("status") in ("SENT", "CONFIRMED", "ROLLED_BACK", "REFUNDED", "REFUND", "FAILED", "CANCELLED", "CANCELED"):
+                        try:
+                            reply_ctx = self.perms.authorize(ctx.telegram_id, Feature.AUTOREPLY).for_connection(connection_id)
+                        except Exception:
+                            reply_ctx = None
+                        if reply_ctx is not None:
+                            try:
+                                await self.auto_replies.handle_deal_event(reply_ctx, client, deal)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as error:  # noqa: BLE001
+                                log.error("deal event auto reply: %s", type(error).__name__)
+                    if deal.get("status") == "CONFIRMED" and result in ("new", "updated"):
+                        await self.refresh_balance(ctx, connection_id)      # подтверждение меняет баланс
+                    if self.notifier is not None:
+                        try:
+                            await self.notifier.on_deal(ctx, deal)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as error:   # noqa: BLE001
+                            log.error("notifier: %s", type(error).__name__)
+                    delivery_verified = False
+                    if self.delivery is not None and ctx.is_owner and deal.get("status") in ("PAID", "SENT"):
+                        try:
+                            await self.delivery.handle(ctx, client, deal)
+                            # Для сервисных лицензий доверяем только сохранённому status=sent,
+                            # а не факту создания кода/сообщения о начале выдачи.
+                            delivery_row = await asyncio.to_thread(self.delivery.repo.get_delivery,
+                                                                   str(deal.get("id") or ""))
+                            delivery_verified = bool(delivery_row and delivery_row.get("status") == "sent")
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as error:   # noqa: BLE001
+                            log.error("delivery: %s", type(error).__name__)
+                    plugin_ctx = None
+                    kosell_mapping_active = False
+                    if self.plugin_manager is not None and deal.get("status") in ("PAID", "SENT"):
+                        try:
+                            # Сначала обнаруживаем привязку независимо от текущего тарифа.
+                            # Если плагин временно недоступен по правам, сделку всё равно удерживаем.
+                            kosell_mapping_active = await self.plugin_manager.is_kosell_mapped(ctx, deal)
+                            if kosell_mapping_active and deal.get("id"):
+                                await asyncio.to_thread(ctx.scope.claim_event,
+                                                        "auto_confirm_external_required", str(deal.get("id")))
+                        except Exception:
+                            kosell_mapping_active = False
+                        try:
+                            plugin_ctx = self.perms.authorize(ctx.telegram_id, Feature.PLUGINS, audit=False)
+                            self.perms.authorize(ctx.telegram_id, Feature.AUTO_DELIVERY, audit=False)
+                            plugin_ctx = plugin_ctx.for_connection(connection_id)
+                        except Exception:
+                            plugin_ctx = None
+                    if self.customer_delivery is not None and not kosell_mapping_active and deal.get("status") in ("PAID", "SENT"):
+                        try:
+                            delivery_ctx = self.perms.authorize(ctx.telegram_id, Feature.AUTO_DELIVERY)
+                        except Exception:
+                            delivery_ctx = None
+                        if delivery_ctx is not None:
+                            try:
+                                delivery_status = await self.customer_delivery.handle(delivery_ctx, client, deal)
+                                delivery_verified = delivery_verified or delivery_status == "sent"
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as error:  # noqa: BLE001
+                                delivery_status = "error"
+                                log.error("customer delivery: %s", type(error).__name__)
+                    # External plugins act only on a fresh paid outgoing deal, with both feature flags re-authorized.
+                    if self.plugin_manager is not None and plugin_ctx is not None and deal.get("status") == "PAID":
+                        try:
+                            plugin_result = await self.plugin_manager.kosell_auto_fulfill(plugin_ctx, client, deal)
+                            if plugin_result.get("status") in {"sent", "duplicate"}:
+                                delivery_verified = True
+                            if plugin_result.get("status") not in {"not_mapped", "skipped", "duplicate"}:
+                                log.info("KOSell fulfillment user_id=%s connection_id=%s status=%s",
+                                         ctx.user_id, connection_id, plugin_result.get("status", "unknown"))
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as error:  # noqa: BLE001 — provider error is isolated from Playerok listener
+                            log.warning("KOSell fulfillment user_id=%s connection_id=%s exception=%s",
+                                        ctx.user_id, connection_id, type(error).__name__)
+
+                    # Обычный товар уже выдан данными в карточке Playerok (например, логин/пароль):
+                    # подтверждаем сразу. KOSell/лицензии/одноразовый stock pool требуют результата провайдера.
+                    external_required = kosell_mapping_active
+                    if self.auto_confirm is not None and deal.get("status") in ("PAID", "SENT"):
+                        try:
+                            confirm_probe_ctx = self.perms.authorize(
+                                ctx.telegram_id, Feature.AUTO_CONFIRM, audit=False
+                            ).for_connection(connection_id)
+                            external_required = external_required or await self.auto_confirm.requires_external_verification(
+                                confirm_probe_ctx, deal
+                            )
+                        except Exception:
+                            # Невозможность определить внешнюю выдачу не должна закрыть сделку.
+                            # Если KOSell уже распознан выше, он всё равно остаётся защищённым.
+                            pass
+                    if delivery_verified and deal.get("id"):
+                        await asyncio.to_thread(ctx.scope.claim_event,
+                                                "auto_confirm_delivery_verified", str(deal.get("id")))
+                    if deal.get("id") and external_required:
+                        await asyncio.to_thread(ctx.scope.claim_event,
+                                                "auto_confirm_external_required", str(deal.get("id")))
+                    should_auto_confirm = (deal.get("status") == "SENT"
+                                           or (deal.get("status") == "PAID"
+                                               and (delivery_verified or not external_required)))
+                    if self.auto_confirm is not None and should_auto_confirm:
+                        try:
+                            confirm_ctx = self.perms.authorize(ctx.telegram_id, Feature.AUTO_CONFIRM)
+                        except Exception:
+                            confirm_ctx = None
+                        if confirm_ctx is not None:
+                            try:
+                                if deal.get("status") == "PAID":
+                                    confirm_result = await self.auto_confirm.handle_delivered(confirm_ctx, client, deal)
+                                else:
+                                    confirm_result = await self.auto_confirm.handle(confirm_ctx, client, deal)
+                                if confirm_result == "confirmed":
+                                    # Автоподтверждение само меняет статус на Playerok; обновляем локальную
+                                    # статистику и баланс без ожидания следующего WebSocket-события.
+                                    try:
+                                        verified_deal = await client.get_deal(str(deal.get("id") or ""))
+                                        await asyncio.to_thread(ingest_deal, ctx.scope, verified_deal)
+                                        await self.refresh_balance(ctx, connection_id)
+                                    except asyncio.CancelledError:
+                                        raise
+                                    except Exception as error:  # noqa: BLE001 — статус сделки уже подтверждён
+                                        log.warning("auto confirm sync: %s", type(error).__name__)
+                                if confirm_result in {"retry", "unknown", "delivery_pending"} and self.notify:
+                                    await self.notify(
+                                        ctx.telegram_id,
+                                        f"⚠️ Автоподтверждение сделки {str(deal.get('id') or '')[:80]} "
+                                        f"не завершено ({confirm_result}). Проверьте статус сделки в Playerok.",
+                                    )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as error:  # noqa: BLE001
+                                log.error("auto confirm: %s", type(error).__name__)
+
+
+                await self._run_events_with_history(ctx, client, on_deal, connection_id)
+            except asyncio.CancelledError:
+                raise
+            except ConnectionNotFound:
+                return
+            except ClientAuthError:
+                await self._safe_auth_failed(ctx, connection_id)
+                return                                              # без нового входа продолжать бессмысленно
+            except ClientRateLimited:
+                delay = max(delay, RATE_LIMIT_DELAY)
+            except Exception as error:   # noqa: BLE001
+                log.warning("Слушатель user_id=%s connection_id=%s: %s",
+                            ctx.user_id, connection_id, _safe_error_detail(error))
+            if self._clock() - started > HEALTHY_SECONDS:
+                delay = FIRST_DELAY
+            await self._sleep(delay)
+            delay = min(delay * 2, MAX_DELAY)
+
+    async def _resolve_chat(self, ctx: UserContext, client, deal: dict) -> str | None:
+        """chat_id по списку чатов; при любой ошибке или неоднозначности — None (отправка пропускается)."""
+        key = (ctx.user_id, str(deal.get("id") or ""))
+        if key in self._chat_cache:
+            return self._chat_cache[key]
+        try:
+            chat_id = await resolve_chat_id(client, deal)
+        except asyncio.CancelledError:
+            raise
+        except ClientAuthError:
+            raise
+        except Exception as error:   # noqa: BLE001
+            log.warning("chat resolve user_id=%s: %s", ctx.user_id, type(error).__name__)
+            return None
+        if chat_id:
+            if len(self._chat_cache) >= 500:
+                self._chat_cache.pop(next(iter(self._chat_cache)))
+            self._chat_cache[key] = chat_id
+            await asyncio.to_thread(ctx.scope.log, "chat_resolved", "ok", f"deal={key[1]}")
+        return chat_id
+
+    async def _safe_auth_failed(self, ctx: UserContext, connection_id: int) -> None:
+        try:
+            await self.connections.on_auth_error(ctx, connection_id)
+        except ConnectionNotFound:
+            return
+        if self.notify:
+            try:
+                await self.notify(ctx.telegram_id, "⚠️ Playerok отклонил доступ к вашему аккаунту. Войдите заново: /reauth")
+            except Exception as error:   # noqa: BLE001
+                log.warning("notify: %s", type(error).__name__)

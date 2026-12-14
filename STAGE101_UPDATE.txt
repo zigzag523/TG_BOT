@@ -1,0 +1,29 @@
+STAGE 101 — KOSell RENTALS CATALOG RECOVERY, COMPARISON PREVIEWS, FX & FEES
+
+KOSell Rentals
+- Verified the documented Rentals catalogue endpoint remains GET /api/v1/rental/products on https://ru.kosell.store/api/v1; the API key header is X-API-Key.
+- Added one bounded retry for transient HTTP 502/503/504 on the read-only catalogue GET only. No retry was added to paid POST operations.
+- Added a user-scoped SQLite snapshot using the existing provider_catalog_cache table. Successful catalogues are reused for 5 minutes; when KOSell returns an upstream error, the last successful snapshot is shown with a stale/error marker.
+- The connection is validated before serving a cached catalogue. Disconnecting or losing the secret cannot expose previously cached results through the endpoint.
+- The UI now groups returned products by any available category/platform/type field, supports local search and category filtering, paginates 30 products per page, and exposes explicit refresh.
+- A live HTTP 502 cannot be repaired by the bot: when no successful prior catalogue exists, the UI reports that KOSell's upstream catalogue endpoint is unavailable. The documented endpoint and credentials format match the implementation.
+
+Supplier comparison
+- Fixed the Stage100 false-zero condition: offers with unknown stock are no longer silently discarded. Explicitly unavailable/zero-stock offers are still excluded.
+- Matching now creates pairwise candidates by normalized game + denomination. Known conflicting region, fulfillment class or Auto/Fast variants are excluded.
+- Pairs with incomplete region/method/stock metadata are displayed as preliminary and include reasons for manual review. Only pairs with matching known region, fulfillment, applicable variant and explicitly positive stock are marked confirmed.
+- Lowest indicative price is labeled as an estimate for preliminary pairs; no automatic supplier selection or purchase is enabled.
+- Comparison refreshes automatically when YuPay, FoxReload or ReSellCodes catalogue data is loaded.
+
+Exchange rate and fees
+- Prefills USD/RUB with 82.7937, the Bank of Russia official rate dated 2026-12-12. It is an editable reference value, not a bank execution rate.
+- Exchange rate and fee settings are stored in browser localStorage and can be edited at any time.
+- Each supplier (ReSellCodes, FoxReload, YuPay) has an additional percentage cost and a fixed RUB cost per product. Comparison converts USD to RUB, then applies percentage and fixed costs.
+
+VALIDATION
+- Python compileall passed.
+- Node --check passed for Mini App JavaScript.
+- Focused API / Mini App / provider / security regression suite: 143 passed, 1 existing aiohttp DeprecationWarning, 4 subtests passed.
+- Tests cover KOSell one-time safe retry of catalogue GET after 502, cache reuse, stale snapshot after 502, supplier read-only behavior, and existing API/security workflows.
+- No live KOSell API key was used. The live upstream HTTP 502 cannot be confirmed or cleared from this environment.
+- All Stage97 source files are retained from Stage100; Stage101 adds this update note and changes the KOSell catalog UI/cache, provider comparison UI/logic, CSS, and corresponding tests.

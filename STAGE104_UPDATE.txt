@@ -1,0 +1,23 @@
+STAGE104 — STRICT PRODUCT MATCHING & COMPLETE PROVIDER CATALOGS
+
+Main fixes:
+- Strict product identity separates PUBG UC, WOW Coins and Elite Pass products.
+- Delivery methods are normalized separately (direct top-up, redeem code, login top-up, eSIM, banking card, etc.); unlike delivery methods are not price-compared.
+- Region, delivery and variant conflicts prevent a confirmed match. Missing data is kept unknown rather than guessed.
+- FoxReload category loading supports the documented nested categories tree and invalidates older category/product cache schemas once.
+- G2Bulk read-only catalog loading includes game catalogues, category tree and public voucher/product catalogue. Currency is never invented; optional manual currency is a preview assumption only.
+- Provider diagnostics explain why products remain unmatched.
+- No provider purchase/order/payment calls were added.
+
+Validation performed:
+- Targeted provider/comparison tests: 51 passed, 3 subtests passed.
+- Python compileall: passed.
+- Mini App JavaScript node --check: passed.
+- The full project test suite was not completed within the execution limit.
+
+Upgrade notes:
+- Preserve the existing .env, SQLite database, secret_store and SecretStore encryption key.
+- Restart the bot and hard-reload/reopen the Telegram Mini App.
+- Re-sync FoxReload categories and load the deepest relevant category for the required game/region/delivery method.
+- For G2Bulk, check the supplier/account currency before setting a manual display currency. If currency is not documented by the API response, any manual currency is only an estimate.
+- Catalogs are read-only. Real purchases/orders remain disabled.

@@ -1,0 +1,8 @@
+STAGE 76 + CYBER PANEL MINI APP
+
+Сохранена база Stage 76: Recovery, миграции 023–026, Seller Radar, Pricing, Relist, Recreate, AutoDelivery и актуальные модули.
+Добавлен read-only Telegram Mini App: HMAC-проверка initData, aiohttp API, статический Cyber Panel, данные Dashboard/товаров/аналитики.
+Добавлена кнопка «Открыть Cyber Panel» в главное меню. HTTP listener запускается только при PA_MINI_APP_URL с HTTPS.
+
+Mini App остаётся read-only: операции изменения данных выполняются существующими workflow бота.
+Перед публикацией настройте HTTPS reverse proxy и переменные PA_MINI_APP_*. Подробности: docs/MINI_APP_DEPLOYMENT.md.

@@ -1,0 +1,17 @@
+Stage 90 — competitor auto-repricing + queue visibility
+
+1. Added an optional competitor auto-repricing mode to the Mini App. It is disabled by default and requires EDIT_ITEMS permission.
+2. Repricing is downward-only. Each queued step is capped by the seller-configured 1–25% maximum and cannot cross the configured minimum price or target-profit floor.
+3. Automatic changes require an active owned listing, a successful sale-state check, and no paid/successful deal during the previous 24 hours. Unknown sales state fails closed.
+4. All automatic changes go through PricingService.enqueue and the existing guarded price queue; no direct Playerok write was added.
+5. Added a separate last_auto_price baseline. Notification delivery failures cannot cause the same market movement to be queued repeatedly.
+6. Queue UI now displays the source of each price change, including automatic competitor repricing.
+7. Fixed Mini App manual price updates to use the allowed `manual` queue reason instead of unsupported `miniapp`.
+8. Added migration 037; it preserves existing queued/applied price-change rows while adding the automatic reason and per-rule safeguards.
+9. Updated BOT_VERSION to stage90-competitor-auto-repricing.
+
+Validation:
+- Python compileall: PASS
+- node --check bot/miniapp/static/app.js: PASS
+- Focused competitor, Mini App, Stage 87/88/89 tests: 107 PASS
+- Live Playerok price writes: NOT RUN; automatic mode must be validated on a controlled test listing before enabling for production.

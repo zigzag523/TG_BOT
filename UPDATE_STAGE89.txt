@@ -1,0 +1,18 @@
+Stage 89 — KOSell Offline Mini App + automation
+
+1. Added Offline workspace to Mini App: subscription, quote/purchase, auto-renew consent, catalog search and mapping management.
+2. Added fully scoped Playerok PAID-sale auto-issue with stable per-buyer buyer_ref and a persistent per-deal UUID.
+3. Added attempt reconciliation after network loss. Same UUID/parameters are reused only after provider confirms the previous attempt did not commit.
+4. Added one-time Playerok delivery claim. Ambiguous message send is not repeated automatically.
+5. Added fallback credential retrieval from KOSell /offline/games/{product_id}/account when issue details contain metadata only.
+6. Added customer directory, prefix search, cursor pagination, per-customer library and temporary account-detail view.
+7. Added private/no-store responses for customer history and credentials, plus same-origin checks for write operations.
+8. Added Steam Guard rules preview before explicit code request; code is not persisted.
+9. Fixed provider mapping precedence so a late Rental mapping cannot suppress an older valid Offline mapping.
+10. Added database migration 036.
+
+Validation:
+- Python compileall: PASS
+- node --check bot/miniapp/static/app.js: PASS
+- Focused Stage 87/88/89 and Mini App server tests: PASS
+- Live provider operation: NOT RUN (requires reseller-enabled API key and test listing)

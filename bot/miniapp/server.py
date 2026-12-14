@@ -1,0 +1,2073 @@
+"""Aiohttp adapter for the authenticated Telegram Mini App API."""
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import json
+import logging
+import re
+import secrets
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from aiohttp import web
+
+from config import Config
+from core.connections import ClientAuthError, ClientForbidden, ConnectionNotFound
+from core.identifiers import is_uuid
+from core.permissions import AccessDenied
+from modules.plugin_manager import PluginError
+from core.ratelimit import RateLimiter
+
+from .auth import MiniAppAuthError, validate_init_data
+
+log = logging.getLogger(__name__)
+SERVICE_KEY = web.AppKey("service", object)
+IDENTITY_KEY = web.AppKey("telegram_identity", object)
+JOBS_KEY = web.AppKey("jobs", object)
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+JOB_TTL_SECONDS = 3600
+# POST is used to enqueue this read-only report; it does not mutate Playerok listings/deals.
+READ_ONLY_POST_PATHS = frozenset({"/api/analytics/jobs"})
+
+
+class MiniAppJobLimitError(Exception):
+    """The user or server has reached the bounded background-job capacity."""
+
+
+class MiniAppJobManager:
+    """Manage long-running background tasks with per-user/global concurrency and memory bounds."""
+
+    def __init__(self, *, max_active_per_user: int = 4, max_active_global: int = 100,
+                 max_retained_jobs: int = 1000, clock=time.monotonic) -> None:
+        if (int(max_active_per_user) < 1 or int(max_active_global) < 1
+                or int(max_retained_jobs) < int(max_active_global)):
+            raise ValueError("Invalid Mini App job limits")
+        self.max_active_per_user = int(max_active_per_user)
+        self.max_active_global = int(max_active_global)
+        self.max_retained_jobs = int(max_retained_jobs)
+        self._clock = clock
+        self._jobs: dict[str, dict] = {}
+        self._idempotency: dict[tuple[int, str, str], str] = {}
+        self._tasks: set[asyncio.Task] = set()
+
+    def _remove(self, job_id: str) -> None:
+        job = self._jobs.pop(job_id, None)
+        if job is not None and job.get("idempotency_key"):
+            self._idempotency.pop((job["telegram_id"], job["action"], job["idempotency_key"]), None)
+
+    def _prune(self, now: float) -> None:
+        for job_id, job in list(self._jobs.items()):
+            if job["status"] != "running" and now - job["created_mono"] > JOB_TTL_SECONDS:
+                self._remove(job_id)
+        # History is bounded independently of active jobs. Remove oldest completed
+        # records first; active work is never evicted to make room.
+        while len(self._jobs) >= self.max_retained_jobs:
+            oldest_id = next((job_id for job_id, job in self._jobs.items()
+                              if job["status"] != "running"), None)
+            if oldest_id is None:
+                break
+            self._remove(oldest_id)
+
+    def start(self, telegram_id: int, action: str, runner, *, idempotency_key: str = "",
+              timeout_seconds: float | None = None) -> dict:
+        telegram_id = int(telegram_id)
+        action = str(action).strip()
+        idempotency_key = str(idempotency_key or "")
+        if telegram_id <= 0 or not action or len(action) > 64 or not callable(runner):
+            raise ValueError("Invalid background job parameters")
+        if len(idempotency_key) > 128:
+            raise ValueError("Idempotency key is too long")
+        if timeout_seconds is not None:
+            try:
+                timeout_seconds = float(timeout_seconds)
+            except (TypeError, ValueError):
+                raise ValueError("Invalid background job timeout") from None
+            if not 0 < timeout_seconds <= 3600:
+                raise ValueError("Background job timeout must be between 0 and 3600 seconds")
+
+        now = self._clock()
+        self._prune(now)
+        key = (telegram_id, action, idempotency_key) if idempotency_key else None
+        if key is not None and key in self._idempotency:
+            existing_id = self._idempotency[key]
+            existing = self._jobs.get(existing_id)
+            if existing is not None:
+                return {"job_id": existing_id, "status": existing["status"], "reused": True}
+        for job_id, job in self._jobs.items():
+            if job["telegram_id"] == telegram_id and job["action"] == action and job["status"] == "running":
+                return {"job_id": job_id, "status": "running", "reused": True}
+
+        active_global = sum(job["status"] == "running" for job in self._jobs.values())
+        active_user = sum(job["telegram_id"] == telegram_id and job["status"] == "running"
+                          for job in self._jobs.values())
+        if active_user >= self.max_active_per_user:
+            raise MiniAppJobLimitError("У вас уже выполняется несколько операций. Дождитесь завершения текущих.")
+        if active_global >= self.max_active_global:
+            raise MiniAppJobLimitError("Сервис занят выполнением операций. Повторите запрос немного позже.")
+        if len(self._jobs) >= self.max_retained_jobs:
+            raise MiniAppJobLimitError("История фоновых операций временно переполнена. Повторите позже.")
+
+        job_id = secrets.token_urlsafe(18)
+        self._jobs[job_id] = {
+            "telegram_id": int(telegram_id), "action": action, "status": "running",
+            "created_mono": now, "created_at": time.time(), "result": None,
+            "idempotency_key": idempotency_key,
+        }
+        if key is not None:
+            self._idempotency[key] = job_id
+        task = asyncio.create_task(
+            self._execute(job_id, runner, timeout_seconds),
+            name=f"miniapp:{action}:{job_id[:8]}",
+        )
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return {"job_id": job_id, "status": "running", "reused": False}
+
+    async def _execute(self, job_id: str, runner, timeout_seconds: float | None = None) -> None:
+        try:
+            if timeout_seconds is None:
+                result = await runner()
+            else:
+                result = await asyncio.wait_for(runner(), timeout=timeout_seconds)
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job["result"] = result if isinstance(result, dict) else {"message": str(result)[:2000]}
+                job["status"] = "failed" if isinstance(result, dict) and result.get("success") is False else "succeeded"
+        except asyncio.CancelledError:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job["status"] = "cancelled"
+                job["result"] = {"message": "Операция остановлена вместе с сервером. Проверьте статус товара перед повтором."}
+            raise
+        except asyncio.TimeoutError:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job["status"] = "failed"
+                job["result"] = {
+                    "message": "Фоновая операция превысила допустимое время. Проверьте подключение и повторите позже.",
+                    "error": "job_timeout",
+                }
+        except Exception as error:  # noqa: BLE001 — не выдаём внутренние сообщения/секреты в Mini App
+            log.warning("miniapp_job_failure action=%s exception=%s",
+                        self._jobs.get(job_id, {}).get("action", "unknown"), type(error).__name__)
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job["status"] = "failed"
+                job["result"] = {"message": "Операция не завершена. Проверьте состояние товара в Playerok и журнал операций.",
+                                  "error": type(error).__name__}
+
+    def recent_for_user(self, telegram_id: int, limit: int = 10) -> list[dict]:
+        """Метаданные фоновых заданий только текущего пользователя, без результатов и payload."""
+        bounded = min(20, max(1, int(limit)))
+        rows = [
+            (job_id, job) for job_id, job in self._jobs.items()
+            if job["telegram_id"] == int(telegram_id)
+        ]
+        rows.sort(key=lambda row: row[1]["created_mono"], reverse=True)
+        return [{
+            "job_id": job_id,
+            "action": str(job["action"])[:32],
+            "status": str(job["status"])[:16],
+            "created_at": int(job["created_at"]),
+        } for job_id, job in rows[:bounded]]
+
+    def get(self, telegram_id: int, job_id: str) -> dict | None:
+        job = self._jobs.get(str(job_id))
+        if job is None or job["telegram_id"] != int(telegram_id):
+            return None
+        return {"job_id": str(job_id), "status": job["status"], "result": job["result"]}
+
+    async def close(self) -> None:
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+
+
+def create_app(config: Config, service) -> web.Application:
+    limiter = RateLimiter(max(10, config.rate_limit_requests), max(10.0, config.rate_limit_window_seconds))
+    jobs = MiniAppJobManager()
+    # One-shot authenticated template tickets allow WebView/Telegram to download
+    # the file through a normal URL without exposing initData in a query string.
+    template_tickets: dict[str, tuple[float, bytes, str]] = {}
+
+    @web.middleware
+    async def security_middleware(request: web.Request, handler):
+        request[IDENTITY_KEY] = None
+        response: web.StreamResponse
+        if request.path.startswith("/api/"):
+            raw = request.headers.get("Authorization", "")
+            if raw.startswith("tma "):
+                raw = raw[4:]
+            else:
+                raw = request.headers.get("X-Telegram-Init-Data", "")
+            try:
+                identity = validate_init_data(
+                    raw, config.telegram_bot_token,
+                    max_age_seconds=config.mini_app_auth_max_age_seconds,
+                )
+            except MiniAppAuthError:
+                response = web.json_response(
+                    {"error": "telegram_auth_required", "message": "Откройте Mini App из Telegram заново."}, status=401
+                )
+            else:
+                if not limiter.allow(identity.telegram_id):
+                    response = web.json_response(
+                        {"error": "rate_limited", "message": "Слишком много запросов. Повторите позже."}, status=429
+                    )
+                else:
+                    request[IDENTITY_KEY] = identity
+                    permissions = getattr(service, "perms", None)
+                    if permissions is None:
+                        response = await _dispatch(request, handler)
+                    else:
+                        try:
+                            team_role = permissions.team_role_for(identity.telegram_id)
+                        except Exception:
+                            response = web.json_response(
+                                {"error": "team_access_unavailable", "message": "Не удалось проверить права команды."},
+                                status=503,
+                            )
+                        else:
+                            if (team_role == "analyst" and request.method != "GET"
+                                    and request.path not in READ_ONLY_POST_PATHS):
+                                response = web.json_response(
+                                    {"error": "team_role_read_only", "message": "Роль аналитика разрешает только просмотр данных."},
+                                    status=403,
+                                )
+                            else:
+                                response = await _dispatch(request, handler)
+        else:
+            response = await _dispatch(request, handler)
+
+        if request.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store, private"
+            response.headers["Pragma"] = "no-cache"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self' https://telegram.org; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
+            "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
+        )
+        return response
+
+    async def _dispatch(request: web.Request, handler) -> web.StreamResponse:
+        try:
+            return await handler(request)
+        except AccessDenied as error:
+            return web.json_response({"error": "access_denied", "message": str(error)}, status=403)
+        except PermissionError as error:
+            return web.json_response({"error": "access_denied", "message": str(error)[:180]}, status=403)
+        except MiniAppJobLimitError as error:
+            return web.json_response({"error": "job_capacity_reached", "message": str(error)[:180]}, status=429)
+        except PluginError as error:
+            status = error.status or (429 if error.code == "rate_limited" else 502)
+            body = {"error": error.code, "message": str(error)[:240]}
+            if error.retry_after is not None:
+                body["retry_after"] = error.retry_after
+            return web.json_response(body, status=status)
+        except ClientForbidden as error:
+            # A Playerok 403 is not an internal 502. Log only the safe source code,
+            # never request bodies, credentials, or upstream exception text.
+            source = getattr(error, "source", "upstream")
+            log.warning("miniapp_playerok_forbidden path=%s source=%s", request.path, source)
+            if (request.path.startswith("/api/listing-catalog/categories/")
+                    and request.path.endswith("/obtaining")):
+                return web.json_response(
+                    {"error": "playerok_obtaining_types_forbidden",
+                     "message": "Playerok запретил получение списка способов для этой категории. Бот проверил собственные карточки продавца и доступные публичные карточки, но восстановить варианты не удалось. Это ограничение API Playerok, а не ошибка Mini App."},
+                    status=403,
+                )
+            if request.path == "/api/seller/transactions":
+                return web.json_response(
+                    {"error": "playerok_wallet_history_forbidden",
+                     "message": "Playerok вернул 403 на запрос истории кошелька (transactions.search). Для этого аккаунта полный журнал операций недоступен через API. Это не влияет на отдельное получение доступного и замороженного баланса."},
+                    status=403,
+                )
+            return web.json_response(
+                {"error": "playerok_operation_forbidden",
+                 "message": "Playerok запретил эту операцию для подключённого аккаунта. Это ограничение API Playerok; повторная активация подписки бота не поможет."},
+                status=403,
+            )
+        except (ConnectionNotFound, ClientAuthError):
+            return web.json_response(
+                {"error": "playerok_connection_required", "message": "Подключите или переподключите аккаунт Playerok в Telegram-боте."},
+                status=409,
+            )
+        except (ValueError, TypeError):
+            return web.json_response({"error": "invalid_request", "message": "Проверьте параметры запроса."}, status=400)
+        except web.HTTPException as error:
+            return web.json_response({"error": "http_error", "message": error.reason}, status=error.status)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001
+            log.warning("miniapp_api_failure exception=%s", type(error).__name__)
+            return web.json_response(
+                {"error": "upstream_unavailable", "message": "Не удалось выполнить запрос. Повторите позже."},
+                status=502,
+            )
+
+    # Большой лимит нужен только для одноразового склада; json_body держит остальные API ≤64 KiB.
+    app = web.Application(middlewares=[security_middleware], client_max_size=5_250_000)
+    app[SERVICE_KEY] = service
+    app[JOBS_KEY] = jobs
+    app.on_cleanup.append(lambda _app: jobs.close())
+
+    async def index(_request: web.Request) -> web.StreamResponse:
+        return web.FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+    def identity(request: web.Request):
+        return request[IDENTITY_KEY]
+
+    async def json_body(request: web.Request, *, max_bytes: int = 65_536) -> dict:
+        if request.content_type != "application/json":
+            raise ValueError("json_required")
+        if request.content_length is not None and request.content_length > max_bytes:
+            raise ValueError("request_too_large")
+        raw = await request.read()
+        if len(raw) > max_bytes:
+            raise ValueError("request_too_large")
+        try:
+            body = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise ValueError("invalid_json") from None
+        if not isinstance(body, dict):
+            raise ValueError("invalid_json_object")
+        return body
+
+    def check_write_origin(request: web.Request) -> None:
+        """Reject cross-origin state changes. The configured public Mini App origin is authoritative."""
+        origin = request.headers.get("Origin")
+        if not origin:
+            raise web.HTTPForbidden(reason="Origin header required")
+        public_url = getattr(service, "mini_app_url", "") or config.mini_app_url
+        if public_url:
+            parsed = urlsplit(public_url)
+            expected = f"{parsed.scheme}://{parsed.netloc}"
+        else:
+            expected = f"{request.scheme}://{request.host}"
+        if origin.rstrip("/") != expected.rstrip("/"):
+            raise web.HTTPForbidden(reason="Cross-origin request rejected")
+
+    async def bootstrap(request: web.Request) -> web.Response:
+        current = identity(request)
+        refresh_balance = getattr(service, "miniapp_refresh_dashboard_balance", None)
+        if callable(refresh_balance):
+            try:
+                # A slow wallet endpoint must not hold the whole home screen hostage.
+                # On timeout the dashboard still renders the last verified snapshot.
+                await asyncio.wait_for(refresh_balance(current.telegram_id), timeout=5.0)
+            except asyncio.TimeoutError:
+                log.warning("Mini App dashboard balance refresh timed out")
+        dashboard = await asyncio.to_thread(service.miniapp_dashboard, current.telegram_id)
+        return web.json_response({
+            "user": {
+                "first_name": current.first_name,
+                "last_name": current.last_name,
+                "username": current.username,
+                "language_code": current.language_code,
+            },
+            "dashboard": dashboard,
+        })
+
+    async def operations(request: web.Request) -> web.Response:
+        current = identity(request)
+        result = await service.miniapp_operations(current.telegram_id)
+        # Задания существуют только в текущем процессе; содержимое результата и параметры скрыты.
+        result["jobs"] = jobs.recent_for_user(current.telegram_id)
+        return web.json_response(result)
+
+    async def items(request: web.Request) -> web.Response:
+        current = identity(request)
+        status = request.query.get("status", "ALL")
+        try:
+            page = int(request.query.get("page", "1"))
+        except ValueError:
+            raise ValueError("invalid page") from None
+        if not 1 <= page <= 50:
+            raise ValueError("invalid page")
+        result = await service.miniapp_items(current.telegram_id, status=status, page=page)
+        return web.json_response(result)
+
+    async def item_organization(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_item_organization(current.telegram_id))
+
+    async def item_cost_save(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"cost_price"}:
+            raise ValueError("invalid_item_cost_payload")
+        value = body["cost_price"]
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float, str))):
+            raise ValueError("invalid_item_cost")
+        return web.json_response(await service.miniapp_item_cost_set(
+            current.telegram_id, request.match_info.get("item_id", ""), value
+        ))
+
+    async def item_organization_save(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        return web.json_response(await service.miniapp_item_organization_save(
+            current.telegram_id, request.match_info.get("item_id", ""), body
+        ))
+
+    async def analytics(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_analytics(current.telegram_id))
+
+    async def analytics_start(request: web.Request) -> web.Response:
+        # Full catalog analytics may require many sequential Playerok pages.
+        # Run it outside the HTTP request so WebView/proxy timeouts cannot cancel it.
+        check_write_origin(request)
+        current = identity(request)
+        return web.json_response(jobs.start(
+            current.telegram_id,
+            "analytics",
+            lambda: service.miniapp_analytics(current.telegram_id),
+            timeout_seconds=900,
+        ), status=202)
+
+    async def finance(request: web.Request) -> web.Response:
+        current = identity(request)
+        raw_days = request.query.get("days", "30")
+        try:
+            days = int(raw_days)
+        except (TypeError, ValueError):
+            raise ValueError("invalid_period") from None
+        if days not in {7, 30, 90}:
+            raise ValueError("invalid_period")
+        return web.json_response(await service.miniapp_financials(current.telegram_id, days))
+
+    async def account_analytics(request: web.Request) -> web.Response:
+        current = identity(request)
+        try:
+            days = int(request.query.get("days", "30"))
+        except (TypeError, ValueError):
+            raise ValueError("invalid_period") from None
+        if days not in {7, 30, 90}:
+            raise ValueError("invalid_period")
+        return web.json_response(await service.miniapp_accounts_analytics(current.telegram_id, days))
+
+    async def card_review(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_card_review(
+            current.telegram_id, request.match_info.get("item_id", "")))
+
+    async def item_testimonial_stats(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_item_testimonial_stats(
+            current.telegram_id, request.match_info.get("item_id", "")))
+
+    async def auto_replies(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_auto_reply_config(current.telegram_id))
+
+    async def auto_reply_add(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"contains", "reply", "match_type"} or any(not isinstance(body.get(k), str) for k in body):
+            raise ValueError("invalid_auto_reply_rule")
+        return web.json_response(await service.miniapp_auto_reply_add(
+            current.telegram_id, body["contains"], body["reply"], body["match_type"]), status=201)
+
+    async def auto_reply_toggle(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
+            raise ValueError("invalid_auto_reply_toggle")
+        return web.json_response(await service.miniapp_auto_reply_toggle(current.telegram_id, body["enabled"]))
+
+    async def auto_reply_rule_toggle(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        try:
+            index = int(request.match_info["index"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_auto_reply_index") from None
+        body = await json_body(request)
+        if set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
+            raise ValueError("invalid_auto_reply_toggle")
+        return web.json_response(await service.miniapp_auto_reply_rule_toggle(current.telegram_id, index, body["enabled"]))
+
+    async def auto_reply_rule_remove(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        try:
+            index = int(request.match_info["index"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_auto_reply_index") from None
+        return web.json_response(await service.miniapp_auto_reply_remove(current.telegram_id, index))
+
+    async def auto_reply_settings(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        return web.json_response(await service.miniapp_auto_reply_settings(current.telegram_id, body))
+
+    async def buyers(request: web.Request) -> web.Response:
+        current = identity(request)
+        try:
+            limit = int(request.query.get("limit", "50"))
+            offset = int(request.query.get("offset", "0"))
+        except (TypeError, ValueError):
+            raise ValueError("invalid_buyer_page") from None
+        sort = str(request.query.get("sort", "spent")).strip().lower()
+        if not 1 <= limit <= 50 or not 0 <= offset <= 1_000_000:
+            raise ValueError("invalid_buyer_page")
+        if sort not in {"spent", "sales", "recent", "average"}:
+            raise ValueError("invalid_buyer_sort")
+        return web.json_response(await service.miniapp_buyers(
+            current.telegram_id, limit=limit, offset=offset, sort=sort))
+
+    async def buyer_profile(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        buyer_id = str(request.match_info.get("buyer_id") or "")
+        body = await json_body(request)
+        return web.json_response(await service.miniapp_buyer_profile_update(current.telegram_id, buyer_id, body))
+
+    async def seller_account(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_seller_account(current.telegram_id))
+
+    async def seller_reviews(request: web.Request) -> web.Response:
+        current = identity(request)
+        cursor = request.query.get("cursor")
+        if cursor is not None and len(cursor) > 512:
+            raise ValueError("invalid_review_cursor")
+        return web.json_response(await service.miniapp_seller_reviews(current.telegram_id, cursor))
+
+    async def seller_transactions(request: web.Request) -> web.Response:
+        current = identity(request)
+        cursor = request.query.get("cursor")
+        if cursor is not None and len(cursor) > 512:
+            raise ValueError("invalid_transaction_cursor")
+        return web.json_response(await service.miniapp_seller_transactions(current.telegram_id, cursor))
+
+    async def item_promotion_options(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_promotion_options(
+            current.telegram_id, request.match_info.get("item_id", "")
+        ))
+
+    async def deal_problem_templates(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_deal_problem_templates(
+            current.telegram_id, request.match_info.get("deal_id", "")
+        ))
+
+    async def deal_problem_report(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"description", "problem_type_id", "request_id"}:
+            raise ValueError("invalid_deal_problem")
+        if (not isinstance(body.get("description"), str)
+                or not isinstance(body.get("problem_type_id"), str)
+                or not isinstance(body.get("request_id"), str)
+                or not 10 <= len(body["description"]) <= 2000
+                or not 1 <= len(body["problem_type_id"]) <= 128
+                or not 16 <= len(body["request_id"]) <= 100):
+            raise ValueError("invalid_deal_problem")
+        request_id = body["request_id"]
+        return web.json_response(jobs.start(
+            current.telegram_id, "deal_problem_report",
+            lambda: service.miniapp_report_deal_problem(
+                current.telegram_id, request.match_info.get("deal_id", ""), body["description"],
+                body["problem_type_id"], request_id,
+            ),
+            idempotency_key=request_id,
+        ), status=202)
+
+    async def item_promotion_purchase(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"priority_status_id", "request_id"}:
+            raise ValueError("invalid_promotion_purchase")
+        status_id = body.get("priority_status_id")
+        request_id = body.get("request_id")
+        if (not isinstance(status_id, str) or not status_id or len(status_id) > 128
+                or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100):
+            raise ValueError("invalid_promotion_purchase")
+        return web.json_response(jobs.start(
+            current.telegram_id, "promotion_purchase",
+            lambda: service.miniapp_promotion_purchase(
+                current.telegram_id, request.match_info.get("item_id", ""), status_id, request_id
+            ),
+            idempotency_key=request_id
+        ), status=202)
+
+    async def chat_send_image(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        if request.content_type != "multipart/form-data":
+            raise ValueError("multipart_required")
+        reader = await request.multipart()
+        values: dict[str, str] = {}
+        image_bytes = None
+        image_mime = ""
+        async for field in reader:
+            name = str(field.name or "")
+            if name not in {"request_id", "text", "image"} or name in values or (name == "image" and image_bytes is not None):
+                raise ValueError("invalid_chat_image_form")
+            if name == "image":
+                image_mime = str(field.headers.get("Content-Type", "")).split(";", 1)[0].strip().lower()
+                chunks = []
+                total = 0
+                while True:
+                    chunk = await field.read_chunk(size=65_536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > 4 * 1024 * 1024:
+                        raise ValueError("chat_image_too_large")
+                    chunks.append(chunk)
+                image_bytes = b"".join(chunks)
+            else:
+                value = await field.text()
+                values[name] = value
+                if len(value) > (1000 if name == "text" else 100):
+                    raise ValueError("invalid_chat_image_form")
+        if image_bytes is None or not values.get("request_id"):
+            raise ValueError("invalid_chat_image_form")
+        result = await service.miniapp_chat_send_image(
+            current.telegram_id, request.match_info.get("chat_id", ""), image_bytes,
+            image_mime, values.get("text", ""), values["request_id"],
+        )
+        return web.json_response(result, status=202)
+
+    async def chats(request: web.Request) -> web.Response:
+        current = identity(request)
+        cursor = request.query.get("cursor")
+        if cursor is not None and len(cursor) > 500:
+            raise ValueError("invalid_chat_cursor")
+        return web.json_response(await service.miniapp_chats(current.telegram_id, cursor))
+
+    async def chat_detail(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_chat_detail(
+            current.telegram_id, request.match_info.get("chat_id", "")
+        ))
+
+    async def chat_send(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"text", "request_id"} or not isinstance(body.get("text"), str) \
+                or not isinstance(body.get("request_id"), str):
+            raise ValueError("invalid_chat_message")
+        return web.json_response(await service.miniapp_chat_send(
+            current.telegram_id, request.match_info.get("chat_id", ""),
+            body["text"], body["request_id"],
+        ), status=202)
+
+    async def chat_mark_read(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if body:
+            raise ValueError("invalid_chat_read_payload")
+        return web.json_response(await service.miniapp_chat_mark_read(
+            current.telegram_id, request.match_info.get("chat_id", "")
+        ))
+
+    async def chat_mark_all_read(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if body != {"confirm": True}:
+            raise ValueError("invalid_chat_read_all_confirmation")
+        result = await service.miniapp_chat_mark_all_read(current.telegram_id, confirm=True, limit=100)
+        return web.json_response(result)
+
+    async def compliance_review(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"kind", "text"} or body.get("kind") not in {"listing", "message"}                 or not isinstance(body.get("text"), str):
+            raise ValueError("invalid_compliance_review")
+        return web.json_response(await service.miniapp_compliance_review(
+            current.telegram_id, kind=body["kind"], text=body["text"]))
+
+    async def premium_estimate(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        return web.json_response(await service.miniapp_premium_estimate(current.telegram_id, body))
+
+    async def deal_deadlines(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_deal_deadlines(current.telegram_id))
+
+    async def sales_heatmap(request: web.Request) -> web.Response:
+        current = identity(request)
+        raw_period = str(request.query.get("days", "30")).strip().lower()
+        if raw_period == "all":
+            days = None
+        else:
+            try:
+                days = int(raw_period)
+            except (TypeError, ValueError):
+                raise ValueError("invalid_period") from None
+            if days not in {7, 30, 90}:
+                raise ValueError("invalid_period")
+        return web.json_response(await service.miniapp_sales_heatmap(current.telegram_id, days))
+
+    async def card_draft_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"seller_facts"} or not isinstance(body["seller_facts"], str):
+            raise ValueError("invalid_card_draft")
+        return web.json_response(await service.miniapp_card_draft_preview(
+            current.telegram_id, request.match_info.get("item_id", ""), body["seller_facts"]))
+
+    async def card_draft_confirm(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        token = body.get("confirmation_token")
+        if set(body) != {"confirmation_token"} or not isinstance(token, str):
+            raise ValueError("invalid_card_confirmation")
+        return web.json_response(await service.miniapp_card_draft_confirm(current.telegram_id, token), status=202)
+
+    async def seller_intelligence(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_seller_intelligence(current.telegram_id))
+
+    async def bulk_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"item_ids", "field", "value"} or not isinstance(body.get("item_ids"), list) \
+                or not isinstance(body.get("field"), str) or not isinstance(body.get("value"), (str, int, float)):
+            raise ValueError("invalid_bulk_payload")
+        return web.json_response(await service.miniapp_bulk_preview(
+            current.telegram_id, body["item_ids"], body["field"], str(body["value"])
+        ))
+
+    async def bulk_confirm(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        token = body.get("confirmation_token")
+        if set(body) != {"confirmation_token"} or not isinstance(token, str) or not 16 <= len(token) <= 64:
+            raise ValueError("invalid_bulk_confirmation")
+        return web.json_response(jobs.start(
+            current.telegram_id, "bulk_edit", lambda: service.miniapp_bulk_confirm(current.telegram_id, token),
+            idempotency_key=token,
+        ), status=202)
+
+    async def bulk_promotion_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        item_ids = body.get("item_ids")
+        if (set(body) != {"item_ids"} or not isinstance(item_ids, list) or not 1 <= len(item_ids) <= 50
+                or any(not isinstance(item_id, str) for item_id in item_ids)):
+            raise ValueError("invalid_bulk_promotion_payload")
+        return web.json_response(await service.miniapp_bulk_promotion_preview(current.telegram_id, item_ids))
+
+    async def bulk_promotion_confirm(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        token, status_id, request_id = body.get("confirmation_token"), body.get("priority_status_id"), body.get("request_id")
+        if (set(body) != {"confirmation_token", "priority_status_id", "request_id"}
+                or not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)
+                or not isinstance(status_id, str) or not status_id or len(status_id) > 128
+                or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100):
+            raise ValueError("invalid_bulk_promotion_confirmation")
+        return web.json_response(jobs.start(
+            current.telegram_id, "bulk_promotion",
+            lambda: service.miniapp_bulk_promotion_confirm(current.telegram_id, token, status_id, request_id),
+            idempotency_key=request_id,
+        ), status=202)
+
+    async def account_switch(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"connection_id"} or isinstance(body["connection_id"], bool):
+            raise ValueError("invalid_connection_payload")
+        try:
+            connection_id = int(body["connection_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_connection_payload") from None
+        result = await asyncio.to_thread(
+            service.miniapp_switch_connection, current.telegram_id, connection_id
+        )
+        return web.json_response(result)
+
+    async def team_state(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(service.miniapp_team(current.telegram_id))
+
+    async def team_add(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"telegram_id", "role"} or isinstance(body.get("telegram_id"), bool) \
+                or not isinstance(body.get("telegram_id"), int):
+            raise ValueError("invalid_team_member_payload")
+        member_telegram_id = body["telegram_id"]
+        if member_telegram_id <= 0 or body.get("role") not in {"operator", "analyst"}:
+            raise ValueError("Некорректный Telegram ID или роль сотрудника.")
+        return web.json_response(service.miniapp_team_add(current.telegram_id, member_telegram_id, body["role"]), status=201)
+
+    async def team_remove(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        try:
+            member_id = int(request.match_info["member_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_team_member_id") from None
+        return web.json_response(service.miniapp_team_remove(current.telegram_id, member_id))
+
+    async def delivery_state(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_delivery_state(current.telegram_id))
+
+    async def delivery_auto_pause(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"enabled"} or not isinstance(body.get("enabled"), bool):
+            raise ValueError("invalid_delivery_auto_pause_payload")
+        return web.json_response(await service.miniapp_delivery_set_auto_pause(current.telegram_id, body["enabled"]))
+
+    async def delivery_save(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"item_id", "payload"}:
+            raise ValueError("invalid_delivery_template_payload")
+        if not isinstance(body["item_id"], str) or not isinstance(body["payload"], str):
+            raise ValueError("invalid_delivery_template_payload")
+        if not 1 <= len(body["payload"].strip()) <= 8000:
+            raise ValueError("invalid_delivery_template_payload")
+        result = await service.miniapp_delivery_save_template(
+            current.telegram_id, body["item_id"], body["payload"]
+        )
+        return web.json_response(result, status=201)
+
+    async def delivery_toggle(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if (set(body) != {"item_id", "enabled"}
+                or not isinstance(body.get("item_id"), str)
+                or not isinstance(body.get("enabled"), bool)):
+            raise ValueError("invalid_delivery_toggle_payload")
+        return web.json_response(await service.miniapp_delivery_toggle_template(
+            current.telegram_id, body["item_id"], body["enabled"]
+        ))
+
+    async def delivery_stock(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"item_id", "left"} or not isinstance(body.get("item_id"), str):
+            raise ValueError("invalid_delivery_stock_payload")
+        left = body["left"]
+        if left is not None and (isinstance(left, bool) or not isinstance(left, int) or not 0 <= left <= 100000):
+            raise ValueError("invalid_delivery_stock_payload")
+        return web.json_response(await service.miniapp_delivery_set_limit(
+            current.telegram_id, body["item_id"], left
+        ))
+
+    async def delivery_remove(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"item_id"} or not isinstance(body.get("item_id"), str):
+            raise ValueError("invalid_delivery_remove_payload")
+        return web.json_response(await service.miniapp_delivery_remove_template(
+            current.telegram_id, body["item_id"]
+        ))
+
+    async def competitors(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_competitors(current.telegram_id))
+
+    async def competitor_own_items(request: web.Request) -> web.Response:
+        current = identity(request)
+        query = request.query.get("q", "")
+        return web.json_response(await service.miniapp_competitor_own_items(current.telegram_id, query))
+
+    async def competitor_add(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) - {"url", "threshold_percent"} or not isinstance(body.get("url"), str):
+            raise ValueError("invalid_competitor_payload")
+        result = await service.miniapp_competitor_add(
+            current.telegram_id, body["url"], body.get("threshold_percent", 5),
+        )
+        return web.json_response(result, status=201)
+
+    async def competitor_toggle(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        try:
+            watch_id = int(request.match_info["watch_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_competitor_id") from None
+        body = await json_body(request)
+        if set(body) != {"enabled"} or not isinstance(body.get("enabled"), bool):
+            raise ValueError("invalid_competitor_toggle")
+        return web.json_response(service.miniapp_competitor_toggle(current.telegram_id, watch_id, body["enabled"]))
+
+    async def competitor_remove(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        try:
+            watch_id = int(request.match_info["watch_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_competitor_id") from None
+        return web.json_response(service.miniapp_competitor_remove(current.telegram_id, watch_id))
+
+    async def competitor_history(request: web.Request) -> web.Response:
+        current = identity(request)
+        try:
+            watch_id = int(request.match_info["watch_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_competitor_id") from None
+        data = await service.miniapp_competitors(current.telegram_id)
+        item = next((row for row in data["items"] if row["id"] == watch_id), None)
+        if item is None:
+            return web.json_response({"error": "not_found", "message": "Наблюдение не найдено."}, status=404)
+        return web.json_response({"id": watch_id, "history": item["history"]})
+
+    async def competitor_rule_save(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        try:
+            watch_id = int(request.match_info["watch_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_competitor_id") from None
+        body = await json_body(request)
+        result = await service.miniapp_competitor_save_rule(current.telegram_id, watch_id, body)
+        return web.json_response(result)
+
+    async def competitor_rule_remove(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        try:
+            watch_id = int(request.match_info["watch_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_competitor_id") from None
+        return web.json_response(service.miniapp_competitor_remove_rule(current.telegram_id, watch_id))
+
+    async def competitor_recommendations(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_competitor_recommendations(current.telegram_id))
+
+    async def competitor_apply(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        try:
+            watch_id = int(request.match_info["watch_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_competitor_id") from None
+        body = await json_body(request)
+        if body:
+            raise ValueError("invalid_competitor_apply_payload")
+        return web.json_response(await service.miniapp_competitor_apply(current.telegram_id, watch_id), status=202)
+
+    async def competitor_apply_batch(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        watch_ids = body.get("watch_ids")
+        request_id = body.get("request_id")
+        if (set(body) != {"watch_ids", "request_id"} or not isinstance(watch_ids, list)
+                or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100
+                or not all(ch.isalnum() or ch in "_-" for ch in request_id)):
+            raise ValueError("invalid_competitor_batch")
+        return web.json_response(jobs.start(
+            current.telegram_id, "competitor_batch",
+            lambda: service.miniapp_competitor_apply_batch(current.telegram_id, watch_ids),
+            idempotency_key=request_id), status=202)
+
+    async def listing_template_ticket(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if (set(body) != {"mode", "game_id", "category_id", "obtaining_id"}
+                or body.get("mode") not in {"create", "recreate"}
+                or not all(isinstance(body.get(key), str) and body[key].strip()
+                           for key in ("game_id", "category_id", "obtaining_id"))):
+            raise ValueError("invalid_template_selection")
+        mode = body["mode"]
+        content = await service.miniapp_listing_template(
+            current.telegram_id, mode, body["game_id"], body["category_id"], body["obtaining_id"]
+        )
+        now = time.monotonic()
+        for key, ticket in list(template_tickets.items()):
+            if ticket[0] <= now:
+                template_tickets.pop(key, None)
+        token = secrets.token_urlsafe(32)
+        filename = "playerok_create_template.xlsx" if mode == "create" else "playerok_recreate_template.xlsx"
+        # Keep the download link alive long enough for Telegram Android's
+        # external download prompt and the in-page fallback link.
+        template_tickets[token] = (now + 900, content, filename)
+        return web.json_response({"url": f"/download/listings/template/{token}", "filename": filename,
+                                  "expires_in": 900})
+
+    async def listing_template_download(request: web.Request) -> web.Response:
+        token = request.match_info.get("token", "")
+        ticket = template_tickets.get(token)
+        if ticket is None or ticket[0] <= time.monotonic():
+            template_tickets.pop(token, None)
+            raise web.HTTPGone(text="Ссылка на шаблон истекла. Сформируйте новую из Mini App.")
+        _expires, content, filename = ticket
+        headers = {
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store, private",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+            # Telegram WebApp.downloadFile expects an explicit origin permission.
+            "Access-Control-Allow-Origin": "https://web.telegram.org",
+            "Vary": "Origin",
+        }
+        # WebViews can probe download URLs with HEAD before issuing GET.
+        # A probe must never consume the one-time capability token.
+        if request.method == "HEAD":
+            headers["Content-Length"] = str(len(content))
+            return web.Response(status=200, headers=headers,
+                                content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        template_tickets.pop(token, None)
+        return web.Response(body=content,
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers=headers)
+
+    async def listing_template(request: web.Request) -> web.Response:
+        current = identity(request)
+        mode = request.query.get("mode", "create")
+        if mode not in {"create", "recreate"}:
+            raise ValueError("invalid_template_mode")
+        data = await service.miniapp_listing_template(current.telegram_id, mode)
+        filename = "playerok_create_template.xlsx" if mode == "create" else "playerok_recreate_template.xlsx"
+        return web.Response(body=data,
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store, private"})
+
+    async def listing_upload(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        if request.content_type != "multipart/form-data":
+            raise ValueError("multipart_required")
+        reader = await request.multipart()
+        mode = ""
+        payload = None
+        filename = ""
+        async for part in reader:
+            if part.name == "mode":
+                mode = (await part.text()).strip()
+            elif part.name == "file":
+                filename = str(part.filename or "")[:180]
+                if not filename.lower().endswith(".xlsx"):
+                    raise ValueError("xlsx_required")
+                payload = await part.read(decode=False)
+                if len(payload) > 5 * 1024 * 1024:
+                    raise ValueError("upload_too_large")
+        if mode not in {"create", "recreate"} or not payload:
+            raise ValueError("invalid_listing_upload")
+        result = await service.miniapp_listing_prepare(current.telegram_id, mode, payload)
+        return web.json_response(result, status=201)
+
+    async def listing_cancel(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        token = body.get("confirmation_token")
+        if set(body) != {"confirmation_token"} or not isinstance(token, str):
+            raise ValueError("invalid_listing_confirmation")
+        return web.json_response(await service.miniapp_excel_listing_cancel(current.telegram_id, token))
+
+    async def listing_confirm(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        token = body.get("confirmation_token")
+        if set(body) != {"confirmation_token"} or not isinstance(token, str) or not 8 <= len(token) <= 32:
+            raise ValueError("invalid_listing_confirmation")
+        return web.json_response(jobs.start(
+            current.telegram_id, "excel_listing",
+            lambda: service.miniapp_excel_listing_confirm(current.telegram_id, token),
+            idempotency_key=token), status=202)
+
+    async def delivery_stock_import(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request, max_bytes=2_050_000)
+        if set(body) != {"item_id", "entries"} or not isinstance(body.get("item_id"), str) \
+                or not isinstance(body.get("entries"), str) or len(body["entries"]) > 2_000_000:
+            raise ValueError("invalid_delivery_stock_import")
+        result = await service.miniapp_delivery_stock_import(current.telegram_id, body["item_id"], body["entries"])
+        return web.json_response(result, status=201)
+
+    async def delivery_stock_clear(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"item_id"} or not isinstance(body.get("item_id"), str):
+            raise ValueError("invalid_delivery_stock_template")
+        return web.json_response(await service.miniapp_delivery_stock_clear(
+            current.telegram_id, body["item_id"]
+        ))
+
+    async def delivery_stock_remove(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"stock_id"} or isinstance(body.get("stock_id"), bool) or not isinstance(body.get("stock_id"), int):
+            raise ValueError("invalid_delivery_stock_id")
+        return web.json_response(await service.miniapp_delivery_stock_remove(current.telegram_id, body["stock_id"]))
+
+    async def price_queue(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await asyncio.to_thread(service.miniapp_price_queue, current.telegram_id))
+
+    async def price_set(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"item_id", "price"}:
+            raise ValueError("invalid_price_payload")
+        result = await service.miniapp_set_price(current.telegram_id, body["item_id"], body["price"])
+        return web.json_response(result, status=202)
+
+    async def relist_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        return web.json_response(await service.miniapp_relist_preview(current.telegram_id))
+
+    async def relist_start(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        token = body.get("confirmation_token")
+        if not isinstance(token, str) or not 20 <= len(token) <= 128:
+            raise ValueError("invalid_confirmation_token")
+        return web.json_response(jobs.start(
+            current.telegram_id, "relist", lambda: service.miniapp_relist_run(current.telegram_id, token),
+            idempotency_key=token), status=202)
+
+    async def recreate_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        return web.json_response(await service.miniapp_recreate_preview(current.telegram_id))
+
+    async def recreate_confirm(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        token = body.get("confirmation_token")
+        if not isinstance(token, str) or not 20 <= len(token) <= 128:
+            raise ValueError("explicit_confirmation_required")
+        return web.json_response(jobs.start(
+            current.telegram_id, "recreate", lambda: service.miniapp_recreate_confirm(current.telegram_id, token),
+            idempotency_key=token), status=202)
+
+    async def recreate_cancel(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        return web.json_response(service.miniapp_recreate_cancel(current.telegram_id))
+
+    async def plugins(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(service.miniapp_plugins(current.telegram_id))
+
+    async def plugin_kosell_connect(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request, max_bytes=2048)
+        if set(body) != {"api_key"} or not isinstance(body.get("api_key"), str):
+            raise ValueError("invalid_plugin_credentials")
+        result = await service.miniapp_plugin_kosell_connect(current.telegram_id, body["api_key"])
+        return web.json_response(result, status=201)
+
+    async def plugin_yupay_connect(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request, max_bytes=2048)
+        if set(body) != {"api_key"} or not isinstance(body.get("api_key"), str):
+            raise ValueError("invalid_yupay_credentials")
+        result = await service.miniapp_plugin_yupay_connect(current.telegram_id, body["api_key"])
+        return web.json_response(result, status=201)
+
+    async def plugin_yupay_disconnect(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if body:
+            raise ValueError("invalid_yupay_disconnect")
+        return web.json_response(service.miniapp_plugin_disconnect(current.telegram_id, "yupay_reseller"))
+
+    async def plugin_yupay_me(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_plugin_yupay_me(current.telegram_id))
+
+    async def plugin_yupay_catalog(request: web.Request) -> web.Response:
+        current = identity(request)
+        force_refresh = request.query.get("refresh") == "1"
+        return web.json_response(await service.miniapp_plugin_yupay_catalog(
+            current.telegram_id, force_refresh=force_refresh))
+
+    async def plugin_foxreload_connect(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request, max_bytes=2048)
+        if set(body) != {"api_key"} or not isinstance(body.get("api_key"), str):
+            raise ValueError("invalid_foxreload_credentials")
+        result = await service.miniapp_plugin_foxreload_connect(current.telegram_id, body["api_key"])
+        return web.json_response(result, status=201)
+
+    async def plugin_foxreload_disconnect(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if body:
+            raise ValueError("invalid_foxreload_disconnect")
+        return web.json_response(service.miniapp_plugin_disconnect(current.telegram_id, "foxreload_rest"))
+
+    async def plugin_foxreload_me(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_plugin_foxreload_me(current.telegram_id))
+
+    async def plugin_foxreload_catalog(request: web.Request) -> web.Response:
+        current = identity(request)
+        force_refresh = request.query.get("refresh") == "1"
+        game = request.query.get("game")
+        if game is not None and len(game) > 80:
+            raise ValueError("invalid_game")
+        return web.json_response(await service.miniapp_plugin_foxreload_catalog(
+            current.telegram_id, game=game, force_refresh=force_refresh))
+
+    async def plugin_foxreload_category_products(request: web.Request) -> web.Response:
+        current = identity(request)
+        category_id = request.match_info.get("category_id", "")
+        force_refresh = request.query.get("refresh") == "1"
+        return web.json_response(await service.miniapp_plugin_foxreload_category_products(
+            current.telegram_id, category_id, force_refresh=force_refresh))
+
+    async def plugin_resellcodes_connect(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request, max_bytes=2048)
+        if set(body) != {"api_key"} or not isinstance(body.get("api_key"), str):
+            raise ValueError("invalid_resellcodes_credentials")
+        result = await service.miniapp_plugin_resellcodes_connect(current.telegram_id, body["api_key"])
+        return web.json_response(result, status=201)
+
+    async def plugin_resellcodes_disconnect(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if body:
+            raise ValueError("invalid_resellcodes_disconnect")
+        return web.json_response(service.miniapp_plugin_disconnect(current.telegram_id, "resellcodes_rest"))
+
+    async def plugin_resellcodes_me(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_plugin_resellcodes_me(current.telegram_id))
+
+    async def plugin_resellcodes_catalog(request: web.Request) -> web.Response:
+        current = identity(request)
+        force_refresh = request.query.get("refresh") == "1"
+        game = request.query.get("game")
+        family = request.query.get("family", "topups")
+        if game is not None and len(game) > 80:
+            raise ValueError("invalid_game")
+        return web.json_response(await service.miniapp_plugin_resellcodes_catalog(
+            current.telegram_id, game=game, family=family, force_refresh=force_refresh))
+
+    async def plugin_resellcodes_category_offers(request: web.Request) -> web.Response:
+        current = identity(request)
+        category_id = request.match_info.get("category_id", "")
+        family = request.query.get("family", "topups")
+        force_refresh = request.query.get("refresh") == "1"
+        return web.json_response(await service.miniapp_plugin_resellcodes_category_offers(
+            current.telegram_id, category_id, family=family, force_refresh=force_refresh))
+
+    async def plugin_g2bulk_catalog(request: web.Request) -> web.Response:
+        current = identity(request)
+        force_refresh = request.query.get("refresh") == "1"
+        return web.json_response(await service.miniapp_plugin_g2bulk_catalog(
+            current.telegram_id, force_refresh=force_refresh))
+
+    async def plugin_provider_comparison(request: web.Request) -> web.Response:
+        current = identity(request)
+        game = request.query.get("game", "PUBG Mobile")
+        if not 1 <= len(game) <= 64:
+            raise ValueError("invalid_comparison_game")
+        g2bulk_currency = request.query.get("g2bulk_currency") or None
+        if g2bulk_currency is not None and g2bulk_currency.upper() not in {"USD", "RUB"}:
+            raise ValueError("invalid_g2bulk_currency")
+        return web.json_response(service.miniapp_plugin_provider_comparison(
+            current.telegram_id, game, g2bulk_currency))
+
+    async def plugin_kosell_disconnect(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if body:
+            raise ValueError("invalid_plugin_disconnect")
+        return web.json_response(service.miniapp_plugin_disconnect(current.telegram_id, "kosell_rentals"))
+
+    async def plugin_operations(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(service.miniapp_plugin_operations(current.telegram_id, 30))
+
+    async def plugin_kosell_mappings(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_plugin_kosell_mappings(current.telegram_id))
+
+    async def plugin_kosell_mapping_add(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"playerok_item_id", "kosell_product_id", "duration_hours", "currency"}:
+            raise ValueError("invalid_kosell_mapping")
+        if (not isinstance(body["playerok_item_id"], str) or not body["playerok_item_id"].strip()
+                or isinstance(body["kosell_product_id"], bool) or not isinstance(body["kosell_product_id"], int)
+                or isinstance(body["duration_hours"], bool) or not isinstance(body["duration_hours"], int)
+                or body["currency"] not in {"RUB", "USD"}):
+            raise ValueError("invalid_kosell_mapping")
+        return web.json_response(await service.miniapp_plugin_kosell_mapping_add(current.telegram_id, body), status=201)
+
+    async def plugin_kosell_mapping_remove(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        item_id = str(request.match_info.get("item_id", ""))
+        if not 1 <= len(item_id) <= 128 or any(ch in item_id for ch in ("/", "\\", "\x00")):
+            raise ValueError("invalid_kosell_mapping_item")
+        return web.json_response(service.miniapp_plugin_kosell_mapping_remove(current.telegram_id, item_id))
+
+    async def plugin_operation_retry(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"confirm"} or body.get("confirm") is not True:
+            raise ValueError("explicit_plugin_operation_retry_confirmation_required")
+        operation_key = str(request.match_info.get("operation_key", ""))
+        if not is_uuid(operation_key):
+            raise ValueError("invalid_plugin_operation_key")
+        return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_operation_retry",
+            lambda: service.miniapp_plugin_kosell_operation_retry(current.telegram_id, operation_key),
+            idempotency_key=operation_key), status=202)
+
+    async def plugin_kosell_balance(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_plugin_kosell_balance(current.telegram_id))
+
+    async def plugin_kosell_catalog(request: web.Request) -> web.Response:
+        current = identity(request)
+        search = request.query.get("search", "")[:100]
+        currency = request.query.get("currency", "RUB").upper()
+        force_refresh = request.query.get("refresh", "0").lower() in {"1", "true", "yes"}
+        return web.json_response(await service.miniapp_plugin_kosell_catalog(
+            current.telegram_id, search, currency, force_refresh=force_refresh
+        ))
+
+    async def plugin_kosell_quote(request: web.Request) -> web.Response:
+        current = identity(request)
+        try:
+            product_id, hours = int(request.query.get("product_id", "0")), int(request.query.get("hours", "0"))
+        except (ValueError, TypeError):
+            raise ValueError("invalid_kosell_quote") from None
+        return web.json_response(await service.miniapp_plugin_kosell_quote(current.telegram_id, product_id, hours))
+
+    async def plugin_kosell_rent(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"product_id", "hours", "currency", "request_id"}:
+            raise ValueError("invalid_kosell_rent")
+        if (isinstance(body["product_id"], bool) or not isinstance(body["product_id"], int)
+                or isinstance(body["hours"], bool) or not isinstance(body["hours"], int)
+                or body["currency"] not in {"RUB", "USD"} or not is_uuid(body["request_id"])):
+            raise ValueError("invalid_kosell_rent")
+        return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_rent",
+            lambda: service.miniapp_plugin_kosell_rent(current.telegram_id, body["product_id"], body["hours"],
+                                                       body["currency"], body["request_id"]),
+            idempotency_key=body["request_id"]), status=202)
+
+    async def plugin_kosell_fulfillment_retry(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"confirm"} or body.get("confirm") is not True:
+            raise ValueError("explicit_fulfillment_retry_confirmation_required")
+        deal_id = str(request.match_info.get("deal_id", ""))
+        if not 1 <= len(deal_id) <= 160 or any(ch in deal_id for ch in ("/", "\\", "\x00")):
+            raise ValueError("invalid_kosell_fulfillment_deal")
+        return web.json_response(jobs.start(current.telegram_id, "kosell_fulfillment_retry",
+            lambda: service.miniapp_plugin_kosell_fulfillment_retry(current.telegram_id, deal_id),
+            idempotency_key=deal_id), status=202)
+
+    async def plugin_kosell_offline_status(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_plugin_kosell_offline_status(current.telegram_id))
+
+    async def plugin_kosell_offline_catalog(request: web.Request) -> web.Response:
+        current = identity(request)
+        search = request.query.get("search", "")[:100]
+        return web.json_response(await service.miniapp_plugin_kosell_offline_catalog(current.telegram_id, search))
+
+    async def plugin_kosell_offline_library(request: web.Request) -> web.Response:
+        current = identity(request)
+        buyer_ref = request.query.get("buyer_ref") or None
+        result = await service.miniapp_plugin_kosell_offline_library(current.telegram_id, buyer_ref)
+        response = web.json_response(result)
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+        return response
+
+    async def plugin_kosell_offline_buyers(request: web.Request) -> web.Response:
+        current = identity(request)
+        search = request.query.get("search", "")[:128]
+        before_raw = request.query.get("before")
+        if before_raw and not before_raw.isdigit():
+            raise ValueError("invalid_kosell_offline_buyers_cursor")
+        before = int(before_raw) if before_raw else None
+        result = await service.miniapp_plugin_kosell_offline_buyers(current.telegram_id, search, before)
+        response = web.json_response(result)
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+        return response
+
+    async def plugin_kosell_offline_account(request: web.Request) -> web.Response:
+        current = identity(request)
+        try:
+            product_id = int(request.query.get("product_id", "0"))
+        except (TypeError, ValueError):
+            raise ValueError("invalid_kosell_offline_product_id") from None
+        buyer_ref = request.query.get("buyer_ref", "")
+        result = await service.miniapp_plugin_kosell_offline_account(current.telegram_id, product_id, buyer_ref)
+        response = web.json_response(result)
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+        return response
+
+    async def plugin_kosell_offline_quote(request: web.Request) -> web.Response:
+        current = identity(request)
+        currency = request.query.get("currency", "RUB").upper()
+        if currency not in {"RUB", "USD"}:
+            raise ValueError("invalid_kosell_offline_currency")
+        return web.json_response(await service.miniapp_plugin_kosell_offline_quote(current.telegram_id, currency))
+
+    async def plugin_kosell_offline_purchase(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"quote_id", "request_id", "confirm"} or body.get("confirm") is not True:
+            raise ValueError("explicit_offline_subscription_purchase_confirmation_required")
+        quote_id, request_id = str(body.get("quote_id") or ""), body.get("request_id")
+        if not 1 <= len(quote_id) <= 200 or not is_uuid(request_id):
+            raise ValueError("invalid_kosell_offline_purchase")
+        return web.json_response(jobs.start(current.telegram_id, "kosell_offline_subscription_purchase",
+            lambda: service.miniapp_plugin_kosell_offline_purchase(current.telegram_id, quote_id, request_id),
+            idempotency_key=request_id), status=202)
+
+    async def plugin_kosell_offline_auto_renew(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"enabled", "confirm"} or body.get("confirm") is not True or not isinstance(body.get("enabled"), bool):
+            raise ValueError("explicit_offline_auto_renew_confirmation_required")
+        return web.json_response(await service.miniapp_plugin_kosell_offline_auto_renew(
+            current.telegram_id, body["enabled"]))
+
+    async def plugin_kosell_offline_mappings(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_plugin_kosell_offline_mappings(current.telegram_id))
+
+    async def plugin_kosell_offline_mapping_add(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"playerok_item_id", "kosell_product_id"}:
+            raise ValueError("invalid_kosell_offline_mapping")
+        if (not isinstance(body["playerok_item_id"], str) or isinstance(body["kosell_product_id"], bool)
+                or not isinstance(body["kosell_product_id"], int) or body["kosell_product_id"] <= 0):
+            raise ValueError("invalid_kosell_offline_mapping")
+        result = await service.miniapp_plugin_kosell_offline_mapping_add(current.telegram_id, body)
+        return web.json_response(result, status=201)
+
+    async def plugin_kosell_offline_mapping_remove(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        item_id = str(request.match_info.get("item_id", ""))
+        if not 1 <= len(item_id) <= 128 or any(ch in item_id for ch in ("/", "\\", "\x00")):
+            raise ValueError("invalid_kosell_offline_mapping_item")
+        return web.json_response(service.miniapp_plugin_kosell_offline_mapping_remove(current.telegram_id, item_id))
+
+    async def plugin_kosell_offline_fulfillment_retry(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if body != {"confirm": True}:
+            raise ValueError("explicit_offline_fulfillment_retry_confirmation_required")
+        deal_id = str(request.match_info.get("deal_id", ""))
+        if not 1 <= len(deal_id) <= 160 or any(ch in deal_id for ch in ("/", "\\", "\x00")):
+            raise ValueError("invalid_kosell_offline_fulfillment_deal")
+        return web.json_response(jobs.start(current.telegram_id, "kosell_offline_fulfillment_retry",
+            lambda: service.miniapp_plugin_kosell_offline_fulfillment_retry(current.telegram_id, deal_id),
+            idempotency_key=deal_id), status=202)
+
+    async def plugin_kosell_offline_guard_rules(request: web.Request) -> web.Response:
+        current = identity(request)
+        try:
+            issue_id = int(request.match_info.get("issue_id", "0"))
+        except (TypeError, ValueError):
+            raise ValueError("invalid_kosell_offline_issue_id") from None
+        buyer_ref = request.query.get("buyer_ref", "")
+        response = web.json_response(await service.miniapp_plugin_kosell_offline_guard_rules(
+            current.telegram_id, issue_id, buyer_ref))
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+        return response
+
+    async def plugin_kosell_offline_guard(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"buyer_ref", "request_id"} or not is_uuid(body.get("request_id")):
+            raise ValueError("invalid_kosell_offline_guard_request")
+        try:
+            issue_id = int(request.match_info.get("issue_id", "0"))
+        except (TypeError, ValueError):
+            raise ValueError("invalid_kosell_offline_issue_id") from None
+        result = await service.miniapp_plugin_kosell_offline_guard(
+            current.telegram_id, issue_id, str(body["buyer_ref"]), body["request_id"])
+        response = web.json_response(result)
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+        return response
+
+    async def plugin_kosell_active(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_plugin_kosell_active(current.telegram_id))
+
+    def valid_rental_uid(request: web.Request) -> str:
+        value = str(request.match_info.get("rental_uid", ""))
+        if not 1 <= len(value) <= 160 or any(ch in value for ch in ("/", "\\", "\x00")):
+            raise ValueError("invalid_rental_uid")
+        return value
+
+    async def plugin_kosell_delivery(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_plugin_kosell_delivery(current.telegram_id, valid_rental_uid(request)))
+
+    async def plugin_kosell_credentials(request: web.Request) -> web.Response:
+        current = identity(request)
+        result = await service.miniapp_plugin_kosell_credentials(current.telegram_id, valid_rental_uid(request))
+        response = web.json_response(result)
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+        return response
+
+    async def plugin_kosell_extend_quote(request: web.Request) -> web.Response:
+        current = identity(request)
+        try:
+            hours = int(request.query.get("hours", "0"))
+        except (ValueError, TypeError):
+            raise ValueError("invalid_kosell_extend_quote") from None
+        return web.json_response(await service.miniapp_plugin_kosell_extend_quote(
+            current.telegram_id, valid_rental_uid(request), hours))
+
+    async def plugin_kosell_extend(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"hours", "currency", "request_id"}:
+            raise ValueError("invalid_kosell_extend")
+        if (isinstance(body["hours"], bool) or not isinstance(body["hours"], int)
+                or body["currency"] not in {"RUB", "USD"} or not isinstance(body["request_id"], str)
+                or not is_uuid(body["request_id"])):
+            raise ValueError("invalid_kosell_extend")
+        rental_uid = valid_rental_uid(request)
+        return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_extend",
+            lambda: service.miniapp_plugin_kosell_extend(current.telegram_id, rental_uid, body["hours"],
+                                                          body["currency"], body["request_id"]),
+            idempotency_key=body["request_id"]), status=202)
+
+    async def plugin_kosell_terminate(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"request_id", "confirm"} or body.get("confirm") is not True:
+            raise ValueError("explicit_termination_confirmation_required")
+        request_id = body["request_id"]
+        if not is_uuid(request_id):
+            raise ValueError("invalid_kosell_terminate")
+        rental_uid = valid_rental_uid(request)
+        return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_terminate",
+            lambda: service.miniapp_plugin_kosell_terminate(current.telegram_id, rental_uid, request_id),
+            idempotency_key=request_id), status=202)
+
+    async def plugin_kosell_rotate_password_status(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_plugin_kosell_rotate_password_status(
+            current.telegram_id, valid_rental_uid(request)))
+
+    async def plugin_kosell_rotate_password(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"request_id"} or not isinstance(body.get("request_id"), str) or not is_uuid(body["request_id"]):
+            raise ValueError("invalid_kosell_rotate_password")
+        rental_uid = valid_rental_uid(request)
+        return web.json_response(jobs.start(current.telegram_id, "kosell_rotate_password",
+            lambda: service.miniapp_plugin_kosell_rotate_password(current.telegram_id, rental_uid, body["request_id"]),
+            idempotency_key=body["request_id"]), status=202)
+
+    async def plugin_kosell_full_logout_status(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_plugin_kosell_full_logout_status(
+            current.telegram_id, valid_rental_uid(request)))
+
+    async def plugin_kosell_full_logout(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"confirm", "request_id"} or body.get("confirm") is not True or not isinstance(body.get("request_id"), str) or not is_uuid(body["request_id"]):
+            raise ValueError("explicit_kosell_full_logout_confirmation_required")
+        rental_uid = valid_rental_uid(request)
+        return web.json_response(jobs.start(current.telegram_id, "kosell_full_logout",
+            lambda: service.miniapp_plugin_kosell_full_logout(current.telegram_id, rental_uid, body["request_id"]),
+            idempotency_key=body["request_id"]), status=202)
+
+    async def plugin_kosell_rockstar_code(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"request_id"} or not isinstance(body.get("request_id"), str) or not is_uuid(body["request_id"]):
+            raise ValueError("invalid_kosell_rockstar_code")
+        rental_uid = valid_rental_uid(request)
+        result = await service.miniapp_plugin_kosell_rockstar_code(current.telegram_id, rental_uid, body["request_id"])
+        response = web.json_response(result)
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+        return response
+
+    async def plugin_kosell_guard(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"request_id"} or not is_uuid(body.get("request_id")):
+            raise ValueError("invalid_kosell_guard_request")
+        result = await service.miniapp_plugin_kosell_guard(current.telegram_id, valid_rental_uid(request), body["request_id"])
+        response = web.json_response(result)
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+        return response
+
+    async def automations(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_automations(current.telegram_id))
+
+    async def automation_history(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_automation_history(current.telegram_id))
+
+    async def automation_create(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"type", "settings"}:
+            raise ValueError("invalid_automation_payload")
+        task_type = body.get("type")
+        settings = body.get("settings")
+        allowed_settings = (
+            {"interval_minutes", "limit"} if task_type == "relist_expired"
+            else {"interval_minutes", "per_run", "per_day", "quarantine_hours"}
+            if task_type == "recreate_auto"
+            else {"item_id", "percent", "interval_hours", "min_price", "min_profit"}
+            if task_type == "auto_discount"
+            else {"trigger", "item_id", "buyer_id", "min_price", "max_price", "message", "actions"}
+            if task_type == "event_workflow" else set()
+        )
+        if (not isinstance(settings, dict) or not allowed_settings
+                or not set(settings).issubset(allowed_settings)):
+            raise ValueError("invalid_automation_payload")
+        if task_type == "auto_discount" and not {"item_id", "percent", "interval_hours", "min_price"}.issubset(settings):
+            raise ValueError("invalid_automation_payload")
+        if task_type == "auto_discount":
+            item_id = settings.get("item_id")
+            if (not isinstance(item_id, str) or not item_id.strip() or item_id != item_id.strip()
+                    or len(item_id) > 128 or any(ch.isspace() for ch in item_id)):
+                raise ValueError("invalid_automation_payload")
+            for key in ("percent", "interval_hours", "min_price"):
+                value = settings.get(key)
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError("invalid_automation_payload")
+            min_profit = settings.get("min_profit")
+            if min_profit is not None and (isinstance(min_profit, bool) or not isinstance(min_profit, int)):
+                raise ValueError("invalid_automation_payload")
+        return web.json_response(await service.miniapp_create_automation(current.telegram_id, task_type, settings), status=201)
+
+    async def automation_change(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        try:
+            task_id = int(request.match_info["task_id"])
+        except (ValueError, TypeError):
+            raise ValueError("invalid_task_id") from None
+        body = await json_body(request)
+        if set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
+            raise ValueError("invalid_automation_payload")
+        return web.json_response(await service.miniapp_change_automation(
+            current.telegram_id, task_id, enabled=body["enabled"]))
+
+    async def automation_delete(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        try:
+            task_id = int(request.match_info["task_id"])
+        except (ValueError, TypeError):
+            raise ValueError("invalid_task_id") from None
+        return web.json_response(await service.miniapp_change_automation(current.telegram_id, task_id, delete=True))
+
+    async def listing_catalog_games(request: web.Request) -> web.Response:
+        current = identity(request)
+        query = request.query.get("q", "")
+        mode = request.query.get("mode", "create")
+        return web.json_response(await service.miniapp_listing_catalog_games(current.telegram_id, query, mode))
+
+    async def listing_catalog_categories(request: web.Request) -> web.Response:
+        current = identity(request)
+        mode = request.query.get("mode", "create")
+        return web.json_response(await service.miniapp_listing_catalog_categories(
+            current.telegram_id, request.match_info.get("game_id", ""), mode))
+
+    async def listing_catalog_obtaining(request: web.Request) -> web.Response:
+        current = identity(request)
+        mode = request.query.get("mode", "create")
+        return web.json_response(await service.miniapp_listing_catalog_obtaining(
+            current.telegram_id, request.match_info.get("category_id", ""), mode))
+
+    async def listing_rules(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_listing_rules(current.telegram_id))
+
+    async def listing_rule_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        return web.json_response(await service.miniapp_listing_preview(current.telegram_id, body))
+
+    async def listing_rule_confirm(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"confirmation_token"}:
+            raise ValueError("invalid_listing_confirmation")
+        token = body.get("confirmation_token")
+        if not isinstance(token, str) or not 20 <= len(token) <= 128:
+            raise ValueError("invalid_listing_confirmation")
+        return web.json_response(await service.miniapp_listing_confirm(current.telegram_id, token), status=201)
+
+    async def listing_rule_change(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        try:
+            task_id = int(request.match_info["task_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_task_id") from None
+        body = await json_body(request)
+        if set(body) != {"action"} or body.get("action") not in {"pause", "resume"}:
+            raise ValueError("invalid_listing_rule_action")
+        return web.json_response(await service.miniapp_change_listing_rule(current.telegram_id, task_id, body["action"]))
+
+    async def listing_rule_delete(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        try:
+            task_id = int(request.match_info["task_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_task_id") from None
+        return web.json_response(await service.miniapp_change_listing_rule(current.telegram_id, task_id, "delete"))
+
+    async def job_status(request: web.Request) -> web.Response:
+        current = identity(request)
+        result = jobs.get(current.telegram_id, request.match_info["job_id"])
+        if result is None:
+            return web.json_response({"error": "job_not_found", "message": "Задание не найдено."}, status=404)
+        return web.json_response(result)
+
+    async def notifications(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_notification_settings(current.telegram_id))
+
+    async def notifications_update(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        allowed = {"sales", "refunds", "messages", "competitors", "radar", "deadlines", "digest_enabled",
+                   "digest_hour", "digest_minute", "timezone"}
+        if not body or not set(body).issubset(allowed):
+            raise ValueError("invalid_notification_settings")
+        return web.json_response(await service.miniapp_update_notification_settings(current.telegram_id, body))
+
+    async def notifications_test(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if body:
+            raise ValueError("invalid_test_notification_payload")
+        return web.json_response(await service.miniapp_send_test_notification(current.telegram_id))
+
+    async def diagnostics(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(await service.miniapp_diagnostics(current.telegram_id))
+
+    async def connection_diagnostic(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if body:
+            raise ValueError("invalid_connection_check_payload")
+        return web.json_response(await service.miniapp_check_playerok_connection(current.telegram_id))
+
+    async def export_financial_summary(request: web.Request) -> web.Response:
+        current = identity(request)
+        raw_days = request.query.get("days", "30")
+        try:
+            days = int(raw_days)
+        except (TypeError, ValueError):
+            raise ValueError("invalid_export_period") from None
+        if days not in {7, 30, 90}:
+            raise ValueError("unsupported_export_period")
+        data = await service.miniapp_financials(current.telegram_id, days)
+        output = io.StringIO(newline="")
+        writer = csv.writer(output, delimiter=";")
+        writer.writerow(("Показатель", "Значение"))
+        writer.writerow(("Период, дней", days))
+        writer.writerow(("Часовой пояс", data.get("timezone") or "—"))
+        writer.writerow(("Начало периода UTC", data.get("start_at") or "—"))
+        writer.writerow(("Конец периода UTC", data.get("end_at") or "—"))
+        sales = data.get("sales") or {}
+        refunds = data.get("refunds") or {}
+        cancellations = data.get("cancellations") or {}
+        profit = data.get("profit") or {}
+        rows = (
+            ("Подтверждённые продажи", sales.get("confirmed_count")),
+            ("Выручка", sales.get("revenue")),
+            ("Ожидают подтверждения", sales.get("waiting_count")),
+            ("Сумма в ожидании", sales.get("waiting_total")),
+            ("Возвраты, количество", refunds.get("count")),
+            ("Возвраты, сумма", refunds.get("amount")),
+            ("Отмены, количество", cancellations.get("count")),
+            ("Отмены, сумма", cancellations.get("amount")),
+            ("Себестоимость", profit.get("recorded_cost")),
+            ("Валовая прибыль", profit.get("gross_profit")),
+            ("Комиссия", profit.get("commission")),
+            ("Чистая прибыль по учтённым сделкам", profit.get("net_profit")),
+            ("Продажи без себестоимости", profit.get("missing_cost")),
+            ("Продажи без цены", sales.get("missing_price_count")),
+        )
+        for label, value in rows:
+            writer.writerow((label, "недоступно" if value is None else value))
+        payload = "\ufeff" + output.getvalue()
+        return web.Response(
+            text=payload, content_type="text/csv", charset="utf-8",
+            headers={"Content-Disposition": f'attachment; filename="playerok-finance-{days}d.csv"',
+                     "Cache-Control": "no-store, private"},
+        )
+
+    async def health(_request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok", "service": "playerok-assistant-miniapp"})
+
+    app.router.add_get("/", index)
+    app.router.add_get("/healthz", health)
+    app.router.add_get("/api/bootstrap", bootstrap)
+    app.router.add_get("/api/operations", operations)
+    app.router.add_get("/api/diagnostics", diagnostics)
+    app.router.add_post("/api/diagnostics/connection", connection_diagnostic)
+    app.router.add_get("/api/notifications", notifications)
+    app.router.add_post("/api/notifications", notifications_update)
+    app.router.add_post("/api/notifications/test", notifications_test)
+    app.router.add_get("/api/export/finance.csv", export_financial_summary)
+    app.router.add_get("/api/items", items)
+    app.router.add_get("/api/items/organization", item_organization)
+    app.router.add_patch("/api/items/{item_id}/organization", item_organization_save)
+    app.router.add_patch("/api/items/{item_id}/cost", item_cost_save)
+    app.router.add_get("/api/analytics", analytics)
+    app.router.add_post("/api/analytics/jobs", analytics_start)
+    app.router.add_get("/api/finance", finance)
+    app.router.add_get("/api/analytics/accounts", account_analytics)
+    app.router.add_get("/api/items/{item_id}/review", card_review)
+    app.router.add_get("/api/items/{item_id}/testimonial-stats", item_testimonial_stats)
+    app.router.add_post("/api/items/{item_id}/draft-preview", card_draft_preview)
+    app.router.add_post("/api/items/draft-confirm", card_draft_confirm)
+    app.router.add_post("/api/listings/template-ticket", listing_template_ticket)
+    app.router.add_get("/download/listings/template/{token}", listing_template_download)
+    app.router.add_get("/api/listings/template", listing_template)
+    app.router.add_post("/api/listings/upload", listing_upload)
+    app.router.add_post("/api/listings/confirm", listing_confirm)
+    app.router.add_post("/api/listings/cancel", listing_cancel)
+    app.router.add_get("/api/auto-replies", auto_replies)
+    app.router.add_post("/api/auto-replies", auto_reply_add)
+    app.router.add_post("/api/auto-replies/toggle", auto_reply_toggle)
+    app.router.add_post("/api/auto-replies/settings", auto_reply_settings)
+    app.router.add_patch("/api/auto-replies/{index}", auto_reply_rule_toggle)
+    app.router.add_delete("/api/auto-replies/{index}", auto_reply_rule_remove)
+    app.router.add_get("/api/buyers", buyers)
+    app.router.add_patch("/api/buyers/{buyer_id}", buyer_profile)
+    app.router.add_get("/api/seller/account", seller_account)
+    app.router.add_get("/api/seller/reviews", seller_reviews)
+    app.router.add_get("/api/seller/transactions", seller_transactions)
+    app.router.add_get("/api/deals/{deal_id}/problem-templates", deal_problem_templates)
+    app.router.add_post("/api/deals/{deal_id}/problem", deal_problem_report)
+    app.router.add_get("/api/items/{item_id}/promotion-options", item_promotion_options)
+    app.router.add_post("/api/items/{item_id}/promotion/purchase", item_promotion_purchase)
+    app.router.add_get("/api/chats", chats)
+    app.router.add_get("/api/chats/{chat_id}", chat_detail)
+    app.router.add_post("/api/chats/{chat_id}/messages", chat_send)
+    app.router.add_post("/api/chats/{chat_id}/images", chat_send_image)
+    app.router.add_post("/api/chats/{chat_id}/read", chat_mark_read)
+    app.router.add_post("/api/chats/read-all", chat_mark_all_read)
+    app.router.add_get("/api/seller-intelligence", seller_intelligence)
+    app.router.add_post("/api/compliance/review", compliance_review)
+    app.router.add_post("/api/premium/estimate", premium_estimate)
+    app.router.add_get("/api/seller-tools/deadlines", deal_deadlines)
+    app.router.add_get("/api/seller-tools/heatmap", sales_heatmap)
+    app.router.add_post("/api/items/promotion/bulk/preview", bulk_promotion_preview)
+    app.router.add_post("/api/items/promotion/bulk/confirm", bulk_promotion_confirm)
+    app.router.add_post("/api/bulk/preview", bulk_preview)
+    app.router.add_post("/api/bulk/confirm", bulk_confirm)
+    app.router.add_post("/api/accounts/active", account_switch)
+    app.router.add_get("/api/team", team_state)
+    app.router.add_post("/api/team", team_add)
+    app.router.add_delete("/api/team/{member_id}", team_remove)
+    app.router.add_get("/api/delivery", delivery_state)
+    app.router.add_patch("/api/delivery/auto-pause", delivery_auto_pause)
+    app.router.add_post("/api/delivery/templates", delivery_save)
+    app.router.add_patch("/api/delivery/templates/toggle", delivery_toggle)
+    app.router.add_patch("/api/delivery/templates/stock", delivery_stock)
+    app.router.add_post("/api/delivery/templates/remove", delivery_remove)
+    app.router.add_post("/api/delivery/stock/import", delivery_stock_import)
+    app.router.add_post("/api/delivery/stock/remove", delivery_stock_remove)
+    app.router.add_post("/api/delivery/stock/clear", delivery_stock_clear)
+    app.router.add_get("/api/competitors", competitors)
+    app.router.add_get("/api/competitors/own-items", competitor_own_items)
+    app.router.add_post("/api/competitors", competitor_add)
+    app.router.add_get("/api/competitors/recommendations", competitor_recommendations)
+    app.router.add_patch("/api/competitors/{watch_id}", competitor_toggle)
+    app.router.add_delete("/api/competitors/{watch_id}", competitor_remove)
+    app.router.add_get("/api/competitors/{watch_id}/history", competitor_history)
+    app.router.add_post("/api/competitors/{watch_id}/rule", competitor_rule_save)
+    app.router.add_delete("/api/competitors/{watch_id}/rule", competitor_rule_remove)
+    app.router.add_post("/api/competitors/{watch_id}/apply", competitor_apply)
+    app.router.add_post("/api/competitors/apply-batch", competitor_apply_batch)
+    app.router.add_get("/api/price-queue", price_queue)
+    app.router.add_post("/api/actions/price", price_set)
+    app.router.add_post("/api/actions/relist/preview", relist_preview)
+    app.router.add_post("/api/actions/relist/run", relist_start)
+    app.router.add_post("/api/actions/recreate/preview", recreate_preview)
+    app.router.add_post("/api/actions/recreate/confirm", recreate_confirm)
+    app.router.add_post("/api/actions/recreate/cancel", recreate_cancel)
+    app.router.add_get("/api/plugins", plugins)
+    app.router.add_post("/api/plugins/kosell/connect", plugin_kosell_connect)
+    app.router.add_post("/api/plugins/yupay/connect", plugin_yupay_connect)
+    app.router.add_post("/api/plugins/yupay/disconnect", plugin_yupay_disconnect)
+    app.router.add_get("/api/plugins/yupay/me", plugin_yupay_me)
+    app.router.add_get("/api/plugins/yupay/catalog", plugin_yupay_catalog)
+    app.router.add_post("/api/plugins/foxreload/connect", plugin_foxreload_connect)
+    app.router.add_post("/api/plugins/foxreload/disconnect", plugin_foxreload_disconnect)
+    app.router.add_get("/api/plugins/foxreload/me", plugin_foxreload_me)
+    app.router.add_get("/api/plugins/foxreload/catalog", plugin_foxreload_catalog)
+    app.router.add_get("/api/plugins/foxreload/catalog/{category_id}/products", plugin_foxreload_category_products)
+    app.router.add_post("/api/plugins/resellcodes/connect", plugin_resellcodes_connect)
+    app.router.add_post("/api/plugins/resellcodes/disconnect", plugin_resellcodes_disconnect)
+    app.router.add_get("/api/plugins/resellcodes/me", plugin_resellcodes_me)
+    app.router.add_get("/api/plugins/resellcodes/catalog", plugin_resellcodes_catalog)
+    app.router.add_get("/api/plugins/resellcodes/catalog/{category_id}/offers", plugin_resellcodes_category_offers)
+    app.router.add_get("/api/plugins/g2bulk/catalog", plugin_g2bulk_catalog)
+    app.router.add_get("/api/plugins/comparison", plugin_provider_comparison)
+    app.router.add_post("/api/plugins/kosell/disconnect", plugin_kosell_disconnect)
+    app.router.add_get("/api/plugins/operations", plugin_operations)
+    app.router.add_post("/api/plugins/operations/{operation_key}/retry", plugin_operation_retry)
+    app.router.add_get("/api/plugins/kosell/mappings", plugin_kosell_mappings)
+    app.router.add_post("/api/plugins/kosell/mappings", plugin_kosell_mapping_add)
+    app.router.add_delete("/api/plugins/kosell/mappings/{item_id}", plugin_kosell_mapping_remove)
+    app.router.add_get("/api/plugins/kosell/balance", plugin_kosell_balance)
+    app.router.add_get("/api/plugins/kosell/catalog", plugin_kosell_catalog)
+    app.router.add_get("/api/plugins/kosell/quote", plugin_kosell_quote)
+    app.router.add_post("/api/plugins/kosell/rent", plugin_kosell_rent)
+    app.router.add_post("/api/plugins/kosell/fulfillments/{deal_id}/retry", plugin_kosell_fulfillment_retry)
+    app.router.add_get("/api/plugins/kosell/offline/status", plugin_kosell_offline_status)
+    app.router.add_get("/api/plugins/kosell/offline/catalog", plugin_kosell_offline_catalog)
+    app.router.add_get("/api/plugins/kosell/offline/library", plugin_kosell_offline_library)
+    app.router.add_get("/api/plugins/kosell/offline/buyers", plugin_kosell_offline_buyers)
+    app.router.add_get("/api/plugins/kosell/offline/account", plugin_kosell_offline_account)
+    app.router.add_get("/api/plugins/kosell/offline/subscription/quote", plugin_kosell_offline_quote)
+    app.router.add_post("/api/plugins/kosell/offline/subscription/purchase", plugin_kosell_offline_purchase)
+    app.router.add_post("/api/plugins/kosell/offline/subscription/auto-renew", plugin_kosell_offline_auto_renew)
+    app.router.add_get("/api/plugins/kosell/offline/mappings", plugin_kosell_offline_mappings)
+    app.router.add_post("/api/plugins/kosell/offline/mappings", plugin_kosell_offline_mapping_add)
+    app.router.add_delete("/api/plugins/kosell/offline/mappings/{item_id}", plugin_kosell_offline_mapping_remove)
+    app.router.add_post("/api/plugins/kosell/offline/fulfillments/{deal_id}/retry", plugin_kosell_offline_fulfillment_retry)
+    app.router.add_get("/api/plugins/kosell/offline/issues/{issue_id}/guard-rules", plugin_kosell_offline_guard_rules)
+    app.router.add_post("/api/plugins/kosell/offline/issues/{issue_id}/guard", plugin_kosell_offline_guard)
+    app.router.add_get("/api/plugins/kosell/active", plugin_kosell_active)
+    app.router.add_get("/api/plugins/kosell/{rental_uid}/delivery", plugin_kosell_delivery)
+    app.router.add_get("/api/plugins/kosell/{rental_uid}/credentials", plugin_kosell_credentials)
+    app.router.add_get("/api/plugins/kosell/{rental_uid}/extend-quote", plugin_kosell_extend_quote)
+    app.router.add_post("/api/plugins/kosell/{rental_uid}/extend", plugin_kosell_extend)
+    app.router.add_post("/api/plugins/kosell/{rental_uid}/terminate", plugin_kosell_terminate)
+    app.router.add_post("/api/plugins/kosell/{rental_uid}/guard", plugin_kosell_guard)
+    app.router.add_get("/api/plugins/kosell/{rental_uid}/rotate-password/status", plugin_kosell_rotate_password_status)
+    app.router.add_post("/api/plugins/kosell/{rental_uid}/rotate-password", plugin_kosell_rotate_password)
+    app.router.add_get("/api/plugins/kosell/{rental_uid}/full-logout/status", plugin_kosell_full_logout_status)
+    app.router.add_post("/api/plugins/kosell/{rental_uid}/full-logout", plugin_kosell_full_logout)
+    app.router.add_post("/api/plugins/kosell/{rental_uid}/rockstar-code", plugin_kosell_rockstar_code)
+    app.router.add_get("/api/automations", automations)
+    app.router.add_post("/api/automations", automation_create)
+    app.router.add_patch("/api/automations/{task_id}", automation_change)
+    app.router.add_delete("/api/automations/{task_id}", automation_delete)
+    app.router.add_get("/api/automations/history", automation_history)
+    app.router.add_get("/api/listing-catalog/games", listing_catalog_games)
+    app.router.add_get("/api/listing-catalog/games/{game_id}/categories", listing_catalog_categories)
+    app.router.add_get("/api/listing-catalog/categories/{category_id}/obtaining", listing_catalog_obtaining)
+    app.router.add_get("/api/listing-rules", listing_rules)
+    app.router.add_post("/api/listing-rules/preview", listing_rule_preview)
+    app.router.add_post("/api/listing-rules/confirm", listing_rule_confirm)
+    app.router.add_patch("/api/listing-rules/{task_id}", listing_rule_change)
+    app.router.add_delete("/api/listing-rules/{task_id}", listing_rule_delete)
+    app.router.add_get("/api/jobs/{job_id}", job_status)
+    app.router.add_static("/static/", str(STATIC_DIR), show_index=False, follow_symlinks=False)
+    return app
+
+
+async def start_server(config: Config, service, *, force: bool = False) -> web.AppRunner | None:
+    """Start the private HTTP origin when a public URL or managed tunnel is configured."""
+    if not config.mini_app_url and not force:
+        return None
+    runner = web.AppRunner(create_app(config, service), access_log=None)
+    await runner.setup()
+    try:
+        site = web.TCPSite(runner, host=config.mini_app_host, port=config.mini_app_port)
+        await site.start()
+    except Exception:
+        await runner.cleanup()
+        raise
+    log.info("Mini App API started host=%s port=%s", config.mini_app_host, config.mini_app_port)
+    return runner
