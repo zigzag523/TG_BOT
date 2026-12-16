@@ -399,8 +399,16 @@ async def main_screen(service: BotService, telegram_id: int) -> tuple[str, Inlin
     st = await asyncio.to_thread(service.ui_state, telegram_id)
     if st.blocked:
         return "🚫 Доступ заблокирован.", None
-    head = "👋 Добро пожаловать в Playerok Assistant!\n\n" + ("👑 PLAYEROK ASSISTANT · ВЛАДЕЛЕЦ" if st.is_owner else (
-        f"🏠 PLAYEROK ASSISTANT · тариф {st.plan}" if st.plan else "🏠 PLAYEROK ASSISTANT\n━━━━━━━━━━━━━━━━━━\nНет активной подписки.")
+    profile = (
+        "👑 Режим владельца сервиса" if st.is_owner
+        else f"✅ Доступ активен · тариф {st.plan}" if st.plan
+        else "🔒 Подписка не активирована"
+    )
+    head = (
+        "👋 Playerok Assistant\\n"
+        "Управляйте товарами, продажами и автоматизацией в одном месте.\\n\\n"
+        f"{profile}\\n\\n"
+        "Выберите нужный раздел в меню ниже."
     )
     return head, main_markup(st.allowed, has_plan=st.plan is not None, is_owner=st.is_owner,
                              mini_app_url=getattr(service, "mini_app_url", service.config.mini_app_url))
