@@ -405,9 +405,9 @@ async def main_screen(service: BotService, telegram_id: int) -> tuple[str, Inlin
         else "🔒 Подписка не активирована"
     )
     head = (
-        "👋 Playerok Assistant\\n"
-        "Управляйте товарами, продажами и автоматизацией в одном месте.\\n\\n"
-        f"{profile}\\n\\n"
+        "👋 Playerok Assistant\n"
+        "Управляйте товарами, продажами и автоматизацией в одном месте.\n\n"
+        f"{profile}\n\n"
         "Выберите нужный раздел в меню ниже."
     )
     return head, main_markup(st.allowed, has_plan=st.plan is not None, is_owner=st.is_owner,
