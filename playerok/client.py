@@ -2846,7 +2846,7 @@ class PlayerokClient:
                 "id": str(_value(transaction, "id", "") or "")[:128],
                 "operation": _enum(_value(transaction, "operation", "")),
                 "direction": _enum(_value(transaction, "direction", "")),
-                "provider": str(provider_name or "")[:100] or None,
+                "provider": _enum(provider_name)[:100] or None,
                 "status": _enum(_value(transaction, "status", "")),
                 "status_description": str(_value(
                     transaction, "status_description", _value(transaction, "statusDescription", "")
