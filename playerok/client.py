@@ -2836,7 +2836,9 @@ class PlayerokClient:
             provider = _value(transaction, "provider", None)
             provider_name = _value(provider, "name", None)
             if provider_name is None:
-                provider_name = _value(transaction, "provider_id", _value(transaction, "providerId", None))
+                provider_name = _enum(_value(
+                    transaction, "provider_id", _value(transaction, "providerId", None)
+                ))
             created = _value(transaction, "created_at", _value(transaction, "createdAt", None))
             completed = _value(transaction, "completed_at", _value(transaction, "completedAt", None))
             verified = _value(transaction, "verified_at", _value(transaction, "verifiedAt", None))
