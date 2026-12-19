@@ -349,7 +349,9 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
             games=SimpleNamespace(obtaining_types=obtaining_types),
             http=SimpleNamespace(request=request),
         )
-        result = await PlayerokClient(account, contextlib.AsyncExitStack()).get_catalog_obtaining_types("cat-live")
+        result = await PlayerokClient(
+            account, contextlib.AsyncExitStack(), min_request_interval=0,
+        ).get_catalog_obtaining_types("cat-live")
 
         self.assertEqual(result, [
             {"id": "obt-1", "name": "Автовыдача", "description": ""},
@@ -360,7 +362,6 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
 
     async def test_obtaining_empty_persisted_result_recovers_only_from_real_seller_card(self):
         import contextlib
-        import json
         from types import SimpleNamespace
         from playerok.client import PlayerokClient
 
