@@ -109,7 +109,8 @@
     тот же реестр. `index.html` грузит `app.js` как `type="module"` (`v=138`), `static/package.json`
     даёт `type=module` для браузера и `node --check`. Эквивалентность проверена пословной сверкой
     токенов (54 433 совпали), `tests/test_miniapp_modules.py` (7 тестов) проверяет граф импортов,
-    размеры модулей и загрузку в Node с заглушкой DOM/Telegram.
+    размеры модулей, загрузку в Node с заглушкой DOM/Telegram и отрисовку всех 11 экранов
+    на заглушке (сценарий P2-10).
 30. **P1-05 (фикс)** Тест «вызов без объявления или импорта» нашёл два дефекта, появившихся при
     разделении: `bindConnectionSwitch()` вызывал `bootstrap()`, `bindQuickNav()` — `navigate()`,
     а обе функции остались в точке входа. Ядро теперь вызывает их через реестр действий
@@ -127,7 +128,7 @@
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1203 passed, 371 subtests (включая корневой `test_sales_stats.py`) |
+| `python -m pytest -q` | 1204 passed, 371 subtests (включая корневой `test_sales_stats.py`) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |
