@@ -11,7 +11,8 @@
 | Ветка | `arena/55e0738f-tg-bot` (от `main` @ `c382e95`) |
 | Последний этап | P0 закрыт; P1-01/P1-04/P1-09 закрыты; P1-02 шаги 1–8 (service.py −40 %); P2-02/P2-04 закрыты |
 | Статус CI | зелёный run `50635167237` — 4/4 job (`Mini App JavaScript` 15 s, `pytest 3.11` 2 m26 s, `pytest 3.12` 2 m34 s, `package` 18 s) на коммите `8558b86` |
-| HEAD | `8558b86` (все изменения запушены в `origin/arena/55e0738f-tg-bot`) |
+| HEAD | `9f7b2ed` (все изменения запушены в `origin/arena/55e0738f-tg-bot`) |
+| Pull request | https://github.com/zigzag523/TG_BOT/pull/5 (ветка миссии → `main`, без merge) |
 | Рабочая база/секреты | не изменялись; секреты не выводились |
 
 ## Последние завершённые задачи
