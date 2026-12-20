@@ -19,6 +19,7 @@ from bot.services.buyer_ops import BuyerOpsMixin
 from bot.services.catalog_ops import CatalogOpsMixin
 from bot.services.item_ops import ItemOpsMixin
 from bot.services.listing_dialog_ops import ListingDialogMixin
+from bot.services.competitor_ops import CompetitorOpsMixin
 from bot.services.delivery_ops import DeliveryOpsMixin
 from bot.services.notification_ops import NotificationOpsMixin
 from bot.services.plugin_ops import PluginOpsMixin
@@ -38,8 +39,15 @@ DELIVERY_OPS = ROOT / "bot" / "services" / "delivery_ops.py"
 ACCOUNT_OPS = ROOT / "bot" / "services" / "account_ops.py"
 NOTIFICATION_OPS = ROOT / "bot" / "services" / "notification_ops.py"
 ITEM_OPS = ROOT / "bot" / "services" / "item_ops.py"
+COMPETITOR_OPS = ROOT / "bot" / "services" / "competitor_ops.py"
 SAFE_ERRORS = ROOT / "bot" / "safe_errors.py"
 LOGIN_FLOW = ROOT / "bot" / "login_flow.py"
+
+COMPETITOR_METHODS = (
+    "competitor_prices_once", "competitor_watch_list", "miniapp_competitor_own_items",
+    "miniapp_competitor_save_rule", "_auto_reprice_competitor",
+    "_miniapp_competitor_recommendation", "miniapp_seller_intelligence",
+)
 
 ITEM_METHODS = (
     "miniapp_items", "miniapp_item_cost_set", "miniapp_relist_preview", "miniapp_relist_run",
@@ -310,6 +318,23 @@ class ServiceSplitTests(unittest.TestCase):
         self.assertEqual(fmt_time("2026-12-20T10:00:00Z"), "2026-12-20 10:00:00 UTC")
         self.assertEqual(fmt_time(None), "—")
 
+    def test_competitor_operations_are_inherited_from_the_application_service(self):
+        self.assertTrue(issubclass(BotService, CompetitorOpsMixin))
+        for name in COMPETITOR_METHODS:
+            with self.subTest(method=name):
+                self.assertTrue(hasattr(CompetitorOpsMixin, name))
+                self.assertNotIn(name, BotService.__dict__)
+
+    def test_price_validator_is_shared_and_rejects_silent_rounding(self):
+        from bot.safe_value import exact_positive_price
+
+        self.assertEqual(exact_positive_price("1 250"), 1250)
+        self.assertEqual(exact_positive_price("99,0"), 99)
+        for value in ("0", "-5", "12.5", "1e12", None, "abc"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    exact_positive_price(value)
+
     def test_service_module_no_longer_contains_excel_bodies(self):
         text = SERVICE.read_text(encoding="utf-8")
         for name in EXCEL_METHODS:
@@ -320,7 +345,7 @@ class ServiceSplitTests(unittest.TestCase):
     def test_application_services_have_no_telegram_or_direct_database_access(self):
         for path in (EXCEL_OPS, BUYER_OPS, ANALYTICS_OPS, CATALOG_OPS, LISTING_OPS,
                      LISTING_DIALOG_OPS, PLUGIN_OPS, DELIVERY_OPS, ACCOUNT_OPS,
-                     NOTIFICATION_OPS, ITEM_OPS):
+                     NOTIFICATION_OPS, ITEM_OPS, COMPETITOR_OPS):
             text = path.read_text(encoding="utf-8")
             for forbidden in ("import aiogram", "from aiogram", "import sqlite3",
                               "playerok.client", "from bot.service import"):

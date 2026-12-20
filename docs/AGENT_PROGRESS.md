@@ -78,7 +78,11 @@
     (`ITEMS_PAGE`, `ITEMS_MAX_PAGE`, `ITEM_STATUS_RE`, `BULK_DESC_MAX`, `_DESC_MODES`,
     `BULK_DESC_HELP`) вынесены в `bot/services/item_ops.py::ItemOpsMixin`; форматирование
     денег/времени — `bot/formatting.py`. `service.py` 5 310 → 4 425 строк (−57 %).
-25. **P1-04** Module Registry проверяет себя при создании: уникальные ключи и функции,
+25. **P1-02 (шаг 12, завершение)** Конкуренты и авторепрайсинг (20 методов) вынесены в
+    `bot/services/competitor_ops.py::CompetitorOpsMixin`; `exact_positive_price` — в
+    `bot/safe_value.py`. Итог P1-02: 12 application services, `service.py` 10 404 → 3 638 строк
+    (−65 %), публичный API не изменён.
+26. **P1-04** Module Registry проверяет себя при создании: уникальные ключи и функции,
     тариф модуля обязан совпадать с `FEATURE_MIN_PLAN`; добавлены `by_feature()` и
     `available(ctx)` (фильтр для меню, не авторизация). `tests/test_module_registry.py`.
 
@@ -86,21 +90,17 @@
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1141 passed, 311 subtests (включая корневой `test_sales_stats.py`) |
+| `python -m pytest -q` | 1144 passed, 336 subtests (включая корневой `test_sales_stats.py`) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |
 
 ## Следующие задачи (по приоритету)
 
-1. **P1-02** Продолжить разделение `bot/service.py` (5 310 строк): следующий кандидат —
-   карточки и операции с ними (`items_*`, `item_*`, `bulk_*`, `relist_*`). Правило: переносить
-   методы вместе с приватными помощниками и классовыми константами, декораторы — дословно,
-   логгер оставлять в канале `bot.service`, после каждого шага полный `pytest` + `ci_checks all`.
-2. **P1-03** `database/repository.py` (3 618 строк): выделять `UserScope`-подобласти
+1. **P1-03** `database/repository.py` (3 618 строк): выделять подобласти `UserScope`
    mixin-классами, сохраняя фильтр `user_id` в каждом SQL (его проверяет
    `tools.ci_checks architecture`) и единую границу доступа.
-3. **P1-05/P2-10** Разделение `bot/miniapp/static/app.js` (3 717 строк) на модули + сценарные
+2. **P1-05/P2-10** Разделение `bot/miniapp/static/app.js` (3 717 строк) на модули + сценарные
    проверки (`node --check` уже в CI и `tools/ci_checks js`).
 4. **P1-06** Расширение contract-тестов Playerok (обезличенные фикстуры ответов).
 6. **P2-05** Остаточный аудит аналитики (свежесть кэша, отсутствие двойного подсчёта).
