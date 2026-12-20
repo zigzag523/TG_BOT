@@ -70,7 +70,11 @@
     безопасная диагностика — `bot/safe_errors.py`, версия — `bot/version.py`.
     Журнал остался в канале `bot.service` (на него опирается `tests/test_diagnostics.py`).
     `service.py` 6 222 → 5 823 строки (−44 % от исходных 10 404).
-23. **P1-04** Module Registry проверяет себя при создании: уникальные ключи и функции,
+23. **P1-02 (шаг 10)** Уведомления, автоматизации, дайджест и обратная связь (17 методов,
+    493 строки + `NOTIFY_KINDS`/`NOTIFY_LABELS`/`NOTIFY_NEXT`) вынесены в
+    `bot/services/notification_ops.py::NotificationOpsMixin`; `service.py` 5 823 → 5 310 строк
+    (−49 % от исходных 10 404).
+24. **P1-04** Module Registry проверяет себя при создании: уникальные ключи и функции,
     тариф модуля обязан совпадать с `FEATURE_MIN_PLAN`; добавлены `by_feature()` и
     `available(ctx)` (фильтр для меню, не авторизация). `tests/test_module_registry.py`.
 
@@ -78,17 +82,17 @@
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1136 passed, 258 subtests (включая корневой `test_sales_stats.py`) |
+| `python -m pytest -q` | 1139 passed, 286 subtests (включая корневой `test_sales_stats.py`) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |
 
 ## Следующие задачи (по приоритету)
 
-1. **P1-02** Продолжить разделение `bot/service.py` (5 823 строки): следующий кандидат —
-   уведомления и автоматизации (`notify_*`, `automation_*`, `digest_*`). Правило: переносить
-   методы вместе с приватными помощниками, декораторы — дословно, логгер оставлять в канале
-   `bot.service`, после каждого шага полный `pytest` + `ci_checks all`.
+1. **P1-02** Продолжить разделение `bot/service.py` (5 310 строк): следующий кандидат —
+   карточки и операции с ними (`items_*`, `item_*`, `bulk_*`, `relist_*`). Правило: переносить
+   методы вместе с приватными помощниками и классовыми константами, декораторы — дословно,
+   логгер оставлять в канале `bot.service`, после каждого шага полный `pytest` + `ci_checks all`.
 2. **P1-03** `database/repository.py` (3 618 строк): выделять `UserScope`-подобласти
    mixin-классами, сохраняя фильтр `user_id` в каждом SQL (его проверяет
    `tools.ci_checks architecture`) и единую границу доступа.

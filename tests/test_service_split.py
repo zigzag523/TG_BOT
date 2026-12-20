@@ -19,6 +19,7 @@ from bot.services.buyer_ops import BuyerOpsMixin
 from bot.services.catalog_ops import CatalogOpsMixin
 from bot.services.listing_dialog_ops import ListingDialogMixin
 from bot.services.delivery_ops import DeliveryOpsMixin
+from bot.services.notification_ops import NotificationOpsMixin
 from bot.services.plugin_ops import PluginOpsMixin
 from bot.services.listing_ops import ListingOpsMixin
 from bot.services.excel_ops import ExcelOpsMixin
@@ -34,8 +35,17 @@ LISTING_DIALOG_OPS = ROOT / "bot" / "services" / "listing_dialog_ops.py"
 PLUGIN_OPS = ROOT / "bot" / "services" / "plugin_ops.py"
 DELIVERY_OPS = ROOT / "bot" / "services" / "delivery_ops.py"
 ACCOUNT_OPS = ROOT / "bot" / "services" / "account_ops.py"
+NOTIFICATION_OPS = ROOT / "bot" / "services" / "notification_ops.py"
 SAFE_ERRORS = ROOT / "bot" / "safe_errors.py"
 LOGIN_FLOW = ROOT / "bot" / "login_flow.py"
+
+NOTIFICATION_METHODS = (
+    "miniapp_automations", "miniapp_create_automation", "miniapp_change_automation",
+    "miniapp_notification_settings", "miniapp_update_notification_settings",
+    "miniapp_send_test_notification", "set_notify", "notify_screen", "_notify_mode",
+    "automation_add", "automation_list", "automation_toggle", "automation_delete",
+    "digest_set", "feedback_start", "owner_feedback_list", "miniapp_automation_history",
+)
 
 ACCOUNT_METHODS = (
     "connect_begin", "connect_input", "connect_status", "disconnect", "accounts",
@@ -243,6 +253,23 @@ class ServiceSplitTests(unittest.TestCase):
             with self.subTest(module=path.name):
                 self.assertIn('logging.getLogger("bot.service")', path.read_text(encoding="utf-8"))
 
+    def test_notification_operations_are_inherited_from_the_application_service(self):
+        self.assertTrue(issubclass(BotService, NotificationOpsMixin))
+        for name in NOTIFICATION_METHODS:
+            with self.subTest(method=name):
+                self.assertTrue(hasattr(NotificationOpsMixin, name))
+                self.assertNotIn(name, BotService.__dict__)
+
+    def test_notification_modes_are_declared_once(self):
+        # Константы режимов переехали в mixin; дубли в BotService разошлись бы.
+        for name in ("NOTIFY_KINDS", "NOTIFY_LABELS", "NOTIFY_NEXT"):
+            with self.subTest(constant=name):
+                self.assertTrue(hasattr(NotificationOpsMixin, name))
+                self.assertNotIn(name, BotService.__dict__)
+        self.assertEqual(set(NotificationOpsMixin.NOTIFY_LABELS), {"sound", "silent", "off"})
+        self.assertEqual(NotificationOpsMixin.NOTIFY_NEXT,
+                         {"sound": "silent", "silent": "off", "off": "sound"})
+
     def test_service_module_no_longer_contains_excel_bodies(self):
         text = SERVICE.read_text(encoding="utf-8")
         for name in EXCEL_METHODS:
@@ -252,7 +279,7 @@ class ServiceSplitTests(unittest.TestCase):
 
     def test_application_services_have_no_telegram_or_direct_database_access(self):
         for path in (EXCEL_OPS, BUYER_OPS, ANALYTICS_OPS, CATALOG_OPS, LISTING_OPS,
-                     LISTING_DIALOG_OPS, PLUGIN_OPS, DELIVERY_OPS, ACCOUNT_OPS):
+                     LISTING_DIALOG_OPS, PLUGIN_OPS, DELIVERY_OPS, ACCOUNT_OPS, NOTIFICATION_OPS):
             text = path.read_text(encoding="utf-8")
             for forbidden in ("import aiogram", "from aiogram", "import sqlite3",
                               "playerok.client", "from bot.service import"):
