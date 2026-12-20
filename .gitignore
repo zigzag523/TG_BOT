@@ -1,15 +1,44 @@
 .env
 *.env
-config.py
+!*.env.example
 __pycache__/
 *.pyc
 .venv/
 venv/
+.venv*/
+# Конфигурация проекта (config.py) — часть исходников, НЕ игнорируется.
+# Так было раньше, из-за чего модуль Config отсутствовал в репозитории.
+*.local.py
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 *.sqlite*
 *.session
+*.session-journal
 *.log
 backups/
 *.zip
+
+# Runtime-секреты SecretStore: файлы шифруются Fernet, но не должны попадать в Git.
+secret_store/*.secret
+secret_store/**/*.secret
+secret_store/*.key
+secret_store/.reencrypt-*
+
+# Ключи и сертификаты.
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+
+# Артефакты тестов и инструментов.
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+*.orig
+*.rej

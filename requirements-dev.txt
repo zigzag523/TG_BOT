@@ -1,0 +1,3 @@
+-r requirements.txt
+# Только для локальных и CI-проверок; в production-установку не входит.
+pytest>=8,<10

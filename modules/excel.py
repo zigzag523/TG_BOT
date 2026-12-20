@@ -322,8 +322,47 @@ def _validate_xlsx(payload: bytes | bytearray) -> None:
                 raise ExcelInputError("Содержимое файла слишком большое.")
             if archive.testzip() is not None:
                 raise ExcelInputError("Файл повреждён. Скачайте или сохраните Excel заново.")
+            # Заявленный размер листа проверяем по XML до передачи архива openpyxl:
+            # read_only-режим игнорирует <dimension>, поэтому защита внутри листа
+            # не срабатывает на специально раздутом диапазоне.
+            _validate_declared_dimensions(archive, names)
     except BadZipFile as exc:
         raise ExcelInputError("Файл повреждён или не является .xlsx.") from exc
+
+
+_DIMENSION_RE = re.compile(rb"<dimension[^>]*\bref=\"([^\"]{1,64})\"")
+_CELL_REF_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d{1,9})$")
+
+
+def _column_index(letters: str) -> int:
+    index = 0
+    for char in letters.upper():
+        index = index * 26 + (ord(char) - ord("A") + 1)
+    return index
+
+
+def _validate_declared_dimensions(archive: ZipFile, names: list[str]) -> None:
+    """Отклоняет листы, объявленный диапазон которых больше допустимого."""
+    for name in names:
+        if not (name.startswith("xl/worksheets/") and name.endswith(".xml")):
+            continue
+        match = _DIMENSION_RE.search(archive.read(name))
+        if match is None:
+            continue                                  # размер определится по фактическим ячейкам
+        bounds = match.group(1).decode("ascii", "ignore").split(":")
+        if len(bounds) > 2:
+            raise ExcelInputError("Excel-файл имеет некорректную структуру.")
+        rows = columns = 1
+        for part in bounds:
+            cell = _CELL_REF_RE.match(part)
+            if cell is None:
+                raise ExcelInputError("Excel-файл имеет некорректную структуру.")
+            rows = max(rows, int(cell.group(2)))
+            columns = max(columns, _column_index(cell.group(1)))
+        if rows > MAX_ROWS + 1 or columns > 32:
+            raise ExcelInputError(
+                f"Лист Excel слишком большой: допустимо до {MAX_ROWS} строк и 32 столбцов."
+            )
 
 
 def _validate_worksheet_size(ws, *, max_rows: int, max_columns: int = 32) -> None:
