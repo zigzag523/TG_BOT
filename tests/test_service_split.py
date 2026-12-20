@@ -13,6 +13,7 @@ from pathlib import Path
 
 from bot.replies import GENERIC_ERROR, Reply
 from bot.service import BotService
+from bot.services.analytics_ops import AnalyticsOpsMixin
 from bot.services.buyer_ops import BuyerOpsMixin
 from bot.services.excel_ops import ExcelOpsMixin
 
@@ -20,6 +21,14 @@ ROOT = Path(__file__).resolve().parent.parent
 SERVICE = ROOT / "bot" / "service.py"
 EXCEL_OPS = ROOT / "bot" / "services" / "excel_ops.py"
 BUYER_OPS = ROOT / "bot" / "services" / "buyer_ops.py"
+ANALYTICS_OPS = ROOT / "bot" / "services" / "analytics_ops.py"
+
+ANALYTICS_METHODS = (
+    "miniapp_analytics", "miniapp_financials", "miniapp_accounts_analytics",
+    "miniapp_seller_transactions", "miniapp_seller_account", "items_analytics",
+    "_stats", "stats_toggle", "set_stats_visible", "owner_stats",
+    "miniapp_item_testimonial_stats",
+)
 
 EXCEL_METHODS = (
     "excel_export", "excel_select_reconcile", "excel_select_edit", "excel_write_template",
@@ -86,6 +95,25 @@ class ServiceSplitTests(unittest.TestCase):
         state = DialogState("cost", "cost", None, {})
         self.assertEqual((state.kind, state.step), ("cost", "cost"))
 
+    def test_analytics_operations_are_inherited_from_the_application_service(self):
+        self.assertTrue(issubclass(BotService, AnalyticsOpsMixin))
+        for name in ANALYTICS_METHODS:
+            with self.subTest(method=name):
+                self.assertTrue(hasattr(AnalyticsOpsMixin, name))
+                self.assertNotIn(name, BotService.__dict__)
+
+    def test_analytics_keeps_unknown_values_unknown(self):
+        # «Нет данных» не превращается в ноль: helper возвращает None для отсутствующих значений.
+        from bot.safe_value import safe_metric_int
+
+        self.assertIsNone(safe_metric_int(None))
+        self.assertIsNone(safe_metric_int(""))
+        self.assertIsNone(safe_metric_int("1.5"))
+        self.assertIsNone(safe_metric_int(True))
+        self.assertIsNone(safe_metric_int(2 ** 63))
+        self.assertEqual(safe_metric_int("12"), 12)
+        self.assertEqual(safe_metric_int(-3), 0)
+
     def test_service_module_no_longer_contains_excel_bodies(self):
         text = SERVICE.read_text(encoding="utf-8")
         for name in EXCEL_METHODS:
@@ -94,7 +122,7 @@ class ServiceSplitTests(unittest.TestCase):
                                   f"{name} должен остаться только в bot/services/excel_ops.py")
 
     def test_application_services_have_no_telegram_or_direct_database_access(self):
-        for path in (EXCEL_OPS, BUYER_OPS):
+        for path in (EXCEL_OPS, BUYER_OPS, ANALYTICS_OPS):
             text = path.read_text(encoding="utf-8")
             for forbidden in ("import aiogram", "from aiogram", "import sqlite3",
                               "playerok.client", "from bot.service import"):

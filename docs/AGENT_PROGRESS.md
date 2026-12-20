@@ -42,12 +42,15 @@
 14. **P1-02 (шаг 2)** Buyer CRM и чаты (15 методов, 382 строки) вынесены в
     `bot/services/buyer_ops.py::BuyerOpsMixin`; `DialogState`/`DIALOG_TTL` — в
     `bot/dialog_state.py` (имя `_Dialog` сохранено). `service.py` 9 824 → 9 422 строки.
+15. **P1-02 (шаг 3)** Аналитика, финансы и счётчики статистики (11 методов, 572 строки)
+    вынесены в `bot/services/analytics_ops.py::AnalyticsOpsMixin`; `safe_metric_int`
+    вынесен в `bot/safe_value.py`. `service.py` 9 422 → 8 832 строки.
 
 ## Результаты последних проверок
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1106 passed, 123 subtests (включая корневой `test_sales_stats.py`) |
+| `python -m pytest -q` | 1108 passed, 139 subtests (включая корневой `test_sales_stats.py`) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |

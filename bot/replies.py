@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 GENERIC_ERROR = "⚠️ Не удалось выполнить операцию. Повторите позже."
+DENIED_OWNER = "🚫 Команда доступна только владельцу."
 
 
 @dataclass(frozen=True)
