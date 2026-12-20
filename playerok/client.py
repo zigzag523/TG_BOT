@@ -132,6 +132,34 @@ def _value(obj: Any, key: str, default: Any = None) -> Any:
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
 
 
+_BALANCE_ALIASES: dict[str, tuple[str, ...]] = {
+    "value": ("value", "total", "total_balance", "totalBalance"),
+    "available": ("available", "spendable", "spendable_balance", "spendableBalance"),
+    "frozen": ("frozen", "locked", "locked_balance", "lockedBalance"),
+    "withdrawable": ("withdrawable", "withdrawable_balance", "withdrawableBalance"),
+    "pending_income": ("pending_income", "pendingIncome"),
+}
+
+
+def _balance_field(source: Any, aliases: tuple[str, ...]) -> Any:
+    """Read only fields actually present in SDK raw payloads.
+
+    PlayerokAPI 0.3.0 normalizes a missing UserBalance.frozen to 0.0.
+    Its raw payload preserves the distinction between absent and real zero.
+    """
+    payload = source if isinstance(source, dict) else _value(source, "raw", None)
+    if isinstance(payload, dict):
+        for name in aliases:
+            if name in payload:
+                return payload[name]
+        return None
+    for name in aliases:
+        value = _value(source, name, None)
+        if value is not None:
+            return value
+    return None
+
+
 def _identifier(obj: Any) -> str:
     return str(_value(obj, "id", "") or "").strip()
 
@@ -1334,6 +1362,34 @@ class PlayerokClient:
                 rows = list(raw_result or []) if isinstance(raw_result, (list, tuple)) else (
                     _value(raw_result, "items", None) or _value(raw_result, "obtaining_types", None) or []
                 )
+                if not rows:
+                    # Some SDK/API combinations return a successful empty POST even
+                    # though the seller UI's persisted GET has the current catalogue.
+                    try:
+                        web_rows = await self._obtaining_types_via_persisted_query(str(category_id))
+                    except (ClientForbidden, ClientTransientError, ClientValidationError) as web_error:
+                        logging.getLogger(__name__).warning(
+                            "Playerok obtaining persisted query unavailable error=%s",
+                            type(web_error).__name__,
+                        )
+                    else:
+                        if web_rows:
+                            rows = web_rows
+
+                    if not rows:
+                        for loader in (self._obtaining_types_from_my_items,
+                                       self._obtaining_types_from_public_items):
+                            try:
+                                recovered = await loader(str(category_id))
+                            except ClientForbidden as fallback_error:
+                                logging.getLogger(__name__).warning(
+                                    "Playerok obtaining empty-result fallback forbidden source=%s",
+                                    fallback_error.source or "unknown",
+                                )
+                                continue
+                            if recovered:
+                                rows = recovered
+                                break
             else:
                 page = await self._api_call(method, game_category_id=str(category_id), count=24)
                 rows, has_next, cursor, _total = self._catalog_page_rows(page, "obtaining_types")
@@ -1341,14 +1397,17 @@ class PlayerokClient:
                     page2 = await self._api_call(method, game_category_id=str(category_id), count=24, after_cursor=cursor)
                     rows2, _next2, _cursor2, _total2 = self._catalog_page_rows(page2, "obtaining_types")
                     rows.extend(rows2)
-            result = []
+            result: dict[str, dict[str, str]] = {}
             for raw in rows:
                 item_id = _identifier(raw)
                 name = str(_value(raw, "name", "") or "").strip()
                 if item_id and name:
-                    result.append({"id": item_id, "name": name[:160],
-                                   "description": str(_value(raw, "description", "") or "")[:1000]})
-            return result[:48]
+                    result.setdefault(item_id, {
+                        "id": item_id,
+                        "name": name[:160],
+                        "description": str(_value(raw, "description", "") or "")[:1000],
+                    })
+            return list(result.values())[:48]
         except ClientError:
             raise
         except Exception as error:  # noqa: BLE001
@@ -2507,18 +2566,16 @@ class PlayerokClient:
 
         def explicit_flag(source: Any, snake_name: str, camel_name: str) -> bool | None:
             # SDK dataclass fields default to False when the API omitted the key.
-            # Inspect its retained raw payload first, so absence stays unknown.
+            # Inspect the retained payload and accept only an explicit boolean.
             payload = _value(source, "raw", None)
             if isinstance(payload, dict):
-                if camel_name in payload:
-                    return bool(payload[camel_name])
-                if snake_name in payload:
-                    return bool(payload[snake_name])
+                for field_name in (camel_name, snake_name):
+                    if field_name in payload:
+                        value = payload[field_name]
+                        return value if isinstance(value, bool) else None
                 return None
             value = _value(source, snake_name, missing)
-            if value is missing or value is None:
-                return None
-            return bool(value)
+            return value if isinstance(value, bool) else None
 
         fields = (
             "id", "username", "role", "is_online", "is_blocked", "is_blocked_for",
@@ -2579,10 +2636,11 @@ class PlayerokClient:
             and _value(identity, "deleted_at", None) is None
             for identity in identities
         )
-        if True in phone_flags or has_active_phone_identity:
+        explicit_phone_flag = next((flag for flag in phone_flags if flag is not None), None)
+        if explicit_phone_flag is not None:
+            result["has_confirmed_phone_number"] = explicit_phone_flag
+        elif has_active_phone_identity:
             result["has_confirmed_phone_number"] = True
-        elif False in phone_flags:
-            result["has_confirmed_phone_number"] = False
         # An active PHONE identity is confirmation evidence. If both the flag and identity
         # are absent, keep the value unknown rather than trusting the SDK's default False.
 
@@ -2591,7 +2649,7 @@ class PlayerokClient:
         if balance is not None:
             safe_balance: dict[str, str] = {}
             for key in ("value", "available", "frozen", "withdrawable"):
-                amount = _value(balance, key, None)
+                amount = _balance_field(balance, _BALANCE_ALIASES[key])
                 if amount is not None:
                     safe_balance[key] = str(amount)[:40]
             if safe_balance:
@@ -3031,18 +3089,10 @@ class PlayerokClient:
         except Exception as error:   # noqa: BLE001
             raise _translate(error) from None
 
-        aliases = {
-            "value": ("value", "total", "total_balance", "totalBalance"),
-            "available": ("available", "spendable", "spendable_balance", "spendableBalance"),
-            "frozen": ("frozen", "locked", "locked_balance", "lockedBalance"),
-            "withdrawable": ("withdrawable", "withdrawable_balance", "withdrawableBalance"),
-            "pending_income": ("pending_income", "pendingIncome"),
-        }
         def extract_balance(source: Any) -> dict[str, str]:
             extracted: dict[str, str] = {}
-            for target, names in aliases.items():
-                raw = next((_value(source, name) for name in names
-                            if _value(source, name) is not None), None)
+            for target, names in _BALANCE_ALIASES.items():
+                raw = _balance_field(source, names)
                 if raw is not None:
                     extracted[target] = str(raw)
             return extracted
