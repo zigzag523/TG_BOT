@@ -9,9 +9,9 @@
 |---|---|
 | Исполнитель | Arena Agent |
 | Ветка | `arena/55e0738f-tg-bot` (от `main` @ `c382e95`) |
-| Последний этап | P0 закрыт (P0-08a DONE, P0-08b за владельцем); P1-01/P1-04/P1-09 закрыты; P1-02 шаги 1–10 (service.py −49 %); P2-02/P2-04 закрыты |
+| Последний этап | P0 закрыт (P0-08a DONE, P0-08b за владельцем); P1-01/P1-02/P1-03/P1-04/P1-06/P1-09 закрыты; P2-02/P2-04 закрыты |
 | Статус CI | зелёный run `50638808349` — 4/4 job (`Mini App JavaScript` 16 s, `pytest 3.12` 2 m19 s, `pytest 3.11` 3 m30 s, `package` 18 s) на коммите `5da06b6`; PR-проверка `50638490489` — success |
-| HEAD | `5da06b6` (все изменения запушены в `origin/arena/55e0738f-tg-bot`) |
+| HEAD | `3b52536` + P1-03 (все изменения запушены в `origin/arena/55e0738f-tg-bot`) |
 | Pull request | https://github.com/zigzag523/TG_BOT/pull/5 (ветка миссии → `main`, без merge) |
 | Рабочая база/секреты | не изменялись; секреты не выводились |
 
@@ -93,12 +93,19 @@
     есть в client и mock и упомянут в тестах. `409` теперь `ClientValidationError`
     (конфликт состояния не повторяется автоматически). Плюс стабилизирован флейки
     `tests/test_listener.py` (ожидание самого уведомления вместо статуса).
+28. **P1-03** `database/repository.py` разделён по предметным областям: 16 `Scope*Mixin`
+    (`scope_deals`, `scope_catalog`, `scope_connections`, `scope_operations`, `scope_recovery`, …),
+    5 `Repository*Mixin` (`system_users`, `owner_panel`, `delivery_queue`, `account_settings`,
+    `plugins`) и `support.py` (константы, исключения, `iso`/`parse_iso`/`redact`/`account_label`).
+    `repository.py` 3 618 → **150 строк**; SQL в нём не осталось, публичный API реэкспортирован.
+    `tests/test_repository_split.py` (8 тестов) фиксирует границы; `test_data_isolation` и
+    `tools.ci_checks architecture` теперь сканируют все `scope_*.py`.
 
 ## Результаты последних проверок
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1175 passed, 371 subtests (включая корневой `test_sales_stats.py`) |
+| `python -m pytest -q` | 1183 passed, 371 subtests (включая корневой `test_sales_stats.py`) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |
