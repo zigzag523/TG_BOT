@@ -9,7 +9,7 @@
 |---|---|
 | Исполнитель | Arena Agent |
 | Ветка | `arena/55e0738f-tg-bot` (от `main` @ `c382e95`) |
-| Последний этап | P0 завершён, P1/P2 в работе |
+| Последний этап | P0 завершён; P1-01/P1-09 закрыты, P1-02 шаги 1–2, P2-02/P2-04 закрыты |
 | Статус CI | зелёный run `50628813181` (Python 3.11/3.12, JS, package) — на коммите `9292305` |
 | Рабочая база/секреты | не изменялись; секреты не выводились |
 
@@ -39,12 +39,15 @@
     вынесены в `bot/services/excel_ops.py::ExcelOpsMixin`, `Reply`/`GENERIC_ERROR` — в
     `bot/replies.py` с реэкспортом из `bot.service`. Публичный API не изменился,
     `service.py` 10 404 → 9 824 строки.
+14. **P1-02 (шаг 2)** Buyer CRM и чаты (15 методов, 382 строки) вынесены в
+    `bot/services/buyer_ops.py::BuyerOpsMixin`; `DialogState`/`DIALOG_TTL` — в
+    `bot/dialog_state.py` (имя `_Dialog` сохранено). `service.py` 9 824 → 9 422 строки.
 
 ## Результаты последних проверок
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1096 passed, 67 subtests (включая корневой `test_sales_stats.py`; `pytest tests` — 1080) |
+| `python -m pytest -q` | 1106 passed, 123 subtests (включая корневой `test_sales_stats.py`) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |
