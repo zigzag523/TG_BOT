@@ -58,12 +58,15 @@
     `bot/services/plugin_ops.py::PluginOpsMixin`; `service.py` 6 892 → 6 616 строк (−36 %).
 20. **P1-02 (шаг 8)** Автовыдача и склады (22 метода, 374 строки) вынесены в
     `bot/services/delivery_ops.py::DeliveryOpsMixin`; `service.py` 6 616 → 6 222 строки (−40 %).
+21. **P1-04** Module Registry проверяет себя при создании: уникальные ключи и функции,
+    тариф модуля обязан совпадать с `FEATURE_MIN_PLAN`; добавлены `by_feature()` и
+    `available(ctx)` (фильтр для меню, не авторизация). `tests/test_module_registry.py`.
 
 ## Результаты последних проверок
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1114 passed, 205 subtests (включая корневой `test_sales_stats.py`) |
+| `python -m pytest -q` | 1123 passed, 258 subtests (включая корневой `test_sales_stats.py`) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |
@@ -79,8 +82,7 @@
    `tools.ci_checks architecture`) и единую границу доступа.
 3. **P1-05/P2-10** Разделение `bot/miniapp/static/app.js` (3 717 строк) на модули + сценарные
    проверки (`node --check` уже в CI и `tools/ci_checks js`).
-4. **P1-04** Доведение Module Registry (`modules/contracts.py` 63 строки, `registry.py` 55).
-5. **P1-06** Расширение contract-тестов Playerok (обезличенные фикстуры ответов).
+4. **P1-06** Расширение contract-тестов Playerok (обезличенные фикстуры ответов).
 6. **P2-05** Остаточный аудит аналитики (свежесть кэша, отсутствие двойного подсчёта).
 
 ## Точка возобновления P1-02 (следующий шаг — подключение аккаунта)

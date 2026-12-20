@@ -1,8 +1,14 @@
-"""Каталог модулей и тарифов. Реализация модуля подключается отдельно."""
+"""Каталог модулей и тарифов.
+
+Реестр — единственное место, где перечислены модули продукта. Чтобы реестр не разошёлся
+с реальной моделью доступа, он проверяет себя при создании: ключи уникальны, функции
+уникальны, а тариф модуля совпадает с `FEATURE_MIN_PLAN` (иначе меню показывало бы
+функцию, которую `PermissionService.authorize()` отклонит).
+"""
 from __future__ import annotations
 from dataclasses import dataclass
+from core.permissions import FEATURE_MIN_PLAN, Feature
 from database.models import Plan
-from core.permissions import Feature
 
 
 @dataclass(frozen=True)
@@ -38,15 +44,46 @@ MODULES = (
 
 class ModuleRegistry:
     def __init__(self, specs=MODULES):
-        self._specs = {spec.key: spec for spec in specs}
+        self._specs: dict[str, ModuleSpec] = {}
+        features: dict[Feature, str] = {}
+        for spec in specs:
+            if not spec.key or not spec.key.strip():
+                raise ValueError("У модуля должен быть ключ.")
+            if spec.key in self._specs:
+                raise ValueError(f"Дублирующийся ключ модуля: {spec.key}")
+            if spec.feature in features:
+                raise ValueError(f"Функция {spec.feature.value} уже закреплена за модулем {features[spec.feature]}")
+            expected = FEATURE_MIN_PLAN.get(spec.feature)
+            if expected is not None and expected != spec.min_plan:
+                raise ValueError(
+                    f"Модуль {spec.key}: тариф {spec.min_plan.value} не совпадает с "
+                    f"минимальным тарифом функции {spec.feature.value} ({expected.value})."
+                )
+            self._specs[spec.key] = spec
+            features[spec.feature] = spec.key
 
     def get(self, key: str) -> ModuleSpec | None:
         return self._specs.get(key)
+
+    def by_feature(self, feature: Feature) -> ModuleSpec | None:
+        return next((spec for spec in self._specs.values() if spec.feature is feature), None)
 
     def for_plan(self, plan: Plan | None) -> list[ModuleSpec]:
         if plan is None:
             return []
         return [spec for spec in self._specs.values() if spec.min_plan.rank <= plan.rank]
+
+    def available(self, ctx) -> list[ModuleSpec]:
+        """Модули, которые реально доступны контексту: тариф и включённые функции.
+
+        Это удобство отображения, а не авторизация: решение принимает
+        `PermissionService.authorize()`; здесь только фильтр для меню.
+        """
+        if ctx.plan is None:
+            return []
+        enabled = {feature.value for feature in ctx.enabled_features}
+        return [spec for spec in self._specs.values()
+                if spec.min_plan.rank <= ctx.plan.rank and spec.feature.value in enabled]
 
     def all(self) -> list[ModuleSpec]:
         return list(self._specs.values())
