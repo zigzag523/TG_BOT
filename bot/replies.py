@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 GENERIC_ERROR = "⚠️ Не удалось выполнить операцию. Повторите позже."
 DENIED_OWNER = "🚫 Команда доступна только владельцу."
+CANCEL_BUTTONS = (("❌ Отмена", "m:dlg:cancel:"),)   # единая кнопка отмены диалога
 
 
 @dataclass(frozen=True)
