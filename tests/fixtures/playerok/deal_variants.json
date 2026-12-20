@@ -1,0 +1,28 @@
+{
+  "_comment": "Обезличенные DTO сделок Playerok (структура из deals.search).",
+  "paid_out": {
+    "id": "deal-paid", "status": "PAID", "direction": "OUT",
+    "created_at": "2026-12-01T10:00:00Z",
+    "item": {"id": "item-1", "name": "Товар", "price": 999},
+    "transaction": {"value": 100},
+    "buyer": {"id": "buyer-1", "username": "@buyer", "display_name": "Покупатель"},
+    "chat_id": "chat-1"
+  },
+  "confirmed_out": {
+    "id": "deal-confirmed", "status": "CONFIRMED", "direction": "OUT",
+    "completed_at": "2026-12-02T11:00:00Z",
+    "item": {"id": "item-1", "name": "Товар", "price": 999},
+    "price": 250,
+    "buyer": {"id": "buyer-1", "first_name": "Имя", "last_name": "Фамилия"}
+  },
+  "rolled_back": {
+    "id": "deal-refund", "status": "ROLLED_BACK", "direction": "OUT",
+    "updated_at": "2026-12-03T09:30:00Z",
+    "item": {"id": "item-2", "name": "Возврат"},
+    "buyer": {"id": "buyer-2", "username": "buyer2"}
+  },
+  "without_amount": {
+    "id": "deal-noprice", "status": "PAID", "direction": "OUT",
+    "item": {"id": "item-3", "name": "Без суммы", "price": 777}
+  }
+}

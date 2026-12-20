@@ -1,0 +1,6 @@
+{
+  "_comment": "Обезличенные типы получения Playerok (gameCategoryObtainingTypes).",
+  "valid": {"category": {"id": "cat-1"}, "obtaining_type": {"id": "obt-1", "name": "На ваш аккаунт", "description": "Описание"}},
+  "other_category": {"category": {"id": "cat-2"}, "obtaining_type": {"id": "obt-1", "name": "На ваш аккаунт"}},
+  "without_name": {"category": {"id": "cat-1"}, "obtaining_type": {"id": "obt-2"}}
+}
