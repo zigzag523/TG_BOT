@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -107,6 +108,37 @@ class MockPlayerokIsolationTests(unittest.TestCase):
             self.assertEqual((await client_b.get_item("item-001"))["description"], "Свой текст B")
         asyncio.run(update())
         self.assertEqual(self.db.migrate(), [])
+
+    def test_mock_client_exposes_balance_and_paginated_deals_from_ports(self):
+        """Порты PlayerokReadPort должны быть реализованы и в mock: иначе демо-режим падает."""
+        from playerok.ports import PlayerokReadPort
+
+        self.assertTrue(self.service.seed_demo(self.a))
+        client = self.service.client_for(self.a)
+        for method in ("get_balance", "list_my_deals", "list_my_items"):
+            self.assertTrue(callable(getattr(client, method, None)), method)
+            self.assertTrue(hasattr(PlayerokReadPort, method), method)
+
+        balance = asyncio.run(client.get_balance())
+        self.assertEqual(balance["available"], "199.00")     # только CONFIRMED-сделка
+        self.assertEqual(balance["frozen"], "0.00")
+        for value in balance.values():
+            self.assertIsInstance(value, str)
+
+        first = asyncio.run(client.list_my_deals(first=2))
+        self.assertEqual(first["total"], 4)
+        self.assertEqual(len(first["items"]), 2)
+        self.assertTrue(first["has_next"])
+        self.assertTrue(all(item["direction"] == "OUT" for item in first["items"]))
+        second = asyncio.run(client.list_my_deals(cursor=first["end_cursor"], first=2))
+        self.assertEqual(len(second["items"]), 2)
+        self.assertFalse(second["has_next"])
+        self.assertIsNone(second["end_cursor"])
+        ids = {item["id"] for item in first["items"] + second["items"]}
+        self.assertEqual(ids, {"deal-001", "deal-002", "deal-003", "deal-004"})
+        confirmed = next(item for item in first["items"] if item["id"] == "deal-001")
+        self.assertEqual(confirmed["status"], "CONFIRMED")
+        self.assertEqual(confirmed["completed_at"], confirmed["created_at"])
 
     def test_mock_mode_can_be_disabled(self):
         disabled = MockPlayerokService(self.db, False, self.repo.now_iso)

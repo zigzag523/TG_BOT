@@ -2636,9 +2636,13 @@ class PlayerokClient:
             and _value(identity, "deleted_at", None) is None
             for identity in identities
         )
-        explicit_phone_flag = next((flag for flag in phone_flags if flag is not None), None)
-        if explicit_phone_flag is not None:
-            result["has_confirmed_phone_number"] = explicit_phone_flag
+        # Account и profile могут давать конфликтующие флаги. Подтверждённый телефон —
+        # положительное свидетельство: явный True любого источника важнее явного False
+        # (SDK нормализует отсутствующее поле во внешней обёртке в False).
+        if True in phone_flags:
+            result["has_confirmed_phone_number"] = True
+        elif False in phone_flags:
+            result["has_confirmed_phone_number"] = False
         elif has_active_phone_identity:
             result["has_confirmed_phone_number"] = True
         # An active PHONE identity is confirmation evidence. If both the flag and identity
