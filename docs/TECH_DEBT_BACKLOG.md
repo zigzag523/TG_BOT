@@ -31,7 +31,7 @@
 | ID | Приоритет | Задача | Компоненты | Критерии приёмки | Статус | Проверки |
 |---|---|---|---|---|---|---|
 | P1-01 | P1 | Устойчивое SQLite-хранилище фоновых заданий Mini App | `bot/miniapp/`, `database/` | job_id/состояние/прогресс/ошибка/idempotency сохраняются после рестарта; lease от повторного запуска | DONE | миграция 046, `database/jobs.py`, `tests/test_miniapp_jobs_store.py` 12 passed; commit `ac9e520` |
-| P1-02 | P1 | Разделение `bot/service.py` на application services | `bot/service.py`, новые `bot/services/*` | публичные методы и поведение неизменны; нет циклических импортов | IN_PROGRESS | шаги 1–4: Excel, Buyer CRM/чаты, аналитика, каталог → `bot/services/*`; `Reply`, `DialogState`, `safe_metric_int` → нейтральные модули; service.py 10 404 → 8 190 строк; `tests/test_service_split.py` 13 passed |
+| P1-02 | P1 | Разделение `bot/service.py` на application services | `bot/service.py`, новые `bot/services/*` | публичные методы и поведение неизменны; нет циклических импортов | IN_PROGRESS | шаги 1–5: Excel, Buyer CRM/чаты, аналитика, каталог, карточка → `bot/services/*`; `Reply`, `DialogState`, `safe_metric_int`, `CANCEL_BUTTONS` → нейтральные модули; service.py 10 404 → 7 806 строк (−25 %); `tests/test_service_split.py` 15 passed |
 | P1-03 | P1 | Разделение `database/repository.py` (3 618 строк) по предметным областям | `database/repository.py` | единая граница `UserScope`, один SQL на операцию | TODO | — |
 | P1-04 | P1 | Доведение Module Registry (`modules/contracts.py`, `registry.py`) | `modules/` | контракты зависимостей, отсутствие Telegram-импортов | TODO | — |
 | P1-05 | P1 | Разделение `bot/miniapp/static/app.js` (3 717 строк) на JS-модули | `bot/miniapp/static/` | экраны и API-маршруты без регрессий, `node --check` для каждого файла | TODO | — |
@@ -65,10 +65,12 @@
 | 3 | Аналитика, финансы, транзакции, счётчики статистики (11 методов, 572 строки) | `bot/services/analytics_ops.py::AnalyticsOpsMixin` | `tests/test_miniapp_service.py`, `tests/test_statistics.py`, `tests/test_service_split.py`; полный набор 1108 passed |
 | 3 | `safe_metric_int` (общий нормализатор счётчиков «нет данных ≠ 0») | `bot/safe_value.py` (прежнее имя `_safe_metric_int` сохранено) | `tests/test_service_split.py::test_analytics_keeps_unknown_values_unknown` |
 | 4 | Каталог Playerok: игры, категории, параметры, выбор в диалоге (25 методов, 617 строк) | `bot/services/catalog_ops.py::CatalogOpsMixin` | `tests/test_listing_catalog_validation.py`, `tests/test_miniapp_service.py`, `tests/test_service_split.py`; полный набор 1108 passed |
+| 5 | Подготовка/предпросмотр/публикация карточки из Mini App (13 методов, 377 строк) | `bot/services/listing_ops.py::ListingOpsMixin` | `tests/test_miniapp_service.py`, `tests/test_miniapp_server.py`, `tests/test_service_split.py`; полный набор 1109 passed |
+| 5 | `CANCEL_BUTTONS` (кнопка отмены диалога) | `bot/replies.py` (прежнее имя `_CANCEL` сохранено) | `tests/test_service_split.py::test_single_cancel_button_is_shared_between_services` |
 | 1 | `Reply`, `GENERIC_ERROR` (нужны сервисам без циклического импорта) | `bot/replies.py` (реэкспорт из `bot.service` сохранён) | `tests/test_service_split.py::test_public_types_are_importable_from_previous_locations` |
 
-Следующие кандидаты (по связности): подготовка/публикация карточки (`miniapp_listing_prepare`,
-`miniapp_listing_template`, `listing_confirm`), плагины и автовыдача, затем `database/repository.py`. Правило переноса: методы переезжают
+Следующие кандидаты (по связности): Telegram-диалог создания карточки (`listing_input`,
+`listing_confirm`, `listing_copy_*`), плагины и автовыдача, затем `database/repository.py`. Правило переноса: методы переезжают
 только вместе со своими приватными помощниками, декораторы (`@staticmethod`, `@property`)
 переносятся дословно, публичный API `BotService` не меняется, после каждого шага —
 полный `pytest` и `python -m tools.ci_checks all`.
