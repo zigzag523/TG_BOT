@@ -35,8 +35,11 @@ def _balance_line(scope: UserScope, tz, tz_name: str) -> str:
         at = parse_iso(snap["at"]).astimezone(tz)
         num = lambda key: float(snap[key]) if snap.get(key) not in (None, "") else None
         total, avail, out = num("value"), num("available"), num("withdrawable")
-        if total is None and avail is not None:
-            total = avail + (num("frozen") or 0)
+        frozen = num("frozen")
+        # Отсутствующее поле frozen — это «неизвестно», а не ноль: иначе «Всего»
+        # оказалось бы выдуманной суммой, совпадающей с доступным балансом.
+        if total is None and avail is not None and frozen is not None:
+            total = avail + frozen
         lines = [f"💰 Баланс на {at:%d.%m %H:%M}"]
         if total is not None:
             lines.append(f"• Всего на балансе: {_money(total)}")
