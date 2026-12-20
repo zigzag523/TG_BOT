@@ -151,6 +151,21 @@ class TestStatistics(ServiceBase):
             "2025-01-01T10:00:00Z", "2026-12-01T10:00:00Z"
         ])
 
+    def test_balance_line_does_not_invent_total_when_frozen_is_unknown(self):
+        """Отсутствующий frozen — «неизвестно», а не ноль (совместимо с PR #4)."""
+        self.now = local(2026, 11, 30, 12)
+        self.sa.update_settings({"balance": {"at": "2026-11-30T06:00:00Z", "available": "100",
+                                             "withdrawable": "90"}})
+        without_frozen = build_report(self.sa, "day", self.now)
+        self.assertIn("Доступно: 100", without_frozen)
+        self.assertNotIn("Всего на балансе", without_frozen)
+
+        self.sa.update_settings({"balance": {"at": "2026-11-30T06:00:00Z", "available": "100",
+                                             "frozen": "25", "withdrawable": "90"}})
+        with_frozen = build_report(self.sa, "day", self.now)
+        self.assertIn("Всего на балансе: 125", with_frozen)
+        self.assertIn("Заморожено: 25", with_frozen)
+
     def test_period_queries_reject_unknown_column(self):
         with self.assertRaises(ValueError):
             self.sa.period_summary("price; DROP TABLE deals", "a", "b")

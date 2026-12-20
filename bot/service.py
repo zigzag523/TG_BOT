@@ -2437,7 +2437,7 @@ class BotService:
                 "has_more": bounded_offset + len(enriched) < total,
                 "backfilled": backfilled, "profiles_checked": profiles_checked,
                 "coverage": coverage,
-                "note": "Покупки = оплаченные и завершённые сделки. Часть старых сделок может не иметь ID покупателя; они показаны отдельно в покрытии CRM."}
+                "note": "Покупки = только подтверждённые (CONFIRMED) сделки. Оплаченные, но не подтверждённые сделки показаны в active_count, возвраты — отдельно. Часть старых сделок может не иметь ID покупателя; они показаны отдельно в покрытии CRM."}
 
     async def miniapp_accounts_analytics(self, telegram_id: int, period_days: int = 30) -> dict:
         """Сводка по собственным подключениям пользователя; только локально сохранённые сделки."""
