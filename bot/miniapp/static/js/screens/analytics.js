@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, date, esc, metric, money, number, pageHeader, showError, state, statusName, view } from "../core.js";
+import { api, date, esc, metric, money, number, pageHeader, showError, state, statusName, timestamp, view } from "../core.js";
 import { downloadFinanceCsv } from "./operations.js";
 
 export function renderAnalytics() {
@@ -37,6 +37,10 @@ export async function loadAnalytics() {
     const started = await api("/api/analytics/jobs", { method: "POST", body: {}, timeoutMs: 10000 });
     const data = await waitForAnalyticsJob(started.job_id, container);
     state.analytics = data;
+    const cacheAge = Number.isFinite(Number(data.catalog_cache_age_seconds)) ? Number(data.catalog_cache_age_seconds) : null;
+    const freshness = data.catalog_source === "snapshot_cache"
+      ? ` Каталог и счётчики взяты из локального снимка (${cacheAge == null ? "возраст неизвестен" : `${Math.max(1, Math.round(cacheAge / 60))} мин назад`}); снимок старше 30 минут панель не использует и перечитывает Playerok.`
+      : " Данные каталога запрошены у Playerok сейчас.";
     const rankedItems = Array.isArray(data.top_items) ? data.top_items : [];
     const top = rankedItems.map((item, index) => {
       const age = item.age_days == null ? "Возраст неизвестен" : `На площадке ${number(item.age_days)} дн.`;
@@ -55,7 +59,7 @@ export async function loadAnalytics() {
     }).join("");
     container.innerHTML = `
       <div class="kpi-grid">${metric("Карточек", number(data.items_count))}${metric("Просмотры", data.views_total == null ? "Нет данных" : number(data.views_total), "kpi-cyan")}${metric("Сделки по карточкам", data.deals_total == null ? (Number(data.local_deals_total) > 0 ? `${number(data.local_deals_total)}*` : "Нет данных") : number(data.deals_total), "kpi-violet")}${metric("EXPIRED", number(data.expired_count), "kpi-green")}</div>
-      <div class="muted">Счётчики Playerok: просмотры ${number(data.views_known_count || 0)} из ${number(data.items_count || 0)} карточек, сделки ${number(data.deals_known_count || 0)}. Общая сумма показывается только при наличии данных по всем карточкам. Дополнительно локальная история содержит ${number(data.local_deals_total || 0)} подтверждённых продаж по ${number(data.local_deals_items_count || 0)} карточкам; они отмечены отдельно и не подменяют счётчик Playerok.</div>
+      <div class="muted">Счётчики Playerok: просмотры ${number(data.views_known_count || 0)} из ${number(data.items_count || 0)} карточек, сделки ${number(data.deals_known_count || 0)}. Общая сумма показывается только при наличии данных по всем карточкам. Дополнительно локальная история содержит ${number(data.local_deals_total || 0)} подтверждённых продаж по ${number(data.local_deals_items_count || 0)} карточкам; они отмечены отдельно и не подменяют счётчик Playerok.${freshness}</div>
       <div class="section-head"><div class="section-title">Продажи и возвраты за всё время</div><div class="section-note">С момента первой синхронизации с ботом</div></div>
       <section class="panel">${data.all_time ? `<div class="kpi-grid">${metric("Подтверждено", number(data.all_time.sales_count))}${metric("Выручка", money(data.all_time.revenue), "kpi-cyan")}${metric("Возвраты", `${number(data.all_time.refund_count)} · ${money(data.all_time.refund_amount)}`, "kpi-violet")}${metric("Отмены", `${number(data.all_time.cancellation_count)} · ${money(data.all_time.cancellation_amount)}`, "kpi-green")}</div><div class="metric-row"><span class="metric-name">Без цены · продажи / возвраты / отмены</span><strong>${number(data.all_time.missing_price)} / ${number(data.all_time.refund_missing_price)} / ${number(data.all_time.cancellation_missing_price)}</strong></div><div class="metric-row"><span class="metric-name">Оплачено, ожидает завершения</span><strong>${number(data.all_time.active_count)} · ${money(data.all_time.active_amount)}</strong></div>${data.all_time.net_profit == null ? "" : `<div class="metric-row"><span class="metric-name">Чистая прибыль за всё время</span><strong>${money(data.all_time.net_profit)}</strong></div>`}<div class="muted">${number(data.all_time.missing_price)} продаж без цены · ${number(data.all_time.missing_cost || 0)} продаж без себестоимости. Возвратов без даты: ${number(data.all_time.refund_unknown_date_count || 0)}; отмен без даты: ${number(data.all_time.cancellation_unknown_date_count || 0)}. Они учитываются в общем количестве, но не распределяются по периодам. Если цена отсутствовала в сохранённой сделке, она указана в счётчике «без цены» и не входит в денежную сумму. Это локальная история синхронизированных сделок, а не полный отчёт Playerok за период до подключения бота.</div>` : `<div class="empty-state">Финансовая сводка недоступна или скрыта в настройках статистики.</div>`}</section>
       <div class="section-head"><div class="section-title">Конверсия карточек</div><div class="section-note">Сделки / просмотры</div></div>
@@ -104,7 +108,12 @@ export async function loadSellerIntelligence() {
       ? `<div class="kpi-grid">${metric("Продаж за 7 дней · прогноз", number(forecast.sales_next_7_days), "kpi-cyan")}${metric("Выручка · прогноз", money(forecast.revenue_next_7_days), "kpi-violet")}</div><div class="muted">Последние 7 дней: ${number(forecast.last_7_sales)} · предыдущие: ${number(forecast.previous_7_sales)} · изменение: ${forecast.change_percent == null ? "недостаточно данных" : `${forecast.change_percent > 0 ? "+" : ""}${number(forecast.change_percent)}%`} · уверенность: ${confidence}</div><p class="muted">${esc(forecast.disclaimer || "Оценка по истории подтверждённых сделок.")}</p>`
       : `<div class="empty-state">${esc(forecast.reason || "Недостаточно данных для прогноза.")}</div>`;
     const cards = (data.insights || []).map((insight) => `<div class="crm-card"><div class="crm-head"><strong>${esc(insight.title)}</strong><span class="tag ${insight.severity === "warning" ? "warn" : insight.severity === "success" ? "good" : ""}">${esc(insight.severity)}</span></div><p class="muted">${esc(insight.message)}</p><div class="muted">Основание: ${esc(insight.evidence)}</div></div>`).join("");
-    box.innerHTML = `${forecastHtml}<div class="section-title" style="margin-top:14px">Рекомендации продавцу</div>${cards || `<div class="empty-state">Пока нет рекомендаций.</div>`}<div class="muted">Движок: ${esc(data.engine || "rules")}. Внешняя генеративная модель не используется; рекомендации можно проверить по указанным метрикам.</div>`;
+    const metrics = data.analytics || {};
+    const metricsAge = Number.isFinite(Number(metrics.metrics_age_seconds)) ? Number(metrics.metrics_age_seconds) : null;
+    const metricsNote = metrics.metrics_collected_at
+      ? `<div class="muted">Контрольная точка метрик: ${timestamp(metrics.metrics_collected_at)}${metricsAge == null ? "" : ` · ${metricsAge < 3600 ? `${Math.max(1, Math.round(metricsAge / 60))} мин назад` : `${Math.round(metricsAge / 3600)} ч назад`}`}${metrics.metrics_stale ? " · данных давно не обновляли, рекомендации могут быть неактуальны" : ""}.</div>`
+      : `<div class="muted">Контрольная точка метрик ещё не собрана — рекомендации появятся после синхронизации каталога.</div>`;
+    box.innerHTML = `${forecastHtml}<div class="section-title" style="margin-top:14px">Рекомендации продавцу</div>${cards || `<div class="empty-state">Пока нет рекомендаций.</div>`}${metricsNote}<div class="muted">Движок: ${esc(data.engine || "rules")}. Внешняя генеративная модель не используется; рекомендации можно проверить по указанным метрикам.</div>`;
   } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 

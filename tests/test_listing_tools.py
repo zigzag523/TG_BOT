@@ -69,7 +69,10 @@ class ListingRepositoryScopeTests(Base):
         b.save_item_metric_snapshots([
             {"id": "item-x", "name": "Чужая карточка", "status": "APPROVED", "views_counter": 999, "deals_counter": 9},
         ])
-        self.assertEqual(a.item_metric_summary(), {
+        summary = a.item_metric_summary()
+        # Свежесть кэша видна в ответе: время последней контрольной точки (P2-05).
+        self.assertIsInstance(summary.pop("collected_at"), str)
+        self.assertEqual(summary, {
             "items_count": 2, "views_known_count": 2, "deals_known_count": 2,
             "views_sum": 60, "deals_sum": 3, "high_views_no_deals_count": 1, "expired_count": 1,
         })
