@@ -1886,6 +1886,106 @@ class BotService:
         items = await client.get_catalog_obtaining_types(key)
         return {"items": items}
 
+    async def _listing_catalog_expectations(self, client, category_id: str, obtaining_id: str,
+                                           cache: dict | None = None) -> dict | None:
+        """Актуальные требования каталога Playerok для пары (категория, способ получения).
+
+        Возвращает None, если каталог недоступен (403/временная ошибка): тогда создание
+        карточки не блокируется, потому что требуемые поля определить невозможно.
+        """
+        key = (category_id, obtaining_id)
+        if cache is not None and key in cache:
+            return cache[key]
+        expectation = None
+        capability = ("get_catalog_obtaining_types", "get_catalog_category", "get_catalog_data_fields")
+        if any(not callable(getattr(client, name, None)) for name in capability):
+            log.warning("listing_catalog_validation_skipped reason=catalog_not_supported")
+            if cache is not None:
+                cache[key] = None
+            return None
+        try:
+            obtaining_types = await client.get_catalog_obtaining_types(category_id)
+            category = await client.get_catalog_category(category_id)
+            raw_fields = await client.get_catalog_data_fields(category_id, obtaining_id)
+        except (ClientForbidden, ClientTransientError) as error:
+            log.warning("listing_catalog_validation_unavailable error=%s", type(error).__name__)
+        else:
+            field_defs = {}
+            for raw in raw_fields:
+                if not isinstance(raw, dict):
+                    continue
+                field_id = str(raw.get("id") or "").strip()
+                field_type = str(raw.get("type") or "").upper()
+                input_type = str(raw.get("input_type") or "INPUT").upper()
+                if not field_id or field_type != "ITEM_DATA" or input_type not in {"INPUT", "TEXTAREA"}:
+                    continue
+                field_defs[field_id] = {"label": str(raw.get("label") or field_id)[:160],
+                                        "required": bool(raw.get("required"))}
+            option_ids = {str(raw.get("id") or "").strip() for raw in (category.get("options") or [])
+                          if isinstance(raw, dict) and str(raw.get("id") or "").strip()}
+            expectation = {
+                "obtaining_ids": {str(row.get("id") or "") for row in obtaining_types if isinstance(row, dict)},
+                "fields": field_defs,
+                "option_ids": option_ids,
+            }
+        if cache is not None:
+            cache[key] = expectation
+        return expectation
+
+    async def _catalog_row_problems(self, client, items: list[dict], *, cache: dict | None = None) -> list[str]:
+        """Проверяет строки Excel по актуальному каталогу до вызова create_item.
+
+        Сервер не полагается на проверки UI/Excel: обязательные поля, принадлежность
+        способа получения категории и неизвестные ID опций отклоняются с указанием строки
+        и названия поля (задача P1-09).
+        """
+        problems: list[str] = []
+        for index, item in enumerate(items, start=1):
+            if not isinstance(item, dict):
+                problems.append(f"строка {index}: некорректные данные товара")
+                continue
+            row_no = int(item.get("_excel_row") or index + 1)
+            category_id = str(item.get("game_category_id") or "").strip()
+            obtaining_id = str(item.get("obtaining_type_id") or "").strip()
+            if not category_id or not obtaining_id:
+                problems.append(f"строка {row_no}: выберите категорию и способ получения Playerok")
+                continue
+            expectation = await self._listing_catalog_expectations(client, category_id, obtaining_id, cache)
+            if expectation is None:
+                continue                                  # каталог недоступен: решает Playerok
+            if obtaining_id not in expectation["obtaining_ids"]:
+                problems.append(f"строка {row_no}: способ получения не относится к выбранной категории")
+                continue
+            provided_fields: dict[str, str] = {}
+            for field in item.get("data_fields") or []:
+                if not isinstance(field, dict):
+                    continue
+                field_id = str(field.get("id") or "").strip()
+                if not field_id:
+                    continue
+                provided_fields[field_id] = str(field.get("value") or "")
+            unknown = sorted(set(provided_fields) - set(expectation["fields"]))
+            if unknown:
+                problems.append(f"строка {row_no}: неизвестные поля товара ({', '.join(unknown[:3])}). "
+                                "Скачайте шаблон заново")
+                continue
+            missing = [definition["label"] for field_id, definition in expectation["fields"].items()
+                       if definition["required"] and not provided_fields.get(field_id, "").strip()]
+            if missing:
+                problems.append(f"строка {row_no}: заполните обязательные поля: {', '.join(missing[:5])}")
+            option_ids = {str(option.get("id") or "").strip() for option in item.get("options") or []
+                          if isinstance(option, dict)}
+            stale_options = sorted(option_ids - expectation["option_ids"])
+            if stale_options:
+                problems.append(f"строка {row_no}: параметры категории устарели. Выберите их заново")
+        return problems
+
+    @staticmethod
+    def _catalog_problems_message(problems: list[str]) -> str:
+        head = "; ".join(problems[:3])
+        tail = f" (и ещё {len(problems) - 3})" if len(problems) > 3 else ""
+        return f"Проверка каталога Playerok не пройдена: {head}{tail}."
+
     async def miniapp_item_organization(self, telegram_id: int) -> dict:
         ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.ITEMS_LIST)
         folders = await asyncio.to_thread(ctx.scope.item_organization_folders)
@@ -2708,6 +2808,11 @@ class BotService:
         items = await asyncio.to_thread(parser, payload)
         if not items:
             raise ValueError("В Excel нет строк для обработки.")
+        # Сервер повторно сверяет строки с актуальным каталогом: обязательные поля,
+        # принадлежность способа получения категории и устаревшие ID опций.
+        problems = await self._catalog_row_problems(client, items)
+        if problems:
+            raise ValueError(self._catalog_problems_message(problems))
         if mode == "recreate":
             if len(items) > 10:
                 raise ValueError("За одну операцию можно пересоздать не более 10 карточек.")
@@ -7504,6 +7609,13 @@ class BotService:
                     return Reply("\n".join(lines), (("📋 Мои правила", "m:listing:rules_status:"),))
                 except PermissionError as error:
                     return Reply(f"🚫 {error}")
+            if mode in {"create", "recreate"}:
+                # Защита в глубину: даже подготовленный ранее файл сверяется с каталогом
+                # перед первой изменяющей операцией.
+                problems = await self._catalog_row_problems(client, list(pending.get("items") or []))
+                if problems:
+                    return Reply("❌ " + self._catalog_problems_message(problems)
+                                 + "\nФайл не отправлен в Playerok; загрузите его заново.")
             if mode == "recreate":
                 rep = await self.recreate.run(ctx, client, pending["items"], progress=progress)
                 await asyncio.to_thread(ctx.scope.log, "excel_recreate", "ok" if not rep["failed"] else "fail",
