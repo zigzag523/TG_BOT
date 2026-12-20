@@ -17,7 +17,7 @@ from bot.replies import Reply
 from core.connections import ClientForbidden, ClientTransientError
 from core.permissions import AccessDenied, Feature
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
 
 
 class CatalogOpsMixin:

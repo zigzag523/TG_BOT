@@ -23,7 +23,7 @@ from modules.excel import (build_import_template_workbook, parse_creation_workbo
                            parse_recreation_workbook)
 from modules.listing_rules import build_visual_rule, expand_rule
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
 
 
 class ListingOpsMixin:

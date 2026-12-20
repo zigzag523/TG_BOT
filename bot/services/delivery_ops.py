@@ -15,7 +15,7 @@ from core.permissions import AccessDenied, Feature
 from database.models import Plan
 from modules.customer_delivery import NAME_PREFIX, CustomerDeliveryError
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
 
 
 class DeliveryOpsMixin:

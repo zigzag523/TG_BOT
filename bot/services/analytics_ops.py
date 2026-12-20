@@ -17,7 +17,7 @@ from core.permissions import AccessDenied, Feature
 from database.repository import iso
 from modules.statistics import build_report
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
 
 
 class AnalyticsOpsMixin:

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from bot.replies import GENERIC_ERROR, Reply
 from bot.service import BotService
+from bot.services.account_ops import AccountOpsMixin
 from bot.services.analytics_ops import AnalyticsOpsMixin
 from bot.services.buyer_ops import BuyerOpsMixin
 from bot.services.catalog_ops import CatalogOpsMixin
@@ -32,6 +33,15 @@ LISTING_OPS = ROOT / "bot" / "services" / "listing_ops.py"
 LISTING_DIALOG_OPS = ROOT / "bot" / "services" / "listing_dialog_ops.py"
 PLUGIN_OPS = ROOT / "bot" / "services" / "plugin_ops.py"
 DELIVERY_OPS = ROOT / "bot" / "services" / "delivery_ops.py"
+ACCOUNT_OPS = ROOT / "bot" / "services" / "account_ops.py"
+SAFE_ERRORS = ROOT / "bot" / "safe_errors.py"
+LOGIN_FLOW = ROOT / "bot" / "login_flow.py"
+
+ACCOUNT_METHODS = (
+    "connect_begin", "connect_input", "connect_status", "disconnect", "accounts",
+    "account_switch", "account_off", "account_off_ask", "connections_info",
+    "miniapp_check_playerok_connection", "miniapp_switch_connection",
+)
 
 DELIVERY_METHODS = (
     "delivery_add", "delivery_del", "delivery_list", "delivery_toggle", "delivery_manual",
@@ -211,6 +221,28 @@ class ServiceSplitTests(unittest.TestCase):
                 self.assertTrue(hasattr(DeliveryOpsMixin, name))
                 self.assertNotIn(name, BotService.__dict__)
 
+    def test_account_operations_are_inherited_from_the_application_service(self):
+        self.assertTrue(issubclass(BotService, AccountOpsMixin))
+        for name in ACCOUNT_METHODS:
+            with self.subTest(method=name):
+                self.assertTrue(hasattr(AccountOpsMixin, name))
+                self.assertNotIn(name, BotService.__dict__)
+
+    def test_login_flow_has_no_persistence(self):
+        """Пароль и OTP не должны попадать в БД: login-flow — только память процесса."""
+        for path in (LOGIN_FLOW, ACCOUNT_OPS):
+            text = path.read_text(encoding="utf-8")
+            for forbidden in ("import sqlite3", "update_settings({\"password", "log.info(\"code=",
+                              "log.info(\"password=", "print("):
+                with self.subTest(module=path.name, forbidden=forbidden):
+                    self.assertNotIn(forbidden, text)
+
+    def test_connect_services_share_the_bot_service_log_channel(self):
+        # Диагностика и мониторинг опираются на канал bot.service; разбиение кода его не меняет.
+        for path in (ACCOUNT_OPS, SAFE_ERRORS):
+            with self.subTest(module=path.name):
+                self.assertIn('logging.getLogger("bot.service")', path.read_text(encoding="utf-8"))
+
     def test_service_module_no_longer_contains_excel_bodies(self):
         text = SERVICE.read_text(encoding="utf-8")
         for name in EXCEL_METHODS:
@@ -220,7 +252,7 @@ class ServiceSplitTests(unittest.TestCase):
 
     def test_application_services_have_no_telegram_or_direct_database_access(self):
         for path in (EXCEL_OPS, BUYER_OPS, ANALYTICS_OPS, CATALOG_OPS, LISTING_OPS,
-                     LISTING_DIALOG_OPS, PLUGIN_OPS, DELIVERY_OPS):
+                     LISTING_DIALOG_OPS, PLUGIN_OPS, DELIVERY_OPS, ACCOUNT_OPS):
             text = path.read_text(encoding="utf-8")
             for forbidden in ("import aiogram", "from aiogram", "import sqlite3",
                               "playerok.client", "from bot.service import"):

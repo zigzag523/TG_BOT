@@ -28,7 +28,7 @@ from modules.excel import (ExcelInputError, ITEM_STATUSES, STATUS_LABELS, build_
                            parse_recreation_workbook)
 from modules.listing_rules import parse_rules_workbook
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
 
 
 class ExcelOpsMixin:

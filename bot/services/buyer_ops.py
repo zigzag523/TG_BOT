@@ -15,7 +15,7 @@ from core.permissions import Feature
 from database.repository import iso
 from modules.playerok_compliance import review_text as review_playerok_text
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
 
 
 class BuyerOpsMixin:
