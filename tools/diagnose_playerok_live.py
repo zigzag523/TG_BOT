@@ -11,11 +11,13 @@ from __future__ import annotations
 import asyncio
 import getpass
 import inspect
+import os
 import re
 import sys
 from datetime import date, datetime
 from enum import Enum
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from typing import Any
 
 HEADERS = {"Apollo-Require-Preflight": "true"}
@@ -483,6 +485,16 @@ async def run(credentials: str) -> None:
     print("Скопируйте весь вывод терминала и отправьте его сюда.")
 
 
+def _load_project_env() -> Path:
+    """Читает тот же .env, что и приложение (PA_ENV_FILE), не затирая заданные переменные."""
+    from bootstrap_env import load_env_file
+
+    path = Path(os.getenv("PA_ENV_FILE", ".env"))
+    if path.is_file():
+        load_env_file(path)
+    return path
+
+
 def _load_connected_credentials() -> str:
     """Загружает выбранную сессию через PermissionService + UserScope (без обхода IDOR)."""
     from config import Config
@@ -491,7 +503,11 @@ def _load_connected_credentials() -> str:
     from database.engine import Database
     from database.repository import Repository
 
-    config = Config.from_env()
+    _load_project_env()
+    try:
+        config = Config.from_env()
+    except (KeyError, ValueError) as error:
+        raise RuntimeError(f"Ошибка конфигурации: {error}. Проверьте .env (см. .env.example).") from None
     repo = Repository(Database(config.db_path))
     perms = PermissionService(repo, config)
     telegram_id = int(input("Telegram ID пользователя, к которому подключён тестовый Playerok: ").strip())

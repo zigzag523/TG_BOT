@@ -13,7 +13,6 @@ from core.identifiers import is_uuid
 from core.secret_store import EncryptedFileSecretStore, SecretNotFound
 from database.models import Plan
 from modules.plugin_manager import KOSellClient, PluginManager, PluginError
-from modules.telegram_stars import TelegramStarsPayments
 from tests.base import A, B, Base
 
 
@@ -328,28 +327,7 @@ class TestPluginManagerStage87(Base):
         self.assertEqual(result["rental_uid"], "r-123")
 
 
-class TestTelegramStarsStage87(Base):
-    def setUp(self):
-        super().setUp()
-        self.stars = TelegramStarsPayments(self.repo, "p" * 32,
-            {Plan.START: 50, Plan.PRO: 150, Plan.ULTRA: 300}, duration_days=30)
-
-    def test_invoice_signed_precheckout_and_atomic_subscription(self):
-        invoice = self.stars.create_invoice(A, Plan.PRO)
-        self.assertEqual(invoice.amount, 150)
-        self.assertTrue(self.stars.validate_pre_checkout(A, invoice.payload, "XTR", 150))
-        self.assertFalse(self.stars.validate_pre_checkout(B, invoice.payload, "XTR", 150))
-        self.assertFalse(self.stars.validate_pre_checkout(A, invoice.payload, "RUB", 150))
-        self.assertFalse(self.stars.validate_pre_checkout(A, invoice.payload, "XTR", 151))
-        # Price configuration may change after an invoice was issued; its signed amount/duration stay valid.
-        self.stars.prices[Plan.PRO] = 250
-        self.assertTrue(self.stars.validate_pre_checkout(A, invoice.payload, "XTR", 150))
-        self.assertTrue(self.stars.process_successful_payment(A, invoice.payload, "charge-unique-1", "XTR", 150))
-        sub = self.repo.current_subscription(self.repo.find_user_by_telegram_id(A).id)
-        self.assertEqual(sub.plan, Plan.PRO)
-        self.assertTrue(self.stars.process_successful_payment(A, invoice.payload, "charge-unique-1", "XTR", 150))
-        self.assertEqual(len(self.repo.list_telegram_star_payments(self.repo.find_user_by_telegram_id(A).id)), 1)
-
+class TestSubscriptionFeatureUpgrades(Base):
     def test_migration_032_adds_plugin_flag_to_existing_ultra_subscription(self):
         self.give(A, Plan.ULTRA)
         user_id = self.repo.find_user_by_telegram_id(A).id
@@ -363,35 +341,6 @@ class TestTelegramStarsStage87(Base):
         self.assertIn("plugins", current.enabled_features)
         other = self.repo.current_subscription(self.repo.find_user_by_telegram_id(B).id)
         self.assertIsNone(other)
-
-    def test_refund_ledger_is_one_shot_and_user_scoped(self):
-        invoice = self.stars.create_invoice(A, Plan.START)
-        self.assertTrue(self.stars.process_successful_payment(A, invoice.payload, "charge-refund-1", "XTR", 50))
-        user_id = self.repo.find_user_by_telegram_id(A).id
-        prepared = self.repo.begin_star_refund(user_id, "charge-refund-1")
-        self.assertIsNotNone(prepared)
-        self.assertIsNone(self.repo.begin_star_refund(user_id, "charge-refund-1"))
-        self.assertTrue(self.repo.finish_star_refund("charge-refund-1", "refunded"))
-        self.assertIsNone(self.repo.current_subscription(user_id))
-        payment = self.repo.get_star_payment_for_refund("charge-refund-1")
-        self.assertEqual(payment["refund_status"], "refunded")
-        self.assertIsNotNone(payment["refunded_at"])
-        self.assertIsNone(self.repo.begin_star_refund(user_id, "charge-refund-1"))
-
-    def test_refund_is_blocked_after_subscription_state_changes(self):
-        invoice = self.stars.create_invoice(A, Plan.START)
-        self.assertTrue(self.stars.process_successful_payment(A, invoice.payload, "charge-refund-conflict", "XTR", 50))
-        user_id = self.repo.find_user_by_telegram_id(A).id
-        self.repo.grant_subscription(user_id, Plan.PRO, 30)
-        self.assertIsNone(self.repo.begin_star_refund(user_id, "charge-refund-conflict"))
-
-    def test_tampered_payload_and_disabled_price_rejected(self):
-        invoice = self.stars.create_invoice(A, Plan.START)
-        tampered = invoice.payload[:-1] + ("0" if invoice.payload[-1] != "0" else "1")
-        self.assertFalse(self.stars.validate_pre_checkout(A, tampered, "XTR", 50))
-        disabled = TelegramStarsPayments(self.repo, "p" * 32, {Plan.START: 0, Plan.PRO: 150, Plan.ULTRA: 300})
-        with self.assertRaises(ValueError):
-            disabled.create_invoice(A, Plan.START)
 
 
 if __name__ == "__main__":

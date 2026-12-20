@@ -1439,14 +1439,8 @@ class UserScope:
     def buyer_crm_list(self, limit: int = 100, offset: int = 0, *, sort: str = "spent") -> list[dict]:
         bounded = max(1, min(int(limit), 200))
         start = max(0, min(int(offset), 1_000_000))
-        order_by = {
-            "spent": "spent_total DESC,purchase_count DESC,last_seen_at DESC",
-            "sales": "purchase_count DESC,spent_total DESC,last_seen_at DESC",
-            "recent": "last_seen_at DESC,purchase_count DESC,spent_total DESC",
-            "average": "CASE WHEN purchase_count>0 THEN 1.0*spent_total/purchase_count ELSE 0 END DESC,"
-                       "purchase_count DESC,spent_total DESC,last_seen_at DESC",
-        }.get(str(sort or "spent").strip().lower())
-        if order_by is None:
+        order_key = str(sort or "spent").strip().lower()
+        if order_key not in {"spent", "sales", "recent", "average"}:
             raise ValueError("unsupported_buyer_sort")
         with self._db.tx(write=False) as c:
             rows = c.execute(
@@ -1467,8 +1461,14 @@ class UserScope:
                 "WHERE d.user_id=? AND (? IS NULL OR d.connection_id=?) "
                 "AND d.buyer_id IS NOT NULL AND d.buyer_id<>'' "
                 "GROUP BY d.buyer_id,p.username,p.display_name,p.segment,p.tags_json,p.note,p.updated_at "
-                f"ORDER BY {order_by},d.buyer_id ASC LIMIT ? OFFSET ?",
-                (self.user_id, *self._cxp, bounded, start),
+                # Режим сортировки передаётся параметром: SQL остаётся литералом без интерполяции,
+                # а сортировка по-прежнему выполняется в SQLite до LIMIT/OFFSET.
+                "ORDER BY CASE ? WHEN 'spent' THEN spent_total "
+                "WHEN 'sales' THEN purchase_count "
+                "WHEN 'recent' THEN last_seen_at "
+                "ELSE CASE WHEN purchase_count>0 THEN 1.0*spent_total/purchase_count ELSE 0 END END DESC,"
+                "purchase_count DESC,spent_total DESC,last_seen_at DESC,d.buyer_id ASC LIMIT ? OFFSET ?",
+                (self.user_id, *self._cxp, order_key, bounded, start),
             ).fetchall()
         return [self._buyer_profile_row(row) for row in rows]
 

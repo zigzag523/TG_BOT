@@ -8,12 +8,15 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
+# Версия миграции попадает в SQL как часть INSERT: имя файла проверяем до применения.
+_MIGRATION_NAME_RE = re.compile(r"^[0-9]{3}_[a-z0-9_]+$")
 
 
 class Database:
@@ -64,6 +67,8 @@ class Database:
             )
             done = {r["version"] for r in conn.execute("SELECT version FROM schema_migrations")}
             for file in sorted(MIGRATIONS_DIR.glob("*.sql")):
+                if not _MIGRATION_NAME_RE.fullmatch(file.stem):
+                    raise RuntimeError(f"Некорректное имя миграции: {file.name}")
                 if file.stem in done:
                     continue
                 script = file.read_text(encoding="utf-8")
