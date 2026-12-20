@@ -9,9 +9,9 @@
 |---|---|
 | Исполнитель | Arena Agent |
 | Ветка | `arena/55e0738f-tg-bot` (от `main` @ `c382e95`) |
-| Последний этап | P0 закрыт (P0-08a DONE, P0-08b за владельцем); P1-01/P1-02/P1-03/P1-04/P1-05/P1-06/P1-09 закрыты; P2-02/P2-04/P2-10 закрыты |
+| Последний этап | P0 закрыт (P0-08a DONE, P0-08b за владельцем); P1-01/P1-02/P1-03/P1-04/P1-05/P1-06/P1-09 закрыты; P2-02/P2-04/P2-05/P2-10 закрыты |
 | Статус CI | зелёный run `50638808349` — 4/4 job (`Mini App JavaScript` 16 s, `pytest 3.12` 2 m19 s, `pytest 3.11` 3 m30 s, `package` 18 s) на коммите `5da06b6`; PR-проверка `50638490489` — success |
-| HEAD | `b9a4554` + P1-05 (все изменения запушены в `origin/arena/55e0738f-tg-bot`) |
+| HEAD | `a17d2d3` (все изменения запушены в `origin/arena/55e0738f-tg-bot`) |
 | Pull request | https://github.com/zigzag523/TG_BOT/pull/5 (ветка миссии → `main`, без merge) |
 | Рабочая база/секреты | не изменялись; секреты не выводились |
 
@@ -110,25 +110,33 @@
     даёт `type=module` для браузера и `node --check`. Эквивалентность проверена пословной сверкой
     токенов (54 433 совпали), `tests/test_miniapp_modules.py` (7 тестов) проверяет граф импортов,
     размеры модулей и загрузку в Node с заглушкой DOM/Telegram.
+30. **P1-05 (фикс)** Тест «вызов без объявления или импорта» нашёл два дефекта, появившихся при
+    разделении: `bindConnectionSwitch()` вызывал `bootstrap()`, `bindQuickNav()` — `navigate()`,
+    а обе функции остались в точке входа. Ядро теперь вызывает их через реестр действий
+    `registerAppAction()`/`runAppAction()` — без циклического импорта.
+31. **P2-05** Свежесть кэша аналитики: `item_metric_summary` отдаёт `collected_at`;
+    `miniapp_seller_intelligence` — `metrics_collected_at`/`metrics_age_seconds`/`metrics_stale`;
+    снимок кошелька хранит `cached_at`, а stale-ответ сообщает `cache_age_seconds` и возраст
+    в предупреждении (неизвестное время — `None`, не ноль). Mini App показывает, что каталог
+    взят из локального снимка (и его возраст) и когда собрана контрольная точка метрик.
+    `tests/test_analytics_freshness.py` (10 тестов): устаревший и «будущий» снимок не подменяют
+    живой ответ, свежий не ходит в Playerok, повторный расчёт не дублирует снимок,
+    история не суммируется.
 
 ## Результаты последних проверок
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1192 passed, 371 subtests (включая корневой `test_sales_stats.py`) |
+| `python -m pytest -q` | 1203 passed, 371 subtests (включая корневой `test_sales_stats.py`) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |
 
 ## Следующие задачи (по приоритету)
 
-1. **P1-03** `database/repository.py` (3 618 строк): выделять подобласти `UserScope`
-   mixin-классами, сохраняя фильтр `user_id` в каждом SQL (его проверяет
-   `tools.ci_checks architecture`) и единую границу доступа.
-2. **P1-05/P2-10** Разделение `bot/miniapp/static/app.js` (3 717 строк) на модули + сценарные
-   проверки (`node --check` уже в CI и `tools/ci_checks js`).
-4. **P1-06** Расширение contract-тестов Playerok (обезличенные фикстуры ответов).
-6. **P2-05** Остаточный аудит аналитики (свежесть кэша, отсутствие двойного подсчёта).
+Открытых задач миссии нет. Всё, что осталось по бэклогу, — внешние блокировки, которые закрывает
+владелец: P0-08b (force-push после `git filter-repo`, production-ключ, перевыпуск сессий),
+P1-08 (live smoke-test реального аккаунта Playerok) и branch protection (админ-доступ GitHub).
 
 ## Выполненный рецепт переноса login-flow (шаг 9 P1-02)
 

@@ -49,7 +49,7 @@
 | P2-02 | P2 | Backup/restore на временной копии | `core/backup.py`, `tools/restore_backup.py` | копия открывается и проходит integrity_check; восстановление возвращает данные, сохраняет текущую базу, блокируется при запущенном боте | DONE | `restore_backup()` + CLI; `tests/test_restore_backup.py` 5 passed; шаг `migrations` в CI |
 | P2-03 | P2 | Воспроизводимая установка зависимостей | `requirements*.txt`, CI | чистый install на 3.11/3.12, `aiogram<3.33` | DONE | job `package` в CI |
 | P2-04 | P2 | README и актуальная документация (архитектура, установка, SecretStore, Termux, Mini App, БД, backup, тесты, troubleshooting) | `README.md`, `docs/` | документация соответствует коду | DONE | `README.md` + `docs/ARCHITECTURE|SETUP|SECRETS|DATABASE|BACKUP_RESTORE|TESTING|DEVELOPMENT|TROUBLESHOOTING|AGENT_PROGRESS.md`, обновлён `.env.example` |
-| P2-05 | P2 | Аналитика: отсутствие двойного подсчёта, «нет данных» ≠ 0, свежесть кэша | `bot/service.py`, `modules/statistics.py` | тесты на сценарии | IN_PROGRESS | баланс: `total` только при известном `frozen`; примечание CRM = CONFIRMED; регрессия в `tests/test_statistics.py`; остаётся аудит свежести кэша |
+| P2-05 | P2 | Аналитика: отсутствие двойного подсчёта, «нет данных» ≠ 0, свежесть кэша | `bot/services/analytics_ops.py`, `competitor_ops.py`, `database/repositories/scope_metrics.py` | тесты на сценарии | DONE | баланс: `total` только при известном `frozen`; примечание CRM = CONFIRMED; свежесть: `catalog_cache_age_seconds`, `metrics_age_seconds`/`metrics_stale`, `cache_age_seconds` у снимка кошелька (`cached_at`); устаревший/«будущий» снимок не подменяет Playerok; повторный расчёт не дублирует контрольную точку; `tests/test_analytics_freshness.py` (10 тестов) + `tests/test_statistics.py` |
 | P2-06 | P2 | Автовыдача: unknown/sending, повторные попытки, восстановление | `modules/auto_delivery.py` | нет двойной выдачи, нет потери шаблонов | VERIFIED | существующие тесты `test_stage87_plugins_and_stars.py` |
 | P2-07 | P2 | Плагины (KOSell, YuPay, ReSellCodes, FoxReload, G2Bulk): единые ошибки, таймауты, health | `modules/plugin_manager.py` | ключи в SecretStore, нет утечек в логах | VERIFIED | `pytest tests/test_stage87_plugins_and_stars.py tests/test_yupay_client.py tests/test_foxreload_client.py` |
 | P2-08 | P2 | Уведомления/автоматизации: дедупликация, отмена, журналы | `modules/notifications.py`, `modules/automation.py` | нет потери событий | VERIFIED | `tests/test_notifications.py` |
@@ -81,8 +81,8 @@
 | 1 | `Reply`, `GENERIC_ERROR` (нужны сервисам без циклического импорта) | `bot/replies.py` (реэкспорт из `bot.service` сохранён) | `tests/test_service_split.py::test_public_types_are_importable_from_previous_locations` |
 
 Дальнейшее дробление не требуется: в `bot/service.py` остались связные диалоговые потоки
-(`dialog_input`, `listing_input`), себестоимость/прибыль и `__init__`. Следующие крупные задачи —
-`database/repository.py` (P1-03) и `bot/miniapp/static/app.js` (P1-05). Правило переноса: методы переезжают
+(`dialog_input`, `listing_input`), себестоимость/прибыль и `__init__`. `database/repository.py` (P1-03)
+и `bot/miniapp/static/app.js` (P1-05) уже разделены миксинами и ES-модулями. Правило переноса: методы переезжают
 только вместе со своими приватными помощниками, декораторы (`@staticmethod`, `@property`)
 переносятся дословно, публичный API `BotService` не меняется, после каждого шага —
 полный `pytest` и `python -m tools.ci_checks all`.
