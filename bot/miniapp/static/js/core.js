@@ -296,6 +296,15 @@ export function connectionRows(connections, interactive = false) {
     </div>`).join("");
 }
 
+// Действия точки входа (перезагрузка данных, навигация) регистрируются в app.js:
+// ядро не импортирует экраны и точку входа, поэтому циклов импорта нет.
+const appActions = new Map();
+export function registerAppAction(name, fn) { appActions.set(name, fn); }
+export function runAppAction(name, ...args) {
+  const action = appActions.get(name);
+  return action ? action(...args) : undefined;
+}
+
 export function bindConnectionSwitch() {
   document.querySelectorAll("[data-connection-switch]").forEach((button) => button.addEventListener("click", async () => {
     const connectionId = Number(button.dataset.connectionSwitch);
@@ -304,7 +313,7 @@ export function bindConnectionSwitch() {
     try {
       const result = await api("/api/accounts/active", { method: "POST", body: { connection_id: connectionId } });
       toast(result.message || "Аккаунт переключён.");
-      await bootstrap();
+      await runAppAction("bootstrap");
     } catch (error) { toast(error.message); button.disabled = false; }
   }));
 }
@@ -372,5 +381,5 @@ export function showError(container, message) {
 }
 
 export function bindQuickNav() {
-  document.querySelectorAll("[data-go]").forEach((button) => button.addEventListener("click", () => navigate(button.dataset.go)));
+  document.querySelectorAll("[data-go]").forEach((button) => button.addEventListener("click", () => runAppAction("navigate", button.dataset.go)));
 }

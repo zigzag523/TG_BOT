@@ -25,6 +25,73 @@ MODULES = sorted(STATIC.rglob("*.js"))
 IMPORT_RE = re.compile(r"^import\s*\{([^}]*)\}\s*from\s*[\"']([^\"']+)[\"'];", re.M)
 EXPORT_RE = re.compile(r"^export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][\w$]*)", re.M)
 
+def strip_js(text: str) -> str:
+    """Убирает комментарии и текст строк/шаблонов, оставляя код внутри `${...}`."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        char = text[i]
+        if char == "/" and i + 1 < n and text[i + 1] == "/":
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif char == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        elif char in "\"'":
+            quote, i = char, i + 1
+            while i < n and text[i] != quote:
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+        elif char == "`":
+            i += 1
+            while i < n and text[i] != "`":
+                if text[i] == "\\":
+                    i += 2
+                elif text[i:i + 2] == "${":
+                    depth, i = 1, i + 2
+                    start = i
+                    while i < n and depth:
+                        depth += {"{": 1, "}": -1}.get(text[i], 0)
+                        i += 1
+                    out.append(" " + strip_js(text[start:i - 1]) + " ")
+                else:
+                    i += 1
+            i += 1
+        elif char == "/":
+            i += 1
+            while i < n and text[i] not in "/\n":
+                i += 2 if text[i] == "\\" else 1
+            i += 1
+        else:
+            out.append(char)
+            i += 1
+    return "".join(out)
+
+
+IDENT = re.compile(r"[A-Za-z_$][\w$]*")
+CALL = re.compile(r"(?<![\w.$])([A-Za-z_$][\w$]*)\s*\(")
+JS_KEYWORDS = set("""if for while switch catch function return new typeof delete void await async do else
+try finally with throw case in of instanceof yield class extends super import export const let var
+default break continue this null true false undefined static get set""".split())
+JS_GLOBALS = set("""Set Map WeakMap WeakSet Number String Object Array JSON Math Date Intl Promise Error
+TypeError RangeError RegExp Boolean Symbol BigInt parseInt parseFloat isNaN isFinite encodeURIComponent
+decodeURIComponent setTimeout clearTimeout setInterval clearInterval queueMicrotask fetch FormData Blob
+File FileReader URL URLSearchParams AbortController AbortSignal crypto alert confirm prompt
+structuredClone requestAnimationFrame cancelAnimationFrame console window document localStorage
+sessionStorage navigator performance CustomEvent Event Image TextDecoder TextEncoder atob btoa
+matchMedia open close print Uint8Array Uint16Array Uint32Array Int8Array Int16Array Float32Array
+Float64Array WebSocket MutationObserver IntersectionObserver ResizeObserver getComputedStyle""".split())
+DECLARATION_PATTERNS = (
+    re.compile(r"function\s+([A-Za-z_$][\w$]*)"),
+    re.compile(r"class\s+([A-Za-z_$][\w$]*)"),
+    re.compile(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)"),
+    re.compile(r"([A-Za-z_$][\w$]*)\s*=>"),
+    re.compile(r"\bcatch\s*\(\s*([A-Za-z_$][\w$]*)"),
+    re.compile(r"([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function|\()"),
+)
+PARAM_LISTS = (re.compile(r"function\s*[A-Za-z_$]*\s*\(([^)]*)\)", re.S),
+               re.compile(r"\(([^()]*)\)\s*=>"))
+
+
 EXPECTED_SCREENS = {
     "home": "renderHome",
     "items": "renderItems",
@@ -84,6 +151,8 @@ for (const [name, fn] of Object.entries(screens)) {
 }
 await import(`${base}/app.js`);
 if (!listeners.some(([type]) => type === "keydown")) throw new Error("обвязка событий не выполнена");
+if (typeof core.registerAppAction !== "function") throw new Error("нет реестра действий ядра");
+if (core.runAppAction("missing-action") !== undefined) throw new Error("реестр действий вернул лишнее");
 console.log("mini app modules: OK");
 """
 
@@ -129,6 +198,27 @@ class ModuleLayoutTests(unittest.TestCase):
                 imported = {name.strip().split(" as ")[0] for name in names.split(",") if name.strip()}
                 missing = imported - exported[target]
                 self.assertEqual(missing, set(), f"{path.name}: {spec} не экспортирует {sorted(missing)}")
+
+
+    def test_no_call_without_declaration_or_import(self):
+        """Каждый вызов вида `foo(...)` объявлен в модуле или импортирован из другого."""
+        problems = []
+        for path in MODULES:
+            raw = path.read_text(encoding="utf-8")
+            declared: set[str] = set()
+            for names, _spec in IMPORT_RE.findall(raw):
+                declared.update(name.strip().split(" as ")[-1].strip() for name in names.split(",") if name.strip())
+            code = strip_js(raw)
+            for pattern in DECLARATION_PATTERNS:
+                declared.update(pattern.findall(code))
+            for pattern in PARAM_LISTS:
+                for group in pattern.findall(code):
+                    declared.update(IDENT.findall(group))
+            for call in dict.fromkeys(CALL.findall(code)):
+                if call in JS_KEYWORDS or call in JS_GLOBALS or call in declared:
+                    continue
+                problems.append(f"{path.name}: {call}()")
+        self.assertEqual(problems, [], "вызовы без объявления/импорта: " + ", ".join(problems))
 
     def test_no_duplicate_exports(self):
         for path in MODULES:
