@@ -59,7 +59,12 @@
     `bot/services/plugin_ops.py::PluginOpsMixin`; `service.py` 6 892 → 6 616 строк (−36 %).
 20. **P1-02 (шаг 8)** Автовыдача и склады (22 метода, 374 строки) вынесены в
     `bot/services/delivery_ops.py::DeliveryOpsMixin`; `service.py` 6 616 → 6 222 строки (−40 %).
-21. **P1-04** Module Registry проверяет себя при создании: уникальные ключи и функции,
+21. **P0-08a** Ротация ключа готова и проверена: `core.secret_store.reencrypt_all()` сначала
+    валидирует все файлы и только затем перешифровывает; CLI `python -m tools.rotate_secret_key`
+    (`--dry-run`, `--apply`, `--new-key-file` 0600) не печатает ни ключи, ни секреты.
+    `python -m tools.secret_history_audit` перечисляет коммиты с секретами без содержимого.
+    Runbook: `docs/SECRET_HISTORY_PURGE.md` (`tests/test_secret_rotation.py`, 13 тестов).
+22. **P1-04** Module Registry проверяет себя при создании: уникальные ключи и функции,
     тариф модуля обязан совпадать с `FEATURE_MIN_PLAN`; добавлены `by_feature()` и
     `available(ctx)` (фильтр для меню, не авторизация). `tests/test_module_registry.py`.
 
@@ -67,7 +72,7 @@
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1123 passed, 258 subtests (включая корневой `test_sales_stats.py`) |
+| `python -m pytest -q` | 1136 passed, 258 subtests (включая корневой `test_sales_stats.py`) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |
@@ -103,9 +108,11 @@
 
 ## Блокировки
 
-1. **P0-08** — 15 файлов `secret_store/*.secret` остаются в истории Git (`c382e95`).
-   Нужны: прямое разрешение владельца, ротация `PA_SECRET_ENCRYPTION_KEY`, перевыпуск
-   сессий Playerok. Без разрешения история не переписывалась.
+1. **P0-08b** — 15 файлов `secret_store/*.secret` остаются в истории Git (`f3c7524`, `c382e95`).
+   **Разрешение владельца получено (2026-12-20).** Осталось выполнить на стороне владельца:
+   ротация ключа в production (`python -m tools.rotate_secret_key --apply`), перевыпуск
+   сессий Playerok, затем `git filter-repo` и force-push `main` + веток. Агенту запрещён
+   push в другие ветки и недоступен production-ключ. Runbook: `docs/SECRET_HISTORY_PURGE.md`.
 2. **P1-08** — live smoke-test Playerok: нет тестового аккаунта; реальные мутации запрещены.
 3. **P0-06 (branch protection)** — обязательные проверки для merge требуют админ-доступа
    к настройкам репозитория; workflow добавлен, правила защиты не менялись.

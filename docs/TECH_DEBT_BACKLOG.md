@@ -20,7 +20,8 @@
 | P0-05 | P0 | Проверка PR #4 (баланс/способы получения/телефон); исправлен конфликт флагов телефона | `playerok/client.py` | явный True важнее явного False из другой обёртки SDK | VERIFIED | `pytest tests/test_playerok_client.py tests/test_balance.py` 82 passed |
 | P0-06 | P0 | GitHub Actions CI (pytest 3.11/3.12, syntax, imports, architecture, secrets, migrations, JS) | `.github/workflows/ci.yml`, `tools/ci_checks.py` | workflow запускается на PR и main, реальный зелёный run | DONE | run #50628813181 — success, 4/4 job (branch protection не настраивалась, см. блокировки) |
 | P0-07 | P0 | SecretStore: не отслеживать runtime-секреты, правила `.gitignore`, README каталога | `.gitignore`, `secret_store/` | `git ls-files` не содержит `*.secret`, файлы на диске сохранены | DONE | commit `0ff0548`, проверка `tools.ci_checks secrets` |
-| P0-08 | P0 | Секреты в истории Git (15 файлов в коммите `c382e95`) | Git history, ротация ключей | нужна ротация `PA_SECRET_ENCRYPTION_KEY` и перевыпуск сессий + разрешение владельца на rewrite | BLOCKED_EXTERNAL | необратимая операция с историей запрещена без прямого разрешения |
+| P0-08a | P0 | Ротация `PA_SECRET_ENCRYPTION_KEY` без потери секретов | `core/secret_store.py`, `tools/rotate_secret_key.py` | перешифрование проверяет все файлы до записи, при повреждении ничего не меняет; старый ключ перестаёт читать хранилище | DONE | `reencrypt_all(dry_run=…)`, CLI `--dry-run/--apply`, `--new-key-file` (0600); `tests/test_secret_rotation.py` 13 passed |
+| P0-08b | P0 | Очистка истории Git от `secret_store/*.secret` и `.env` | Git history, `main` | разрешение владельца получено; нужен force-push в `main` и все ветки (агенту запрещён), плюс production-ключ и перевыпуск сессий | BLOCKED_EXTERNAL | runbook `docs/SECRET_HISTORY_PURGE.md`; аудит `python -m tools.secret_history_audit` находит 30 добавлений (15 файлов, коммиты `f3c7524`, `c382e95`) |
 | P0-09 | P0 | Mock обязан реализовывать порты (`get_balance`, `list_my_deals`) | `playerok/mock.py` | демо-режим не падает на балансе | DONE | новый тест `test_mock_client_exposes_balance_and_paginated_deals_from_ports` |
 | P0-10 | P0 | Аудит безопасности Mini App: initData HMAC, Origin, one-shot токены, rate limit, team roles | `bot/miniapp/` | все изменяющие роуты проверяют Origin; токены одноразовые | VERIFIED | аудит + существующие тесты `test_miniapp_auth.py`, `test_miniapp_server.py` |
 | P0-11 | P0 | Аудит IDOR / `UserScope` / `authorize()` | `core/`, `database/repository.py` | любой SQL в `UserScope` фильтрует `user_id` | DONE | структурный тест + `tools.ci_checks architecture` |
@@ -80,9 +81,11 @@
 
 ## Внешние блокировки
 
-1. **P0-08** — 15 файлов `secret_store/*.secret` остаются в истории Git (коммит `c382e95`).
-   Требуется: ротация `PA_SECRET_ENCRYPTION_KEY`, перевыпуск сессий Playerok и прямое
-   разрешение владельца на очистку истории (`filter-repo`/BFG). Без разрешения не выполнялось.
+1. **P0-08b** — 15 файлов `secret_store/*.secret` остаются в истории Git (коммиты `f3c7524`,
+   `c382e95`). **Разрешение владельца получено.** Осталось: ротация ключа в production
+   (`tools/rotate_secret_key`), перевыпуск сессий Playerok (email-коды) и force-push в `main`
+   после `git filter-repo`. Агент не выполняет force-push в `main` и не имеет production-ключа;
+   пошаговый runbook: `docs/SECRET_HISTORY_PURGE.md`.
 2. **P1-08** — live smoke-test Playerok: нет тестового аккаунта, реальные мутации запрещены
    без отдельного разрешения владельца.
 3. **P0-06** — «обязательные проверки для merge» (branch protection) требуют
