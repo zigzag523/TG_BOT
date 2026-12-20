@@ -1,0 +1,8 @@
+{
+  "_comment": "Обезличенные выдержки из баланса Playerok. Ключевой контракт: отсутствующее поле != 0.",
+  "full": {"value": "1250.00", "available": "1000.00", "frozen": "250.00", "withdrawable": "900.00", "pending_income": "50.00"},
+  "without_frozen": {"available": "1000.00", "withdrawable": "900.00"},
+  "explicit_zero": {"available": "0.00", "frozen": "0.00", "value": "0.00"},
+  "aliases": {"total_balance": "10.00", "spendable_balance": "8.00", "locked_balance": "2.00", "withdrawable_balance": "7.00"},
+  "empty": {}
+}

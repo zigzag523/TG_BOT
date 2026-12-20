@@ -286,7 +286,9 @@ def _translate(error: BaseException) -> ClientError:
     # (несовпадение сигнатур SDK, секретов там нет). Текст остальных ошибок может содержать токен — не передаём.
     name = f"{type(error).__module__}.{type(error).__name__}"
     status = getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
-    if status in (400, 422) or any(token in name.casefold() for token in ("validation", "invalidinput", "badrequest")):
+    if status in (400, 409, 422) or any(token in name.casefold() for token in ("validation", "invalidinput", "badrequest")):
+        # 409 — конфликт состояния (например, карточка уже изменена): это не временный сбой,
+        # повторять автоматически нельзя, решение принимает пользователь.
         return ClientValidationError("Playerok отклонил введённые данные.")
     detail = f" status={status}" if isinstance(status, int) else ""
     if isinstance(error, (TypeError, AttributeError)):

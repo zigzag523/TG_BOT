@@ -85,12 +85,20 @@
 26. **P1-04** Module Registry проверяет себя при создании: уникальные ключи и функции,
     тариф модуля обязан совпадать с `FEATURE_MIN_PLAN`; добавлены `by_feature()` и
     `available(ctx)` (фильтр для меню, не авторизация). `tests/test_module_registry.py`.
+27. **P1-06** Contract-тесты Playerok на обезличенных фикстурах (`tests/fixtures/playerok/`):
+    баланс (отсутствующий `frozen` ≠ 0, явный ноль = 0, псевдонимы полей, приоритет raw),
+    сделки (сумма из `transaction`, а не текущая цена карточки; `refund_at` у ROLLED_BACK),
+    карточки (счётчики, дата одобрения в UTC, неизвестный статус не угадывается),
+    obtaining types, ошибки 401/403/400/409/422/429/5xx/сеть. Мета-тесты: каждый метод порта
+    есть в client и mock и упомянут в тестах. `409` теперь `ClientValidationError`
+    (конфликт состояния не повторяется автоматически). Плюс стабилизирован флейки
+    `tests/test_listener.py` (ожидание самого уведомления вместо статуса).
 
 ## Результаты последних проверок
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1144 passed, 336 subtests (включая корневой `test_sales_stats.py`) |
+| `python -m pytest -q` | 1175 passed, 371 subtests (включая корневой `test_sales_stats.py`) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |
