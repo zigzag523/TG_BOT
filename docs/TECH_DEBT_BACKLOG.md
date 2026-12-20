@@ -1,0 +1,67 @@
+# TG_BOT — единый бэклог технического долга
+
+Обновляется по каждой задаче миссии. Статусы: `TODO`, `IN_PROGRESS`, `BLOCKED_EXTERNAL`,
+`IMPLEMENTED`, `VERIFIED`, `DONE`.
+
+Правило: `DONE` — критерии приёмки выполнены и подтверждены проверкой (тест/CI/команда).
+`VERIFIED` — реализовано и проверено тестом, но требует ручной/live-приёмки владельцем.
+`BLOCKED_EXTERNAL` — невозможно завершить без внешней системы или разрешения владельца.
+
+Ветка миссии: `arena/55e0738f-tg-bot` (от `main` @ `c382e95`).
+
+## P0 — критическая надёжность
+
+| ID | Приоритет | Задача | Компоненты | Критерии приёмки | Статус | Проверки |
+|---|---|---|---|---|---|---|
+| P0-01 | P0 | Восстановить отсутствующий модуль `config.py` (`Config`, `from_env`, `connection_limit`) | `config.py`, `.gitignore`, весь проект | приложение и тесты запускаются с чистого checkout; `.gitignore` не скрывает исходники | DONE | `pytest` 1063 passed; commit `0ff0548` |
+| P0-02 | P0 | Удалить мёртвый `modules/telegram_stars.py` и устаревшие Stars-тесты (после миграции 043) | `modules/`, `tests/` | нет кода, ссылающегося на удалённый ledger | DONE | `pytest tests/test_stage87_plugins_and_stars.py` 16 passed; commit `0ff0548` |
+| P0-03 | P0 | Проверка PR #2 (история кошелька): `filter.userId` своего аккаунта, persisted GET только при Forbidden, без подмены 403 | `playerok/client.py` | 403 не маскируется, читается только собственный аккаунт | VERIFIED | PR #2 смёржен в ветку миссии; `pytest tests/test_playerok_client.py` 70 passed |
+| P0-04 | P0 | Проверка PR #3 (Buyer CRM): покупки = только `CONFIRMED`, нормализация UUID, миграция 045 без потери заметок | `core/identifiers.py`, `database/` | PAID/SENT/ROLLED_BACK/FAILED не увеличивают покупки; заметки сохраняются | VERIFIED | merge PR #3; миграция проверена на временной БД в CI |
+| P0-05 | P0 | Проверка PR #4 (баланс/способы получения/телефон); исправлен конфликт флагов телефона | `playerok/client.py` | явный True важнее явного False из другой обёртки SDK | VERIFIED | `pytest tests/test_playerok_client.py tests/test_balance.py` 82 passed |
+| P0-06 | P0 | GitHub Actions CI (pytest 3.11/3.12, syntax, imports, architecture, secrets, migrations, JS) | `.github/workflows/ci.yml`, `tools/ci_checks.py` | workflow запускается на PR и main, реальный зелёный run | IN_PROGRESS | run #50628813181 |
+| P0-07 | P0 | SecretStore: не отслеживать runtime-секреты, правила `.gitignore`, README каталога | `.gitignore`, `secret_store/` | `git ls-files` не содержит `*.secret`, файлы на диске сохранены | DONE | commit `0ff0548`, проверка `tools.ci_checks secrets` |
+| P0-08 | P0 | Секреты в истории Git (15 файлов в коммите `c382e95`) | Git history, ротация ключей | нужна ротация `PA_SECRET_ENCRYPTION_KEY` и перевыпуск сессий + разрешение владельца на rewrite | BLOCKED_EXTERNAL | необратимая операция с историей запрещена без прямого разрешения |
+| P0-09 | P0 | Mock обязан реализовывать порты (`get_balance`, `list_my_deals`) | `playerok/mock.py` | демо-режим не падает на балансе | DONE | новый тест `test_mock_client_exposes_balance_and_paginated_deals_from_ports` |
+| P0-10 | P0 | Аудит безопасности Mini App: initData HMAC, Origin, one-shot токены, rate limit, team roles | `bot/miniapp/` | все изменяющие роуты проверяют Origin; токены одноразовые | VERIFIED | аудит + существующие тесты `test_miniapp_auth.py`, `test_miniapp_server.py` |
+| P0-11 | P0 | Аудит IDOR / `UserScope` / `authorize()` | `core/`, `database/repository.py` | любой SQL в `UserScope` фильтрует `user_id` | DONE | структурный тест + `tools.ci_checks architecture` |
+| P0-12 | P0 | Проверка объявленного размера листа Excel (обход через `<dimension>`) | `modules/excel.py`, тест | файл с раздутым dimension отклоняется до openpyxl | DONE | `pytest tests/test_excel.py` 69 passed |
+
+## P1 — архитектура и надёжность
+
+| ID | Приоритет | Задача | Компоненты | Критерии приёмки | Статус | Проверки |
+|---|---|---|---|---|---|---|
+| P1-01 | P1 | Устойчивое SQLite-хранилище фоновых заданий Mini App | `bot/miniapp/`, `database/` | job_id/состояние/прогресс/ошибка/idempotency сохраняются после рестарта; lease от повторного запуска | TODO | — |
+| P1-02 | P1 | Разделение `bot/service.py` (10 406 строк) на application services | `bot/service.py`, новые `bot/services/*` | публичные методы и поведение неизменны; нет циклических импортов | TODO | — |
+| P1-03 | P1 | Разделение `database/repository.py` (3 618 строк) по предметным областям | `database/repository.py` | единая граница `UserScope`, один SQL на операцию | TODO | — |
+| P1-04 | P1 | Доведение Module Registry (`modules/contracts.py`, `registry.py`) | `modules/` | контракты зависимостей, отсутствие Telegram-импортов | TODO | — |
+| P1-05 | P1 | Разделение `bot/miniapp/static/app.js` (3 717 строк) на JS-модули | `bot/miniapp/static/` | экраны и API-маршруты без регрессий, `node --check` для каждого файла | TODO | — |
+| P1-06 | P1 | Contract tests Playerok: фикстуры обезличенных ответов, соответствие adapter↔mock↔ports | `playerok/`, `tests/` | новый метод = Protocol + client + mock + тест | IN_PROGRESS | `test_ports_contract.py`, `tools.ci_checks architecture` сверяет mock и порты |
+| P1-07 | P1 | Обработка ошибок Playerok (401/403/429/5xx/timeout/неполный JSON) | `playerok/client.py` | мутации не повторяются, чтения — по правилам | VERIFIED | `tests/test_playerok_client.py` |
+| P1-08 | P1 | Live smoke-test Playerok | внешняя система | реальный аккаунт и разрешение владельца | BLOCKED_EXTERNAL | нет тестового аккаунта в среде |
+| P1-09 | P1 | Roblox/Excel: полнота обязательных параметров категории, серверная проверка | `modules/excel.py`, `bot/service.py`, Mini App | создание карточки невозможно без обязательных полей; ошибка называет поле | TODO | — |
+
+## P2 — production readiness
+
+| ID | Приоритет | Задача | Компоненты | Критерии приёмки | Статус | Проверки |
+|---|---|---|---|---|---|---|
+| P2-01 | P2 | Миграции: пустая БД, повторный запуск, пошаговое применение, integrity, foreign keys | `database/` | автоматическая проверка в CI | DONE | `python -m tools.ci_checks migrations` (45 миграций) |
+| P2-02 | P2 | Backup/restore на временной копии | `core/backup.py` | копия открывается и проходит integrity_check | DONE | проверка в `tools.ci_checks migrations` |
+| P2-03 | P2 | Воспроизводимая установка зависимостей | `requirements*.txt`, CI | чистый install на 3.11/3.12, `aiogram<3.33` | DONE | job `package` в CI |
+| P2-04 | P2 | README и актуальная документация (архитектура, установка, SecretStore, Termux, Mini App, БД, backup, тесты, troubleshooting) | `README.md`, `docs/` | документация соответствует коду | IN_PROGRESS | — |
+| P2-05 | P2 | Аналитика: отсутствие двойного подсчёта, «нет данных» ≠ 0, свежесть кэша | `bot/service.py`, `modules/statistics.py` | тесты на сценарии | TODO | — |
+| P2-06 | P2 | Автовыдача: unknown/sending, повторные попытки, восстановление | `modules/auto_delivery.py` | нет двойной выдачи, нет потери шаблонов | VERIFIED | существующие тесты `test_stage87_plugins_and_stars.py` |
+| P2-07 | P2 | Плагины (KOSell, YuPay, ReSellCodes, FoxReload, G2Bulk): единые ошибки, таймауты, health | `modules/plugin_manager.py` | ключи в SecretStore, нет утечек в логах | VERIFIED | `pytest tests/test_stage87_plugins_and_stars.py tests/test_yupay_client.py tests/test_foxreload_client.py` |
+| P2-08 | P2 | Уведомления/автоматизации: дедупликация, отмена, журналы | `modules/notifications.py`, `modules/automation.py` | нет потери событий | VERIFIED | `tests/test_notifications.py` |
+| P2-09 | P2 | Мониторинг (Operations Health, Seller Radar, healthcheck) без секретов | `modules/operations_health.py`, `tools/healthcheck.py` | health не печатает секреты | VERIFIED | существующие тесты |
+| P2-10 | P2 | Разделение Mini App JS и сценарные проверки | см. P1-05 | — | TODO | — |
+
+## Внешние блокировки
+
+1. **P0-08** — 15 файлов `secret_store/*.secret` остаются в истории Git (коммит `c382e95`).
+   Требуется: ротация `PA_SECRET_ENCRYPTION_KEY`, перевыпуск сессий Playerok и прямое
+   разрешение владельца на очистку истории (`filter-repo`/BFG). Без разрешения не выполнялось.
+2. **P1-08** — live smoke-test Playerok: нет тестового аккаунта, реальные мутации запрещены
+   без отдельного разрешения владельца.
+3. **P0-06** — «обязательные проверки для merge» (branch protection) требуют
+   административного доступа к настройкам репозитория; workflow добавлен, правила защиты
+   не менялись.
