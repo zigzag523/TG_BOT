@@ -72,14 +72,15 @@ from database.repository import (ConnectionConflictError, ConnectionLimitError, 
                                  LicenseRevoked, Repository, UserBlockedError, iso)
 
 from bot.dialog_state import DIALOG_TTL, DialogState
-from bot.replies import GENERIC_ERROR, Reply          # noqa: F401 — публичный реэкспорт для обработчиков
+from bot.safe_value import safe_metric_int as _safe_metric_int   # noqa: F401 — прежнее имя
+from bot.replies import DENIED_OWNER, GENERIC_ERROR, Reply   # noqa: F401 — реэкспорт для обработчиков
+from bot.services.analytics_ops import AnalyticsOpsMixin
 from bot.services.buyer_ops import BuyerOpsMixin
 from bot.services.excel_ops import ExcelOpsMixin
 
 log = logging.getLogger(__name__)
 
 BOT_VERSION = "stage129-stage2-functions-hardened"
-DENIED_OWNER = "🚫 Команда доступна только владельцу."
 ITEM_STATUS_RE = re.compile(r"^[A-Z_]{3,30}$")
 ITEMS_PAGE, ITEMS_MAX_PAGE = 20, 25
 EXCEL_DUPLICATE_DETAILS_LIMIT = 10  # один стандартный пакет; полный поиск — отдельная кнопка «Дубли»
@@ -256,20 +257,6 @@ def _fmt_money(value: float) -> str:
     return f"{value:,.2f}".replace(",", " ").rstrip("0").rstrip(".") + " ₽"
 
 
-def _safe_metric_int(value) -> int | None:
-    """Безопасно нормализует целочисленные счётчики Playerok без усечения дробей."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = Decimal(str(value).strip())
-        if (not number.is_finite() or number != number.to_integral_value()
-                or number > 9_223_372_036_854_775_807):
-            return None
-        return max(0, int(number))
-    except (InvalidOperation, TypeError, ValueError, OverflowError):
-        return None
-
-
 def _exact_positive_price(value) -> int:
     """Цена Playerok должна быть положительным целым числом; дроби не обрезаем молча."""
     try:
@@ -281,7 +268,7 @@ def _exact_positive_price(value) -> int:
         raise ValueError("Цена должна быть положительным целым числом.") from None
 
 
-class BotService(ExcelOpsMixin, BuyerOpsMixin):
+class BotService(ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixin):
     def __init__(self, repo: Repository, perms: PermissionService, users: UserService,
                  licenses: LicenseService, connections: ConnectionManager, config: Config, mock=None, auth=None,
                  listeners=None, delivery=None, relist=None, auto_replies=None, customer_delivery=None,
@@ -1647,21 +1634,6 @@ class BotService(ExcelOpsMixin, BuyerOpsMixin):
             ),
         }
 
-    async def miniapp_item_testimonial_stats(self, telegram_id: int, item_id: str) -> dict:
-        """Отзывы и рейтинг собственной карточки; чужие ID не раскрывают статистику."""
-        item_key = str(item_id or "").strip()
-        if not item_key or len(item_key) > 128:
-            raise ValueError("invalid_item_id")
-        _ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
-        item = await client.get_item(item_key)
-        if item.get("is_mine") is not True:
-            owner_id = str(item.get("owner_id") or "")
-            own_id = str(await client.whoami())
-            if not owner_id or owner_id != own_id:
-                raise AccessDenied("item_not_owned", "Статистика доступна только для ваших карточек.")
-        stats = await client.get_item_testimonial_stats(item_key)
-        return {"item_id": item_key, "reviews_count": stats.get("reviews_count"),
-                "rating": stats.get("rating"), "source": "Playerok"}
 
     async def miniapp_items(self, telegram_id: int, *, status: str = "ALL", page: int = 1) -> dict:
         """Read-only paginated own-items data for Mini App. Search is applied client-side to this page."""
@@ -2003,387 +1975,6 @@ class BotService(ExcelOpsMixin, BuyerOpsMixin):
         await asyncio.to_thread(ctx.scope.log, "item_organization_save", "ok", f"item_id={item_key}")
         return {"item": saved, "message": "Организация карточки сохранена."}
 
-    async def miniapp_analytics(self, telegram_id: int) -> dict:
-        """Live-метрики карточек и финансовая история активного аккаунта пользователя."""
-        ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
-        now_utc = self.repo.clock().astimezone(timezone.utc)
-        items: list[dict] | None = None
-        catalog_source = "playerok"
-        catalog_cache_age_seconds: int | None = None
-        try:
-            settings = await asyncio.to_thread(ctx.scope.get_settings)
-            cached_catalog = await asyncio.to_thread(ctx.scope.items_cache_list)
-            metric_snapshot = await asyncio.to_thread(ctx.scope.latest_item_metric_snapshot)
-
-            def parsed_utc(value: object) -> datetime | None:
-                if not isinstance(value, str) or not value:
-                    return None
-                try:
-                    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-                except (TypeError, ValueError, OverflowError):
-                    return None
-                return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
-
-            catalog_synced = parsed_utc(settings.get("own_items_catalog_synced_at"))
-            metrics_collected = parsed_utc(metric_snapshot.get("collected_at"))
-            catalog_age = (now_utc - catalog_synced).total_seconds() if catalog_synced else None
-            metrics_age = (now_utc - metrics_collected).total_seconds() if metrics_collected else None
-            cached_ids = {str(row.get("id") or "") for row in cached_catalog if row.get("id")}
-            snapshot_rows = metric_snapshot.get("items") if isinstance(metric_snapshot, dict) else []
-            snapshot_by_id = {
-                str(row.get("id") or ""): row for row in snapshot_rows
-                if isinstance(row, dict) and row.get("id")
-            } if isinstance(snapshot_rows, list) else {}
-            # Reuse only a full, matching catalog and a metric batch younger than 30 minutes.
-            # A partial cache or mismatched IDs always falls back to Playerok pagination.
-            cache_is_complete = bool(cached_catalog) and cached_ids == set(snapshot_by_id)
-            if (catalog_age is not None and 0 <= catalog_age <= 1800
-                    and metrics_age is not None and 0 <= metrics_age < 1800
-                    and cache_is_complete):
-                items = [{**row,
-                          "views_counter": snapshot_by_id[str(row["id"])].get("views_counter"),
-                          "deals_counter": snapshot_by_id[str(row["id"])].get("deals_counter")}
-                         for row in cached_catalog]
-                catalog_source = "snapshot_cache"
-                catalog_cache_age_seconds = max(0, int(metrics_age))
-        except Exception as error:  # noqa: BLE001 — повреждённый кэш не должен ломать аналитику
-            log.debug("miniapp_analytics_cache_read: %s", type(error).__name__)
-        if items is None:
-            items = await self._fetch_all_items(client, None)
-        history = await asyncio.to_thread(ctx.scope.item_metric_history, 1000)
-        local_sales_by_item = await asyncio.to_thread(ctx.scope.item_success_counts)
-        if catalog_source == "snapshot_cache":
-            # The cached batch is the current sample, not the previous one; exclude it
-            # so views_delta is calculated against an older sample (or remains unknown).
-            current_sample_at = str(metric_snapshot.get("collected_at") or "")
-            history = [row for row in history if str(row.get("collected_at") or "") < current_sample_at]
-        previous: dict[str, dict] = {}
-        for row in history:
-            previous.setdefault(str(row["item_id"]), row)
-
-        view_values = [_safe_metric_int(item.get("views_counter")) for item in items]
-        deal_values = [_safe_metric_int(item.get("deals_counter")) for item in items]
-        # Do not report a partial sum as the total: a missing Playerok counter is
-        # unknown data, not zero. Per-card values remain available in top_items.
-        views_known = sum(value is not None for value in view_values)
-        deals_known = sum(value is not None for value in deal_values)
-        metrics_complete = bool(items) and views_known == len(items) and deals_known == len(items)
-        total_views = sum(value for value in view_values if value is not None) if views_known == len(items) and items else None
-        total_deals = sum(value for value in deal_values if value is not None) if deals_known == len(items) and items else None
-        expired_count = sum(str(item.get("status") or "").upper() == "EXPIRED" for item in items)
-        no_deals = sum(views is not None and deals is not None and views >= 30 and deals == 0
-                       for views, deals in zip(view_values, deal_values))
-        top = sorted(items, key=lambda item: (
-            _safe_metric_int(item.get("views_counter")) is not None,
-            _safe_metric_int(item.get("views_counter")) if _safe_metric_int(item.get("views_counter")) is not None else -1,
-        ), reverse=True)[:20]
-        top_items = []
-        for item in top:
-            old = previous.get(str(item.get("id")))
-            views = _safe_metric_int(item.get("views_counter"))
-            deals = _safe_metric_int(item.get("deals_counter"))
-            delta = None
-            if old and old.get("views") is not None and views is not None:
-                old_views = _safe_metric_int(old.get("views"))
-                delta = views - old_views if old_views is not None else None
-            published_at = item.get("approval_date")
-            created_at = item.get("created_at")
-            age_source = "published" if published_at else "created" if created_at else None
-            age_days = None
-            age_value = published_at or created_at
-            if age_value:
-                try:
-                    age_dt = datetime.fromisoformat(str(age_value).replace("Z", "+00:00"))
-                    if age_dt.tzinfo is None:
-                        age_dt = age_dt.replace(tzinfo=timezone.utc)
-                    age_days = max(0, int((now_utc - age_dt.astimezone(timezone.utc)).total_seconds() // 86400))
-                except (TypeError, ValueError):
-                    age_days = None
-            top_items.append({
-                "id": str(item.get("id") or "")[:128],
-                "name": str(item.get("name") or "Без названия")[:180],
-                "status": str(item.get("status") or "UNKNOWN")[:40].upper(),
-                "views": views,
-                "deals": deals if deals is not None else local_sales_by_item.get(str(item.get("id") or "")),
-                "deals_source": "playerok" if deals is not None else (
-                    "local_history" if str(item.get("id") or "") in local_sales_by_item else None
-                ),
-                "conversion_percent": round(deals / views * 100, 2) if views and views > 0 and deals is not None else None,
-                "views_delta": delta,
-                "created_at": created_at,
-                "published_at": published_at,
-                "age_days": age_days,
-                "age_source": age_source,
-            })
-
-        from modules.statistics import _timezone_for
-        from sales_stats import period_bounds
-        tz, _tz_name = _timezone_for(ctx.scope)
-        start, end = period_bounds("month", now_utc.astimezone(tz))
-        start_iso, end_iso = iso(start.astimezone(timezone.utc)), iso(end.astimezone(timezone.utc))
-
-        sales = None
-        all_time = None
-        sales_ctx = self._optional_feature_context(telegram_id, Feature.SALES_STATS)
-        if sales_ctx is not None:
-            stats_settings = await asyncio.to_thread(sales_ctx.scope.get_settings)
-            if stats_settings.get("stats_visible", True) is not False:
-                sold_count, revenue, missing_price = await asyncio.to_thread(
-                    sales_ctx.scope.period_summary, "success_at", start_iso, end_iso)
-                waiting_count, waiting_total, waiting_missing = await asyncio.to_thread(
-                    sales_ctx.scope.active_summary)
-                sales = {
-                    "period_days": 30,
-                    "confirmed_count": sold_count,
-                    "revenue": round(revenue, 2),
-                    "missing_price_count": missing_price,
-                    "waiting_count": waiting_count,
-                    "waiting_total": round(waiting_total, 2),
-                }
-                all_start = "0001-01-01T00:00:00Z"
-                all_end = iso(now_utc + timedelta(seconds=1))
-                all_sales_count, all_revenue, all_missing_price = await asyncio.to_thread(
-                    sales_ctx.scope.period_summary, "success_at", all_start, all_end)
-                all_refunds, refund_amount, missing_refund_price, refund_unknown_date = await asyncio.to_thread(
-                    sales_ctx.scope.category_summary, "refund")
-                all_cancellations, cancel_amount, missing_cancel_price, cancel_unknown_date = await asyncio.to_thread(
-                    sales_ctx.scope.category_summary, "cancelled")
-                all_waiting, all_waiting_amount, all_waiting_missing = await asyncio.to_thread(
-                    sales_ctx.scope.active_summary)
-                all_time = {
-                    "sales_count": int(all_sales_count),
-                    "revenue": round(float(all_revenue), 2),
-                    "missing_price": int(all_missing_price),
-                    "refund_count": int(all_refunds),
-                    "refund_amount": round(float(refund_amount), 2),
-                    "refund_missing_price": int(missing_refund_price),
-                    "refund_unknown_date_count": int(refund_unknown_date),
-                    "cancellation_count": int(all_cancellations),
-                    "cancellation_amount": round(float(cancel_amount), 2),
-                    "cancellation_missing_price": int(missing_cancel_price),
-                    "cancellation_unknown_date_count": int(cancel_unknown_date),
-                    "active_count": int(all_waiting),
-                    "active_amount": round(float(all_waiting_amount), 2),
-                    "active_missing_price": int(all_waiting_missing),
-                    "source": "local_deal_history",
-                }
-
-        profit = None
-        profit_ctx = self._optional_feature_context(telegram_id, Feature.PROFIT)
-        if profit_ctx is not None:
-            await asyncio.to_thread(self._apply_costs, profit_ctx)
-            summary = await asyncio.to_thread(profit_ctx.scope.period_profit_summary, start_iso, end_iso)
-            profit = {
-                "gross_profit": round(float(summary["gross_profit"]), 2),
-                "missing_cost": int(summary["missing_cost"]),
-                "costed_count": int(summary["costed_count"]),
-            }
-            if all_time is not None:
-                all_summary = await asyncio.to_thread(
-                    profit_ctx.scope.period_profit_summary, "0001-01-01T00:00:00Z", iso(now_utc + timedelta(seconds=1)))
-                all_rows = await asyncio.to_thread(
-                    profit_ctx.scope.period_profit_rows, "0001-01-01T00:00:00Z", iso(now_utc + timedelta(seconds=1)))
-                from modules.profit import net_summary
-                net = net_summary(all_rows, await asyncio.to_thread(profit_ctx.scope.get_settings))
-                all_time.update({
-                    "gross_profit": round(float(all_summary["gross_profit"]), 2),
-                    "net_profit": round(float(net["net_profit"]), 2),
-                    "missing_cost": int(all_summary["missing_cost"]),
-                    "costed_count": int(all_summary["costed_count"]),
-                })
-
-        # Mini App тоже собирает контрольную точку, но не чаще раза в 15 минут.
-        # Сначала считаем дельты по предыдущему снимку, затем сохраняем текущие значения.
-        latest_snapshot_at = (
-            str(metric_snapshot.get("collected_at") or "") if catalog_source == "snapshot_cache"
-            else max((str(row.get("collected_at") or "") for row in history), default="")
-        )
-        snapshot_due = catalog_source != "snapshot_cache"
-        if snapshot_due and latest_snapshot_at:
-            try:
-                latest_dt = datetime.fromisoformat(latest_snapshot_at.replace("Z", "+00:00"))
-                if latest_dt.tzinfo is None:
-                    latest_dt = latest_dt.replace(tzinfo=timezone.utc)
-                snapshot_due = (now_utc - latest_dt.astimezone(timezone.utc)).total_seconds() >= 900
-            except ValueError:
-                snapshot_due = True
-        if snapshot_due and items:
-            try:
-                await asyncio.to_thread(ctx.scope.save_item_metric_snapshots, items)
-            except Exception as error:  # noqa: BLE001 — аналитика чтения не должна падать из-за БД снимков
-                log.warning("miniapp_metric_snapshot: %s", type(error).__name__)
-
-        return {
-            "items_count": len(items),
-            "catalog_source": catalog_source,
-            "catalog_cache_age_seconds": catalog_cache_age_seconds,
-            "views_total": total_views,
-            "deals_total": total_deals,
-            "local_deals_total": sum(local_sales_by_item.values()),
-            "local_deals_items_count": len(local_sales_by_item),
-            "views_known_count": views_known,
-            "deals_known_count": deals_known,
-            "metrics_complete": metrics_complete,
-            "expired_count": expired_count,
-            "high_views_no_deals_count": no_deals if views_known and deals_known else None,
-            "conversion_percent": round(total_deals / total_views * 100, 2)
-            if total_views is not None and total_views > 0 and total_deals is not None else None,
-            "top_items": top_items,
-            "sales": sales,
-            "all_time": all_time,
-            "profit": profit,
-        }
-
-
-    async def miniapp_financials(self, telegram_id: int, period_days: int = 30) -> dict:
-        """Периодическая финансовая сводка только из локальной истории сделок пользователя."""
-        if isinstance(period_days, bool) or int(period_days) not in {7, 30, 90}:
-            raise ValueError("unsupported_financial_period")
-        days = int(period_days)
-        from modules.statistics import _timezone_for
-
-        now = self.repo.clock()
-        base_ctx = await asyncio.to_thread(self._ctx, telegram_id)
-        sales_ctx = await asyncio.to_thread(
-            self._optional_feature_context, telegram_id, Feature.SALES_STATS
-        )
-        sales = None
-        refunds = None
-        cancellations = None
-        stats_visible = (
-            await asyncio.to_thread(sales_ctx.scope.get_settings)
-            if sales_ctx is not None else {}
-        )
-        if sales_ctx is not None and stats_visible.get("stats_visible", True) is not False:
-            tz, tz_name = await asyncio.to_thread(_timezone_for, sales_ctx.scope)
-            local_end = now.astimezone(tz)
-            local_start = local_end - timedelta(days=days)
-            start_iso = iso(local_start.astimezone(timezone.utc))
-            end_iso = iso(local_end.astimezone(timezone.utc))
-            confirmed_count, revenue, missing_price = await asyncio.to_thread(
-                sales_ctx.scope.period_summary, "success_at", start_iso, end_iso
-            )
-            waiting_count, waiting_total, waiting_missing = await asyncio.to_thread(
-                sales_ctx.scope.active_summary
-            )
-            refund_count, refund_total, refund_missing = await asyncio.to_thread(
-                sales_ctx.scope.period_summary, "refund_at", start_iso, end_iso
-            )
-            cancel_count, cancel_total, cancel_missing = await asyncio.to_thread(
-                sales_ctx.scope.period_summary, "cancel_at", start_iso, end_iso
-            )
-            sales = {
-                "confirmed_count": confirmed_count,
-                "revenue": round(revenue, 2),
-                "missing_price_count": missing_price,
-                "waiting_count": waiting_count,
-                "waiting_total": round(waiting_total, 2),
-                "waiting_missing_price_count": waiting_missing,
-            }
-            _refund_all_count, _refund_all_amount, _refund_all_missing_price, refund_unknown_date = await asyncio.to_thread(
-                sales_ctx.scope.category_summary, "refund")
-            _cancel_all_count, _cancel_all_amount, _cancel_all_missing_price, cancel_unknown_date = await asyncio.to_thread(
-                sales_ctx.scope.category_summary, "cancelled")
-            refunds = {"count": refund_count, "amount": round(refund_total, 2),
-                       "missing_price_count": refund_missing,
-                       "unknown_date_count": refund_unknown_date}
-            cancellations = {"count": cancel_count, "amount": round(cancel_total, 2),
-                             "missing_price_count": cancel_missing,
-                             "unknown_date_count": cancel_unknown_date}
-        else:
-            tz, tz_name = await asyncio.to_thread(_timezone_for, base_ctx.scope)
-            local_end = now.astimezone(tz)
-            local_start = local_end - timedelta(days=days)
-            start_iso = iso(local_start.astimezone(timezone.utc))
-            end_iso = iso(local_end.astimezone(timezone.utc))
-
-        profit_ctx = await asyncio.to_thread(
-            self._optional_feature_context, telegram_id, Feature.PROFIT
-        )
-        profit = None
-        if profit_ctx is not None:
-            await asyncio.to_thread(self._apply_costs, profit_ctx)
-            summary = await asyncio.to_thread(
-                profit_ctx.scope.period_profit_summary, start_iso, end_iso
-            )
-            from modules.profit import net_summary
-            profit_rows = await asyncio.to_thread(
-                profit_ctx.scope.period_profit_rows, start_iso, end_iso
-            )
-            profit_settings = await asyncio.to_thread(profit_ctx.scope.get_settings)
-            net = net_summary(profit_rows, profit_settings)
-            profit = {
-                "sales_count": int(summary["sales_count"]),
-                "revenue": round(float(summary["revenue"]), 2),
-                "recorded_cost": round(float(summary["recorded_cost"]), 2),
-                "gross_profit": round(float(summary["gross_profit"]), 2),
-                "costed_count": int(summary["costed_count"]),
-                "missing_cost": int(summary["missing_cost"]),
-                "missing_price": int(summary["missing_price"]),
-                "commission": round(float(net["commission"]), 2),
-                "net_profit": round(float(net["net_profit"]), 2),
-                "net_count": int(net["net_count"]),
-                "no_commission": int(net["no_commission"]),
-            }
-        return {
-            "period_days": days,
-            "timezone": str(tz_name)[:64],
-            "start_at": start_iso,
-            "end_at": end_iso,
-            "sales": sales,
-            "refunds": refunds,
-            "cancellations": cancellations,
-            "profit": profit,
-        }
-
-
-    async def miniapp_accounts_analytics(self, telegram_id: int, period_days: int = 30) -> dict:
-        """Сводка по собственным подключениям пользователя; только локально сохранённые сделки."""
-        if isinstance(period_days, bool) or int(period_days) not in {7, 30, 90}:
-            raise ValueError("unsupported_period")
-        days = int(period_days)
-        base = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)
-        now = self.repo.clock().astimezone(timezone.utc)
-        start = iso(now - timedelta(days=days))
-        end = iso(now + timedelta(seconds=1))
-        connections = await asyncio.to_thread(base.scope.list_connections)
-        rows: list[dict] = []
-        for index, connection in enumerate(connections, 1):
-            scoped = base.for_connection(connection.id)
-            settings = await asyncio.to_thread(scoped.scope.get_settings)
-            if settings.get("stats_visible", True) is False:
-                rows.append({"connection_id": connection.id, "label": f"Аккаунт {index}", "visible": False,
-                             "sales_count": None, "revenue": None, "refund_count": None, "refund_amount": None,
-                             "profit": None})
-                continue
-            sales_count, revenue, missing = await asyncio.to_thread(
-                scoped.scope.period_summary, "success_at", start, end)
-            refund_count, refund_amount, _ = await asyncio.to_thread(
-                scoped.scope.period_summary, "refund_at", start, end)
-            profit = None
-            if Feature.PROFIT in base.enabled_features:
-                await asyncio.to_thread(self._apply_costs, scoped)
-                summary = await asyncio.to_thread(scoped.scope.period_profit_summary, start, end)
-                profit_rows = await asyncio.to_thread(scoped.scope.period_profit_rows, start, end)
-                from modules.profit import net_summary
-                net = net_summary(profit_rows, settings)
-                profit = round(float(net.get("net_profit") or 0), 2)
-            rows.append({"connection_id": connection.id, "label": f"Аккаунт {index}", "visible": True,
-                         "sales_count": int(sales_count), "revenue": round(float(revenue), 2),
-                         "missing_price": int(missing), "refund_count": int(refund_count),
-                         "refund_amount": round(float(refund_amount), 2), "profit": profit})
-        visible = [row for row in rows if row["visible"]]
-        aggregate = {
-            "sales_count": sum(row["sales_count"] or 0 for row in visible),
-            "revenue": round(sum(row["revenue"] or 0 for row in visible), 2),
-            "refund_count": sum(row["refund_count"] or 0 for row in visible),
-            "refund_amount": round(sum(row["refund_amount"] or 0 for row in visible), 2),
-            "profit": (round(sum(row["profit"] or 0 for row in visible), 2)
-                       if visible and all(row["profit"] is not None for row in visible) else None),
-        }
-        return {"period_days": days, "start_at": start, "end_at": end, "accounts": rows,
-                "aggregate": aggregate,
-                "note": "Данные только из локальной истории сделок подключений. Отсутствующие и не синхронизированные сделки не учитываются."}
 
     async def miniapp_card_review(self, telegram_id: int, item_id: str) -> dict:
         item_id = str(item_id or "").strip()
@@ -2797,26 +2388,6 @@ class BotService(ExcelOpsMixin, BuyerOpsMixin):
         rows = await asyncio.to_thread(ctx.scope.deadline_deals, 200)
         return build_deadline_snapshot(rows, now=self.repo.clock())
 
-    async def miniapp_seller_account(self, telegram_id: int) -> dict:
-        """Свежий профиль собственного аккаунта и доступный баланс."""
-        self._ctx(telegram_id)
-        access_ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS)
-        if getattr(access_ctx, "team_role", None) not in (None, "operator"):
-            raise AccessDenied(
-                "team_role_restricted",
-                "Просмотр профиля продавца и баланса доступен только владельцу магазина и оператору.",
-            )
-        ctx, connection_id, client = await self._api(telegram_id, Feature.SALES_STATS)
-        snapshot = await client.get_account_snapshot()
-        balance = None
-        balance_error = None
-        try:
-            balance = await client.get_balance()
-        except Exception as error:  # noqa: BLE001 — профиль остаётся полезен даже если endpoint баланса недоступен
-            balance_error = type(error).__name__
-        return {"connection_id": connection_id, "account": snapshot, "balance": balance,
-                "balance_available": balance is not None,
-                "note": "Показаны только данные собственного подключённого аккаунта."}
 
     async def miniapp_seller_reviews(self, telegram_id: int, cursor: str | None = None) -> dict:
         if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 512):
@@ -2982,74 +2553,6 @@ class BotService(ExcelOpsMixin, BuyerOpsMixin):
             await asyncio.to_thread(ctx.scope.update_settings, {"seller_reviews_cache": result})
         return result
 
-    async def miniapp_seller_transactions(self, telegram_id: int, cursor: str | None = None) -> dict:
-        if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 512):
-            raise ValueError("invalid_transaction_cursor")
-        self._ctx(telegram_id)
-        access_ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS)
-        if getattr(access_ctx, "team_role", None) not in (None, "operator"):
-            raise AccessDenied(
-                "team_role_restricted",
-                "История операций кошелька доступна только владельцу магазина и оператору.",
-            )
-        ctx, _connection_id, client = await self._api(telegram_id, Feature.SALES_STATS)
-        try:
-            page = await client.list_transactions(cursor=cursor, first=24)
-        except (ClientAuthError, ClientForbidden):
-            # 401/403 are definitive permission failures, not transient outages.
-            # Never mask a wallet endpoint prohibition with an old cached snapshot.
-            raise
-        except Exception:
-            if cursor is None:
-                cached = (await asyncio.to_thread(ctx.scope.get_settings)).get("seller_transactions_cache")
-                if isinstance(cached, dict) and isinstance(cached.get("items"), list):
-                    return {**cached, "stale": True,
-                            "warning": "Playerok временно недоступен. Показаны последние успешно загруженные операции."}
-            raise
-        page_data = page if isinstance(page, dict) else {}
-        items = [dict(row) for row in (page_data.get("items") or []) if isinstance(row, dict)]
-        # Реквизиты/props уже удалены в PlayerokClient; здесь оставляем только ленту и агрегаты страницы.
-        inflow = Decimal("0")
-        outflow = Decimal("0")
-        fees = Decimal("0")
-        invalid_amounts = 0
-        for row in items:
-            parsed: dict[str, Decimal | None] = {}
-            for field in ("value", "fee"):
-                raw_amount = row.get(field)
-                if raw_amount is None or not str(raw_amount).strip():
-                    row[field] = None
-                    parsed[field] = None
-                    # Комиссия может отсутствовать у конкретной операции — это не ошибка данных.
-                    if field == "value":
-                        invalid_amounts += 1
-                    continue
-                try:
-                    amount = Decimal(str(raw_amount).strip())
-                except (InvalidOperation, TypeError, ValueError):
-                    amount = None
-                if amount is None or not amount.is_finite():
-                    row[field] = None
-                    invalid_amounts += 1
-                    parsed[field] = None
-                else:
-                    parsed[field] = amount
-            value, fee = parsed["value"], parsed["fee"]
-            direction = str(row.get("direction") or "").strip().upper()
-            if value is not None and direction in {"IN", "INCOMING"}:
-                inflow += abs(value)
-            elif value is not None and direction in {"OUT", "OUTGOING"}:
-                outflow += abs(value)
-            if fee is not None:
-                fees += abs(fee)
-        end_cursor = page_data.get("end_cursor")
-        result = {"items": items, "has_next": bool(page_data.get("has_next") and end_cursor),
-                  "end_cursor": end_cursor, "total": page_data.get("total"),
-                  "page_summary": {"inflow": str(inflow), "outflow": str(outflow), "fees": str(fees)},
-                  "invalid_amount_count": invalid_amounts, "stale": False}
-        if cursor is None:
-            await asyncio.to_thread(ctx.scope.update_settings, {"seller_transactions_cache": result})
-        return result
 
     async def miniapp_promotion_options(self, telegram_id: int, item_id: str) -> dict:
         item_id = str(item_id or "").strip()
@@ -4351,25 +3854,6 @@ class BotService(ExcelOpsMixin, BuyerOpsMixin):
                          "Сначала будет предпросмотр; изменения выполняются только после подтверждения.")
         return Reply(f"{label}: раздел в разработке.")
 
-    def _stats(self, telegram_id: int, kind: str) -> Reply:
-        ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS)        # проверка на каждый запрос отчёта
-        if ctx.scope.get_settings().get("stats_visible", True) is False:
-            return Reply("Отчёты статистики отключены. Данные продолжают собираться.",
-                         (("🟢 Включить отчёты", "m:stats:toggle:"),))
-        menu = [(t, f"stats_{k}") for t, k in (("За 1 день", "day"), ("За 7 дней", "week"), ("За 30 дней", "month"))
-                if k != kind]
-        menu.append(("🔕 Отключить отчёты" if ctx.scope.get_settings().get("stats_visible", True) is not False
-                     else "🟢 Включить отчёты", "m:stats:toggle:"))
-        return Reply(build_report(ctx.scope, kind, self.repo.clock()), tuple(menu))
-
-    def stats_toggle(self, telegram_id: int) -> Reply:
-        try:
-            ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS)
-            visible = ctx.scope.get_settings().get("stats_visible", True) is not False
-        except AccessDenied as error:
-            return Reply(f"🚫 {error}")
-        self.set_stats_visible(telegram_id, not visible)
-        return self._stats(telegram_id, "day")
 
     def profit_report(self, telegram_id: int, kind: str = "month") -> Reply:
         """Персональный финансовый отчёт; доступ к PRO-функции проверяется при каждом запросе."""
@@ -4662,13 +4146,6 @@ class BotService(ExcelOpsMixin, BuyerOpsMixin):
         ctx.scope.log("commission_set", "ok", f"rate={rate}")
         return Reply(f"✅ Комиссия {rate}% сохранена. Отчёт /profit теперь покажет чистую прибыль.")
 
-    def set_stats_visible(self, telegram_id: int, visible: bool) -> Reply:
-        try:
-            ctx = self._team_operator_ctx(telegram_id)
-        except AccessDenied as error:
-            return Reply(f"🚫 {error}")
-        ctx.scope.update_settings({"stats_visible": bool(visible)})
-        return Reply("Отчёты статистики включены." if visible else "Отчёты статистики отключены. Данные продолжают собираться.")
 
     def connections_info(self, telegram_id: int) -> Reply:
         try:
@@ -5219,15 +4696,6 @@ class BotService(ExcelOpsMixin, BuyerOpsMixin):
         verb = "включена" if switch == "on" else "выключена"
         return Reply(f"✅ {FEATURE_LABELS[feature]} {verb} для пользователя {user.telegram_id}.")
 
-    def owner_stats(self, telegram_id: int) -> Reply:
-        try:
-            self._owner(telegram_id)
-        except AccessDenied:
-            return Reply(DENIED_OWNER)
-        c = self.repo.owner_counts()
-        fmt = lambda d: ", ".join(f"{k} {v}" for k, v in sorted(d.items())) or "—"
-        return Reply(f"📈 Сводка сервиса\nПользователи: {fmt(c['users'])}\nПодписки сейчас: {fmt(c['plans'])}\n"
-                     f"Коды: {fmt(c['licenses'])}\nВыдачи: {fmt(c['deliveries'])}")
 
     def _delivery_settings(self, telegram_id: int):
         owner = self._owner(telegram_id)
@@ -8616,64 +8084,6 @@ class BotService(ExcelOpsMixin, BuyerOpsMixin):
             log.warning("item_favorite_toggle: %s", type(error).__name__)
             return Reply(GENERIC_ERROR)
 
-    async def items_analytics(self, telegram_id: int) -> Reply:
-        try:
-            ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
-            items = await self._fetch_all_items(client, None)
-            history = await asyncio.to_thread(ctx.scope.item_metric_history, 500)
-            previous: dict[str, dict] = {}
-            for row in history:
-                previous.setdefault(str(row["item_id"]), row)
-            await asyncio.to_thread(ctx.scope.save_item_metric_snapshots, items)
-            metric_rows = [
-                (item, _safe_metric_int(item.get("views_counter")),
-                 _safe_metric_int(item.get("deals_counter")))
-                for item in items
-            ]
-            views_known = sum(views is not None for _item, views, _deals in metric_rows)
-            deals_known = sum(deals is not None for _item, _views, deals in metric_rows)
-            total_views = (sum(views for _item, views, _deals in metric_rows if views is not None)
-                           if items and views_known == len(items) else None)
-            total_deals = (sum(deals for _item, _views, deals in metric_rows if deals is not None)
-                           if items and deals_known == len(items) else None)
-            dates_known = sum(bool(item.get("created_at")) for item in items)
-            ratio = (total_deals / total_views * 100) if total_views is not None and total_views > 0 and total_deals is not None else None
-            high_views_no_deals = [item for item, views, deals in metric_rows
-                                   if views is not None and deals is not None and views >= 30 and deals == 0]
-            expired_count = sum(str(item.get("status") or "").upper() == "EXPIRED" for item in items)
-            lines = ["📊 АНАЛИТИКА КАРТОЧЕК", f"Карточек в выборке: {len(items)}",
-                     f"Просмотры суммарно: {total_views if total_views is not None else 'нет данных (Playerok не вернул счётчики по всем карточкам)'}",
-                     f"Сделки суммарно: {total_deals if total_deals is not None else 'нет данных (Playerok не вернул счётчики по всем карточкам)'}",
-                     f"Отношение сделок к просмотрам: {ratio:.2f}% (ориентировочно)" if ratio is not None
-                     else "Отношение сделок к просмотрам: нет данных",
-                     f"Дата создания доступна: {dates_known}/{len(items)} карточек",
-                     "\nТОП ПО ПРОСМОТРАМ"]
-            ranked = sorted(metric_rows, key=lambda row: row[1] if row[1] is not None else -1, reverse=True)
-            for item, views, deals in ranked[:12]:
-                old = previous.get(str(item.get("id")))
-                trend = ""
-                old_views = _safe_metric_int(old.get("views")) if old else None
-                if views is not None and old_views is not None:
-                    delta = views - old_views
-                    trend = f" · просмотры {delta:+d} с прошлого замера"
-                views_label = str(views) if views is not None else "—"
-                deals_label = str(deals) if deals is not None else "—"
-                lines.append(f"• {str(item.get('name') or 'Без названия')[:46]} — {views_label} просмотров, {deals_label} сделок{trend}")
-            if not items:
-                lines.append("Товаров не найдено.")
-            lines.append("\n🧠 РЕКОМЕНДАЦИИ")
-            if high_views_no_deals:
-                lines.append(f"• У {len(high_views_no_deals)} карточек 30+ просмотров и пока нет сделок. Проверьте цену, первые строки описания и соответствие предложения спросу.")
-            if expired_count:
-                lines.append(f"• Истекло {expired_count} карточек. Перед перевыставлением проверьте актуальность цены и наличие товара.")
-            if dates_known < len(items):
-                lines.append(f"• Для {len(items) - dates_known} карточек Playerok не вернул дату создания. Не используйте возраст этих карточек для автоматических решений.")
-            if not high_views_no_deals and not expired_count and dates_known == len(items):
-                lines.append("• Явных проблем по доступным счётчикам не найдено. Продолжайте собирать контрольные точки.")
-            lines.append("\nПовторное открытие экрана собирает следующую контрольную точку для сравнения динамики. Рекомендации основаны только на счётчиках и статусах Playerok.")
-            return Reply("\n".join(lines)[:3900])
-        except Exception as error:
-            return await self._api_error(telegram_id, error)
 
     async def items_recommendations(self, telegram_id: int) -> Reply:
         """Read-only подсказки по карточкам; не меняют цены, статусы и объявления."""
