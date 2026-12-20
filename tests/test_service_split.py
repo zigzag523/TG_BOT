@@ -17,6 +17,7 @@ from bot.services.account_ops import AccountOpsMixin
 from bot.services.analytics_ops import AnalyticsOpsMixin
 from bot.services.buyer_ops import BuyerOpsMixin
 from bot.services.catalog_ops import CatalogOpsMixin
+from bot.services.item_ops import ItemOpsMixin
 from bot.services.listing_dialog_ops import ListingDialogMixin
 from bot.services.delivery_ops import DeliveryOpsMixin
 from bot.services.notification_ops import NotificationOpsMixin
@@ -36,8 +37,17 @@ PLUGIN_OPS = ROOT / "bot" / "services" / "plugin_ops.py"
 DELIVERY_OPS = ROOT / "bot" / "services" / "delivery_ops.py"
 ACCOUNT_OPS = ROOT / "bot" / "services" / "account_ops.py"
 NOTIFICATION_OPS = ROOT / "bot" / "services" / "notification_ops.py"
+ITEM_OPS = ROOT / "bot" / "services" / "item_ops.py"
 SAFE_ERRORS = ROOT / "bot" / "safe_errors.py"
 LOGIN_FLOW = ROOT / "bot" / "login_flow.py"
+
+ITEM_METHODS = (
+    "miniapp_items", "miniapp_item_cost_set", "miniapp_relist_preview", "miniapp_relist_run",
+    "miniapp_bulk_preview", "miniapp_bulk_confirm", "items_list", "items_favorites",
+    "items_organized", "items_recommendations", "edit_item", "bulk_edit_preview",
+    "bulk_edit_confirm", "bulk_desc_preview", "relist_preview", "relist_run", "relist_stop",
+    "_fetch_all_items", "item_favorite_toggle", "item_metrics_once",
+)
 
 NOTIFICATION_METHODS = (
     "miniapp_automations", "miniapp_create_automation", "miniapp_change_automation",
@@ -270,6 +280,36 @@ class ServiceSplitTests(unittest.TestCase):
         self.assertEqual(NotificationOpsMixin.NOTIFY_NEXT,
                          {"sound": "silent", "silent": "off", "off": "sound"})
 
+    def test_item_operations_are_inherited_from_the_application_service(self):
+        self.assertTrue(issubclass(BotService, ItemOpsMixin))
+        for name in ITEM_METHODS:
+            with self.subTest(method=name):
+                self.assertTrue(hasattr(ItemOpsMixin, name))
+                self.assertNotIn(name, BotService.__dict__)
+
+    def test_platform_limits_are_declared_once(self):
+        from bot.services import item_ops
+
+        self.assertEqual((item_ops.ITEMS_PAGE, item_ops.ITEMS_MAX_PAGE), (20, 25))
+        self.assertEqual(item_ops.BULK_DESC_MAX, 100)
+        self.assertTrue(item_ops.ITEM_STATUS_RE.fullmatch("APPROVED"))
+        self.assertIs(BotService.__dict__.get("ITEM_STATUS_RE", item_ops.ITEM_STATUS_RE),
+                      item_ops.ITEM_STATUS_RE)
+        # Реэкспорт сохранён: остальной код продолжает видеть те же объекты.
+        from bot import service as service_module
+
+        self.assertIs(service_module.ITEMS_MAX_PAGE, item_ops.ITEMS_MAX_PAGE)
+        self.assertIs(service_module._DESC_MODES, item_ops._DESC_MODES)
+        self.assertIs(service_module.BULK_DESC_HELP, item_ops.BULK_DESC_HELP)
+
+    def test_money_formatting_is_shared(self):
+        from bot.formatting import fmt_money, fmt_time
+
+        self.assertEqual(fmt_money(1234.5), "1 234.5 ₽")
+        self.assertEqual(fmt_money(1000), "1 000 ₽")
+        self.assertEqual(fmt_time("2026-12-20T10:00:00Z"), "2026-12-20 10:00:00 UTC")
+        self.assertEqual(fmt_time(None), "—")
+
     def test_service_module_no_longer_contains_excel_bodies(self):
         text = SERVICE.read_text(encoding="utf-8")
         for name in EXCEL_METHODS:
@@ -279,7 +319,8 @@ class ServiceSplitTests(unittest.TestCase):
 
     def test_application_services_have_no_telegram_or_direct_database_access(self):
         for path in (EXCEL_OPS, BUYER_OPS, ANALYTICS_OPS, CATALOG_OPS, LISTING_OPS,
-                     LISTING_DIALOG_OPS, PLUGIN_OPS, DELIVERY_OPS, ACCOUNT_OPS, NOTIFICATION_OPS):
+                     LISTING_DIALOG_OPS, PLUGIN_OPS, DELIVERY_OPS, ACCOUNT_OPS,
+                     NOTIFICATION_OPS, ITEM_OPS):
             text = path.read_text(encoding="utf-8")
             for forbidden in ("import aiogram", "from aiogram", "import sqlite3",
                               "playerok.client", "from bot.service import"):

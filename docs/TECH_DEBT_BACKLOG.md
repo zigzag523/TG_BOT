@@ -32,7 +32,7 @@
 | ID | Приоритет | Задача | Компоненты | Критерии приёмки | Статус | Проверки |
 |---|---|---|---|---|---|---|
 | P1-01 | P1 | Устойчивое SQLite-хранилище фоновых заданий Mini App | `bot/miniapp/`, `database/` | job_id/состояние/прогресс/ошибка/idempotency сохраняются после рестарта; lease от повторного запуска | DONE | миграция 046, `database/jobs.py`, `tests/test_miniapp_jobs_store.py` 12 passed; commit `ac9e520` |
-| P1-02 | P1 | Разделение `bot/service.py` на application services | `bot/service.py`, новые `bot/services/*` | публичные методы и поведение неизменны; нет циклических импортов | IN_PROGRESS | шаги 1–10 (Excel, Buyer CRM/чаты, аналитика, каталог, карточка, диалог карточки, плагины, автовыдача, подключение аккаунта, уведомления/автоматизации): service.py 10 404 → 5 310 строк (−49 %); `tests/test_service_split.py` 24 passed; полный набор 1139 passed |
+| P1-02 | P1 | Разделение `bot/service.py` на application services | `bot/service.py`, новые `bot/services/*` | публичные методы и поведение неизменны; нет циклических импортов | IN_PROGRESS | шаги 1–11 (Excel, Buyer CRM/чаты, аналитика, каталог, карточка, диалог карточки, плагины, автовыдача, подключение аккаунта, уведомления/автоматизации, карточки/массовые/перевыставление): service.py 10 404 → 4 425 строк (−57 %); `tests/test_service_split.py` 27 passed; полный набор 1141 passed |
 | P1-03 | P1 | Разделение `database/repository.py` (3 618 строк) по предметным областям | `database/repository.py` | единая граница `UserScope`, один SQL на операцию | TODO | — |
 | P1-04 | P1 | Доведение Module Registry (`modules/contracts.py`, `registry.py`) | `modules/` | контракты зависимостей, отсутствие Telegram-импортов | VERIFIED | реестр проверяет себя: уникальные ключи/функции, тариф = `FEATURE_MIN_PLAN`, `available(ctx)`/`by_feature()`; `tests/test_module_registry.py` 8 passed (+17 subtests) |
 | P1-05 | P1 | Разделение `bot/miniapp/static/app.js` (3 717 строк) на JS-модули | `bot/miniapp/static/` | экраны и API-маршруты без регрессий, `node --check` для каждого файла | TODO | — |
@@ -74,10 +74,12 @@
 | 9 | Подключение аккаунта Playerok, переключение, отключение (14 методов, 326 строк) | `bot/services/account_ops.py::AccountOpsMixin` | `tests/test_connect_flow.py`, `tests/test_otp_auth.py`, `tests/test_reauth.py`, `tests/test_connections.py`, `tests/test_diagnostics.py`; полный набор 1136 passed |
 | 9 | Login-flow (состояние, TTL, лимиты OTP) и безопасная диагностика ошибок | `bot/login_flow.py`, `bot/safe_errors.py`, `bot/version.py` (прежние имена сохранены) | `tests/test_service_split.py::test_login_flow_has_no_persistence`, `..._share_the_bot_service_log_channel` |
 | 10 | Уведомления, автоматизации, дайджест, обратная связь (17 методов, 493 строки + константы режимов) | `bot/services/notification_ops.py::NotificationOpsMixin` | `tests/test_notifications.py`, `tests/test_service_split.py`; полный набор 1139 passed |
+| 11 | Карточки: список, правка, массовые операции, перевыставление (25 методов, 1 015 строк + лимиты площадки) | `bot/services/item_ops.py::ItemOpsMixin` | `tests/test_bulk_manage.py`, `tests/test_items_relist.py`, `tests/test_miniapp_service.py`, `tests/test_service_split.py`; полный набор 1141 passed |
+| 11 | `fmt_money`/`fmt_time` (общее форматирование) | `bot/formatting.py` (прежние имена `_fmt_money`/`_fmt_time` сохранены) | `tests/test_service_split.py::test_money_formatting_is_shared` |
 | 1 | `Reply`, `GENERIC_ERROR` (нужны сервисам без циклического импорта) | `bot/replies.py` (реэкспорт из `bot.service` сохранён) | `tests/test_service_split.py::test_public_types_are_importable_from_previous_locations` |
 
-Следующие кандидаты (по связности): уведомления, автоматизации и планировщик, затем
-`database/repository.py` (P1-03) и `bot/miniapp/static/app.js` (P1-05). Правило переноса: методы переезжают
+Следующие кандидаты (по связности): себестоимость/прибыль (`cost_*`, `profit_*`), конкуренты
+(`competitor_*`), затем `database/repository.py` (P1-03) и `bot/miniapp/static/app.js` (P1-05). Правило переноса: методы переезжают
 только вместе со своими приватными помощниками, декораторы (`@staticmethod`, `@property`)
 переносятся дословно, публичный API `BotService` не меняется, после каждого шага —
 полный `pytest` и `python -m tools.ci_checks all`.

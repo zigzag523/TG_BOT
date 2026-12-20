@@ -74,7 +74,11 @@
     493 строки + `NOTIFY_KINDS`/`NOTIFY_LABELS`/`NOTIFY_NEXT`) вынесены в
     `bot/services/notification_ops.py::NotificationOpsMixin`; `service.py` 5 823 → 5 310 строк
     (−49 % от исходных 10 404).
-24. **P1-04** Module Registry проверяет себя при создании: уникальные ключи и функции,
+24. **P1-02 (шаг 11)** Карточки товаров (25 методов, 1 015 строк) и лимиты площадки
+    (`ITEMS_PAGE`, `ITEMS_MAX_PAGE`, `ITEM_STATUS_RE`, `BULK_DESC_MAX`, `_DESC_MODES`,
+    `BULK_DESC_HELP`) вынесены в `bot/services/item_ops.py::ItemOpsMixin`; форматирование
+    денег/времени — `bot/formatting.py`. `service.py` 5 310 → 4 425 строк (−57 %).
+25. **P1-04** Module Registry проверяет себя при создании: уникальные ключи и функции,
     тариф модуля обязан совпадать с `FEATURE_MIN_PLAN`; добавлены `by_feature()` и
     `available(ctx)` (фильтр для меню, не авторизация). `tests/test_module_registry.py`.
 
@@ -82,7 +86,7 @@
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1139 passed, 286 subtests (включая корневой `test_sales_stats.py`) |
+| `python -m pytest -q` | 1141 passed, 311 subtests (включая корневой `test_sales_stats.py`) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |
