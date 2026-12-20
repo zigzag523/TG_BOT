@@ -32,7 +32,7 @@
 | ID | Приоритет | Задача | Компоненты | Критерии приёмки | Статус | Проверки |
 |---|---|---|---|---|---|---|
 | P1-01 | P1 | Устойчивое SQLite-хранилище фоновых заданий Mini App | `bot/miniapp/`, `database/` | job_id/состояние/прогресс/ошибка/idempotency сохраняются после рестарта; lease от повторного запуска | DONE | миграция 046, `database/jobs.py`, `tests/test_miniapp_jobs_store.py` 12 passed; commit `ac9e520` |
-| P1-02 | P1 | Разделение `bot/service.py` на application services | `bot/service.py`, новые `bot/services/*` | публичные методы и поведение неизменны; нет циклических импортов | IN_PROGRESS | шаги 1–8: Excel, Buyer CRM/чаты, аналитика, каталог, карточка, диалог карточки, плагины, автовыдача → `bot/services/*`; service.py 10 404 → 6 222 строки (−40 %); `tests/test_service_split.py` 19 passed; CI run `50634413669` success |
+| P1-02 | P1 | Разделение `bot/service.py` на application services | `bot/service.py`, новые `bot/services/*` | публичные методы и поведение неизменны; нет циклических импортов | IN_PROGRESS | шаги 1–9 (Excel, Buyer CRM/чаты, аналитика, каталог, карточка, диалог карточки, плагины, автовыдача, подключение аккаунта): service.py 10 404 → 5 823 строки (−44 %); `tests/test_service_split.py` 22 passed; полный набор 1136 passed |
 | P1-03 | P1 | Разделение `database/repository.py` (3 618 строк) по предметным областям | `database/repository.py` | единая граница `UserScope`, один SQL на операцию | TODO | — |
 | P1-04 | P1 | Доведение Module Registry (`modules/contracts.py`, `registry.py`) | `modules/` | контракты зависимостей, отсутствие Telegram-импортов | VERIFIED | реестр проверяет себя: уникальные ключи/функции, тариф = `FEATURE_MIN_PLAN`, `available(ctx)`/`by_feature()`; `tests/test_module_registry.py` 8 passed (+17 subtests) |
 | P1-05 | P1 | Разделение `bot/miniapp/static/app.js` (3 717 строк) на JS-модули | `bot/miniapp/static/` | экраны и API-маршруты без регрессий, `node --check` для каждого файла | TODO | — |
@@ -71,10 +71,12 @@
 | 6 | Telegram-диалог карточки и массовые операции (22 метода, 893 строки) | `bot/services/listing_dialog_ops.py::ListingDialogMixin` | `tests/test_bulk_manage.py`, `tests/test_miniapp_service.py`, `tests/test_service_split.py`; полный набор 1111 passed |
 | 7 | Плагины провайдеров (52 метода, 227 строк) | `bot/services/plugin_ops.py::PluginOpsMixin` | `tests/test_stage87_plugins_and_stars.py`, `tests/test_service_split.py`; полный набор 1112 passed |
 | 8 | Автовыдача и склады, покупательская выдача (22 метода, 374 строки) | `bot/services/delivery_ops.py::DeliveryOpsMixin` | `tests/test_delivery_owner.py`, `tests/test_miniapp_stock_pool_stage82.py`, `tests/test_customer_delivery_stock_pool_stage82.py`; полный набор 1114 passed |
+| 9 | Подключение аккаунта Playerok, переключение, отключение (14 методов, 326 строк) | `bot/services/account_ops.py::AccountOpsMixin` | `tests/test_connect_flow.py`, `tests/test_otp_auth.py`, `tests/test_reauth.py`, `tests/test_connections.py`, `tests/test_diagnostics.py`; полный набор 1136 passed |
+| 9 | Login-flow (состояние, TTL, лимиты OTP) и безопасная диагностика ошибок | `bot/login_flow.py`, `bot/safe_errors.py`, `bot/version.py` (прежние имена сохранены) | `tests/test_service_split.py::test_login_flow_has_no_persistence`, `..._share_the_bot_service_log_channel` |
 | 1 | `Reply`, `GENERIC_ERROR` (нужны сервисам без циклического импорта) | `bot/replies.py` (реэкспорт из `bot.service` сохранён) | `tests/test_service_split.py::test_public_types_are_importable_from_previous_locations` |
 
-Следующие кандидаты (по связности): подключение аккаунта (`connect_*`, OTP/2FA), уведомления
-и автоматизации, затем `database/repository.py`. Правило переноса: методы переезжают
+Следующие кандидаты (по связности): уведомления, автоматизации и планировщик, затем
+`database/repository.py` (P1-03) и `bot/miniapp/static/app.js` (P1-05). Правило переноса: методы переезжают
 только вместе со своими приватными помощниками, декораторы (`@staticmethod`, `@property`)
 переносятся дословно, публичный API `BotService` не меняется, после каждого шага —
 полный `pytest` и `python -m tools.ci_checks all`.

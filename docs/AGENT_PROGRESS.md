@@ -64,7 +64,13 @@
     (`--dry-run`, `--apply`, `--new-key-file` 0600) не печатает ни ключи, ни секреты.
     `python -m tools.secret_history_audit` перечисляет коммиты с секретами без содержимого.
     Runbook: `docs/SECRET_HISTORY_PURGE.md` (`tests/test_secret_rotation.py`, 13 тестов).
-22. **P1-04** Module Registry проверяет себя при создании: уникальные ключи и функции,
+22. **P1-02 (шаг 9)** Подключение аккаунта Playerok (14 методов, 326 строк) вынесено в
+    `bot/services/account_ops.py::AccountOpsMixin`; login-flow — `bot/login_flow.py`
+    (`LoginState`, `LOGIN_TTL`, `CONNECT_WINDOW`, `CONNECT_MAX_FAILURES`, `OTP_SEND_MAX`),
+    безопасная диагностика — `bot/safe_errors.py`, версия — `bot/version.py`.
+    Журнал остался в канале `bot.service` (на него опирается `tests/test_diagnostics.py`).
+    `service.py` 6 222 → 5 823 строки (−44 % от исходных 10 404).
+23. **P1-04** Module Registry проверяет себя при создании: уникальные ключи и функции,
     тариф модуля обязан совпадать с `FEATURE_MIN_PLAN`; добавлены `by_feature()` и
     `available(ctx)` (фильтр для меню, не авторизация). `tests/test_module_registry.py`.
 
@@ -79,10 +85,10 @@
 
 ## Следующие задачи (по приоритету)
 
-1. **P1-02** Продолжить разделение `bot/service.py` (6 222 строки): подключение аккаунта
-   (`connect_*`, OTP/2FA) по рецепту из «Точки возобновления» выше, затем уведомления и
-   автоматизации. Правило: переносить методы вместе с приватными помощниками, декораторы —
-   дословно, после каждого шага полный `pytest` + `ci_checks all`.
+1. **P1-02** Продолжить разделение `bot/service.py` (5 823 строки): следующий кандидат —
+   уведомления и автоматизации (`notify_*`, `automation_*`, `digest_*`). Правило: переносить
+   методы вместе с приватными помощниками, декораторы — дословно, логгер оставлять в канале
+   `bot.service`, после каждого шага полный `pytest` + `ci_checks all`.
 2. **P1-03** `database/repository.py` (3 618 строк): выделять `UserScope`-подобласти
    mixin-классами, сохраняя фильтр `user_id` в каждом SQL (его проверяет
    `tools.ci_checks architecture`) и единую границу доступа.
@@ -91,20 +97,20 @@
 4. **P1-06** Расширение contract-тестов Playerok (обезличенные фикстуры ответов).
 6. **P2-05** Остаточный аудит аналитики (свежесть кэша, отсутствие двойного подсчёта).
 
-## Точка возобновления P1-02 (следующий шаг — подключение аккаунта)
+## Выполненный рецепт переноса login-flow (шаг 9 P1-02)
 
-Перенос `connect_*`/`_complete_login`/`_finish_connect`/`disconnect`/`accounts` требует
-сначала вынести из `bot/service.py` в отдельный модуль (например `bot/login_flow.py`)
-модульные помощники, на которые они ссылаются:
+Помощники вынесены **до** методов, прежние имена сохранены алиасами в `bot/service.py`:
+`_Login` → `bot.login_flow.LoginState`, `LOGIN_TTL`/`CONNECT_WINDOW`/`CONNECT_MAX_FAILURES`/
+`OTP_SEND_MAX` → `bot/login_flow.py`, `_schedule_close` → `schedule_close`,
+`_safe_traceback`/`_safe_error_detail`/`_otp_reason`/`_connect_error_reply`/
+`_log_connect_failure` → `bot/safe_errors.py`, `BOT_VERSION` → `bot/version.py`.
 
-`_Login`, `LOGIN_TTL`, `CONNECT_WINDOW`, `CONNECT_MAX_FAILURES`, `_schedule_close`,
-`_connect_error_reply`, `_log_connect_failure`, `_time`, `BOT_VERSION`.
-
-Порядок: (1) перенести помощники с реэкспортом прежних имён, (2) прогнать
-`tests/test_connect_flow.py`, `tests/test_otp_auth.py`, `tests/test_reauth.py`,
-`tests/test_connections.py`, (3) только затем переносить 14 методов (326 строк) в
-`bot/services/account_ops.py::AccountOpsMixin`, (4) полный `pytest` + `ci_checks all`.
-Секреты и OTP в логи не попадают — это поведение зафиксировано тестами, его нельзя менять.
+Ловушки, которые уже пойманы тестами:
+- `tests/test_diagnostics.py` слушает канал `bot.service` → вынесенные сервисы логируют
+  через `logging.getLogger("bot.service")`, иначе шаги подключения «пропадают» из логов;
+- `@staticmethod`/`@dataclass`-декораторы при механическом переносе легко потерять
+  (это уже ломало `_excel_parse_created_at` и `_Login`) — после любого переноса
+  `python -m pyflakes bot/service.py bot/services/*.py` и полный `pytest` обязательны.
 
 ## Блокировки
 

@@ -13,7 +13,7 @@ from core.connections import ConnectionNotFound
 from core.permissions import Feature, UserContext
 from modules.provider_comparison import compare_cached_provider_catalogs
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
 
 
 class PluginOpsMixin:

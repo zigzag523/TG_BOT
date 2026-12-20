@@ -24,7 +24,7 @@ from core.secret_store import SecretStoreError
 from database.repository import iso
 from modules.excel import ExcelInputError, extract_playerok_item_ref
 
-log = logging.getLogger(__name__)
+log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
 
 
 class ListingDialogMixin:
