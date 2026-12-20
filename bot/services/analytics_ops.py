@@ -433,6 +433,37 @@ class AnalyticsOpsMixin:
         return {"connection_id": connection_id, "account": snapshot, "balance": balance,
                 "balance_available": balance is not None,
                 "note": "Показаны только данные собственного подключённого аккаунта."}
+    def _analytics_now(self) -> datetime:
+        """Текущее UTC-время из общего источника (репозиторий/часы), а не из окружения."""
+        repo = getattr(self, "repo", None)
+        clock = getattr(repo, "clock", None)
+        if callable(clock):
+            moment = clock()
+            return moment.astimezone(timezone.utc) if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+        return datetime.now(timezone.utc)
+
+    def _cache_age_seconds(self, cached_at: object) -> int | None:
+        """Возраст снимка в секундах; неизвестное/битое время — None, а не ноль."""
+        if not isinstance(cached_at, str) or not cached_at:
+            return None
+        try:
+            moment = datetime.fromisoformat(cached_at.replace("Z", "+00:00"))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return max(0, int((self._analytics_now() - moment.astimezone(timezone.utc)).total_seconds()))
+
+    @staticmethod
+    def _cache_age_label(seconds: int) -> str:
+        if seconds < 60:
+            return f"{seconds} с назад"
+        if seconds < 3600:
+            return f"{seconds // 60} мин назад"
+        if seconds < 86400:
+            return f"{seconds // 3600} ч назад"
+        return f"{seconds // 86400} дн назад"
+
     async def miniapp_seller_transactions(self, telegram_id: int, cursor: str | None = None) -> dict:
         if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 512):
             raise ValueError("invalid_transaction_cursor")
@@ -454,8 +485,12 @@ class AnalyticsOpsMixin:
             if cursor is None:
                 cached = (await asyncio.to_thread(ctx.scope.get_settings)).get("seller_transactions_cache")
                 if isinstance(cached, dict) and isinstance(cached.get("items"), list):
-                    return {**cached, "stale": True,
-                            "warning": "Playerok временно недоступен. Показаны последние успешно загруженные операции."}
+                    age = self._cache_age_seconds(cached.get("cached_at"))
+                    warning = "Playerok временно недоступен. Показаны последние успешно загруженные операции."
+                    if age is not None:
+                        warning = (f"Playerok временно недоступен. Показаны операции, загруженные "
+                                   f"{self._cache_age_label(age)}.")
+                    return {**cached, "stale": True, "cache_age_seconds": age, "warning": warning}
             raise
         page_data = page if isinstance(page, dict) else {}
         items = [dict(row) for row in (page_data.get("items") or []) if isinstance(row, dict)]
@@ -499,7 +534,10 @@ class AnalyticsOpsMixin:
                   "page_summary": {"inflow": str(inflow), "outflow": str(outflow), "fees": str(fees)},
                   "invalid_amount_count": invalid_amounts, "stale": False}
         if cursor is None:
-            await asyncio.to_thread(ctx.scope.update_settings, {"seller_transactions_cache": result})
+            # Время снимка храним вместе с данными: без него нельзя честно сказать,
+            # насколько устарел показанный кэш.
+            payload = {**result, "cached_at": iso(self._analytics_now())}
+            await asyncio.to_thread(ctx.scope.update_settings, {"seller_transactions_cache": payload})
         return result
     def _stats(self, telegram_id: int, kind: str) -> Reply:
         ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS)        # проверка на каждый запрос отчёта

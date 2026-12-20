@@ -438,6 +438,19 @@ class CompetitorOpsMixin:
         # Не вызываем miniapp_analytics повторно: он заново загружает весь каталог
         # Playerok. Для рекомендаций используем последний локальный снимок карточек.
         metric_summary = await asyncio.to_thread(ctx.scope.item_metric_summary)
+        # Свежесть кэша: рекомендации построены по последней контрольной точке,
+        # поэтому её возраст отдаём явно — «нет данных» не выдаём за свежие.
+        metrics_collected_at = metric_summary.get("collected_at") if isinstance(metric_summary, dict) else None
+        metrics_age_seconds: int | None = None
+        if isinstance(metrics_collected_at, str) and metrics_collected_at:
+            try:
+                collected_dt = datetime.fromisoformat(metrics_collected_at.replace("Z", "+00:00"))
+                if collected_dt.tzinfo is None:
+                    collected_dt = collected_dt.replace(tzinfo=timezone.utc)
+                metrics_age_seconds = max(0, int((now.astimezone(timezone.utc)
+                                                  - collected_dt.astimezone(timezone.utc)).total_seconds()))
+            except (TypeError, ValueError, OverflowError):
+                metrics_age_seconds = None
         items_count = int(metric_summary["items_count"] or 0)
         views_known = int(metric_summary["views_known_count"] or 0)
         deals_known = int(metric_summary["deals_known_count"] or 0)
@@ -454,6 +467,10 @@ class CompetitorOpsMixin:
                 metric_summary["high_views_no_deals_count"] if views_known and deals_known else None
             ),
             "expired_count": int(metric_summary["expired_count"] or 0),
+            "metrics_collected_at": metrics_collected_at or None,
+            "metrics_age_seconds": metrics_age_seconds,
+            # Старше суток — рекомендации по устаревшим данным; флаг честно это сообщает.
+            "metrics_stale": bool(metrics_age_seconds is not None and metrics_age_seconds > 86400),
         }
         from modules.seller_intelligence import build_sales_forecast
         forecast = build_sales_forecast(rows, today, history_days=28)
@@ -475,6 +492,9 @@ class CompetitorOpsMixin:
             "conversion_percent": analytics.get("conversion_percent"),
             "high_views_no_deals_count": analytics.get("high_views_no_deals_count"),
             "expired_count": analytics.get("expired_count"),
+            "metrics_collected_at": analytics.get("metrics_collected_at"),
+            "metrics_age_seconds": analytics.get("metrics_age_seconds"),
+            "metrics_stale": analytics.get("metrics_stale"),
         }, "generated_at": iso(now), "engine": "rules_v1",
             "note": "Рекомендации рассчитаны локально по статистике. Генеративная AI-модель и внешние данные не используются."}
     def competitor_watch_start(self, telegram_id: int) -> Reply:

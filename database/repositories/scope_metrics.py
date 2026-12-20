@@ -75,12 +75,12 @@ class ScopeMetricsMixin:
             ).fetchall()
         return {str(row["item_id"]): int(row["sales_count"] or 0) for row in rows}
 
-    def item_metric_summary(self) -> dict[str, int | None]:
+    def item_metric_summary(self) -> dict[str, int | str | None]:
         """Последние известные метрики каждой карточки текущего аккаунта."""
         with self._db.tx(write=False) as c:
             row = c.execute(
                 "WITH ranked AS ("
-                " SELECT item_id,views,deals,status,"
+                " SELECT item_id,views,deals,status,collected_at,"
                 " ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY collected_at DESC,id DESC) AS rn"
                 " FROM item_metric_snapshots WHERE user_id=? AND (? IS NULL OR connection_id=?)"
                 ") SELECT COUNT(*) AS items_count,"
@@ -88,7 +88,8 @@ class ScopeMetricsMixin:
                 " SUM(deals IS NOT NULL) AS deals_known_count,"
                 " SUM(views) AS views_sum,SUM(deals) AS deals_sum,"
                 " SUM(CASE WHEN views>=30 AND deals=0 THEN 1 ELSE 0 END) AS high_views_no_deals_count,"
-                " SUM(CASE WHEN UPPER(status)='EXPIRED' THEN 1 ELSE 0 END) AS expired_count"
+                " SUM(CASE WHEN UPPER(status)='EXPIRED' THEN 1 ELSE 0 END) AS expired_count,"
+                " MAX(collected_at) AS collected_at"
                 " FROM ranked WHERE rn=1",
                 (self.user_id, *self._cxp),
             ).fetchone()
@@ -100,4 +101,5 @@ class ScopeMetricsMixin:
             "deals_sum": int(row["deals_sum"]) if row["deals_sum"] is not None else None,
             "high_views_no_deals_count": int(row["high_views_no_deals_count"] or 0),
             "expired_count": int(row["expired_count"] or 0),
+            "collected_at": row["collected_at"],
         }
