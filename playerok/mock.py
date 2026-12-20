@@ -298,6 +298,41 @@ class MockPlayerokClient(PlayerokReadPort):
         self._check()
         return self.store.list_deals(self.user_id)
 
+    async def list_my_deals(self, cursor: str | None = None, first: int = 24) -> dict[str, Any]:
+        """Страница исходящих демо-сделок в той же форме, что отдаёт реальный адаптер."""
+        self._check()
+        rows = self.store.list_deals(self.user_id)
+        offset = max(0, int(cursor or 0))
+        bounded = max(1, min(int(first), 100))
+        selected = rows[offset:offset + bounded]
+        next_offset = offset + len(selected)
+        items = [{
+            "id": row["id"],
+            "status": row["status"],
+            "direction": "OUT",
+            "item_name": row["item_name"],
+            "item_price": row["price"],
+            "price": row["price"],
+            "created_at": row["created_at"],
+            "completed_at": row["created_at"] if row["status"] == "CONFIRMED" else None,
+            "refund_at": None,
+            "chat_id": f"mock-chat-{row['id']}",
+        } for row in selected]
+        has_next = next_offset < len(rows)
+        return {"items": items, "has_next": has_next,
+                "end_cursor": str(next_offset) if has_next else None, "total": len(rows)}
+
+    async def get_balance(self) -> dict[str, Any]:
+        """Баланс демо-аккаунта: только подтверждённые демо-сделки, значения строками.
+
+        В демо-режиме нет замороженных средств, поэтому `frozen` — реальный ноль
+        демо-реестра, а не отсутствующее поле реального API.
+        """
+        self._check()
+        dashboard = self.store.dashboard(self.user_id)
+        revenue = f"{dashboard.revenue:.2f}"
+        return {"value": revenue, "available": revenue, "frozen": "0.00", "withdrawable": revenue}
+
     async def list_my_items(self, status: str | None, cursor: str | None, first: int = 24) -> dict[str, Any]:
         self._check()
         rows = [x for x in self.store.list_items(self.user_id) if status is None or x["status"] == status]
