@@ -1,0 +1,155 @@
+/** Экран «Аккаунт»: команда, настройки уведомлений и диагностика.
+ *
+ * Вынесено из монолитного app.js (P1-05); поведение не менялось.
+ */
+import { api, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js";
+
+export function renderAccount() {
+  const data = state.bootstrap.dashboard;
+  const user = state.bootstrap.user;
+  view.innerHTML = `
+    ${pageHeader("ПРОФИЛЬ И НАСТРОЙКИ", "Аккаунт и доступ", "Профиль, тариф, подключение Playerok и набор доступных функций.")}
+    <section class="panel">
+      <div class="eyebrow">TELEGRAM PROFILE</div><div class="hero-greeting">${esc([user.first_name, user.last_name].filter(Boolean).join(" ") || "Пользователь")}</div><div class="muted">${user.username ? `@${esc(user.username)}` : "Telegram-профиль подтверждён"}</div>
+      <div class="metric-row" style="margin-top:12px"><div class="metric-name">Тариф</div><div class="metric-value">${esc(data.plan || "Нет подписки")}</div></div>
+      <div class="metric-row"><div class="metric-name">Подписка до</div><div class="metric-value">${date(data.subscription_expires_at)}</div></div>
+      <div class="metric-row"><div class="metric-name">Часовой пояс</div><div class="metric-value">${esc(data.stats_timezone)}</div></div>
+      <div class="metric-row"><div class="metric-name">Отчёты</div><div class="metric-value">${data.stats_visible ? "Включены" : "Отключены"}</div></div>
+    </section>
+    <div class="section-head"><div class="section-title">Подключения Playerok</div><div class="section-note">${(data.connections || []).length} шт.</div></div>
+    <section class="panel">${connectionRows(data.connections, true)}</section>
+    <p class="muted" style="margin:8px 3px">Смена активного аккаунта переключает каталог, сделки, шаблоны выдачи и автоматизации. Подключить или переподключить аккаунт можно в Telegram-боте.</p>
+    <div class="section-head"><div class="section-title">Состояние аккаунта Playerok</div><button id="seller-account-refresh" class="btn btn-quiet">Обновить</button></div>
+    <section class="panel"><div id="seller-account-state"><div class="loader"></div><div class="muted">Загружаем профиль и состояние кошелька…</div></div></section>
+    <div class="section-head"><div class="section-title">Доступные функции</div></div>
+    <section class="panel">${(data.features || []).map((feature) => `<span class="tag" style="margin:3px">${esc(featureName(feature))}</span>`).join("") || `<div class="muted">Пока нет активных функций.</div>`}</section>
+    <div class="muted" style="margin:12px 3px">Подключить, отключить или переподключить аккаунт и изменить тариф можно через Telegram-бота. Секреты подключения не доступны в Mini App.</div>
+    <div class="section-head"><div class="section-title">👥 Команда магазина</div><div class="section-note">Сотрудники и права</div></div>
+    <section class="panel"><div id="team-settings"><div class="loader"></div><div class="muted">Загружаем команду…</div></div></section>
+    <div class="section-head"><div class="section-title">🔔 Центр уведомлений</div><div class="section-note">Продажи · сообщения · инциденты · дайджест</div></div>
+    <section class="panel"><div id="notification-settings"><div class="loader"></div><div class="muted">Загружаем настройки уведомлений…</div></div></section>
+    <div class="section-head"><div class="section-title">🩺 Диагностика</div><div class="section-note">Без торговых изменений</div></div>
+    <section class="panel"><div id="account-diagnostics"><div class="loader"></div><div class="muted">Проверяем локальное состояние…</div></div></section>`;
+  bindConnectionSwitch();
+  loadSellerAccount();
+  document.getElementById("seller-account-refresh")?.addEventListener("click", loadSellerAccount);
+  loadNotificationSettings();
+  loadAccountDiagnostics();
+  loadTeam();
+}
+
+export async function loadTeam() {
+  const box = document.getElementById("team-settings");
+  if (!box) return;
+  try {
+    const data = await api("/api/team");
+    const members = data.members || [];
+    box.innerHTML = `<p class="muted">Добавляйте сотрудников по Telegram ID. Оператор может выполнять доступные магазину действия. Аналитик видит товары, продажи и состояние операций, но не может ничего менять.</p>
+      <div class="automation-form-grid"><input id="team-telegram-id" class="field" type="number" min="1" step="1" placeholder="Telegram ID сотрудника"><select id="team-role" class="field select-field"><option value="operator">Оператор</option><option value="analyst">Аналитик · только чтение</option></select></div>
+      <button id="team-add" class="btn" style="margin-top:9px">Добавить сотрудника</button>
+      <div class="section-note" style="margin-top:14px">Сотрудники</div>${members.length ? members.map((item) => `<div class="metric-row"><div><div class="metric-name">${esc(item.member_telegram_id)}</div><div class="muted">${item.role === "analyst" ? "Аналитик · только просмотр" : "Оператор · действия магазина"}</div></div><button class="btn btn-danger" data-team-remove="${number(item.id)}">Удалить</button></div>`).join("") : `<div class="empty-state">Сотрудников пока нет.</div>`}`;
+    document.getElementById("team-add").addEventListener("click", async (event) => {
+      const button = event.currentTarget; const raw = document.getElementById("team-telegram-id").value.trim();
+      const memberId = Number(raw); const role = document.getElementById("team-role").value;
+      if (!/^\d{1,20}$/.test(raw) || !Number.isSafeInteger(memberId) || memberId <= 0) { toast("Введите корректный Telegram ID."); return; }
+      button.disabled = true;
+      try { const result = await api("/api/team", { method: "POST", body: { telegram_id: memberId, role } }); toast(result.message || "Сотрудник добавлен."); await loadTeam(); }
+      catch (error) { toast(error.message); button.disabled = false; }
+    });
+    box.querySelectorAll("[data-team-remove]").forEach((button) => button.addEventListener("click", async () => {
+      if (!window.confirm("Удалить сотрудника из команды?")) return;
+      button.disabled = true;
+      try { await api(`/api/team/${button.dataset.teamRemove}`, { method: "DELETE", body: {} }); toast("Доступ сотрудника отозван."); await loadTeam(); }
+      catch (error) { toast(error.message); button.disabled = false; }
+    }));
+  } catch (error) {
+    box.innerHTML = `<div class="muted">${esc(error.message)} ${error.message?.includes("владельцем") ? "Командой может управлять только владелец магазина." : ""}</div>`;
+  }
+}
+
+export async function loadSellerAccount() {
+  const box = document.getElementById("seller-account-state"); if (!box) return;
+  box.innerHTML = `<div class="muted">Запрашиваем состояние Playerok…</div>`;
+  try {
+    const data = await api("/api/seller/account"); const account = data.account || {}; const balance = data.balance || account.balance || {};
+    const flags = [
+      ["Блокировка", account.is_blocked === true ? "Обнаружена" : account.is_blocked === false ? "Нет" : "Неизвестно", account.is_blocked === true ? "bad" : "good"],
+      ["Замороженный баланс", account.has_frozen_balance === true ? "Есть" : account.has_frozen_balance === false ? "Нет" : "Неизвестно", account.has_frozen_balance === true ? "warn" : "good"],
+      ["Может продавать", account.can_publish_items === true ? "Да" : account.can_publish_items === false ? "Нет" : "Неизвестно", account.can_publish_items === false ? "bad" : "good"],
+      ["Телефон подтверждён", account.has_confirmed_phone_number === true ? "Да" : account.has_confirmed_phone_number === false ? "Нет" : "Неизвестно", ""],
+    ];
+    box.innerHTML = `<div class="hero-greeting">${esc(account.username || "Playerok аккаунт")}</div><div class="muted">${esc(account.role || "роль не указана")} · ${account.is_online ? "Онлайн" : "Статус онлайн неизвестен"}</div><div class="kpi-grid">${metric("Рейтинг", account.rating == null ? "—" : `${account.rating} / 5`)}${metric("Отзывы", number(account.reviews_count))}${metric("Доступно", money(balance.available))}${metric("Всего", money(balance.value))}</div>${flags.map(([label, value, kind]) => `<div class="metric-row"><span class="metric-name">${esc(label)}</span><span class="tag ${kind}">${esc(value)}</span></div>`).join("")}${account.is_blocked_for ? `<div class="error-panel">Причина ограничения: ${esc(account.is_blocked_for)}</div>` : ""}${!data.balance_available ? `<div class="muted">Отдельный баланс временно недоступен; показаны только данные профиля.</div>` : ""}${account.demo ? `<div class="muted">Демо-аккаунт</div>` : ""}`;
+  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+}
+
+export async function loadNotificationSettings() {
+  const box = document.getElementById("notification-settings");
+  if (!box) return;
+  try {
+    const data = await api("/api/notifications");
+    const labels = { sales: "Новые продажи", refunds: "Возвраты и неуспешные сделки", messages: "Новые сообщения", competitors: "Изменения цен конкурентов" };
+    const modeNames = { sound: "Со звуком", silent: "Без звука", off: "Выключено" };
+    const modeRows = Object.entries(data.modes || {}).map(([key, mode]) => `
+      <label class="metric-row"><span class="metric-name">${esc(labels[key] || key)}</span>
+        <select class="field select-field" style="max-width:150px" data-notification-mode="${esc(key)}">
+          ${Object.entries(modeNames).map(([value, title]) => `<option value="${value}" ${mode === value ? "selected" : ""}>${title}</option>`).join("")}
+        </select></label>`).join("");
+    const radar = data.radar_available ? `<label class="metric-row"><span class="metric-name">Seller Radar: критические инциденты</span><input id="notify-radar" type="checkbox" ${data.radar_enabled ? "checked" : ""}></label>` : "";
+    const deadlines = data.deadlines_available ? `<label class="metric-row"><span class="metric-name">Напоминания о сроке выполнения заказа 24 часа</span><input id="notify-deadlines" type="checkbox" ${data.deadlines_enabled ? "checked" : ""}></label>` : "";
+    const digest = data.digest_available ? `
+      <label class="metric-row"><span class="metric-name">Ежедневный дайджест</span><input id="digest-enabled" type="checkbox" ${data.digest_enabled ? "checked" : ""}></label>
+      <div class="toolbar"><label class="metric-name" for="digest-time">Время отправки</label><input id="digest-time" class="field" type="time" value="${String(data.digest_hour).padStart(2, "0")}:${String(data.digest_minute).padStart(2, "0")}"></div>` : "";
+    const timezones = ["Asia/Bishkek", "Europe/Moscow", "Asia/Almaty", "Asia/Tashkent", "Europe/Kyiv", "Europe/Minsk"];
+    box.innerHTML = `${modeRows || `<div class="muted">Нет доступных категорий уведомлений на текущем тарифе.</div>`}${radar}${deadlines}${digest}
+      <div class="toolbar" style="margin-top:12px"><label class="metric-name" for="notification-timezone">Часовой пояс</label><select id="notification-timezone" class="field select-field">${timezones.map((zone) => `<option value="${zone}" ${data.timezone === zone ? "selected" : ""}>${zone}</option>`).join("")}</select></div>
+      <div class="button-row" style="display:flex;gap:8px;margin-top:13px"><button id="save-notifications" class="btn">Сохранить настройки</button><button id="test-notification" class="btn btn-quiet">Тест</button></div>
+      <p class="muted" style="margin-top:9px">Настройки применяются ко всем подключённым аккаунтам этого Telegram-пользователя. Дайджест формируется из доступных функций.</p>`;
+    document.getElementById("save-notifications").addEventListener("click", async (event) => {
+      const button = event.currentTarget; button.disabled = true;
+      const payload = {};
+      box.querySelectorAll("[data-notification-mode]").forEach((select) => { payload[select.dataset.notificationMode] = select.value; });
+      const radarInput = document.getElementById("notify-radar");
+      if (radarInput) payload.radar = radarInput.checked;
+      const deadlinesInput = document.getElementById("notify-deadlines");
+      if (deadlinesInput) payload.deadlines = deadlinesInput.checked;
+      const digestInput = document.getElementById("digest-enabled");
+      if (digestInput) {
+        payload.digest_enabled = digestInput.checked;
+        const timeValue = document.getElementById("digest-time").value || "09:00";
+        const parts = timeValue.split(":").map(Number);
+        payload.digest_hour = parts[0]; payload.digest_minute = parts[1];
+      }
+      payload.timezone = document.getElementById("notification-timezone").value;
+      try { await api("/api/notifications", { method: "POST", body: payload }); toast("Настройки уведомлений сохранены."); await loadNotificationSettings(); }
+      catch (error) { toast(error.message); button.disabled = false; }
+    });
+    document.getElementById("test-notification").addEventListener("click", async (event) => {
+      const button = event.currentTarget; button.disabled = true;
+      try { const result = await api("/api/notifications/test", { method: "POST", body: {} }); toast(result.message || "Тест отправлен."); }
+      catch (error) { toast(error.message); }
+      finally { button.disabled = false; }
+    });
+  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+}
+
+export async function loadAccountDiagnostics() {
+  const box = document.getElementById("account-diagnostics");
+  if (!box) return;
+  try {
+    const data = await api("/api/diagnostics");
+    const rows = (data.checks || []).map((item) => `<div class="metric-row"><div><div class="metric-name">${esc(item.title)}</div><div class="muted">${esc(item.message)}</div></div><span class="status-chip ${item.status === "ok" ? "success" : "danger"}">${item.status === "ok" ? "OK" : "ВНИМАНИЕ"}</span></div>`).join("");
+    box.innerHTML = `${rows}<div class="button-row" style="display:flex;gap:8px;margin-top:12px"><button id="check-playerok" class="btn">Проверить Playerok</button><button id="refresh-diagnostics" class="btn btn-quiet">Обновить</button></div><div id="playerok-check-result" class="muted" style="margin-top:9px">${esc(data.note || "")}</div>`;
+    document.getElementById("refresh-diagnostics").addEventListener("click", loadAccountDiagnostics);
+    document.getElementById("check-playerok").addEventListener("click", async (event) => {
+      const button = event.currentTarget; button.disabled = true;
+      const resultBox = document.getElementById("playerok-check-result");
+      if (resultBox) resultBox.textContent = "Отправляем read-only проверочный запрос…";
+      try {
+        const result = await api("/api/diagnostics/connection", { method: "POST", body: {} });
+        if (resultBox) resultBox.textContent = `${result.message} ${result.latency_ms != null ? `Время ответа: ${result.latency_ms} мс.` : ""}`;
+        toast(result.ok ? "Подключение Playerok работает." : "Проверка подключения не пройдена.");
+      } catch (error) { if (resultBox) resultBox.textContent = error.message; }
+      finally { button.disabled = false; }
+    });
+  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+}

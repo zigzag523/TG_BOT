@@ -48,7 +48,7 @@ python main.py                          # первый запуск создас
 ```bash
 python -m pytest -q                     # полный набор тестов
 python -m tools.ci_checks all           # syntax, imports, architecture, secrets, js, migrations
-node --check bot/miniapp/static/app.js  # синтаксис фронтенда
+python -m tools.ci_checks js            # node --check для всех модулей фронтенда
 ```
 
 CI (`.github/workflows/ci.yml`) запускается на push и pull request в `main`: тесты на

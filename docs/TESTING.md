@@ -55,7 +55,7 @@ python -m tools.ci_checks all
 
 ```bash
 python tools/healthcheck.py                                  # здоровье базы
-node --check bot/miniapp/static/app.js                       # синтаксис Mini App
+python -m tools.ci_checks js                                  # синтаксис всех модулей Mini App
 python -m pytest -q tests/test_restore_backup.py             # восстановление на копиях
 python -m pytest -q tests/test_miniapp_jobs_store.py         # устойчивость заданий
 ```

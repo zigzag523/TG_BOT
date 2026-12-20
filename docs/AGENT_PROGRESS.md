@@ -9,9 +9,9 @@
 |---|---|
 | Исполнитель | Arena Agent |
 | Ветка | `arena/55e0738f-tg-bot` (от `main` @ `c382e95`) |
-| Последний этап | P0 закрыт (P0-08a DONE, P0-08b за владельцем); P1-01/P1-02/P1-03/P1-04/P1-06/P1-09 закрыты; P2-02/P2-04 закрыты |
+| Последний этап | P0 закрыт (P0-08a DONE, P0-08b за владельцем); P1-01/P1-02/P1-03/P1-04/P1-05/P1-06/P1-09 закрыты; P2-02/P2-04/P2-10 закрыты |
 | Статус CI | зелёный run `50638808349` — 4/4 job (`Mini App JavaScript` 16 s, `pytest 3.12` 2 m19 s, `pytest 3.11` 3 m30 s, `package` 18 s) на коммите `5da06b6`; PR-проверка `50638490489` — success |
-| HEAD | `3b52536` + P1-03 (все изменения запушены в `origin/arena/55e0738f-tg-bot`) |
+| HEAD | `b9a4554` + P1-05 (все изменения запушены в `origin/arena/55e0738f-tg-bot`) |
 | Pull request | https://github.com/zigzag523/TG_BOT/pull/5 (ветка миссии → `main`, без merge) |
 | Рабочая база/секреты | не изменялись; секреты не выводились |
 
@@ -100,12 +100,22 @@
     `repository.py` 3 618 → **150 строк**; SQL в нём не осталось, публичный API реэкспортирован.
     `tests/test_repository_split.py` (8 тестов) фиксирует границы; `test_data_isolation` и
     `tools.ci_checks architecture` теперь сканируют все `scope_*.py`.
+29. **P1-05 / P2-10** `bot/miniapp/static/app.js` (3 717 строк) разделён на ES-модули:
+    `app.js` (70 строк — `navigate`, `bootstrap`, регистрация повторов, обвязка событий),
+    `js/core.js` (состояние, API-клиент, форматирование, тосты, навигация) и 12 файлов
+    `js/screens/*` (`home`, `items`, `crm`, `operations`, `analytics`, `tools`, `wallet`,
+    `delivery`, `competitors`, `plugins`, `providers`, `account`). Ядро не импортирует экраны:
+    повтор ошибки идёт через `registerRetry(view, fn)`, `pollJob` обновляет экран операций через
+    тот же реестр. `index.html` грузит `app.js` как `type="module"` (`v=138`), `static/package.json`
+    даёт `type=module` для браузера и `node --check`. Эквивалентность проверена пословной сверкой
+    токенов (54 433 совпали), `tests/test_miniapp_modules.py` (7 тестов) проверяет граф импортов,
+    размеры модулей и загрузку в Node с заглушкой DOM/Telegram.
 
 ## Результаты последних проверок
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1183 passed, 371 subtests (включая корневой `test_sales_stats.py`) |
+| `python -m pytest -q` | 1192 passed, 371 subtests (включая корневой `test_sales_stats.py`) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |

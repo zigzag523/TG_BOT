@@ -1,0 +1,526 @@
+/** Экран «Товары»: каталог, массовые операции и превью.
+ *
+ * Вынесено из монолитного app.js (P1-05); поведение не менялось.
+ */
+import { api, date, downloadListingTemplate, esc, makeRequestId, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, toast, uploadListingWorkbook, view } from "../core.js";
+
+export function renderItems() {
+  const features = new Set(state.bootstrap.dashboard.features || []);
+  const listingModes = `${features.has("excel_import_listing") ? `<option value="create">Создать черновики из Excel</option>` : ""}${features.has("recreate_items") ? `<option value="recreate">Пересоздать товары из Excel</option>` : ""}`;
+  view.innerHTML = `
+    ${pageHeader("КАТАЛОГ", "Мои товары", "Каталог, локальный анализ карточек, пакетный импорт и безопасное редактирование.")}
+    <div class="toolbar"><input id="item-search" class="field" type="search" placeholder="Поиск на текущей странице…" value="${esc(state.itemQuery)}" aria-label="Поиск по карточкам"><select id="item-status" class="field select-field" aria-label="Фильтр статуса"><option value="ALL">Все статусы</option><option value="APPROVED">Активные</option><option value="DRAFT">Черновики</option><option value="EXPIRED">Истёкшие</option><option value="SOLD">Проданные</option><option value="PENDING_APPROVAL">На проверке</option><option value="PENDING_MODERATION">Модерация</option><option value="DECLINED">Отклонённые</option><option value="BLOCKED">Заблокированные</option></select><select id="item-folder-filter" class="field select-field" aria-label="Фильтр папки"><option value="">Все папки</option></select><label class="muted" style="display:flex;align-items:center;gap:7px;white-space:nowrap"><input id="item-favorites-only" type="checkbox" ${state.itemFavoritesOnly ? "checked" : ""}> ⭐ Избранное</label></div>
+    ${listingModes ? `<section class="panel section-spaced"><div class="section-title">📄 Создание / безопасное пересоздание из Excel (.xlsx)</div><p class="muted"><strong>Выберите, в какую игру и категорию создавать товары:</strong> найдите игру, затем категорию и способ получения по понятным названиям. Их технические ID бот подставит в шаблон сам — вручную искать и копировать ID не нужно.</p><div class="bulk-form"><label>Поиск игры Playerok<input id="listing-game-search" class="field" maxlength="100" placeholder="Например, PUBG Mobile"></label><button id="listing-game-search-btn" class="btn btn-quiet">Найти игру</button></div><div class="bulk-form"><label>Игра<select id="listing-game" class="field select-field" disabled><option value="">Сначала найдите игру</option></select></label><label>Категория<select id="listing-category" class="field select-field" disabled><option value="">Сначала выберите игру</option></select></label><label>Способ получения<select id="listing-obtaining" class="field select-field" disabled><option value="">Сначала выберите категорию</option></select></label></div><div id="listing-option-fields"></div><div id="listing-data-fields"></div><p class="muted"><strong>Что делать с файлом:</strong> скачайте его → откройте лист «Импорт» → одна строка = один товар → заполните название, цену и описание → загрузите файл обратно. Категория, способ получения, параметры и введённые обязательные поля сохраняются в шаблоне; ID спрятаны в служебной вкладке. Если потребуется, значения в столбце «Данные товара» можно изменить отдельно для каждой строки. Листы «Инструкция», «Пример строки» и «Примеры JSON» только для пояснения.</p><div class="toolbar"><select id="listing-upload-mode" class="field select-field">${listingModes}</select><input id="listing-workbook" class="field" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></div><div class="action-row"><button id="listing-template" class="btn btn-quiet" disabled>Скачать готовый шаблон</button><button id="listing-upload" class="btn">Проверить заполненный файл</button></div><p class="muted">Загрузка сначала показывает предпросмотр. Создание черновиков или пересоздание старых карточек начинается только после отдельного подтверждения.</p><div id="listing-upload-result" class="operation-result"></div></section>` : ""}
+    <div id="items-results"><section class="panel loading-card"><div class="loader"></div><div class="loading-title">Загружаем каталог</div></section></div>`;
+  const select = document.getElementById("item-status");
+  select.value = state.itemStatus;
+  select.addEventListener("change", () => { state.itemStatus = select.value; state.itemPage = 1; loadItems(); });
+  const search = document.getElementById("item-search");
+  search.addEventListener("input", () => { state.itemQuery = search.value; paintItems(); });
+  document.getElementById("item-favorites-only").addEventListener("change", (event) => {
+    state.itemFavoritesOnly = event.currentTarget.checked; paintItems();
+  });
+  document.getElementById("item-folder-filter").addEventListener("change", (event) => {
+    state.itemFolderFilter = event.currentTarget.value; paintItems();
+  });
+  const listingMode = document.getElementById("listing-upload-mode");
+  if (listingMode) {
+    const gameSearch = document.getElementById("listing-game-search");
+    const gameSelect = document.getElementById("listing-game");
+    const categorySelect = document.getElementById("listing-category");
+    const obtainingSelect = document.getElementById("listing-obtaining");
+    const optionFields = document.getElementById("listing-option-fields");
+    const dataFieldsBox = document.getElementById("listing-data-fields");
+    const templateButton = document.getElementById("listing-template");
+    let availableListingOptions = [];
+    let availableListingDataFields = [];
+    let listingDataFieldsLoaded = false;
+    const optionGroups = () => {
+      const groups = new Map();
+      availableListingOptions.forEach((option) => {
+        const key = option.field || option.group || option.id;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(option);
+      });
+      return groups;
+    };
+    const selectedOptionIds = () => {
+      const ids = Array.from(optionFields.querySelectorAll("[data-listing-option-id]:checked"))
+        .map((input) => input.dataset.listingOptionId);
+      optionFields.querySelectorAll("select[data-listing-option-group]").forEach((select) => {
+        if (select.value) ids.push(select.value);
+      });
+      return [...new Set(ids)];
+    };
+    const selectedListingDataValues = () => {
+      const values = {};
+      dataFieldsBox.querySelectorAll("[data-listing-data-field-id]").forEach((control) => {
+        const value = String(control.value || "");
+        if (value.trim()) values[control.dataset.listingDataFieldId] = value;
+      });
+      return values;
+    };
+    const updateTemplateAvailability = () => {
+      const selected = new Set(selectedOptionIds());
+      const requiredGroupsSelected = Array.from(optionGroups().entries()).every(([group, rows]) => {
+        if ((rows[0]?.type || "").toUpperCase() !== "SELECTOR") return true;
+        return rows.some((row) => selected.has(row.id));
+      });
+      const values = selectedListingDataValues();
+      const requiredDataFieldsFilled = listingDataFieldsLoaded && availableListingDataFields.every(
+        (field) => !field.required || String(values[field.id] || "").trim()
+      );
+      templateButton.disabled = !(gameSelect.value && categorySelect.value && obtainingSelect.value
+        && requiredGroupsSelected && requiredDataFieldsFilled);
+    };
+    const resetOptionFields = (message = "") => {
+      availableListingOptions = [];
+      optionFields.innerHTML = message ? `<div class="muted">${esc(message)}</div>` : "";
+    };
+    const resetDataFields = (message = "") => {
+      availableListingDataFields = [];
+      listingDataFieldsLoaded = false;
+      dataFieldsBox.innerHTML = message ? `<div class="muted">${esc(message)}</div>` : "";
+    };
+    const renderDataFields = (rows) => {
+      availableListingDataFields = Array.isArray(rows) ? rows.filter(
+        (row) => row && row.id && row.label && ["INPUT", "TEXTAREA"].includes(String(row.input_type || "INPUT").toUpperCase())
+      ) : [];
+      listingDataFieldsLoaded = true;
+      if (!availableListingDataFields.length) {
+        dataFieldsBox.innerHTML = `<div class="muted">Для выбранного способа получения дополнительных данных товара не требуется.</div>`;
+        updateTemplateAvailability();
+        return;
+      }
+      dataFieldsBox.innerHTML = `<div class="section-title" style="margin:12px 0 8px">Данные аккаунта / обязательные поля</div>` +
+        availableListingDataFields.map((field) => {
+          const required = Boolean(field.required);
+          const input = String(field.input_type || "INPUT").toUpperCase() === "TEXTAREA"
+            ? `<textarea class="field" rows="3" maxlength="10000" data-listing-data-field-id="${esc(field.id)}" placeholder="${required ? "Обязательное поле" : "Необязательно"}"></textarea>`
+            : `<input class="field" type="text" maxlength="10000" data-listing-data-field-id="${esc(field.id)}" placeholder="${required ? "Обязательное поле" : "Необязательно"}">`;
+          return `<label class="field-label">${esc(field.label)}${required ? " <span aria-hidden=\"true\">*</span>" : ""}${input}</label>`;
+        }).join("") +
+        `<p class="muted">Поля со звёздочкой обязательны. Введённые значения будут записаны в Excel-шаблон и применены к строкам, где столбец «Данные товара» оставлен пустым.</p>`;
+      dataFieldsBox.querySelectorAll("input, textarea").forEach((control) => control.addEventListener("input", updateTemplateAvailability));
+      updateTemplateAvailability();
+    };
+    const renderOptionFields = (rows) => {
+      availableListingOptions = Array.isArray(rows) ? rows.filter((row) => row && row.id && row.label) : [];
+      const groups = optionGroups();
+      if (!groups.size) {
+        optionFields.innerHTML = `<div class="muted">Для этой категории дополнительные параметры не требуются.</div>`;
+        updateTemplateAvailability();
+        return;
+      }
+      optionFields.innerHTML = `<div class="section-title" style="margin:12px 0 8px">Параметры категории</div>` +
+        Array.from(groups.entries()).map(([_field, items], index) => {
+          const group = items[0]?.group || "Дополнительные параметры";
+          const type = (items[0]?.type || "").toUpperCase();
+          const multiple = Boolean(items[0]?.multiple);
+          if (type === "SELECTOR" && items.length === 1) {
+            return `<input type="checkbox" hidden checked data-listing-option-id="${esc(items[0].id)}">`;
+          }
+          if (type === "SWITCH" || (type === "SELECTOR" && multiple)) {
+            return `<div class="workflow-step"><strong>${esc(group)}</strong><div class="stack-list">${items.map((item) =>
+              `<label class="field-label"><input type="checkbox" data-listing-option-id="${esc(item.id)}"> ${esc(item.label)}</label>`).join("")}</div></div>`;
+          }
+          return `<label class="field-label">${esc(group)}<select class="field select-field" data-listing-option-group="${index}"><option value="">Выберите ${esc(group.toLowerCase())}</option>${items.map((item) =>
+            `<option value="${esc(item.id)}">${esc(item.label)}</option>`).join("")}</select></label>`;
+        }).join("") + `<p class="muted">Выбранные параметры (например, плейс, количество или регион) будут сохранены в Excel-шаблоне.</p>`;
+      optionFields.querySelectorAll("input, select").forEach((control) => control.addEventListener("change", updateTemplateAvailability));
+      updateTemplateAvailability();
+    };
+    const resetCatalogSelect = (select, label) => {
+      select.innerHTML = `<option value="">${label}</option>`;
+      select.disabled = true;
+    };
+    const searchCatalogGames = async () => {
+      const query = gameSearch.value.trim();
+      if (query.length < 2) { toast("Введите хотя бы 2 символа названия игры."); return; }
+      const searchButton = document.getElementById("listing-game-search-btn");
+      searchButton.disabled = true;
+      gameSelect.innerHTML = `<option value="">Ищем игры…</option>`;
+      gameSelect.disabled = true;
+      resetCatalogSelect(categorySelect, "Сначала выберите игру");
+      resetCatalogSelect(obtainingSelect, "Сначала выберите категорию");
+      resetOptionFields();
+      resetDataFields();
+      updateTemplateAvailability();
+      try {
+        const data = await api(`/api/listing-catalog/games?q=${encodeURIComponent(query)}&mode=${encodeURIComponent(listingMode.value)}`);
+        const rows = data.items || [];
+        gameSelect.innerHTML = `<option value="">${rows.length ? "Выберите игру из найденных" : "Игры не найдены"}</option>` + rows.map((game) =>
+          `<option value="${esc(game.id)}">${esc(game.name)}</option>`).join("");
+        gameSelect.disabled = !rows.length;
+        if (!rows.length) toast("Игры не найдены. Попробуйте другое название.");
+        else toast(`Найдено игр: ${rows.length}.`);
+      } catch (error) {
+        gameSelect.innerHTML = `<option value="">Не удалось выполнить поиск</option>`;
+        toast(error.message || "Не удалось загрузить список игр.");
+      } finally { searchButton.disabled = false; }
+    };
+    document.getElementById("listing-game-search-btn").addEventListener("click", searchCatalogGames);
+    gameSearch.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") { event.preventDefault(); searchCatalogGames(); }
+    });
+    gameSelect.addEventListener("change", async () => {
+      resetCatalogSelect(categorySelect, "Загружаем категории…");
+      resetCatalogSelect(obtainingSelect, "Сначала выберите категорию");
+      resetOptionFields();
+      resetDataFields();
+      updateTemplateAvailability();
+      if (!gameSelect.value) return;
+      try {
+        const data = await api(`/api/listing-catalog/games/${encodeURIComponent(gameSelect.value)}/categories?mode=${encodeURIComponent(listingMode.value)}`);
+        const rows = data.items || [];
+        categorySelect.innerHTML = `<option value="">Выберите категорию</option>` + rows.map((row) =>
+          `<option value="${esc(row.id)}">${esc(row.label || row.name)}</option>`).join("");
+        categorySelect.disabled = !rows.length;
+        if (!rows.length) toast("Для этой игры Playerok не вернул категории.");
+      } catch (error) { resetCatalogSelect(categorySelect, "Не удалось загрузить категории"); toast(error.message); }
+    });
+    categorySelect.addEventListener("change", async () => {
+      resetCatalogSelect(obtainingSelect, "Загружаем способы получения…");
+      resetOptionFields("Загружаем параметры категории…");
+      resetDataFields("Выберите способ получения — загрузим обязательные поля товара.");
+      updateTemplateAvailability();
+      if (!categorySelect.value) return;
+      try {
+        const categoryId = encodeURIComponent(categorySelect.value);
+        const mode = encodeURIComponent(listingMode.value);
+        const [obtainingData, optionsData] = await Promise.all([
+          api(`/api/listing-catalog/categories/${categoryId}/obtaining?mode=${mode}`),
+          api(`/api/listing-catalog/categories/${categoryId}/options?mode=${mode}`),
+        ]);
+        const rows = obtainingData.items || [];
+        obtainingSelect.innerHTML = `<option value="">Выберите способ получения</option>` + rows.map((row) =>
+          `<option value="${esc(row.id)}">${esc(row.name)}</option>`).join("");
+        obtainingSelect.disabled = !rows.length;
+        renderOptionFields(optionsData.items || []);
+        if (!rows.length) toast("Для категории не найден способ получения.");
+      } catch (error) {
+        resetCatalogSelect(obtainingSelect, "Не удалось загрузить способы получения");
+        resetOptionFields(`Не удалось загрузить параметры: ${error.message || "ошибка каталога"}`);
+        toast(error.message);
+      }
+      updateTemplateAvailability();
+    });
+    obtainingSelect.addEventListener("change", async () => {
+      resetDataFields(obtainingSelect.value ? "Загружаем обязательные поля товара…" : "");
+      updateTemplateAvailability();
+      if (!obtainingSelect.value || !categorySelect.value) return;
+      try {
+        const categoryId = encodeURIComponent(categorySelect.value);
+        const obtainingId = encodeURIComponent(obtainingSelect.value);
+        const mode = encodeURIComponent(listingMode.value);
+        const data = await api(`/api/listing-catalog/categories/${categoryId}/data-fields?obtaining_id=${obtainingId}&mode=${mode}`);
+        renderDataFields(data.items || []);
+      } catch (error) {
+        resetDataFields(`Не удалось загрузить обязательные поля: ${error.message || "ошибка каталога"}`);
+        updateTemplateAvailability();
+        toast(error.message || "Не удалось загрузить обязательные поля товара.");
+      }
+    });
+    listingMode.addEventListener("change", () => {
+      resetCatalogSelect(gameSelect, "Найдите игру заново для выбранного режима");
+      resetCatalogSelect(categorySelect, "Сначала выберите игру");
+      resetCatalogSelect(obtainingSelect, "Сначала выберите категорию");
+      resetOptionFields();
+      resetDataFields();
+      updateTemplateAvailability();
+    });
+    templateButton.addEventListener("click", () => downloadListingTemplate(
+      listingMode.value, selectedOptionIds(), selectedListingDataValues()
+    ));
+    document.getElementById("listing-upload").addEventListener("click", uploadListingWorkbook);
+  }
+  loadItems();
+}
+
+export function paintItems() {
+  const container = document.getElementById("items-results");
+  if (!container) return;
+  const needle = state.itemQuery.trim().toLocaleLowerCase("ru-RU");
+  const items = state.items.filter((item) => (!state.itemFavoritesOnly || item.favorite)
+    && (!state.itemFolderFilter || (item.folder || "") === state.itemFolderFilter)
+    && (!needle || item.name.toLocaleLowerCase("ru-RU").includes(needle)
+      || item.id.toLocaleLowerCase().includes(needle)
+      || (item.folder || "").toLocaleLowerCase("ru-RU").includes(needle)
+      || (item.note || "").toLocaleLowerCase("ru-RU").includes(needle)
+      || (item.tags || []).some((tag) => String(tag).toLocaleLowerCase("ru-RU").includes(needle))));
+  const totalText = state.itemsMeta && state.itemsMeta.total != null ? ` · Всего ${number(state.itemsMeta.total)}` : "";
+  const canEditPrice = state.bootstrap.dashboard.features.includes("edit_items");
+  const canBulk = state.bootstrap.dashboard.features.includes("bulk_manage");
+  const canPromote = state.bootstrap.dashboard.features.includes("edit_items");
+  const canSelect = canBulk || canPromote;
+  const cards = items.map((item) => `
+    <article class="product-card">
+      ${canSelect ? `<label class="item-select"><input type="checkbox" data-select-item="${esc(item.id)}" ${state.selectedItemIds.has(item.id) ? "checked" : ""} ${!state.selectedItemIds.has(item.id) && state.selectedItemIds.size >= 50 ? "disabled" : ""}> Выбрать для массового действия</label>` : ""}
+      <div class="product-title-row"><div class="product-title">${esc(item.name)}</div><div class="product-price">${money(item.price)}</div></div>
+      <div class="product-meta"><span class="tag ${statusClass(item.status)}">${esc(statusName(item.status))}</span><span>◉ ${item.views == null ? "Просмотры: нет данных" : `${number(item.views)} просмотров`}</span><span>↗ ${item.deals == null ? "Сделки: нет данных" : `${number(item.deals)} сделок`}</span>${item.favorite ? "<span class='tag good'>Избранное</span>" : ""}</div>
+      <div class="product-foot"><span>ID: ${esc(item.id)}</span><span>Создан: ${date(item.created_at)}</span></div>
+      <div class="product-foot"><span>Опубликован: ${date(item.published_at)}</span><span>📁 ${esc(item.folder || "Без папки")}</span></div>
+      ${item.tags?.length ? `<div class="product-foot">${item.tags.map((tag) => `<span class="tag">${esc(tag)}</span>`).join(" ")}</div>` : ""}
+      <details class="item-organizer"><summary>Мои метки товара · папка, теги, заметка</summary><p class="muted">Это ваши внутренние метки только в Mini App. Они не меняют объявление Playerok и не видны покупателям. Папка — одна группа (например, «Аккаунты»). Теги — несколько коротких признаков через запятую (например, «PUBG, UC, готов к выдаче»); по ним можно найти товар поиском. Заметка — личное напоминание.</p>
+        <div class="bulk-form"><input class="field" data-org-folder list="item-folder-suggestions" maxlength="40" value="${esc(item.folder || "")}" placeholder="Папка, например Аккаунты">
+        <input class="field" data-org-tags maxlength="384" value="${esc((item.tags || []).join(", "))}" placeholder="Например: PUBG, UC, готов к выдаче (до 12)"></div>
+        <textarea class="field" data-org-note rows="2" maxlength="300" placeholder="Личная заметка">${esc(item.note || "")}</textarea>
+        <label class="muted" style="display:flex;align-items:center;gap:8px;margin:8px 0"><input type="checkbox" data-org-favorite ${item.favorite ? "checked" : ""}> ⭐ В избранном</label>
+        <button class="btn btn-quiet" data-org-save="${esc(item.id)}">Сохранить организацию</button>
+      </details>
+      ${canEditPrice && item.price != null ? `<div class="price-editor"><input class="field price-input" id="price-${esc(item.id)}" type="number" min="1" max="1000000000" step="1" value="${esc(item.price)}" aria-label="Новая цена"><button class="btn" data-price-save="${esc(item.id)}">Поставить цену</button></div>` : ""}
+      ${state.bootstrap.dashboard.features.includes("profit") ? `<div class="price-editor"><input class="field" data-item-cost="${esc(item.id)}" type="number" min="0" max="1000000000000" step="0.01" value="${item.cost_price == null ? "" : esc(item.cost_price)}" placeholder="СЕБЕСТОИМОСТЬ ЗАКУПКИ, ₽"><button class="btn btn-quiet" data-cost-save="${esc(item.id)}">Сохранить себестоимость</button></div><div class="muted">СЮДА укажите, сколько вам обошёлся именно этот товар (закупка/создание), а не цену продажи. Значение сохраняется отдельно для карточки и используется для расчёта прибыли. Пустое поле и сохранение удалят себестоимость.</div>` : ""}
+      <div class="action-row"><button class="btn btn-quiet" data-item-stats="${esc(item.id)}">Отзывы и рейтинг товара</button><button class="btn btn-quiet" data-card-review="${esc(item.id)}">Анализ текста карточки</button>${item.status === "APPROVED" ? `<button class="btn btn-quiet" data-promotion-options="${esc(item.id)}">Тарифы продвижения</button>` : ""}</div><div class="operation-result" data-item-stats-box="${esc(item.id)}"></div><div class="operation-result" data-card-review-box="${esc(item.id)}"></div><div class="operation-result" data-promotion-box="${esc(item.id)}"></div>
+    </article>`).join("");
+  container.innerHTML = `
+    <div class="section-head" style="margin-top:0"><div class="section-title">Каталог <span class="section-note">${state.items.length} загружено${totalText}</span></div><button id="refresh-items" class="btn btn-quiet">Обновить</button></div>
+    ${canBulk ? `<section class="panel bulk-toolbar"><div class="section-title">🧰 Массовое управление</div><div class="muted">Можно выбрать до 50 своих карточек за один пакет. Переключайте страницы — выбранные товары остаются отмеченными. Сначала бот покажет, что именно изменится; запись начнётся только после подтверждения, каждый товар перепроверяется.</div><div class="muted" style="margin-top:7px">Выбрано: <strong>${state.selectedItemIds.size} / 50</strong></div><div class="bulk-form"><select id="bulk-field" class="field select-field"><option value="price">Цена</option><option value="name">Название</option><option value="description">Описание</option></select><input id="bulk-value" class="field" type="text" maxlength="10000" placeholder="Новое значение"><button id="bulk-preview" class="btn" ${state.selectedItemIds.size === 0 ? "disabled" : ""}>Предпросмотр изменений</button></div><div id="bulk-preview-box" class="operation-result"></div></section>` : ""}
+    ${canPromote ? `<section class="panel bulk-toolbar"><div class="section-title">🚀 Массовое продвижение карточек</div><p class="muted">Выберите до 50 активных карточек выше. Бот найдёт общий тариф, покажет стоимость по каждой карточке и общую сумму. До отдельного подтверждения списаний нет. Это разовый запуск; автоматическое повторное платное продвижение не включается.</p><div class="muted">Выбрано: <strong>${state.selectedItemIds.size} / 50</strong></div><button id="bulk-promotion-preview" class="btn" ${state.selectedItemIds.size === 0 ? "disabled" : ""}>Проверить тарифы и сумму</button><div id="bulk-promotion-box" class="operation-result"></div></section>` : ""}
+    <datalist id="item-folder-suggestions">${state.itemFolders.map((folder) => `<option value="${esc(folder)}"></option>`).join("")}</datalist>
+    ${cards ? `<div class="product-list">${cards}</div>` : `<div class="empty-state"><div class="empty-icon">▦</div>${needle ? "На текущей странице совпадений нет. Переключите страницу или очистите поиск." : "На этой странице карточек нет."}</div>`}
+    <div class="pager"><button id="prev-page" class="btn btn-quiet" ${!state.itemsMeta || !state.itemsMeta.has_previous ? "disabled" : ""}>← Назад</button><span class="muted">Страница ${state.itemsMeta ? state.itemsMeta.page : state.itemPage}</span><button id="next-page" class="btn" ${!state.itemsMeta || !state.itemsMeta.has_next ? "disabled" : ""}>Далее →</button></div>
+    <div class="muted" style="margin:10px 3px 0">Зачем очередь цен: она выполняет изменения по одному и защищает от конфликтов. Перед записью бот перечитывает цену на Playerok; если вы уже поменяли её вручную, устаревший запрос отменится, а не затрёт новое значение. Это не платная услуга и не комиссия. Статус — «Управление → Смены цен».</div>`;
+  document.getElementById("prev-page").addEventListener("click", () => { state.itemPage = Math.max(1, state.itemPage - 1); loadItems(); });
+  document.getElementById("next-page").addEventListener("click", () => { state.itemPage += 1; loadItems(); });
+  document.getElementById("refresh-items").addEventListener("click", () => loadItems());
+  container.querySelectorAll("[data-select-item]").forEach((checkbox) => checkbox.addEventListener("change", () => {
+    if (checkbox.checked) {
+      if (state.selectedItemIds.size >= 50) { checkbox.checked = false; toast("Можно выбрать не более 50 товаров."); return; }
+      state.selectedItemIds.add(checkbox.dataset.selectItem);
+    } else state.selectedItemIds.delete(checkbox.dataset.selectItem);
+    paintItems();
+  }));
+  container.querySelectorAll("[data-org-save]").forEach((button) => button.addEventListener("click", async () => {
+    const card = button.closest(".product-card");
+    const item = state.items.find((row) => row.id === button.dataset.orgSave);
+    if (!card || !item) return;
+    const tags = (card.querySelector("[data-org-tags]")?.value || "").split(",").map((tag) => tag.trim()).filter(Boolean).slice(0, 12);
+    if (tags.some((tag) => tag.length > 32)) { toast("Каждый тег — максимум 32 символа."); return; }
+    const payload = {
+      name: item.name,
+      folder: card.querySelector("[data-org-folder]")?.value || "",
+      tags,
+      note: card.querySelector("[data-org-note]")?.value || "",
+      favorite: Boolean(card.querySelector("[data-org-favorite]")?.checked),
+    };
+    button.disabled = true;
+    try {
+      const saved = await api(`/api/items/${encodeURIComponent(item.id)}/organization`, { method: "PATCH", body: payload });
+      Object.assign(item, saved.item || {});
+      const organization = await api("/api/items/organization").catch(() => null);
+      if (organization && Array.isArray(organization.folders)) {
+        state.itemFolders = organization.folders.map((row) => row.folder).filter(Boolean);
+      }
+      const folderSelect = document.getElementById("item-folder-filter");
+      if (folderSelect) {
+        folderSelect.innerHTML = `<option value="">Все папки</option>${state.itemFolders.map((folder) => `<option value="${esc(folder)}">${esc(folder)}</option>`).join("")}`;
+        folderSelect.value = state.itemFolderFilter;
+        if (folderSelect.value !== state.itemFolderFilter) state.itemFolderFilter = "";
+      }
+      toast(saved.message || "Карточка обновлена.");
+      paintItems();
+    } catch (error) { toast(error.message); button.disabled = false; }
+  }));
+  container.querySelectorAll("[data-cost-save]").forEach((button) => button.addEventListener("click", async () => {
+    const card = button.closest(".product-card");
+    const field = card?.querySelector(`[data-item-cost="${CSS.escape(button.dataset.costSave)}"]`);
+    if (!field) return;
+    const raw = field.value.trim();
+    const cost = raw === "" ? null : Number(raw);
+    if (cost !== null && (!Number.isFinite(cost) || cost < 0)) { toast("Введите себестоимость в рублях — неотрицательное число."); return; }
+    button.disabled = true;
+    try {
+      const saved = await api(`/api/items/${encodeURIComponent(button.dataset.costSave)}/cost`, { method: "PATCH", body: { cost_price: cost } });
+      const item = state.items.find((row) => row.id === button.dataset.costSave);
+      if (item) item.cost_price = saved.cost_price;
+      toast(saved.message || "Себестоимость сохранена.");
+    } catch (error) { toast(error.message); }
+    finally { button.disabled = false; }
+  }));
+  const bulkPreview = document.getElementById("bulk-preview");
+  if (bulkPreview) bulkPreview.addEventListener("click", createBulkPreview);
+  const bulkPromotionPreview = document.getElementById("bulk-promotion-preview");
+  if (bulkPromotionPreview) bulkPromotionPreview.addEventListener("click", createBulkPromotionPreview);
+  container.querySelectorAll("[data-item-stats]").forEach((button) => button.addEventListener("click", async () => {
+    const box = container.querySelector(`[data-item-stats-box="${CSS.escape(button.dataset.itemStats)}"]`);
+    if (!box) return;
+    button.disabled = true; box.innerHTML = `<div class="muted">Загружаем отзывы и оценку товара из Playerok…</div>`;
+    try {
+      const stats = await api(`/api/items/${encodeURIComponent(button.dataset.itemStats)}/testimonial-stats`);
+      box.innerHTML = `<div class="kpi-grid">${metric("Отзывов по товару", stats.reviews_count == null ? "Нет данных" : number(stats.reviews_count))}${metric("Рейтинг товара", stats.rating == null ? "Нет оценок" : `${Number(stats.rating).toFixed(2)} / 5`)}</div>`;
+    } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+    finally { button.disabled = false; }
+  }));
+  container.querySelectorAll("[data-card-review]").forEach((button) => button.addEventListener("click", async () => {
+    const box = container.querySelector(`[data-card-review-box="${CSS.escape(button.dataset.cardReview)}"]`);
+    if (!box) return;
+    button.disabled = true; box.innerHTML = `<div class="muted">Проверяем структуру карточки…</div>`;
+    try {
+      const result = await api(`/api/items/${encodeURIComponent(button.dataset.cardReview)}/review`);
+      const issues = (result.issues || []).map((issue) => `<div class="metric-row"><div><strong>${esc(issue.title)}</strong><div class="muted">${esc(issue.suggestion)}</div></div><span class="tag ${issue.severity === "warning" ? "warn" : ""}">${esc(issue.severity)}</span></div>`).join("");
+      const canEdit = state.bootstrap.dashboard.features.includes("edit_items");
+      const coverageLabels = { contents: "Состав", delivery: "Получение", requirements: "Условия", support_terms: "Поддержка и правила" };
+      const factLabels = { included_content: "Комплектация", numeric_details: "Числовые параметры", transfer_method: "Способ передачи", platform_or_region: "Платформа или регион", usage_conditions: "Условия использования", support_conditions: "Условия поддержки" };
+      const coverage = (result.content_coverage || []).map((key) => coverageLabels[key] || key).join(" · ") || "Не обнаружены";
+      const facts = (result.fact_signals || []).map((key) => factLabels[key] || key).join(" · ") || "Не обнаружены";
+      box.innerHTML = `<div class="muted">Проверка ищет проверяемые сведения (комплектация, параметры, передача, регион и ограничения), отличает их от рекламных обещаний и проверяет связь описания с названием. Это локальные текстовые признаки, а не гарантия модерации Playerok.</div><div class="kpi-grid">${metric("Оценка содержания", `${number(result.score)} / 100`)}${metric("Конкретные факты", `${number(result.fact_signal_count)} / 6`)}${metric("Смысловые блоки", `${number(result.content_coverage_count)} / ${number(result.content_coverage_total)}`)}${metric("Рекламные фразы", number(result.generic_phrase_count))}</div><div class="muted" style="margin:8px 0 12px">Фактические признаки: ${esc(facts)}.<br>Смысловые блоки: ${esc(coverage)}.</div>${issues}<div class="muted">${esc(result.disclaimer)}</div>${canEdit ? `<div class="section-title" style="margin-top:12px">Черновик описания (не публикуется автоматически)</div><p class="muted">Введите только проверенные факты о товаре. На их основе будет собран текст-предложение; он не отправится в Playerok, пока вы отдельно не нажмёте «Записать описание».</p><textarea class="field" rows="3" maxlength="3000" data-card-facts placeholder="Например: что входит в покупку, срок/способ передачи, ограничения и совместимость. Не добавляйте того, чего нет в товаре…"></textarea><button class="btn" data-card-draft="${esc(button.dataset.cardReview)}">Собрать предпросмотр</button><div data-card-draft-preview></div>` : ""}`;
+      const draftButton = box.querySelector("[data-card-draft]");
+      if (draftButton) draftButton.addEventListener("click", async () => {
+        const facts = box.querySelector("[data-card-facts]")?.value || "";
+        draftButton.disabled = true;
+        try {
+          const preview = await api(`/api/items/${encodeURIComponent(button.dataset.cardReview)}/draft-preview`, { method: "POST", body: { seller_facts: facts } });
+          const previewBox = box.querySelector("[data-card-draft-preview]");
+          previewBox.innerHTML = `<pre class="preview-copy">${esc(preview.draft)}</pre><div class="muted">${esc(preview.note)}</div><div class="action-row"><button class="btn" data-card-draft-confirm>Записать описание</button><button class="btn btn-quiet" data-card-draft-cancel>Отмена</button></div>`;
+          previewBox.querySelector("[data-card-draft-confirm]").addEventListener("click", async (confirmButton) => {
+            confirmButton.disabled = true;
+            try { const saved = await api("/api/items/draft-confirm", { method: "POST", body: { confirmation_token: preview.confirmation_token } }); toast(saved.message || saved.status); previewBox.innerHTML = `<div class="success-panel">${esc(saved.message || saved.status)}</div>`; }
+            catch (error) { toast(error.message); confirmButton.disabled = false; }
+          });
+          previewBox.querySelector("[data-card-draft-cancel]").addEventListener("click", () => { previewBox.innerHTML = `<div class="muted">Предпросмотр закрыт.</div>`; });
+        } catch (error) { toast(error.message); }
+        finally { draftButton.disabled = false; }
+      });
+    } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+    finally { button.disabled = false; }
+  }));
+  container.querySelectorAll("[data-promotion-options]").forEach((button) => button.addEventListener("click", async () => {
+    const itemId = button.dataset.promotionOptions;
+    const box = container.querySelector(`[data-promotion-box="${CSS.escape(itemId)}"]`);
+    if (!box) return;
+    button.disabled = true; box.innerHTML = `<div class="muted">Запрашиваем актуальные тарифы продвижения…</div>`;
+    try {
+      const data = await api(`/api/items/${encodeURIComponent(itemId)}/promotion-options`);
+      const rows = (data.options || []).map((option) => `<div class="metric-row"><div><strong>${esc(option.name || option.type || "Статус")}</strong><div class="muted">${esc(option.type || "—")} · ${option.period_days == null ? "срок не указан" : `${number(option.period_days)} дн.`}</div>${option.min_item_price != null ? `<div class="muted">Цена товара: ${money(option.min_item_price)}–${money(option.max_item_price)}</div>` : ""}</div><div style="text-align:right"><strong>${option.is_free ? "Бесплатно" : money(option.price)}</strong>${data.purchase_available && !option.is_free && Number(option.price) > 0 ? `<button class="btn btn-quiet" data-promotion-buy="${esc(itemId)}" data-status-id="${esc(option.id)}" data-price="${esc(option.price)}">Купить</button>` : ""}</div></div>`).join("");
+      box.innerHTML = `<div class="success-panel">Актуальные варианты для «${esc(data.item_name || itemId)}» · цена товара ${money(data.item_price)}</div>${rows || `<div class="empty-state">Для этой карточки Playerok не вернул варианты.</div>`}<div class="muted">${esc(data.note || "Информация справочная.")}</div>`;
+      box.querySelectorAll("[data-promotion-buy]").forEach((buyButton) => buyButton.addEventListener("click", async () => {
+        const price = Number(buyButton.dataset.price);
+        if (!Number.isFinite(price) || price <= 0 || !window.confirm(`Купить продвижение за ${money(price)}? Средства будут списаны с кошелька Playerok.`)) return;
+        buyButton.disabled = true;
+        const requestId = (window.crypto && typeof window.crypto.randomUUID === "function")
+          ? window.crypto.randomUUID().replace(/-/g, "") : `${Date.now()}${Math.random().toString(16).slice(2)}`;
+        try {
+          const job = await api(`/api/items/${encodeURIComponent(itemId)}/promotion/purchase`, {
+            method: "POST", body: { priority_status_id: buyButton.dataset.statusId, request_id: requestId }
+          });
+          await pollJob(job.job_id, box, "Покупка продвижения");
+          await loadItems();
+        } catch (error) { toast(error.message); buyButton.disabled = false; }
+      }));
+    } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+    finally { button.disabled = false; }
+  }));
+  container.querySelectorAll("[data-price-save]").forEach((button) => button.addEventListener("click", async () => {
+    const itemId = button.dataset.priceSave;
+    const field = document.getElementById(`price-${itemId}`);
+    const value = field ? field.value.trim() : "";
+    if (!/^\d{1,10}$/.test(value) || Number(value) <= 0) { toast("Введите положительную целую цену."); return; }
+    button.disabled = true;
+    try {
+      const result = await api("/api/actions/price", { method: "POST", body: { item_id: itemId, price: Number(value) } });
+      toast(`Изменение №${result.change_id} добавлено в очередь.`);
+    } catch (error) { toast(error.message); }
+    finally { button.disabled = false; }
+  }));
+}
+
+export async function createBulkPreview() {
+  const box = document.getElementById("bulk-preview-box");
+  const field = document.getElementById("bulk-field")?.value || "price";
+  const value = document.getElementById("bulk-value")?.value ?? "";
+  if (!state.selectedItemIds.size || !String(value).trim()) { toast("Выберите товары и укажите новое значение."); return; }
+  if (box) box.innerHTML = `<div class="muted">Проверяем выбранные карточки…</div>`;
+  try {
+    const result = await api("/api/bulk/preview", { method: "POST", body: { item_ids: Array.from(state.selectedItemIds), field, value } });
+    if (!result.ready) { if (box) box.innerHTML = `<div class="error-panel">${esc(result.message)}</div>`; return; }
+    if (box) {
+      box.innerHTML = `<div class="preview-copy">${esc(result.preview).replace(/\n/g, "<br>")}</div><div class="action-row"><button id="bulk-confirm" class="btn">Подтвердить изменения</button><button id="bulk-cancel" class="btn btn-quiet">Закрыть</button></div>`;
+      document.getElementById("bulk-confirm").addEventListener("click", () => runBulkConfirm(result.confirmation_token, box));
+      document.getElementById("bulk-cancel").addEventListener("click", () => { box.innerHTML = `<div class="muted">Предпросмотр закрыт. Товары не изменены.</div>`; });
+    }
+  } catch (error) { if (box) box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+}
+
+export async function createBulkPromotionPreview() {
+  const box = document.getElementById("bulk-promotion-box");
+  if (!box || !state.selectedItemIds.size) return;
+  box.innerHTML = `<div class="muted">Проверяем активные карточки, тарифы и баланс…</div>`;
+  try {
+    const data = await api("/api/items/promotion/bulk/preview", {
+      method: "POST", body: { item_ids: Array.from(state.selectedItemIds) },
+    });
+    if (!data.ready || !data.confirmation_token || !Array.isArray(data.options) || !data.options.length) {
+      box.innerHTML = `<div class="error-panel">Общий тариф для выбранных карточек не найден.</div>`;
+      return;
+    }
+    const options = data.options;
+    const optionRows = options.map((option) => `<option value="${esc(option.id)}">${esc(option.name)}${option.period_days ? ` · ${number(option.period_days)} дн.` : ""} · всего ${money(option.total_price)}</option>`).join("");
+    box.innerHTML = `<div class="success-panel">Предпросмотр готов: ${number(data.count)} активных карточек. Доступно в кошельке: ${money(data.available_balance)}. ${esc(data.note || "")}</div><label class="field-label">Общий тариф для всех выбранных карточек<select id="bulk-promotion-option" class="field select-field">${optionRows}</select></label><div id="bulk-promotion-details" class="preview-copy"></div><div class="action-row"><button id="bulk-promotion-confirm" class="btn">Подтвердить платное продвижение</button><button id="bulk-promotion-cancel" class="btn btn-quiet">Отмена</button></div>`;
+    const select = document.getElementById("bulk-promotion-option");
+    const details = document.getElementById("bulk-promotion-details");
+    const confirm = document.getElementById("bulk-promotion-confirm");
+    const renderDetails = () => {
+      const option = options.find((row) => row.id === select.value);
+      if (!option) return;
+      details.innerHTML = `<strong>Итого к списанию: ${money(option.total_price)}</strong>\n${option.items.map((row) => `${esc(row.name)} — ${money(row.price)}`).join("\n")}`;
+      confirm.textContent = `Подтвердить списание ${money(option.total_price)} за ${number(data.count)} карточек`;
+      confirm.disabled = Number(option.total_price) > Number(data.available_balance);
+    };
+    select.addEventListener("change", renderDetails);
+    renderDetails();
+    confirm.addEventListener("click", async () => {
+      const option = options.find((row) => row.id === select.value);
+      if (!option) return;
+      if (!window.confirm(`Playerok спишет до ${money(option.total_price)} за продвижение ${number(data.count)} карточек. Продолжить?`)) return;
+      confirm.disabled = true;
+      try {
+        const job = await api("/api/items/promotion/bulk/confirm", {
+          method: "POST", body: { confirmation_token: data.confirmation_token,
+            priority_status_id: option.id, request_id: makeRequestId() },
+        });
+        await pollJob(job.job_id, box, "Массовое продвижение");
+        state.selectedItemIds.clear();
+        await loadItems();
+      } catch (error) {
+        box.innerHTML = `<div class="error-panel">${esc(error.message)}. Проверьте карточки и кошелёк Playerok перед повтором.</div>`;
+      }
+    });
+    document.getElementById("bulk-promotion-cancel").addEventListener("click", () => {
+      box.innerHTML = `<div class="muted">Предпросмотр отменён. Деньги не списаны.</div>`;
+    });
+  } catch (error) {
+    box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`;
+  }
+}
+
+export async function runBulkConfirm(token, box) {
+  if (!token || !box) return;
+  box.innerHTML = `<div class="muted">Создаём задание…</div>`;
+  try {
+    const job = await api("/api/bulk/confirm", { method: "POST", body: { confirmation_token: token } });
+    await pollJob(job.job_id, box, "Массовое изменение");
+    state.selectedItemIds.clear();
+    await loadItems();
+  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+}
+
+export async function loadItems() {
+  const container = document.getElementById("items-results");
+  if (container) container.innerHTML = `<section class="panel loading-card"><div class="loader"></div><div class="loading-title">Синхронизируем каталог</div><div class="muted">Запрашиваем данные Playerok</div></section>`;
+  try {
+    const [data, organization] = await Promise.all([
+      api(`/api/items?status=${encodeURIComponent(state.itemStatus)}&page=${state.itemPage}`),
+      api("/api/items/organization").catch(() => ({ folders: [] })),
+    ]);
+    state.items = Array.isArray(data.items) ? data.items : [];
+    state.itemsMeta = data;
+    state.itemFolders = Array.isArray(organization.folders) ? organization.folders.map((row) => row.folder).filter(Boolean) : [];
+    const folderSelect = document.getElementById("item-folder-filter");
+    if (folderSelect) {
+      folderSelect.innerHTML = `<option value="">Все папки</option>${state.itemFolders.map((folder) => `<option value="${esc(folder)}">${esc(folder)}</option>`).join("")}`;
+      folderSelect.value = state.itemFolderFilter;
+      if (folderSelect.value !== state.itemFolderFilter) state.itemFolderFilter = "";
+    }
+    paintItems();
+  } catch (error) { showError(container, error.message); }
+}
