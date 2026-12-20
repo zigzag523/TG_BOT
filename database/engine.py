@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from core.identifiers import normalize_buyer_id
+
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
 # Версия миграции попадает в SQL как часть INSERT: имя файла проверяем до применения.
 _MIGRATION_NAME_RE = re.compile(r"^[0-9]{3}_[a-z0-9_]+$")
@@ -26,6 +28,7 @@ class Database:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         conn.row_factory = sqlite3.Row
+        conn.create_function("normalize_buyer_id", 1, normalize_buyer_id, deterministic=True)
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 30000")
         conn.execute("PRAGMA journal_mode = WAL")
