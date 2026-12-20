@@ -17,6 +17,7 @@ from bot.services.analytics_ops import AnalyticsOpsMixin
 from bot.services.buyer_ops import BuyerOpsMixin
 from bot.services.catalog_ops import CatalogOpsMixin
 from bot.services.listing_dialog_ops import ListingDialogMixin
+from bot.services.plugin_ops import PluginOpsMixin
 from bot.services.listing_ops import ListingOpsMixin
 from bot.services.excel_ops import ExcelOpsMixin
 
@@ -28,6 +29,14 @@ ANALYTICS_OPS = ROOT / "bot" / "services" / "analytics_ops.py"
 CATALOG_OPS = ROOT / "bot" / "services" / "catalog_ops.py"
 LISTING_OPS = ROOT / "bot" / "services" / "listing_ops.py"
 LISTING_DIALOG_OPS = ROOT / "bot" / "services" / "listing_dialog_ops.py"
+PLUGIN_OPS = ROOT / "bot" / "services" / "plugin_ops.py"
+
+PLUGIN_METHODS = (
+    "miniapp_plugin_kosell_connect", "miniapp_plugin_yupay_connect",
+    "miniapp_plugin_foxreload_connect", "miniapp_plugin_resellcodes_connect",
+    "miniapp_plugin_kosell_offline_purchase", "miniapp_plugin_kosell_operation_retry",
+    "miniapp_plugin_operations", "miniapp_plugin_disconnect", "_plugin_ctx",
+)
 
 LISTING_DIALOG_METHODS = (
     "listing_start", "listing_resume", "listing_input", "listing_confirm", "listing_cancel",
@@ -173,6 +182,19 @@ class ServiceSplitTests(unittest.TestCase):
                 self.assertTrue(hasattr(ListingDialogMixin, name))
                 self.assertNotIn(name, BotService.__dict__)
 
+    def test_plugin_operations_are_inherited_from_the_application_service(self):
+        self.assertTrue(issubclass(BotService, PluginOpsMixin))
+        for name in PLUGIN_METHODS:
+            with self.subTest(method=name):
+                self.assertTrue(hasattr(PluginOpsMixin, name))
+                self.assertNotIn(name, BotService.__dict__)
+
+    def test_plugin_service_never_returns_credentials(self):
+        text = PLUGIN_OPS.read_text(encoding="utf-8")
+        # Ключи/пароли провайдеров не должны попадать в ответ Mini App через этот сервис.
+        self.assertNotIn("secret_store.read", text)
+        self.assertNotIn("from bot.service import", text)
+
     def test_service_module_no_longer_contains_excel_bodies(self):
         text = SERVICE.read_text(encoding="utf-8")
         for name in EXCEL_METHODS:
@@ -182,7 +204,7 @@ class ServiceSplitTests(unittest.TestCase):
 
     def test_application_services_have_no_telegram_or_direct_database_access(self):
         for path in (EXCEL_OPS, BUYER_OPS, ANALYTICS_OPS, CATALOG_OPS, LISTING_OPS,
-                     LISTING_DIALOG_OPS):
+                     LISTING_DIALOG_OPS, PLUGIN_OPS):
             text = path.read_text(encoding="utf-8")
             for forbidden in ("import aiogram", "from aiogram", "import sqlite3",
                               "playerok.client", "from bot.service import"):
