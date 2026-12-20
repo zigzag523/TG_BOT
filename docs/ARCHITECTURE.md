@@ -52,6 +52,23 @@ modules/... → PlayerokReadPort / PlayerokWritePort (Protocol)
   сначала нужно сверить реальное состояние на Playerok.
 - Адаптер не обходит серверные ограничения: HTTP 403 остаётся 403 и объясняется пользователю.
 
+## Mini App (фронтенд)
+
+`bot/miniapp/static/` — статика, которую сервер отдаёт без авторизации (данные закрыты API):
+
+- `index.html` подключает `app.js` как ES-модуль (`type="module"`, кеш-бастер `v=138`);
+- `app.js` (точка входа) — маршрутизация экранов (`allowedViews`), регистрация кнопок
+  «Повторить» и запуск `bootstrap()`;
+- `js/core.js` — состояние (`state`), API-клиент с таймаутами и повторной отправкой idempotent
+  запросов, форматирование, тосты, навигация; ядро не импортирует экраны;
+- `js/screens/*.js` — по модулю на экран (`home`, `items`, `crm`, `operations`, `analytics`,
+  `tools`, `wallet`, `delivery`, `competitors`, `plugins`, `providers`, `account`);
+- `package.json` с `"type": "module"` — чтобы браузер и `node --check` читали `*.js` как модули.
+
+Правило: новый экран — отдельный файл в `js/screens/` плюс строка в `allowedViews` и `navigate`.
+Ошибка загрузки экрана показывается через `showError()`, повтор — через обработчик,
+зарегистрированный `registerRetry(view, fn)`.
+
 ## Фоновые процессы
 
 - `PeriodicScheduler` — периодические задачи (синхронизация, дедлайны, радар).
