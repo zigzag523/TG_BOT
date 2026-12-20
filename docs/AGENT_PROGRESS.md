@@ -50,21 +50,24 @@
 17. **P1-02 (шаг 5)** Подготовка, предпросмотр и публикация карточки (13 методов, 377 строк)
     вынесены в `bot/services/listing_ops.py::ListingOpsMixin`; `CANCEL_BUTTONS` — в
     `bot/replies.py`. `service.py` 8 190 → 7 806 строк (−25 % от исходных 10 404).
+18. **P1-02 (шаг 6)** Telegram-диалог карточки, копирование и массовые операции (22 метода,
+    893 строки) вынесены в `bot/services/listing_dialog_ops.py::ListingDialogMixin`;
+    `service.py` 7 806 → 6 892 строки (−34 % от исходных 10 404).
 
 ## Результаты последних проверок
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1109 passed, 157 subtests (включая корневой `test_sales_stats.py`) |
+| `python -m pytest -q` | 1111 passed, 173 subtests (включая корневой `test_sales_stats.py`) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |
 
 ## Следующие задачи (по приоритету)
 
-1. **P1-02** Продолжить разделение `bot/service.py` (7 806 строк): следующий кандидат —
-   Telegram-диалог создания карточки (`listing_input`, `listing_confirm`, `listing_copy_*`),
-   затем плагины/автовыдача. Правило: переносить методы вместе с приватными помощниками,
+1. **P1-02** Продолжить разделение `bot/service.py` (6 892 строки): следующий кандидат —
+   плагины и автовыдача (`miniapp_plugin_*`, `delivery_*`), затем подключение аккаунта
+   (`connect_*`, OTP). Правило: переносить методы вместе с приватными помощниками,
    декораторы — дословно, после каждого шага полный `pytest` + `ci_checks all`.
 2. **P1-03** Разделение `database/repository.py` по предметным областям при сохранении
    единой границы `UserScope`.
