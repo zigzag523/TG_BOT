@@ -35,20 +35,26 @@
     `TROUBLESHOOTING.md`, обновлён `.env.example`.
 12. **P2-05** В отчёте статистики отсутствующий `frozen` больше не превращается в ноль;
     примечание CRM приведено к правилу «покупка = CONFIRMED».
+13. **P1-02 (шаг 1)** Начато разделение `bot/service.py`: 16 Excel-методов (671 строка)
+    вынесены в `bot/services/excel_ops.py::ExcelOpsMixin`, `Reply`/`GENERIC_ERROR` — в
+    `bot/replies.py` с реэкспортом из `bot.service`. Публичный API не изменился,
+    `service.py` 10 404 → 9 824 строки.
 
 ## Результаты последних проверок
 
 | Проверка | Результат |
 |---|---|
-| `python -m pytest -q` | 1090+ passed (см. журнал коммитов за актуальным числом) |
+| `python -m pytest -q` | 1096 passed, 67 subtests (включая корневой `test_sales_stats.py`; `pytest tests` — 1080) |
 | `python -m tools.ci_checks all` | OK (syntax/imports/architecture/secrets/js/migrations) |
 | Миграции | 46 файлов, применяются на пустой БД, пошагово и повторно; backup/restore OK |
 | CI | run `50628813181` — success (все job's) |
 
 ## Следующие задачи (по приоритету)
 
-1. **P1-02** Постепенное разделение `bot/service.py` (10 400+ строк) на application services
-   без изменения публичного поведения.
+1. **P1-02** Продолжить разделение `bot/service.py` (9 824 строки): следующий кандидат —
+   подготовка карточки и работа с каталогом (`miniapp_listing_*`, `_listing_catalog_*`),
+   затем Buyer CRM и кошелёк. Правило: переносить методы вместе с приватными помощниками,
+   декораторы — дословно, после каждого шага полный `pytest` + `ci_checks all`.
 2. **P1-03** Разделение `database/repository.py` по предметным областям при сохранении
    единой границы `UserScope`.
 3. **P1-05/P2-10** Разделение `bot/miniapp/static/app.js` на модули + сценарные проверки.
