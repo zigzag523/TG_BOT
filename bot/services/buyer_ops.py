@@ -1,0 +1,405 @@
+"""Buyer CRM и чаты: вынесенные методы BotService (P1-02).
+
+Публичный интерфейс не изменился: методы вызываются через `BotService` (mixin).
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+
+from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
+from bot.replies import Reply
+from core.permissions import Feature
+from database.repository import iso
+from modules.playerok_compliance import review_text as review_playerok_text
+
+log = logging.getLogger(__name__)
+
+
+class BuyerOpsMixin:
+    async def miniapp_buyers(self, telegram_id: int, *, limit: int = 50, offset: int = 0,
+                             sort: str = "spent") -> dict:
+        """Buyer CRM по сделкам аккаунта; публичные профили Playerok кэшируются ограниченно."""
+        ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_SALES)
+        settings = await asyncio.to_thread(ctx.scope.get_settings)
+        last_sync = str(settings.get("buyer_crm_sync_at") or "")
+        now = self.repo.clock().astimezone(timezone.utc)
+        should_backfill = True
+        if last_sync:
+            try:
+                previous_sync = datetime.strptime(last_sync, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                should_backfill = (now - previous_sync).total_seconds() >= 3600
+            except ValueError:
+                should_backfill = True
+
+        backfilled = 0
+        profiles_checked = 0
+        if should_backfill:
+            # Buyer ID мог не попасть в краткую модель старой сделки. Поднимаем
+            # ограниченный пакет за проход, иначе CRM годами остаётся неполной.
+            missing = await asyncio.to_thread(ctx.scope.deals_missing_buyer_ids, 30)
+            for row in missing:
+                deal_id = str(row.get("playerok_deal_id") or "")
+                if not deal_id:
+                    continue
+                try:
+                    fresh = await client.get_deal(deal_id)
+                    buyer_id = str(fresh.get("buyer_id") or "").strip()
+                    if fresh.get("direction") == "OUT" and str(fresh.get("id") or "") == deal_id and buyer_id:
+                        backfilled += int(await asyncio.to_thread(ctx.scope.set_deal_buyer_id, deal_id, buyer_id))
+                except Exception as error:  # noqa: BLE001 — CRM не должен падать из-за старой сделки
+                    log.debug("buyer_crm_backfill: %s", type(error).__name__)
+
+            # get_user возвращает только публичный профиль. Не опрашиваем более пяти покупателей
+            # за час и повторяем отсутствующие профили не чаще раза в 30 дней.
+            profile_cutoff = iso(now - timedelta(days=30))
+            candidates = await asyncio.to_thread(ctx.scope.buyers_missing_public_profiles, profile_cutoff, 5)
+            for row in candidates:
+                buyer_id = str(row.get("buyer_id") or "").strip()
+                if not buyer_id:
+                    continue
+                try:
+                    profile = await client.get_user_profile(buyer_id)
+                    if str(profile.get("id") or "") != buyer_id:
+                        continue
+                    profiles_checked += int(await asyncio.to_thread(
+                        ctx.scope.save_buyer_public_profile, buyer_id,
+                        username=profile.get("username"), display_name=profile.get("display_name"),
+                    ))
+                except Exception as error:  # noqa: BLE001 — временные API ошибки не кэшируем
+                    log.debug("buyer_crm_profile: %s", type(error).__name__)
+
+            # В том числе фиксируем пустой проход, иначе CRM опрашивал бы Playerok на каждом открытии.
+            await asyncio.to_thread(ctx.scope.update_settings, {"buyer_crm_sync_at": iso(now)})
+
+        bounded_limit = max(1, min(int(limit), 50))
+        bounded_offset = max(0, min(int(offset), 1_000_000))
+        bounded_sort = str(sort or "spent").strip().lower()
+        if bounded_sort not in {"spent", "sales", "recent", "average"}:
+            raise ValueError("unsupported_buyer_sort")
+        total = await asyncio.to_thread(ctx.scope.buyer_crm_count)
+        rows = await asyncio.to_thread(ctx.scope.buyer_crm_list, bounded_limit, bounded_offset,
+                                       sort=bounded_sort)
+        enriched = []
+        for row in rows:
+            deals = max(0, int(row.get("deals_count") or 0))
+            sales = max(0, int(row.get("sales_count") or 0))
+            purchases = max(0, int(row.get("purchase_count") or sales))
+            refunds = max(0, int(row.get("refunds_count") or 0))
+            spent = max(0.0, float(row.get("spent_total") or 0))
+            if refunds >= 2 and refunds / max(1, deals) >= 0.25:
+                suggested, reason = "watch", "Есть повторные возвраты в истории. Проверьте сделки вручную."
+            elif purchases >= 3 or spent >= 5000:
+                suggested, reason = "vip", "Повторные покупки или высокий суммарный объём покупок."
+            else:
+                suggested, reason = "regular", "Пока недостаточно подтверждённых признаков для VIP-сегмента."
+            enriched.append({**row, "purchase_count": purchases,
+                             "suggested_segment": suggested, "segment_reason": reason,
+                             "repeat_buyer": purchases >= 2,
+                             "average_order_value": round(spent / purchases, 2) if purchases else None})
+        coverage = await asyncio.to_thread(ctx.scope.buyer_crm_coverage)
+        return {"items": enriched, "count": len(enriched), "total": total,
+                "offset": bounded_offset, "limit": bounded_limit, "sort": bounded_sort,
+                "has_more": bounded_offset + len(enriched) < total,
+                "backfilled": backfilled, "profiles_checked": profiles_checked,
+                "coverage": coverage,
+                "note": "Покупки = только подтверждённые (CONFIRMED) сделки. Оплаченные, но не подтверждённые сделки показаны в active_count, возвраты — отдельно. Часть старых сделок может не иметь ID покупателя; они показаны отдельно в покрытии CRM."}
+    async def miniapp_buyer_profile_update(self, telegram_id: int, buyer_id: str, payload: dict) -> dict:
+        if not isinstance(payload, dict) or set(payload) - {"segment", "tags", "note"}:
+            raise ValueError("invalid_buyer_profile")
+        if not isinstance(payload.get("segment", "regular"), str) or not isinstance(payload.get("note", ""), str):
+            raise ValueError("invalid_buyer_profile")
+        tags = payload.get("tags", [])
+        if not isinstance(tags, list) or len(tags) > 10 or any(not isinstance(tag, str) for tag in tags):
+            raise ValueError("invalid_buyer_tags")
+        note = payload.get("note", "")
+        if len(note) > 500 or len(str(buyer_id or "")) > 128:
+            raise ValueError("invalid_buyer_profile")
+        ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.NEW_SALES)
+        result = await asyncio.to_thread(
+            ctx.scope.buyer_profile_save, buyer_id, payload.get("segment", "regular"), tags, note
+        )
+        if result is None:
+            raise ValueError("Покупатель не найден в истории активного аккаунта.")
+        await asyncio.to_thread(ctx.scope.log, "buyer_profile_update", "ok", f"buyer={str(buyer_id)[:64]}")
+        return result
+    @staticmethod
+    def _miniapp_buyer_labels(scope) -> dict[str, str]:
+        """Публичные подписи покупателей из локального CRM-кэша текущего аккаунта."""
+        labels = {}
+        for row in scope.buyer_crm_list(200):
+            buyer_id = str(row.get("buyer_id") or "")
+            display_name = str(row.get("buyer_display_name") or "").strip()
+            username = str(row.get("buyer_username") or "").strip().lstrip("@")
+            if display_name and username:
+                label = f"{display_name} (@{username})"
+            elif username:
+                label = f"@{username}"
+            else:
+                label = display_name or "Покупатель Playerok"
+            if buyer_id:
+                labels[buyer_id] = label[:180]
+        return labels
+    @staticmethod
+    def _miniapp_chat_participants(user_ids: list[str], buyer_labels: dict[str, str]) -> list[dict]:
+        # Не подписываем собственного продавца как покупателя: возвращаем только известные CRM-профили.
+        return [{"id": user_id[:128], "label": buyer_labels[user_id]}
+                for user_id in user_ids[:8] if user_id in buyer_labels]
+    async def miniapp_chats(self, telegram_id: int, cursor: str | None = None) -> dict:
+        """Inbox: список чатов только текущего подключения; персональные подписи — из CRM-кэша."""
+        ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_MESSAGES)
+        page = await client.list_chats(cursor, first=20)
+        buyer_labels = await asyncio.to_thread(self._miniapp_buyer_labels, ctx.scope)
+        items = []
+        for row in page.get("items") or []:
+            chat_id = str(row.get("id") or "").strip()
+            if not chat_id:
+                continue
+            user_ids = [str(value)[:128] for value in row.get("user_ids") or [] if value]
+            deal_ids = [str(value)[:128] for value in row.get("deal_ids") or [] if value]
+            participants = self._miniapp_chat_participants(user_ids, buyer_labels)
+            items.append({"id": chat_id[:128], "user_ids": user_ids[:8], "participants": participants,
+                          "deal_ids": deal_ids[:8],
+                          "unread": max(0, min(int(row.get("unread") or 0), 100000))})
+        unread = await client.count_unread_chats()
+        return {"items": items, "unread_chats": max(0, int(unread)),
+                "has_next": bool(page.get("has_next")), "end_cursor": page.get("end_cursor")}
+    async def miniapp_chat_detail(self, telegram_id: int, chat_id: str) -> dict:
+        chat_id = str(chat_id or "").strip()
+        if not chat_id or len(chat_id) > 128 or any(ch.isspace() for ch in chat_id):
+            raise ValueError("invalid_chat_id")
+        ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_MESSAGES)
+        chat = await client.get_chat(chat_id)
+        if str(chat.get("id") or "") != chat_id:
+            raise ValueError("Чат не принадлежит активному аккаунту.")
+        user_ids = [str(value)[:128] for value in chat.get("user_ids") or [] if value][:8]
+        buyer_labels = await asyncio.to_thread(self._miniapp_buyer_labels, ctx.scope)
+        participants = self._miniapp_chat_participants(user_ids, buyer_labels)
+        messages = chat.get("messages") if isinstance(chat.get("messages"), list) else []
+        safe_messages = []
+        for row in messages[-50:]:
+            if not isinstance(row, dict):
+                continue
+            text = str(row.get("text") or "")[:2000]
+            if text:
+                safe_messages.append({"id": str(row.get("id") or "")[:128], "text": text,
+                                      "created_at": str(row.get("created_at") or "")[:40],
+                                      "sender_id": str(row.get("sender_id") or "")[:128]})
+        return {"id": chat_id, "user_ids": user_ids, "participants": participants,
+                "deal_ids": [str(value)[:128] for value in chat.get("deal_ids") or []][:8],
+                "messages": safe_messages, "messages_available": bool(messages)}
+    async def miniapp_chat_mark_read(self, telegram_id: int, chat_id: str) -> dict:
+        chat_id = str(chat_id or "").strip()
+        if not chat_id or len(chat_id) > 128 or any(ch.isspace() for ch in chat_id):
+            raise ValueError("invalid_chat_id")
+        _ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_MESSAGES)
+        chat = await client.get_chat(chat_id)
+        if str(chat.get("id") or "") != chat_id:
+            raise ValueError("Чат не принадлежит активному аккаунту.")
+        confirmed = await client.mark_chat_read(chat_id)
+        return {"confirmed": bool(confirmed),
+                "message": "Playerok подтвердил прочтение." if confirmed else "Запрос принят; проверьте счётчик непрочитанных позже."}
+    async def miniapp_chat_mark_all_read(self, telegram_id: int, *, confirm: bool, limit: int = 100) -> dict:
+        if confirm is not True:
+            raise ValueError("Требуется подтверждение массовой отметки прочитанного.")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 200:
+            raise ValueError("Некорректный лимит чатов.")
+        ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_MESSAGES)
+        result = await client.mark_all_chats_read(limit=limit)
+        await asyncio.to_thread(ctx.scope.log, "miniapp_chats_mark_all_read", "ok",
+                                f"marked={int(result.get('marked') or 0)};failed={int(result.get('failed') or 0)}")
+        return {"marked": max(0, int(result.get("marked") or 0)),
+                "failed": max(0, int(result.get("failed") or 0)),
+                "unread_left": int(result.get("unread_left", -1))}
+    async def miniapp_chat_send_image(
+        self, telegram_id: int, chat_id: str, image_bytes: bytes, mime_type: str,
+        text: str, request_id: str,
+    ) -> dict:
+        chat_id = str(chat_id or "").strip()
+        text = str(text or "").strip()
+        request_id = str(request_id or "").strip()
+        allowed_mimes = {"image/jpeg", "image/png", "image/webp"}
+        if (not chat_id or len(chat_id) > 128 or any(ch.isspace() for ch in chat_id)
+                or not 16 <= len(request_id) <= 100 or not re.fullmatch(r"[A-Za-z0-9_-]+", request_id)
+                or len(text) > 1000 or mime_type not in allowed_mimes
+                or not isinstance(image_bytes, bytes) or not image_bytes or len(image_bytes) > 4 * 1024 * 1024):
+            raise ValueError("invalid_chat_image")
+        signatures = {
+            "image/jpeg": image_bytes.startswith(b"\xff\xd8\xff"),
+            "image/png": image_bytes.startswith(b"\x89PNG\r\n\x1a\n"),
+            "image/webp": len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP",
+        }
+        if not signatures.get(mime_type, False):
+            raise ValueError("invalid_image_signature")
+        ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_MESSAGES)
+        if text:
+            policy = review_playerok_text(text, kind="message")
+            if policy["blocking"]:
+                codes = ",".join(item["code"] for item in policy["findings"] if item["blocking"])
+                await asyncio.to_thread(ctx.scope.log, "miniapp_chat_image", "denied", f"policy={codes[:120]}")
+                raise ValueError("Исправьте текст сообщения перед отправкой изображения.")
+        chat = await client.get_chat(chat_id)
+        if str(chat.get("id") or "") != chat_id:
+            raise ValueError("Чат не найден в активном аккаунте.")
+        claimed = await asyncio.to_thread(ctx.scope.claim_event, "miniapp_chat_image", request_id)
+        if not claimed:
+            return {"status": "duplicate", "message": "Этот запрос уже отправлялся. Проверьте чат перед повтором."}
+        try:
+            await client.send_message_with_image(chat_id, image_bytes, text or None)
+        except asyncio.CancelledError:
+            await asyncio.to_thread(ctx.scope.log, "miniapp_chat_image", "unknown", f"chat={chat_id};request={request_id[:32]}")
+            raise
+        except Exception as error:  # noqa: BLE001 — исход отправки неясен, повторять нельзя
+            await asyncio.to_thread(ctx.scope.log, "miniapp_chat_image", "unknown", f"chat={chat_id};{type(error).__name__}")
+            return {"status": "unknown", "message": "Исход отправки неизвестен. Проверьте чат в Playerok; автоматического повтора нет."}
+        await asyncio.to_thread(ctx.scope.log, "miniapp_chat_image", "ok", f"chat={chat_id};request={request_id[:32]}")
+        return {"status": "sent", "message": "Изображение отправлено."}
+    async def miniapp_chat_send(self, telegram_id: int, chat_id: str, text: str, request_id: str) -> dict:
+        chat_id, text, request_id = str(chat_id or "").strip(), str(text or "").strip(), str(request_id or "").strip()
+        if (not chat_id or len(chat_id) > 128 or any(ch.isspace() for ch in chat_id)
+                or not text or len(text) > 2000 or not 16 <= len(request_id) <= 100
+                or not re.fullmatch(r"[A-Za-z0-9_-]+", request_id)):
+            raise ValueError("invalid_chat_message")
+        ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_MESSAGES)
+        policy = review_playerok_text(text, kind="message")
+        if policy["blocking"]:
+            codes = ",".join(item["code"] for item in policy["findings"] if item["blocking"])
+            await asyncio.to_thread(ctx.scope.log, "miniapp_chat_send", "denied", f"policy={codes[:120]}")
+            raise ValueError("Сообщение содержит внешние контакты, стороннюю ссылку или предложение оплаты вне Playerok. Исправьте текст.")
+        chat = await client.get_chat(chat_id)
+        if str(chat.get("id") or "") != chat_id:
+            raise ValueError("Чат не найден в активном аккаунте.")
+        claimed = await asyncio.to_thread(ctx.scope.claim_event, "miniapp_chat_send", request_id)
+        if not claimed:
+            return {"status": "duplicate", "message": "Этот запрос уже отправлялся. Проверьте чат перед повтором."}
+        try:
+            await client.send_message(chat_id, text)
+        except asyncio.CancelledError:
+            await asyncio.to_thread(ctx.scope.log, "miniapp_chat_send", "unknown", f"chat={chat_id};request={request_id[:32]}")
+            raise
+        except Exception as error:  # noqa: BLE001 — отправка могла пройти, claim оставляем
+            await asyncio.to_thread(ctx.scope.log, "miniapp_chat_send", "unknown", f"chat={chat_id};{type(error).__name__}")
+            return {"status": "unknown", "message": "Исход отправки неизвестен. Проверьте чат в Playerok; автоматического повтора нет."}
+        await asyncio.to_thread(ctx.scope.log, "miniapp_chat_send", "ok", f"chat={chat_id};request={request_id[:32]}")
+        return {"status": "sent", "message": "Сообщение отправлено."}
+    async def buyer_reply_start(self, telegram_id: int, chat_id: str) -> Reply:
+        chat_id = str(chat_id or "").strip()
+        if not chat_id or len(chat_id) > 128 or any(ch.isspace() for ch in chat_id):
+            return Reply("⚠️ Некорректный ID чата. Откройте новое уведомление Playerok.")
+        try:
+            _ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_MESSAGES)
+            chat = await client.get_chat(chat_id)
+            if str(chat.get("id") or "") != chat_id:
+                return Reply("⚠️ Чат не найден в подключённом аккаунте Playerok.")
+            self._dialog[int(telegram_id)] = _Dialog(
+                "buyer_reply", "text", self.repo.clock() + DIALOG_TTL, {"chat_id": chat_id},
+            )
+            return self._dialog_reply(
+                "✉️ Ответ покупателю\nНапишите текст сообщения (до 2000 символов). "
+                "Перед отправкой проверьте текст; сообщение уйдёт сразу после отправки."
+            )
+        except Exception as error:  # noqa: BLE001
+            return await self._api_error(telegram_id, error)
+    async def buyer_send_message(self, telegram_id: int, chat_id: str, text: str) -> Reply:
+        chat_id, text = str(chat_id or "").strip(), str(text or "").strip()
+        if not text:
+            return Reply("⚠️ Сообщение пустое. Напишите текст ответа.")
+        if len(text) > 2000:
+            return Reply("⚠️ Максимум 2000 символов. Сократите сообщение.")
+        try:
+            ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_MESSAGES)
+            chat = await client.get_chat(chat_id)
+            if str(chat.get("id") or "") != chat_id:
+                return Reply("⚠️ Чат не найден в подключённом аккаунте. Сообщение не отправлено.")
+            await client.send_message(chat_id, text)
+            await asyncio.to_thread(ctx.scope.log, "buyer_reply", "ok", f"chat={chat_id}")
+            return Reply("✅ Сообщение покупателю отправлено.")
+        except Exception as error:  # noqa: BLE001
+            return await self._api_error(telegram_id, error)
+    async def buyer_confirm(self, telegram_id: int, deal_id: str, progress=None) -> Reply:
+        deal_id = str(deal_id or "").strip()
+        if not deal_id or len(deal_id) > 128 or any(ch.isspace() for ch in deal_id):
+            return Reply("⚠️ Некорректный ID сделки. Откройте актуальное уведомление.")
+        event_id = deal_id
+        try:
+            ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_SALES)
+            if progress:
+                await progress("🔎 Проверяю актуальный статус сделки в Playerok…")
+            deal = await client.get_deal(deal_id)
+            if deal.get("direction") != "OUT":
+                return Reply("⚠️ Это не исходящая сделка вашего аккаунта.")
+            if deal.get("status") == "CONFIRMED":
+                return Reply("✅ Сделка уже подтверждена.")
+            if deal.get("status") != "SENT":
+                return Reply(f"⏳ Сделка сейчас в статусе {deal.get('status') or 'неизвестно'}. Подтвердить можно после передачи товара (SENT).")
+            claimed = await asyncio.to_thread(ctx.scope.claim_event, "buyer_confirm", event_id)
+            if not claimed:
+                return Reply("⏳ Подтверждение этой сделки уже выполнялось. Обновите список сделок и проверьте статус.")
+            try:
+                if progress:
+                    await progress("✅ Передаю подтверждение Playerok…")
+                result = await client.confirm_deal(deal_id)
+                if result.get("status") != "CONFIRMED":
+                    raise RuntimeError("Playerok не подтвердил статус сделки")
+            except BaseException:
+                await asyncio.to_thread(ctx.scope.release_event, "buyer_confirm", event_id)
+                raise
+            await asyncio.to_thread(ctx.scope.log, "buyer_confirm", "ok", f"deal={deal_id}")
+            return Reply("✅ Сделка подтверждена в Playerok.")
+        except Exception as error:  # noqa: BLE001
+            return await self._api_error(telegram_id, error)
+    async def buyer_refund_prepare(self, telegram_id: int, deal_id: str) -> Reply:
+        deal_id = str(deal_id or "").strip()
+        if not deal_id or len(deal_id) > 128 or any(ch.isspace() for ch in deal_id):
+            return Reply("⚠️ Некорректный ID сделки. Откройте актуальное уведомление.")
+        try:
+            _ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_SALES)
+            deal = await client.get_deal(deal_id)
+            if deal.get("direction") != "OUT":
+                return Reply("⚠️ Это не исходящая сделка вашего аккаунта.")
+            if deal.get("status") not in {"PAID", "PENDING", "SENT"}:
+                return Reply(f"⚠️ Возврат недоступен для текущего статуса сделки: {deal.get('status') or 'неизвестно'}.")
+            # Callback содержит только идентификатор; перед фактической записью статус будет проверен ещё раз.
+            yes, no = f"b:refund_yes:{deal_id}", f"b:cancel:{deal_id}"
+            if max(len(yes.encode("utf-8")), len(no.encode("utf-8"))) > 64:
+                return Reply("⚠️ ID сделки слишком длинный для безопасной кнопки. Откройте сделку в Playerok и проверьте её вручную.")
+            return Reply(
+                f"↩️ Подтвердите возврат\nСделка: {deal_id}\nТекущий статус: {deal.get('status')}\n\n"
+                "Playerok переведёт сделку в статус ROLLED_BACK. Это действие нельзя отменить кнопкой бота.",
+                (("↩️ Да, оформить возврат", yes), ("❌ Нет, отменить", no)),
+            )
+        except Exception as error:  # noqa: BLE001
+            return await self._api_error(telegram_id, error)
+    async def buyer_refund(self, telegram_id: int, deal_id: str, progress=None) -> Reply:
+        deal_id = str(deal_id or "").strip()
+        if not deal_id or len(deal_id) > 128 or any(ch.isspace() for ch in deal_id):
+            return Reply("⚠️ Некорректный ID сделки. Откройте актуальное уведомление.")
+        try:
+            ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_SALES)
+            if progress:
+                await progress("🔎 Повторно проверяю возможность возврата в Playerok…")
+            deal = await client.get_deal(deal_id)
+            if deal.get("direction") != "OUT":
+                return Reply("⚠️ Возврат отклонён: сделка не принадлежит исходящим продажам этого аккаунта.")
+            if deal.get("status") == "ROLLED_BACK":
+                return Reply("↩️ Эта сделка уже возвращена.")
+            if deal.get("status") not in {"PAID", "PENDING", "SENT"}:
+                return Reply(f"⚠️ Возврат недоступен: статус сделки изменился на {deal.get('status') or 'неизвестно'}.")
+            claimed = await asyncio.to_thread(ctx.scope.claim_event, "buyer_refund", deal_id)
+            if not claimed:
+                return Reply("⏳ Возврат этой сделки уже выполнялся. Проверьте статус в Playerok.")
+            try:
+                if progress:
+                    await progress("↩️ Отправляю запрос возврата в Playerok…")
+                result = await client.rollback_deal(deal_id)
+                if result.get("status") != "ROLLED_BACK":
+                    raise RuntimeError("Playerok не подтвердил возврат")
+            except BaseException:
+                await asyncio.to_thread(ctx.scope.release_event, "buyer_refund", deal_id)
+                raise
+            await asyncio.to_thread(ctx.scope.log, "buyer_refund", "ok", f"deal={deal_id}")
+            return Reply("✅ Playerok подтвердил возврат сделки (ROLLED_BACK).")
+        except Exception as error:  # noqa: BLE001
+            return await self._api_error(telegram_id, error)

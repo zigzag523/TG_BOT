@@ -13,16 +13,25 @@ from pathlib import Path
 
 from bot.replies import GENERIC_ERROR, Reply
 from bot.service import BotService
+from bot.services.buyer_ops import BuyerOpsMixin
 from bot.services.excel_ops import ExcelOpsMixin
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVICE = ROOT / "bot" / "service.py"
 EXCEL_OPS = ROOT / "bot" / "services" / "excel_ops.py"
+BUYER_OPS = ROOT / "bot" / "services" / "buyer_ops.py"
 
 EXCEL_METHODS = (
     "excel_export", "excel_select_reconcile", "excel_select_edit", "excel_write_template",
     "excel_write_template_from_item", "excel_upload_cancel", "excel_process_upload",
     "excel_write_confirm", "excel_write_cancel", "excel_sales_export",
+)
+
+BUYER_METHODS = (
+    "miniapp_buyers", "miniapp_buyer_profile_update", "miniapp_chats", "miniapp_chat_detail",
+    "miniapp_chat_mark_read", "miniapp_chat_mark_all_read", "miniapp_chat_send",
+    "miniapp_chat_send_image", "buyer_reply_start", "buyer_send_message", "buyer_confirm",
+    "buyer_refund_prepare", "buyer_refund",
 )
 
 
@@ -61,6 +70,22 @@ class ServiceSplitTests(unittest.TestCase):
         self.assertTrue(hasattr(BotService, "EXCEL_UPLOAD_TTL"))
         self.assertGreater(BotService.EXCEL_UPLOAD_TTL.total_seconds(), 0)
 
+    def test_buyer_operations_are_inherited_from_the_application_service(self):
+        self.assertTrue(issubclass(BotService, BuyerOpsMixin))
+        for name in BUYER_METHODS:
+            with self.subTest(method=name):
+                self.assertTrue(hasattr(BuyerOpsMixin, name))
+                self.assertTrue(inspect.iscoroutinefunction(getattr(BotService, name)))
+                self.assertNotIn(name, BotService.__dict__)
+
+    def test_dialog_state_type_is_shared_and_keeps_previous_names(self):
+        from bot.dialog_state import DIALOG_TTL, DialogState
+
+        self.assertIs(BotService.__dict__.get("_Dialog", DialogState), DialogState)
+        self.assertGreater(DIALOG_TTL.total_seconds(), 0)
+        state = DialogState("cost", "cost", None, {})
+        self.assertEqual((state.kind, state.step), ("cost", "cost"))
+
     def test_service_module_no_longer_contains_excel_bodies(self):
         text = SERVICE.read_text(encoding="utf-8")
         for name in EXCEL_METHODS:
@@ -68,11 +93,20 @@ class ServiceSplitTests(unittest.TestCase):
                 self.assertIsNone(re.search(rf"\bdef {name}\(", text),
                                   f"{name} должен остаться только в bot/services/excel_ops.py")
 
-    def test_excel_module_has_no_telegram_or_database_write_access(self):
-        text = EXCEL_OPS.read_text(encoding="utf-8")
-        for forbidden in ("import aiogram", "from aiogram", "import sqlite3", "playerok.client"):
-            with self.subTest(forbidden=forbidden):
-                self.assertNotIn(forbidden, text)
+    def test_application_services_have_no_telegram_or_direct_database_access(self):
+        for path in (EXCEL_OPS, BUYER_OPS):
+            text = path.read_text(encoding="utf-8")
+            for forbidden in ("import aiogram", "from aiogram", "import sqlite3",
+                              "playerok.client", "from bot.service import"):
+                with self.subTest(module=path.name, forbidden=forbidden):
+                    self.assertNotIn(forbidden, text)
+
+    def test_service_module_no_longer_contains_buyer_bodies(self):
+        text = SERVICE.read_text(encoding="utf-8")
+        for name in BUYER_METHODS:
+            with self.subTest(method=name):
+                self.assertIsNone(re.search(rf"\bdef {name}\(", text),
+                                  f"{name} должен остаться только в bot/services/buyer_ops.py")
 
 
 if __name__ == "__main__":

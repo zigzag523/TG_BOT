@@ -31,7 +31,7 @@
 | ID | Приоритет | Задача | Компоненты | Критерии приёмки | Статус | Проверки |
 |---|---|---|---|---|---|---|
 | P1-01 | P1 | Устойчивое SQLite-хранилище фоновых заданий Mini App | `bot/miniapp/`, `database/` | job_id/состояние/прогресс/ошибка/idempotency сохраняются после рестарта; lease от повторного запуска | DONE | миграция 046, `database/jobs.py`, `tests/test_miniapp_jobs_store.py` 12 passed; commit `ac9e520` |
-| P1-02 | P1 | Разделение `bot/service.py` на application services | `bot/service.py`, новые `bot/services/*` | публичные методы и поведение неизменны; нет циклических импортов | IN_PROGRESS | шаг 1: Excel-сценарии → `bot/services/excel_ops.py` (708 строк), `Reply` → `bot/replies.py`; service.py 10 404 → 9 824 строки; `tests/test_service_split.py` 7 passed |
+| P1-02 | P1 | Разделение `bot/service.py` на application services | `bot/service.py`, новые `bot/services/*` | публичные методы и поведение неизменны; нет циклических импортов | IN_PROGRESS | шаги 1–2: Excel → `bot/services/excel_ops.py`, Buyer CRM/чаты → `bot/services/buyer_ops.py`, `Reply` → `bot/replies.py`, `DialogState` → `bot/dialog_state.py`; service.py 10 404 → 9 422 строки; `tests/test_service_split.py` 10 passed |
 | P1-03 | P1 | Разделение `database/repository.py` (3 618 строк) по предметным областям | `database/repository.py` | единая граница `UserScope`, один SQL на операцию | TODO | — |
 | P1-04 | P1 | Доведение Module Registry (`modules/contracts.py`, `registry.py`) | `modules/` | контракты зависимостей, отсутствие Telegram-импортов | TODO | — |
 | P1-05 | P1 | Разделение `bot/miniapp/static/app.js` (3 717 строк) на JS-модули | `bot/miniapp/static/` | экраны и API-маршруты без регрессий, `node --check` для каждого файла | TODO | — |
@@ -60,6 +60,8 @@
 | Шаг | Что вынесено | Куда | Проверка |
 |---|---|---|---|
 | 1 | Excel-сценарии: импорт, пересоздание, правка, шаблоны, отчёты (16 методов, 671 строка) | `bot/services/excel_ops.py::ExcelOpsMixin` | `tests/test_excel.py`, `tests/test_listing_rules.py`, `tests/test_service_split.py`; полный набор 1096 passed |
+| 2 | Buyer CRM и чаты: `miniapp_buyers`, профили, чаты, `buyer_*` (15 методов, 382 строки) | `bot/services/buyer_ops.py::BuyerOpsMixin` | `tests/test_buyer_actions.py`, `tests/test_buyer_crm_stage83.py`, `tests/test_miniapp_chat_service_stage83.py`; полный набор 1106 passed |
+| 2 | `DialogState` + `DIALOG_TTL` (нужны сервисам без циклического импорта) | `bot/dialog_state.py` (прежнее имя `_Dialog` сохранено) | `tests/test_service_split.py::test_dialog_state_type_is_shared_and_keeps_previous_names` |
 | 1 | `Reply`, `GENERIC_ERROR` (нужны сервисам без циклического импорта) | `bot/replies.py` (реэкспорт из `bot.service` сохранён) | `tests/test_service_split.py::test_public_types_are_importable_from_previous_locations` |
 
 Следующие кандидаты (по связности): `_excel_*`-соседи в `MiniappListingOps` (подготовка карточки и
