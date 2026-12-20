@@ -5,7 +5,7 @@
 import { renderAccount } from "./js/screens/account.js";
 import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js";
 import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js";
-import { api, closeMoreMenu, initData, pageHeader, registerRetry, setActiveNav, showError, state, toggleMoreMenu, updateWorkspaceChrome, view } from "./js/core.js";
+import { api, closeMoreMenu, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, toggleMoreMenu, updateWorkspaceChrome, view } from "./js/core.js";
 import { renderCrm } from "./js/screens/crm.js";
 import { loadDelivery, renderDelivery } from "./js/screens/delivery.js";
 import { renderHome } from "./js/screens/home.js";
@@ -57,6 +57,11 @@ document.querySelector("[data-home-link]")?.addEventListener("click", (event) =>
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && state.moreOpen) closeMoreMenu();
 });
+// Ядро вызывает эти действия через реестр: переключение аккаунта перезагружает панель,
+// быстрые ссылки идут через тот же navigate().
+registerAppAction("bootstrap", () => bootstrap());
+registerAppAction("navigate", (name) => navigate(name));
+
 // Кнопка «Повторить» в сообщении об ошибке перерисовывает активный экран.
 registerRetry("items", loadItems);
 registerRetry("operations", renderOperations);
