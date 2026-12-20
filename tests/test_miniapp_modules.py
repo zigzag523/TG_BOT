@@ -157,6 +157,60 @@ console.log("mini app modules: OK");
 """
 
 
+RENDER_SCRIPT = r"""
+const el = () => ({
+  innerHTML: "", textContent: "", value: "", dataset: {}, style: {}, hidden: false, disabled: false,
+  checked: false, children: [], classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+  setAttribute() {}, removeAttribute() {}, getAttribute() { return null; }, remove() {},
+  addEventListener() {}, removeEventListener() {}, appendChild() {}, insertAdjacentHTML() {},
+  querySelector: () => el(), querySelectorAll: () => [], closest: () => null, click() {}, focus() {},
+  scrollIntoView() {}, getBoundingClientRect: () => ({ top: 0, left: 0, width: 0, height: 0 }),
+});
+const nodes = new Map();
+globalThis.document = {
+  body: el(), documentElement: el(),
+  getElementById(id) { if (!nodes.has(id)) nodes.set(id, el()); return nodes.get(id); },
+  querySelector: () => el(), querySelectorAll: () => [], addEventListener() {},
+  createElement: () => el(), createTextNode: () => ({}),
+};
+globalThis.window = {
+  location: { origin: "http://localhost", href: "http://localhost/", search: "", hash: "" },
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  setTimeout, clearTimeout, setInterval, clearInterval, addEventListener() {}, scrollTo() {},
+  crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000000" },
+  Telegram: { WebApp: { initData: "query_id=x&auth_date=1&hash=abc", ready() {}, expand() {},
+    setHeaderColor() {}, setBackgroundColor() {}, setBottomBarColor() {}, HapticFeedback: { impactOccurred() {} } } },
+};
+globalThis.fetch = async () => ({ ok: true, status: 200, headers: { get: () => null },
+  json: async () => ({}), text: async () => "{}" });
+const rejections = [];
+process.on("unhandledRejection", (error) => rejections.push(String((error && error.message) || error)));
+
+const base = process.argv[2];
+const core = await import(`${base}/js/core.js`);
+core.state.bootstrap = {
+  dashboard: { features: [], connections: [{ id: 1, label: "A", active: true, status: "active" }],
+    active_connection_status: "active", plan: "PRO", stats_visible: true },
+  user: { id: 1, plan: "PRO" }, telegram_id: 1,
+};
+const screens = JSON.parse(process.argv[3]);
+const failures = [];
+for (const [name, fn] of Object.entries(screens)) {
+  const mod = await import(`${base}/js/screens/${name}.js`);
+  try { mod[fn](); } catch (error) {
+    failures.push(`${name}: ${(error && error.constructor && error.constructor.name) || "Error"}: ${error && error.message}`);
+  }
+}
+await new Promise((resolve) => setTimeout(resolve, 300));
+const broken = rejections.filter((message) => /is not defined/.test(message));
+if (failures.length || broken.length) {
+  console.error("render failures:", failures.join(" | "), "rejections:", broken.join(" | "));
+  process.exit(1);
+}
+console.log("mini app screens render: OK");
+"""
+
 class ModuleLayoutTests(unittest.TestCase):
     def test_entry_point_is_small_and_uses_the_module_loader(self):
         html = (STATIC / "index.html").read_text(encoding="utf-8")
@@ -237,6 +291,18 @@ class ModuleLoadTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=120, check=False)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
             self.assertIn("mini app modules: OK", result.stdout)
+
+    def test_every_screen_renders_on_a_dom_stub(self):
+        """Сценарий P2-10: каждый экран отрисовывается на заглушке DOM без ссылочных ошибок."""
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "render.mjs"
+            script.write_text(RENDER_SCRIPT, encoding="utf-8")
+            result = subprocess.run(
+                ["node", str(script), str(STATIC), json.dumps(EXPECTED_SCREENS)],
+                capture_output=True, text=True, timeout=120, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            self.assertIn("mini app screens render: OK", result.stdout)
+
 
 
 if __name__ == "__main__":
