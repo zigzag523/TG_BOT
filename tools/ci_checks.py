@@ -145,6 +145,12 @@ def check_imports() -> None:
     print(f"imports: OK ({len(modules)} модулей)")
 
 
+def _user_scope_classes(tree: ast.Module) -> list[ast.ClassDef]:
+    """UserScope и его миксины: имена вида `UserScope` / `ScopeXxxMixin`."""
+    return [node for node in tree.body if isinstance(node, ast.ClassDef)
+            and (node.name == "UserScope" or (node.name.startswith("Scope") and node.name.endswith("Mixin")))]
+
+
 def check_architecture() -> None:
     problems: list[str] = []
 
@@ -174,21 +180,26 @@ def check_architecture() -> None:
     if missing_mock:
         problems.append("playerok/mock.py не реализует методы портов: " + ", ".join(missing_mock))
 
-    # В SQL внутри UserScope не должно быть f-строк: только литералы с user_id.
-    repository = ast.parse(_read(ROOT / "database" / "repository.py"))
-    scope = next((node for node in repository.body
-                  if isinstance(node, ast.ClassDef) and node.name == "UserScope"), None)
-    if scope is None:
-        problems.append("database/repository.py: не найден класс UserScope")
-    else:
-        for node in ast.walk(scope):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "execute" and node.args):
-                argument = node.args[0]
-                if not isinstance(argument, ast.Constant) or not isinstance(argument.value, str):
-                    problems.append(f"database/repository.py:{node.lineno}: SQL должен быть литералом")
-                elif "user_id" not in argument.value:
-                    problems.append(f"database/repository.py:{node.lineno}: в SQL нет фильтра user_id")
+    # В SQL внутри UserScope (включая вынесенные миксины `database/repositories/scope_*.py`)
+    # не должно быть f-строк: только литералы с user_id.
+    scope_files = [ROOT / "database" / "repository.py"] + sorted(
+        (ROOT / "database" / "repositories").glob("scope_*.py"))
+    found_scope = False
+    for path in scope_files:
+        relative = str(path.relative_to(ROOT)).replace(os.sep, "/")
+        tree = ast.parse(_read(path))
+        for scope in _user_scope_classes(tree):
+            found_scope = True
+            for node in ast.walk(scope):
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "execute" and node.args):
+                    argument = node.args[0]
+                    if not isinstance(argument, ast.Constant) or not isinstance(argument.value, str):
+                        problems.append(f"{relative}:{node.lineno}: SQL должен быть литералом")
+                    elif "user_id" not in argument.value:
+                        problems.append(f"{relative}:{node.lineno}: в SQL нет фильтра user_id")
+    if not found_scope:
+        problems.append("database/: не найдены классы UserScope/Scope*Mixin")
 
     if problems:
         raise CheckFailed("Нарушения архитектуры:\n  " + "\n  ".join(sorted(set(problems))))

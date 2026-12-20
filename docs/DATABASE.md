@@ -33,17 +33,26 @@ python -m tools.ci_checks migrations
 
 ## Доступ к данным
 
-`database/repository.py` содержит два уровня:
+`database/repository.py` — тонкая сборка (~150 строк): он объявляет два уровня и реэкспортирует
+прежний публичный API (`iso`, `parse_iso`, `account_label`, исключения), а сами запросы лежат в
+`database/repositories/`:
 
-- `Repository` — системные операции (пользователи, лицензии, лог операций) и фабрика `scope()`;
-  административные вызовы выполняются после `PermissionService.require_owner()`/
-  `authorize_basic()`.
-- `UserScope` — единственная граница пользовательских данных: все SQL фильтруются по
+- `Repository` (миксины `Repository*Mixin`: `system_users`, `owner_panel`, `delivery_queue`,
+  `account_settings`, `plugins`) — системные операции (пользователи, лицензии, лог операций)
+  и фабрика `scope()`; административные вызовы выполняются после
+  `PermissionService.require_owner()`/`authorize_basic()`.
+- `UserScope` (миксины `Scope*Mixin`: `scope_deals`, `scope_catalog`, `scope_connections`,
+  `scope_operations`, …) — единственная граница пользовательских данных: все SQL фильтруются по
   `user_id`, а `scope.bind(connection_id)` дополнительно ограничивает аккаунтом Playerok.
+- `support.py` — общие константы, исключения и преобразователи строк (`iso`, `_deal`, `redact`).
+
+Границы проверяют `tests/test_repository_split.py` (каждый миксин подключён ровно к одному уровню,
+нет дублей методов, SQL не осталось в `repository.py`) и `tests/test_data_isolation.py`
+(каждый запрос `UserScope` содержит `user_id`).
 
 Любой новый запрос к пользовательским данным:
 
-1. добавляется в `UserScope`;
+1. добавляется в подходящий `Scope*Mixin` в `database/repositories/`;
 2. содержит `user_id = ?` (структурный тест и `tools.ci_checks architecture` это проверяют);
 3. не собирает SQL f-строкой (варьируемые параметры передаются как `?`).
 
