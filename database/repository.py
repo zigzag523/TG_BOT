@@ -15,7 +15,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Callable
 
 from sales_stats import ALLOWED_TRANSITIONS, classify_status
-from core.identifiers import is_uuid
+from core.identifiers import is_uuid, normalize_buyer_id
 
 from .engine import Database
 from .models import DEFAULT_FEATURES_BY_PLAN, Connection, Deal, License, Plan, Subscription, Task, User
@@ -1202,7 +1202,7 @@ class UserScope:
         except (TypeError, ValueError):
             value = None
         name = " ".join(str(item_name or "").split())
-        buyer = str(buyer_id or "").strip()[:128] or None
+        buyer = normalize_buyer_id(buyer_id)
         ts = self._now()
         paid_source = _normalise_event_time(paid_at) if category in ("active", "success") else None
         paid = paid_source or (ts if category in ("active", "success") and not historical else None)
@@ -1377,7 +1377,7 @@ class UserScope:
             )]
 
     def set_deal_buyer_id(self, playerok_deal_id: str, buyer_id: str) -> bool:
-        buyer = str(buyer_id or "").strip()[:128]
+        buyer = normalize_buyer_id(buyer_id) or ""
         deal = str(playerok_deal_id or "").strip()[:128]
         if not buyer or not deal:
             return False
@@ -1408,7 +1408,7 @@ class UserScope:
     def save_buyer_public_profile(self, buyer_id: str, *, username: str | None = None,
                                   display_name: str | None = None) -> bool:
         """Кэширует только публичные имя/username; вызов фиксирует и отсутствие публичного профиля."""
-        buyer = str(buyer_id or "").strip()[:128]
+        buyer = normalize_buyer_id(buyer_id) or ""
         if not buyer:
             return False
         clean_username = str(username or "").strip().lstrip("@")[:80] or None
@@ -1447,9 +1447,9 @@ class UserScope:
                 "SELECT d.buyer_id,COALESCE(p.username,'') AS buyer_username,"
                 "COALESCE(p.display_name,'') AS buyer_display_name,"
                 "COUNT(*) AS deals_count,"
-                "SUM(CASE WHEN d.category IN ('success','active') THEN 1 ELSE 0 END) AS purchase_count,"
+                "SUM(CASE WHEN d.category='success' THEN 1 ELSE 0 END) AS purchase_count,"
                 "SUM(CASE WHEN d.category='success' THEN 1 ELSE 0 END) AS sales_count,"
-                "SUM(CASE WHEN d.category IN ('success','active') THEN COALESCE(d.price,0) ELSE 0 END) AS spent_total,"
+                "SUM(CASE WHEN d.category='success' THEN COALESCE(d.price,0) ELSE 0 END) AS spent_total,"
                 "SUM(CASE WHEN d.category='active' THEN 1 ELSE 0 END) AS active_count,"
                 "SUM(CASE WHEN d.category='refund' THEN 1 ELSE 0 END) AS refunds_count,"
                 "MIN(COALESCE(d.paid_at,d.created_at)) AS first_seen_at,"
@@ -1495,15 +1495,15 @@ class UserScope:
         return int(row["n"] or 0)
 
     def buyer_crm_get(self, buyer_id: str) -> dict | None:
-        buyer = str(buyer_id or "").strip()[:128]
+        buyer = normalize_buyer_id(buyer_id) or ""
         if not buyer:
             return None
         with self._db.tx(write=False) as c:
             row = c.execute(
                 "SELECT d.buyer_id,COUNT(*) AS deals_count,"
-                "SUM(CASE WHEN d.category IN ('success','active') THEN 1 ELSE 0 END) AS purchase_count,"
+                "SUM(CASE WHEN d.category='success' THEN 1 ELSE 0 END) AS purchase_count,"
                 "SUM(CASE WHEN d.category='success' THEN 1 ELSE 0 END) AS sales_count,"
-                "SUM(CASE WHEN d.category IN ('success','active') THEN COALESCE(d.price,0) ELSE 0 END) AS spent_total,"
+                "SUM(CASE WHEN d.category='success' THEN COALESCE(d.price,0) ELSE 0 END) AS spent_total,"
                 "SUM(CASE WHEN d.category='active' THEN 1 ELSE 0 END) AS active_count,"
                 "SUM(CASE WHEN d.category='refund' THEN 1 ELSE 0 END) AS refunds_count,"
                 "MIN(COALESCE(d.paid_at,d.created_at)) AS first_seen_at,"
@@ -1519,7 +1519,7 @@ class UserScope:
         return self._buyer_profile_row(row) if row else None
 
     def buyer_profile_save(self, buyer_id: str, segment: str, tags: list[str], note: str) -> dict | None:
-        buyer = str(buyer_id or "").strip()[:128]
+        buyer = normalize_buyer_id(buyer_id) or ""
         segment = str(segment or "regular").strip().lower()
         if segment not in {"regular", "vip", "watch", "blocked"}:
             raise ValueError("Некорректный сегмент покупателя.")
