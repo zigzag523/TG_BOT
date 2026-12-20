@@ -16,6 +16,7 @@ from bot.service import BotService
 from bot.services.analytics_ops import AnalyticsOpsMixin
 from bot.services.buyer_ops import BuyerOpsMixin
 from bot.services.catalog_ops import CatalogOpsMixin
+from bot.services.listing_dialog_ops import ListingDialogMixin
 from bot.services.listing_ops import ListingOpsMixin
 from bot.services.excel_ops import ExcelOpsMixin
 
@@ -26,6 +27,14 @@ BUYER_OPS = ROOT / "bot" / "services" / "buyer_ops.py"
 ANALYTICS_OPS = ROOT / "bot" / "services" / "analytics_ops.py"
 CATALOG_OPS = ROOT / "bot" / "services" / "catalog_ops.py"
 LISTING_OPS = ROOT / "bot" / "services" / "listing_ops.py"
+LISTING_DIALOG_OPS = ROOT / "bot" / "services" / "listing_dialog_ops.py"
+
+LISTING_DIALOG_METHODS = (
+    "listing_start", "listing_resume", "listing_input", "listing_confirm", "listing_cancel",
+    "listing_add_photo", "listing_photos_done", "listing_copy_start", "listing_copy_pick",
+    "listing_bulk_input", "listing_bulk_publish", "listing_bulk_confirm",
+    "_listing_bulk_confirm_once",
+)
 
 LISTING_METHODS = (
     "miniapp_listing_rules", "miniapp_listing_preview", "miniapp_listing_confirm",
@@ -157,6 +166,13 @@ class ServiceSplitTests(unittest.TestCase):
         self.assertEqual(CANCEL_BUTTONS, (("❌ Отмена", "m:dlg:cancel:"),))
         self.assertIs(BotService.__dict__.get("_CANCEL", CANCEL_BUTTONS), CANCEL_BUTTONS)
 
+    def test_listing_dialog_is_inherited_from_the_application_service(self):
+        self.assertTrue(issubclass(BotService, ListingDialogMixin))
+        for name in LISTING_DIALOG_METHODS:
+            with self.subTest(method=name):
+                self.assertTrue(hasattr(ListingDialogMixin, name))
+                self.assertNotIn(name, BotService.__dict__)
+
     def test_service_module_no_longer_contains_excel_bodies(self):
         text = SERVICE.read_text(encoding="utf-8")
         for name in EXCEL_METHODS:
@@ -165,7 +181,8 @@ class ServiceSplitTests(unittest.TestCase):
                                   f"{name} должен остаться только в bot/services/excel_ops.py")
 
     def test_application_services_have_no_telegram_or_direct_database_access(self):
-        for path in (EXCEL_OPS, BUYER_OPS, ANALYTICS_OPS, CATALOG_OPS, LISTING_OPS):
+        for path in (EXCEL_OPS, BUYER_OPS, ANALYTICS_OPS, CATALOG_OPS, LISTING_OPS,
+                     LISTING_DIALOG_OPS):
             text = path.read_text(encoding="utf-8")
             for forbidden in ("import aiogram", "from aiogram", "import sqlite3",
                               "playerok.client", "from bot.service import"):

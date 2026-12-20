@@ -9,6 +9,11 @@ Telegram handler  →  BotService  →  modules/*  →  playerok/ports.py
 
 - Бизнес-логика не пишется в `bot/handlers/*`: обработчик разбирает ввод, вызывает метод
   `BotService` и показывает `Reply`.
+- Крупные области уже вынесены в application services (`bot/services/*`): Excel,
+  Buyer CRM и чаты, аналитика, каталог, карточка и диалог карточки. Новая область
+  добавляется отдельным mixin-модулем, `BotService` наследует его; нейтральные типы
+  (`Reply`, `DialogState`, `safe_metric_int`, `CANCEL_BUTTONS`) живут в `bot/replies.py`,
+  `bot/dialog_state.py`, `bot/safe_value.py`, чтобы не было циклических импортов.
 - Модуль получает `UserContext` (не `telegram_id`) и клиент только как порт.
 - Доступ проверяется на сервере: `PermissionService.authorize(telegram_id, Feature.X)`.
   `allows()` — только для отрисовки меню.
