@@ -1,0 +1,146 @@
+/** Экран «Автовыдача».
+ *
+ * Вынесено из монолитного app.js (P1-05); поведение не менялось.
+ */
+import { api, date, esc, number, pageHeader, state, toast, view } from "../core.js";
+
+export function renderDelivery() {
+  const features = new Set(state.bootstrap.dashboard.features || []);
+  view.innerHTML = `${pageHeader("ВЫПОЛНЕНИЕ ЗАКАЗОВ", "Автовыдача", "Зашифрованные шаблоны для цифровых товаров и контроль неуспешных отправок.")}
+    ${features.has("auto_delivery") ? `
+      <section class="panel">
+        <div class="section-title">Новый шаблон выдачи</div>
+        <p class="muted">Укажите ID одного товара, * для общего шаблона на все товары или name:часть названия для правила на КАЖДУЮ карточку, в названии которой встречается эта часть. Например, name:аккаунт охватит все объявления со словом «аккаунт» (в том числе новые, если название совпадёт), а не одну карточку. Это широкое правило — проверьте список совпадений перед использованием. Чтобы настроить ровно один товар — используйте его ID. Содержимое хранится в SecretStore зашифрованно и не показывается после сохранения.</p>
+        <input id="delivery-item-id" class="field" maxlength="128" placeholder="ID товара, * или name:часть названия" aria-label="ID или правило товара">
+        <textarea id="delivery-payload" class="field" rows="4" maxlength="8000" placeholder="Текст, инструкция, ссылка или данные для покупателя" aria-label="Содержимое шаблона" style="margin-top:9px"></textarea>
+        <button id="delivery-save" class="btn" style="width:100%;margin-top:9px">Сохранить зашифрованный шаблон</button>
+      </section>
+      <div class="section-head"><div class="section-title">Шаблоны</div><button id="delivery-refresh" class="btn btn-quiet">Обновить</button></div>
+      <section class="panel"><div id="delivery-templates"><div class="loader"></div></div></section>
+      <section class="panel section-spaced">
+        <div class="section-title">📦 Одноразовый склад ключей</div>
+        <p class="muted">Добавьте по одной позиции на строку. Каждая позиция шифруется в SecretStore, атомарно резервируется за сделкой и выдаётся только один раз. Поддерживается общий шаблон * и отдельные товары.</p>
+        <select id="delivery-pool-template" class="field select-field" aria-label="Шаблон склада"><option value="">Выберите существующий шаблон</option></select>
+        <textarea id="delivery-stock-entries" class="field" rows="6" maxlength="2000000" placeholder="KEY-001
+KEY-002
+Логин: пароль" style="margin-top:9px" aria-label="Позиции одноразового склада"></textarea>
+        <button id="delivery-stock-import" class="btn" style="width:100%;margin-top:9px">Зашифровать и добавить позиции</button>
+        <div id="delivery-stock-result" class="muted" style="margin-top:8px"></div>
+      </section>
+      <div class="section-head"><div class="section-title">Требуют внимания</div><div class="section-note">failed / unknown / abandoned</div></div>
+      <section class="panel"><div id="delivery-attention"><div class="loader"></div></div></section>
+    ` : `<section class="panel"><div class="empty-state">Автовыдача недоступна для текущей подписки или отключена владельцем.</div></section>`}`;
+  if (!features.has("auto_delivery")) return;
+  document.getElementById("delivery-save").addEventListener("click", saveDeliveryTemplate);
+  document.getElementById("delivery-refresh").addEventListener("click", loadDelivery);
+  document.getElementById("delivery-stock-import").addEventListener("click", importDeliveryStock);
+  loadDelivery();
+}
+
+export async function loadDelivery() {
+  const templatesBox = document.getElementById("delivery-templates");
+  const attentionBox = document.getElementById("delivery-attention");
+  if (!templatesBox || !attentionBox) return;
+  try {
+    const data = await api("/api/delivery");
+    const templates = data.templates || [];
+    templatesBox.innerHTML = `<label class="metric-row"><span class="metric-name">Автопауза правила автовыдачи при нулевом остатке</span><input id="delivery-auto-pause" type="checkbox" ${data.auto_pause_on_empty ? "checked" : ""}></label><p class="muted">Останавливает только шаблон выдачи в боте. Карточка Playerok остаётся опубликованной.</p>` + (templates.length ? `<div class="delivery-list">${templates.map((item) => `
+      <article class="delivery-template">
+        <div class="delivery-template-head"><div><div class="delivery-template-title">${esc(item.label)}</div><div class="muted">${esc(item.item_id)} · ${item.enabled ? "Включён" : "Выключен"}</div></div><span class="tag ${item.enabled ? "good" : "warn"}">${item.enabled ? "ON" : "OFF"}</span></div>
+        ${item.stock_mode === "pool" ? `<div class="metric-row"><span class="metric-name">Одноразовый склад</span><span class="metric-value">${number(item.pool?.available || 0)} доступно</span></div><div class="muted">Зарезервировано: ${number(item.pool?.reserved || 0)} · выдано: ${number(item.pool?.sent || 0)} · неизвестный исход: ${number(item.pool?.unknown || 0)} · заблокировано: ${number(item.pool?.abandoned || 0)}</div>${(item.available_stock || []).length ? `<div class="pool-stock-list">${item.available_stock.map((stock) => `<div class="metric-row"><span class="metric-name">Позиция #${number(stock.id)} · ${date(stock.created_at)}</span><button class="btn btn-quiet" data-stock-remove="${number(stock.id)}">Удалить</button></div>`).join("")}</div>` : `<div class="muted">Нет доступных позиций для удаления.</div>`}<button class="btn btn-danger" data-stock-clear="${esc(item.item_id)}" ${Number(item.pool?.available || 0) === 0 ? "disabled" : ""}>Очистить неиспользованный остаток</button>` : `<div class="delivery-stock-row"><input class="field" type="number" min="0" max="100000" step="1" data-delivery-stock="${esc(item.item_id)}" value="${item.stock_left == null ? "" : Number(item.stock_left)}" placeholder="Без лимита" aria-label="Лимит выдач"><button class="btn btn-quiet" data-stock-save="${esc(item.item_id)}">Лимит</button></div>`}
+        <div class="delivery-template-actions"><button class="btn btn-quiet" data-delivery-toggle="${esc(item.item_id)}" data-enabled="${item.enabled ? "1" : "0"}">${item.enabled ? "Пауза" : "Включить"}</button><button class="btn btn-danger" data-delivery-remove="${esc(item.item_id)}">Удалить</button></div>
+      </article>`).join("")}</div>` : `<div class="empty-state">Шаблонов пока нет. Добавьте общий шаблон или настройте выдачу для конкретного товара.</div>`);
+    document.getElementById("delivery-auto-pause")?.addEventListener("change", async (event) => {
+      const checkbox = event.currentTarget; checkbox.disabled = true;
+      try { const result = await api("/api/delivery/auto-pause", { method: "PATCH", body: { enabled: checkbox.checked } }); toast(result.message || "Настройка сохранена."); }
+      catch (error) { checkbox.checked = !checkbox.checked; toast(error.message); }
+      finally { checkbox.disabled = false; }
+    });
+    const poolSelect = document.getElementById("delivery-pool-template");
+    if (poolSelect) {
+      const previous = poolSelect.value;
+      poolSelect.innerHTML = `<option value="">Выберите существующий шаблон</option>${templates.map((item) =>
+        `<option value="${esc(item.item_id)}">${esc(item.label)}${item.stock_mode === "pool" ? " · склад" : ""}</option>`).join("")}`;
+      if (templates.some((item) => item.item_id === previous)) poolSelect.value = previous;
+    }
+    templatesBox.querySelectorAll("[data-delivery-toggle]").forEach((button) => button.addEventListener("click", async () => {
+      button.disabled = true;
+      try { await api("/api/delivery/templates/toggle", { method: "PATCH", body: { item_id: button.dataset.deliveryToggle, enabled: button.dataset.enabled !== "1" } }); toast("Настройка выдачи обновлена."); await loadDelivery(); }
+      catch (error) { toast(error.message); button.disabled = false; }
+    }));
+    templatesBox.querySelectorAll("[data-stock-remove]").forEach((button) => button.addEventListener("click", async () => {
+      if (!window.confirm("Удалить эту неиспользованную позицию из склада?")) return;
+      button.disabled = true;
+      try { await api("/api/delivery/stock/remove", { method: "POST", body: { stock_id: Number(button.dataset.stockRemove) } }); toast("Позиция удалена."); await loadDelivery(); }
+      catch (error) { toast(error.message); button.disabled = false; }
+    }));
+    templatesBox.querySelectorAll("[data-stock-clear]").forEach((button) => button.addEventListener("click", async () => {
+      if (!window.confirm("Удалить все неиспользованные позиции этого шаблона? Зарезервированные и уже выданные позиции останутся.")) return;
+      button.disabled = true;
+      try { const result = await api("/api/delivery/stock/clear", { method: "POST", body: { item_id: button.dataset.stockClear } }); toast(result.message || "Склад очищен."); await loadDelivery(); }
+      catch (error) { toast(error.message); button.disabled = false; }
+    }));
+    templatesBox.querySelectorAll("[data-stock-save]").forEach((button) => button.addEventListener("click", async () => {
+      const itemId = button.dataset.stockSave;
+      const field = templatesBox.querySelector(`[data-delivery-stock="${CSS.escape(itemId)}"]`);
+      const raw = field ? field.value.trim() : "";
+      const left = raw === "" ? null : Number(raw);
+      if (left !== null && (!Number.isInteger(left) || left < 0 || left > 100000)) { toast("Лимит должен быть целым числом от 0 до 100000."); return; }
+      button.disabled = true;
+      try { await api("/api/delivery/templates/stock", { method: "PATCH", body: { item_id: itemId, left } }); toast(left === null ? "Лимит снят." : "Лимит обновлён."); await loadDelivery(); }
+      catch (error) { toast(error.message); button.disabled = false; }
+    }));
+    templatesBox.querySelectorAll("[data-delivery-remove]").forEach((button) => button.addEventListener("click", async () => {
+      if (!window.confirm("Удалить шаблон? Его зашифрованное содержимое тоже будет удалено.")) return;
+      button.disabled = true;
+      try { await api("/api/delivery/templates/remove", { method: "POST", body: { item_id: button.dataset.deliveryRemove } }); toast("Шаблон удалён."); await loadDelivery(); }
+      catch (error) { toast(error.message); button.disabled = false; }
+    }));
+    const attention = data.attention || [];
+    attentionBox.innerHTML = attention.length ? attention.map((row) => `
+      <div class="metric-row"><div><div class="metric-name">Сделка ${esc(row.deal_id)}</div><div class="muted">Товар ${esc(row.item_id)} · ${date(row.updated_at)}</div></div><span class="tag ${row.status === "unknown" ? "bad" : "warn"}">${esc(row.status)}</span></div>`).join("") : `<div class="empty-state">Нет выдач, требующих внимания.</div>`;
+    if (attention.some((row) => row.status === "unknown")) {
+      attentionBox.insertAdjacentHTML("beforeend", `<p class="muted" style="margin-top:10px">Для статуса unknown сначала проверьте чат покупателя: сообщение могло уже уйти. Автоматический повтор заблокирован.</p>`);
+    }
+  } catch (error) {
+    templatesBox.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`;
+    attentionBox.innerHTML = `<div class="muted">Данные выдачи недоступны.</div>`;
+  }
+}
+
+export async function importDeliveryStock() {
+  const itemId = document.getElementById("delivery-pool-template")?.value || "";
+  const field = document.getElementById("delivery-stock-entries");
+  const entries = field?.value || "";
+  const count = entries.split(/\r?\n/).filter((line) => line.trim()).length;
+  if (!itemId || !count) { toast("Выберите шаблон и добавьте позиции склада."); return; }
+  if (count > 500) { toast("За один импорт можно добавить не более 500 позиций."); return; }
+  const button = document.getElementById("delivery-stock-import");
+  button.disabled = true;
+  try {
+    const result = await api("/api/delivery/stock/import", { method: "POST", body: { item_id: itemId, entries } });
+    field.value = "";
+    document.getElementById("delivery-stock-result").textContent = result.message || `Добавлено: ${number(result.added)}.`;
+    toast("Одноразовый склад зашифрован и сохранён.");
+    await loadDelivery();
+  } catch (error) { toast(error.message); }
+  finally { button.disabled = false; }
+}
+
+export async function saveDeliveryTemplate() {
+  const itemField = document.getElementById("delivery-item-id");
+  const payloadField = document.getElementById("delivery-payload");
+  const itemId = itemField ? itemField.value.trim() : "";
+  const payload = payloadField ? payloadField.value : "";
+  if (!itemId || !payload.trim()) { toast("Заполните правило товара и содержимое шаблона."); return; }
+  if (payload.length > 8000) { toast("Максимум 8000 символов."); return; }
+  const button = document.getElementById("delivery-save");
+  button.disabled = true;
+  try {
+    await api("/api/delivery/templates", { method: "POST", body: { item_id: itemId, payload } });
+    payloadField.value = "";
+    toast("Шаблон зашифрованно сохранён.");
+    await loadDelivery();
+  } catch (error) { toast(error.message); }
+  finally { button.disabled = false; }
+}

@@ -318,6 +318,79 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(headers["Referer"], "https://playerok.com/sell")
         self.assertEqual(headers["x-gql-path"], "/sell")
 
+    async def test_obtaining_types_empty_sdk_result_uses_persisted_get_and_deduplicates_pages(self):
+        import contextlib
+        import json
+        from types import SimpleNamespace
+        from playerok.client import PlayerokClient
+
+        calls = []
+
+        async def obtaining_types(category_id):
+            return []
+
+        async def request(method, url, *, params, headers):
+            variables = json.loads(params["variables"])
+            after = variables["pagination"].get("after")
+            calls.append((method, url, variables, headers))
+            if after is None:
+                edges = [{"node": {"id": "obt-1", "name": "Автовыдача"}}]
+                page_info = {"endCursor": "obt-cursor-2", "hasNextPage": True}
+            else:
+                edges = [
+                    {"node": {"id": "obt-2", "name": "Вручную"}},
+                    {"node": {"id": "obt-1", "name": "Дубликат"}},
+                ]
+                page_info = {"endCursor": None, "hasNextPage": False}
+            body = {"data": {"gameCategoryObtainingTypes": {"edges": edges, "pageInfo": page_info}}}
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: body)
+
+        account = SimpleNamespace(
+            games=SimpleNamespace(obtaining_types=obtaining_types),
+            http=SimpleNamespace(request=request),
+        )
+        result = await PlayerokClient(
+            account, contextlib.AsyncExitStack(), min_request_interval=0,
+        ).get_catalog_obtaining_types("cat-live")
+
+        self.assertEqual(result, [
+            {"id": "obt-1", "name": "Автовыдача", "description": ""},
+            {"id": "obt-2", "name": "Вручную", "description": ""},
+        ])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][2]["pagination"], {"first": 16, "after": "obt-cursor-2"})
+
+    async def test_obtaining_empty_persisted_result_recovers_only_from_real_seller_card(self):
+        import contextlib
+        from types import SimpleNamespace
+        from playerok.client import PlayerokClient
+
+        async def obtaining_types(category_id):
+            return []
+
+        async def request(method, url, *, params, headers):
+            body = {"data": {"gameCategoryObtainingTypes": {
+                "edges": [], "pageInfo": {"endCursor": None, "hasNextPage": False},
+            }}}
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: body)
+
+        async def get_my_items(*, category_id=None, count=24):
+            return SimpleNamespace(items=[SimpleNamespace(
+                id="seller-card-1",
+                category=SimpleNamespace(id=category_id),
+                obtaining_type=SimpleNamespace(id="obt-from-card", name="Способ из карточки"),
+            )], has_next_page=False, end_cursor=None)
+
+        account = SimpleNamespace(
+            games=SimpleNamespace(obtaining_types=obtaining_types),
+            http=SimpleNamespace(request=request),
+            get_my_items=get_my_items,
+        )
+        result = await PlayerokClient(account, contextlib.AsyncExitStack()).get_catalog_obtaining_types("cat-card")
+        self.assertEqual(result, [{
+            "id": "obt-from-card", "name": "Способ из карточки", "description": "",
+        }])
+
     async def test_obtaining_types_403_prefers_sellers_own_items_before_public_items(self):
         import contextlib
         from types import SimpleNamespace
@@ -731,7 +804,87 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reviews["items"][0]["item_name"], "Item")
         self.assertEqual(transactions["items"][0]["value"], "125")
         self.assertEqual(calls, [("reviews", {"userId": "seller-1"}, 24, None),
-                                 ("transactions", {}, 24, None)])
+                                 ("transactions", {"userId": "seller-1"}, 24, None)])
+
+    async def test_transactions_forbidden_falls_back_to_seller_ui_persisted_get(self):
+        import contextlib
+        import json
+        from types import SimpleNamespace
+        from core.connections import ClientForbidden
+        from playerok.client import PlayerokClient
+
+        calls = []
+        cursor = '{"i":"previous-transaction"}'
+
+        async def get_me():
+            return SimpleNamespace(id="seller-1")
+
+        async def transaction_search(filter=None, first=20, after=None):
+            calls.append(("sdk", filter, first, after))
+            raise ClientForbidden("SDK POST denied")
+
+        async def request(method, url, *, params, headers):
+            calls.append(("web", method, url, params, headers))
+            return {
+                "data": {
+                    "transactions": {
+                        "edges": [{
+                            "node": {
+                                "id": "tx-persisted",
+                                "operation": "DEPOSIT",
+                                "direction": "IN",
+                                "providerId": "BANK_CARD_RU",
+                                "status": "PENDING",
+                                "statusDescription": "Waiting",
+                                "value": "125.50",
+                                "fee": "2.5",
+                                "createdAt": "2026-12-19T12:00:00Z",
+                                "completedAt": None,
+                                "isSuspicious": False,
+                            }
+                        }],
+                        "pageInfo": {"endCursor": "next-cursor", "hasNextPage": True},
+                        "totalCount": 11,
+                    }
+                }
+            }
+
+        account = SimpleNamespace(
+            get_me=get_me,
+            transactions=SimpleNamespace(search=transaction_search),
+            http=SimpleNamespace(request=request),
+        )
+        client = PlayerokClient(account, contextlib.AsyncExitStack(), min_request_interval=0)
+        page = await client.list_transactions(cursor=cursor, first=24)
+
+        self.assertEqual(calls[0], ("sdk", {"userId": "seller-1"}, 24, cursor))
+        web_call = calls[1]
+        self.assertEqual(web_call[0:3], ("web", "GET", "https://playerok.com/graphql"))
+        params, headers = web_call[3], web_call[4]
+        self.assertEqual(params["operationName"], "transactions")
+        variables = json.loads(params["variables"])
+        self.assertEqual(variables, {
+            "pagination": {"first": 24, "after": cursor},
+            "filter": {"userId": "seller-1"},
+            "hasSupportAccess": False,
+        })
+        persisted = json.loads(params["extensions"])["persistedQuery"]
+        self.assertEqual(persisted["version"], 1)
+        self.assertEqual(
+            persisted["sha256Hash"],
+            "bc345a7798c34e41ef1cf557d1b953afc16f28885a71b13c2d98e2313d156963",
+        )
+        self.assertEqual(headers["Referer"], "https://playerok.com/wallet/add")
+        self.assertEqual(headers["x-gql-op"], "transactions")
+        self.assertEqual(headers["x-gql-path"], "/wallet/add")
+        self.assertTrue(page["has_next"])
+        self.assertEqual(page["end_cursor"], "next-cursor")
+        self.assertEqual(page["total"], 11)
+        self.assertEqual(page["items"][0]["id"], "tx-persisted")
+        self.assertEqual(page["items"][0]["provider"], "BANK_CARD_RU")
+        self.assertEqual(page["items"][0]["status_description"], "Waiting")
+        self.assertEqual(page["items"][0]["value"], "125.50")
+        self.assertEqual(page["items"][0]["fee"], "2.5")
 
     async def test_balance_falls_back_to_profile_when_dedicated_endpoint_omits_frozen(self):
         import contextlib
@@ -938,6 +1091,39 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
 
         snapshot = await client.get_account_snapshot()
         self.assertTrue(snapshot["has_confirmed_phone_number"])
+
+    async def test_account_snapshot_preserves_explicit_false_and_treats_null_phone_flag_as_unknown(self):
+        import contextlib
+        from types import SimpleNamespace
+        from playerok.client import PlayerokClient
+
+        active_phone = SimpleNamespace(provider=SimpleNamespace(value="PHONE"), deleted_at=None)
+        explicit_false = SimpleNamespace(
+            id="seller-false", username="shop-owner", has_confirmed_phone_number=False,
+            identities=[active_phone],
+            raw={"id": "seller-false", "hasConfirmedPhoneNumber": False},
+        )
+
+        async def get_me_false():
+            return explicit_false
+
+        false_snapshot = await PlayerokClient(
+            SimpleNamespace(get_me=get_me_false), contextlib.AsyncExitStack(),
+        ).get_account_snapshot()
+        self.assertIs(false_snapshot["has_confirmed_phone_number"], False)
+
+        explicit_null = SimpleNamespace(
+            id="seller-null", username="shop-owner", has_confirmed_phone_number=False,
+            raw={"id": "seller-null", "hasConfirmedPhoneNumber": None},
+        )
+
+        async def get_me_null():
+            return explicit_null
+
+        null_snapshot = await PlayerokClient(
+            SimpleNamespace(get_me=get_me_null), contextlib.AsyncExitStack(),
+        ).get_account_snapshot()
+        self.assertNotIn("has_confirmed_phone_number", null_snapshot)
 
     async def test_account_snapshot_does_not_treat_sdk_default_false_as_unconfirmed(self):
         import contextlib

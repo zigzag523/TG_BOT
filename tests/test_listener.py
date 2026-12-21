@@ -81,7 +81,7 @@ class EvFactory:
         return client
 
 
-async def until(cond, timeout=3.0):
+async def until(cond, timeout=5.0):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if cond():
@@ -323,6 +323,9 @@ class TestListener(ListenerBase):
         await self.lm.start(self.ctx[B], self.cid[B])
         self.assertTrue(await until(lambda: self.ctx[A].scope.get_connection(self.cid[A]).status == "auth_failed"))
         self.assertTrue(await until(lambda: self.lm._tasks[self.cid[A]][1].done()))
+        # Уведомление отправляется после смены статуса: ждём сам факт, а не только статус
+        # (иначе тест падает по таймауту под нагрузкой полного прогона).
+        self.assertTrue(await until(lambda: len(self.notified) == 1))
         self.assertEqual(len(self.notified), 1)
         self.assertEqual(self.notified[0][0], A)
         self.assertIn("/reauth", self.notified[0][1])

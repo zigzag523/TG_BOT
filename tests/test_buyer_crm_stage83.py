@@ -17,17 +17,79 @@ class TestBuyerCRMStage83(Base):
         self.assertEqual(rows[0]["sales_count"], 1)
         self.assertEqual(rows[0]["spent_total"], 100)
 
-    def test_repeat_purchases_include_paid_and_confirmed_deals_and_coverage(self):
+    def test_only_confirmed_deals_count_as_buyer_purchases(self):
         scope = self.scope(A)
         scope.record_deal("deal-paid", "PAID", "Товар 1", 100, buyer_id="buyer-repeat")
         scope.record_deal("deal-sent", "SENT", "Товар 2", 200, buyer_id="buyer-repeat")
         scope.record_deal("deal-done", "CONFIRMED", "Товар 3", 300, buyer_id="buyer-repeat")
+        scope.record_deal("deal-refund", "ROLLED_BACK", "Возврат", 500, buyer_id="buyer-repeat")
+        scope.record_deal("deal-failed", "FAILED", "Неудача", 600, buyer_id="buyer-repeat")
         scope.record_deal("deal-no-buyer", "CONFIRMED", "Товар 4", 400)
         row = scope.buyer_crm_list()[0]
-        self.assertEqual(row["purchase_count"], 3)
+        self.assertEqual(row["deals_count"], 5)
+        self.assertEqual(row["active_count"], 2)
+        self.assertEqual(row["refunds_count"], 1)
+        self.assertEqual(row["purchase_count"], 1)
         self.assertEqual(row["sales_count"], 1)
-        self.assertEqual(row["spent_total"], 600)
-        self.assertEqual(scope.buyer_crm_coverage(), {"deals_total": 4, "with_buyer": 3, "without_buyer": 1})
+        self.assertEqual(row["spent_total"], 300)
+        self.assertEqual(scope.buyer_crm_coverage(), {"deals_total": 6, "with_buyer": 5, "without_buyer": 1})
+
+    def test_uuid_buyer_id_variants_are_grouped_as_one_buyer(self):
+        scope = self.scope(A)
+        canonical = "123e4567-e89b-12d3-a456-426614174000"
+        scope.record_deal("uuid-deal-1", "CONFIRMED", "Первый", 100, buyer_id=canonical.upper())
+        scope.record_deal("uuid-deal-2", "CONFIRMED", "Второй", 200, buyer_id="{" + canonical + "}")
+        rows = scope.buyer_crm_list()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["buyer_id"], canonical)
+        self.assertEqual(rows[0]["purchase_count"], 2)
+        self.assertEqual(rows[0]["spent_total"], 300)
+        self.assertEqual(scope.buyer_crm_count(), 1)
+        saved = scope.buyer_profile_save("{" + canonical.upper() + "}", "vip", [], "UUID alias")
+        self.assertEqual(saved["buyer_id"], canonical)
+        self.assertEqual(scope.buyer_crm_get(canonical.upper())["note"], "UUID alias")
+
+    def test_existing_uuid_aliases_are_consolidated_by_migration(self):
+        scope = self.scope(A)
+        canonical = "123e4567-e89b-12d3-a456-426614174000"
+        uid = self.repo.find_user_by_telegram_id(A).id
+        scope.record_deal("legacy-uuid-1", "CONFIRMED", "Первый", 100, buyer_id=canonical)
+        scope.record_deal("legacy-uuid-2", "CONFIRMED", "Второй", 200, buyer_id=canonical)
+        with self.db.tx() as conn:
+            conn.execute(
+                "UPDATE deals SET buyer_id=? WHERE user_id=? AND playerok_deal_id=?",
+                (canonical.upper(), uid, "legacy-uuid-1"),
+            )
+            conn.execute(
+                "UPDATE deals SET buyer_id=? WHERE user_id=? AND playerok_deal_id=?",
+                ("{" + canonical + "}", uid, "legacy-uuid-2"),
+            )
+            conn.executemany(
+                "INSERT INTO buyer_profiles(user_id,connection_id,buyer_id,segment,tags_json,note,created_at,updated_at) "
+                "VALUES (?,NULL,?,?,?,?,?,?)",
+                [
+                    (uid, canonical.upper(), "watch", '["old"]', "Старая заметка",
+                     "2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z"),
+                    (uid, "{" + canonical + "}", "vip", '["new"]', "Актуальная заметка",
+                     "2026-11-03T00:00:00Z", "2026-11-04T00:00:00Z"),
+                ],
+            )
+            conn.execute("DELETE FROM schema_migrations WHERE version='045_normalize_buyer_crm_ids'")
+
+        self.assertEqual(self.db.migrate(), ["045_normalize_buyer_crm_ids"])
+        rows = scope.buyer_crm_list()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["buyer_id"], canonical)
+        self.assertEqual(rows[0]["purchase_count"], 2)
+        self.assertEqual(rows[0]["spent_total"], 300)
+        self.assertEqual(rows[0]["segment"], "vip")
+        self.assertEqual(rows[0]["note"], "Актуальная заметка")
+        with self.db.tx(write=False) as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM buyer_profiles WHERE user_id=? AND buyer_id=?",
+                (uid, canonical),
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
 
     def test_profile_tags_notes_and_segments_are_scoped(self):
         scope = self.scope(A)

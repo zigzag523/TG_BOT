@@ -36,6 +36,7 @@ PREFLIGHT_HEADERS = {"Apollo-Require-Preflight": "true"}
 # SDK 0.3.0 sends this operation as an unpersisted POST; the web client uses GET + APQ.
 _GRAPHQL_URL = "https://playerok.com/graphql"
 _OBTAINING_TYPES_PERSISTED_HASH = "94fbe1956ea1fc83c1645494b955456fa4f6d29df2d9d90482b1aef0cb27c46a"
+_TRANSACTIONS_PERSISTED_HASH = "bc345a7798c34e41ef1cf557d1b953afc16f28885a71b13c2d98e2313d156963"
 
 _RECREATE_EXTRAS_QUERY = """
 query RecreateItemExtras($id: UUID) {
@@ -129,6 +130,34 @@ query DealWithUpdatedAt($id: UUID!) {{
 
 def _value(obj: Any, key: str, default: Any = None) -> Any:
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+
+_BALANCE_ALIASES: dict[str, tuple[str, ...]] = {
+    "value": ("value", "total", "total_balance", "totalBalance"),
+    "available": ("available", "spendable", "spendable_balance", "spendableBalance"),
+    "frozen": ("frozen", "locked", "locked_balance", "lockedBalance"),
+    "withdrawable": ("withdrawable", "withdrawable_balance", "withdrawableBalance"),
+    "pending_income": ("pending_income", "pendingIncome"),
+}
+
+
+def _balance_field(source: Any, aliases: tuple[str, ...]) -> Any:
+    """Read only fields actually present in SDK raw payloads.
+
+    PlayerokAPI 0.3.0 normalizes a missing UserBalance.frozen to 0.0.
+    Its raw payload preserves the distinction between absent and real zero.
+    """
+    payload = source if isinstance(source, dict) else _value(source, "raw", None)
+    if isinstance(payload, dict):
+        for name in aliases:
+            if name in payload:
+                return payload[name]
+        return None
+    for name in aliases:
+        value = _value(source, name, None)
+        if value is not None:
+            return value
+    return None
 
 
 def _identifier(obj: Any) -> str:
@@ -257,7 +286,9 @@ def _translate(error: BaseException) -> ClientError:
     # (несовпадение сигнатур SDK, секретов там нет). Текст остальных ошибок может содержать токен — не передаём.
     name = f"{type(error).__module__}.{type(error).__name__}"
     status = getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
-    if status in (400, 422) or any(token in name.casefold() for token in ("validation", "invalidinput", "badrequest")):
+    if status in (400, 409, 422) or any(token in name.casefold() for token in ("validation", "invalidinput", "badrequest")):
+        # 409 — конфликт состояния (например, карточка уже изменена): это не временный сбой,
+        # повторять автоматически нельзя, решение принимает пользователь.
         return ClientValidationError("Playerok отклонил введённые данные.")
     detail = f" status={status}" if isinstance(status, int) else ""
     if isinstance(error, (TypeError, AttributeError)):
@@ -1333,6 +1364,34 @@ class PlayerokClient:
                 rows = list(raw_result or []) if isinstance(raw_result, (list, tuple)) else (
                     _value(raw_result, "items", None) or _value(raw_result, "obtaining_types", None) or []
                 )
+                if not rows:
+                    # Some SDK/API combinations return a successful empty POST even
+                    # though the seller UI's persisted GET has the current catalogue.
+                    try:
+                        web_rows = await self._obtaining_types_via_persisted_query(str(category_id))
+                    except (ClientForbidden, ClientTransientError, ClientValidationError) as web_error:
+                        logging.getLogger(__name__).warning(
+                            "Playerok obtaining persisted query unavailable error=%s",
+                            type(web_error).__name__,
+                        )
+                    else:
+                        if web_rows:
+                            rows = web_rows
+
+                    if not rows:
+                        for loader in (self._obtaining_types_from_my_items,
+                                       self._obtaining_types_from_public_items):
+                            try:
+                                recovered = await loader(str(category_id))
+                            except ClientForbidden as fallback_error:
+                                logging.getLogger(__name__).warning(
+                                    "Playerok obtaining empty-result fallback forbidden source=%s",
+                                    fallback_error.source or "unknown",
+                                )
+                                continue
+                            if recovered:
+                                rows = recovered
+                                break
             else:
                 page = await self._api_call(method, game_category_id=str(category_id), count=24)
                 rows, has_next, cursor, _total = self._catalog_page_rows(page, "obtaining_types")
@@ -1340,14 +1399,17 @@ class PlayerokClient:
                     page2 = await self._api_call(method, game_category_id=str(category_id), count=24, after_cursor=cursor)
                     rows2, _next2, _cursor2, _total2 = self._catalog_page_rows(page2, "obtaining_types")
                     rows.extend(rows2)
-            result = []
+            result: dict[str, dict[str, str]] = {}
             for raw in rows:
                 item_id = _identifier(raw)
                 name = str(_value(raw, "name", "") or "").strip()
                 if item_id and name:
-                    result.append({"id": item_id, "name": name[:160],
-                                   "description": str(_value(raw, "description", "") or "")[:1000]})
-            return result[:48]
+                    result.setdefault(item_id, {
+                        "id": item_id,
+                        "name": name[:160],
+                        "description": str(_value(raw, "description", "") or "")[:1000],
+                    })
+            return list(result.values())[:48]
         except ClientError:
             raise
         except Exception as error:  # noqa: BLE001
@@ -2506,18 +2568,16 @@ class PlayerokClient:
 
         def explicit_flag(source: Any, snake_name: str, camel_name: str) -> bool | None:
             # SDK dataclass fields default to False when the API omitted the key.
-            # Inspect its retained raw payload first, so absence stays unknown.
+            # Inspect the retained payload and accept only an explicit boolean.
             payload = _value(source, "raw", None)
             if isinstance(payload, dict):
-                if camel_name in payload:
-                    return bool(payload[camel_name])
-                if snake_name in payload:
-                    return bool(payload[snake_name])
+                for field_name in (camel_name, snake_name):
+                    if field_name in payload:
+                        value = payload[field_name]
+                        return value if isinstance(value, bool) else None
                 return None
             value = _value(source, snake_name, missing)
-            if value is missing or value is None:
-                return None
-            return bool(value)
+            return value if isinstance(value, bool) else None
 
         fields = (
             "id", "username", "role", "is_online", "is_blocked", "is_blocked_for",
@@ -2578,10 +2638,15 @@ class PlayerokClient:
             and _value(identity, "deleted_at", None) is None
             for identity in identities
         )
-        if True in phone_flags or has_active_phone_identity:
+        # Account и profile могут давать конфликтующие флаги. Подтверждённый телефон —
+        # положительное свидетельство: явный True любого источника важнее явного False
+        # (SDK нормализует отсутствующее поле во внешней обёртке в False).
+        if True in phone_flags:
             result["has_confirmed_phone_number"] = True
         elif False in phone_flags:
             result["has_confirmed_phone_number"] = False
+        elif has_active_phone_identity:
+            result["has_confirmed_phone_number"] = True
         # An active PHONE identity is confirmation evidence. If both the flag and identity
         # are absent, keep the value unknown rather than trusting the SDK's default False.
 
@@ -2590,7 +2655,7 @@ class PlayerokClient:
         if balance is not None:
             safe_balance: dict[str, str] = {}
             for key in ("value", "available", "frozen", "withdrawable"):
-                amount = _value(balance, key, None)
+                amount = _balance_field(balance, _BALANCE_ALIASES[key])
                 if amount is not None:
                     safe_balance[key] = str(amount)[:40]
             if safe_balance:
@@ -2681,11 +2746,137 @@ class PlayerokClient:
         return {"items": rows, "has_next": bool(has_next),
                 "end_cursor": str(end_cursor) if end_cursor else None, "total": total}
 
+    async def _transactions_via_persisted_query(
+        self, user_id: str, cursor: str | None, first: int
+    ) -> dict[str, Any]:
+        """Read own wallet transactions using the persisted GET observed in Playerok /wallet."""
+        http = getattr(self._account, "http", None)
+        request = getattr(http, "request", None)
+        if not callable(request):
+            raise ClientForbidden(
+                "Playerok запретил SDK-запрос истории кошелька; web transport недоступен.",
+                source="transactions_persisted_transport_missing",
+            )
+
+        headers = {
+            "Accept": "*/*",
+            "Content-Type": "application/json",
+            "Referer": "https://playerok.com/wallet/add",
+            "Apollo-Require-Preflight": "true",
+            "apollographql-client-name": "web",
+            "x-gql-op": "transactions",
+            "x-gql-path": "/wallet/add",
+            "x-timezone-offset": "-360",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+        }
+        pagination: dict[str, Any] = {"first": int(first)}
+        if cursor:
+            pagination["after"] = str(cursor)
+        variables = {
+            "pagination": pagination,
+            "filter": {"userId": str(user_id)},
+            "hasSupportAccess": False,
+        }
+        extensions = {
+            "persistedQuery": {
+                "version": 1,
+                "sha256Hash": _TRANSACTIONS_PERSISTED_HASH,
+            }
+        }
+        response = await self._api_call(
+            request,
+            "GET",
+            _GRAPHQL_URL,
+            params={
+                "operationName": "transactions",
+                "variables": json.dumps(variables, ensure_ascii=False, separators=(",", ":")),
+                "extensions": json.dumps(extensions, separators=(",", ":")),
+            },
+            headers=headers,
+        )
+
+        # PlayerokAPI 0.3.0 HttpTransport returns decoded JSON; accept Response
+        # objects too, so this adapter remains compatible with alternate transports.
+        if not isinstance(response, dict):
+            raise_for_status = getattr(response, "raise_for_status", None)
+            if callable(raise_for_status):
+                try:
+                    raise_for_status()
+                except Exception as error:  # noqa: BLE001
+                    raise _translate(error) from None
+            json_method = getattr(response, "json", None)
+            if not callable(json_method):
+                raise ClientTransientError("Playerok вернул некорректный ответ истории кошелька.")
+            try:
+                response = json_method()
+            except Exception as error:  # noqa: BLE001
+                raise ClientTransientError(
+                    "Playerok вернул некорректный JSON истории кошелька."
+                ) from None
+
+        if not isinstance(response, dict):
+            raise ClientTransientError("Playerok вернул пустой ответ истории кошелька.")
+        errors = response.get("errors")
+        if errors:
+            codes = {
+                str((row.get("extensions") or {}).get("code") or "").upper()
+                for row in errors if isinstance(row, dict)
+            }
+            if codes.intersection({"FORBIDDEN", "ACCESS_DENIED", "UNAUTHORIZED"}):
+                raise ClientForbidden(
+                    "Playerok запретил чтение истории кошелька.",
+                    source="transactions_persisted_graphql_forbidden",
+                )
+            raise ClientTransientError("Playerok вернул GraphQL-ошибку истории кошелька.")
+
+        data = response.get("data")
+        connection = data.get("transactions") if isinstance(data, dict) else None
+        if not isinstance(connection, dict):
+            raise ClientTransientError("Playerok не вернул список операций кошелька.")
+
+        rows = []
+        for edge in connection.get("edges") or []:
+            node = edge.get("node") if isinstance(edge, dict) else None
+            if isinstance(node, dict):
+                rows.append(node)
+        page_info = connection.get("pageInfo") or {}
+        return {
+            "transactions": rows,
+            "total_count": connection.get("totalCount"),
+            "page_info": {
+                "has_next_page": page_info.get("hasNextPage"),
+                "end_cursor": page_info.get("endCursor"),
+            },
+        }
+
     async def list_transactions(self, cursor: str | None = None, first: int = 24) -> dict[str, Any]:
-        """История кошелька через документированный Account.get_transactions; без реквизитов."""
+        """История собственного кошелька; Forbidden SDK читаем через seller UI persisted GET."""
         safe_first = max(1, min(int(first), 24))
         legacy = getattr(self._account, "get_transactions", None)
         search = getattr(getattr(self._account, "transactions", None), "search", None)
+
+        async def read_search() -> dict[str, Any]:
+            get_me = getattr(self._account, "get_me", None)
+            if callable(get_me):
+                me = await self._api_call(get_me)
+                seller_id = _identifier(me)
+            else:
+                seller_id = str(_value(self._account, "id", "") or "").strip()
+            if not seller_id:
+                raise ClientTransientError(
+                    "Playerok не вернул ID текущего аккаунта для истории кошелька."
+                )
+            try:
+                return await self._safe_history_read(
+                    search, filter={"userId": seller_id}, first=safe_first, after=cursor
+                )
+            except ClientForbidden:
+                return await self._transactions_via_persisted_query(
+                    seller_id, cursor=cursor, first=safe_first
+                )
+
         try:
             if callable(legacy):
                 try:
@@ -2693,9 +2884,9 @@ class PlayerokClient:
                 except (ClientForbidden, ClientTransientError):
                     if not callable(search):
                         raise
-                    page = await self._safe_history_read(search, filter={}, first=safe_first, after=cursor)
+                    page = await read_search()
             elif callable(search):
-                page = await self._safe_history_read(search, filter={}, first=safe_first, after=cursor)
+                page = await read_search()
             else:
                 raise ClientTransientError("В установленном PlayerokAPI недоступен модуль транзакций.")
         except ClientError:
@@ -2707,40 +2898,48 @@ class PlayerokClient:
         rows: list[dict[str, Any]] = []
         for transaction in raw_rows if isinstance(raw_rows, (list, tuple)) else []:
             provider = _value(transaction, "provider", None)
-            created = _value(transaction, "created_at", None)
-            completed = _value(transaction, "completed_at", None)
-            verified = _value(transaction, "verified_at", None)
+            provider_name = _value(provider, "name", None)
+            if provider_name is None:
+                provider_name = _enum(_value(
+                    transaction, "provider_id", _value(transaction, "providerId", None)
+                ))
+            created = _value(transaction, "created_at", _value(transaction, "createdAt", None))
+            completed = _value(transaction, "completed_at", _value(transaction, "completedAt", None))
+            verified = _value(transaction, "verified_at", _value(transaction, "verifiedAt", None))
             value_raw = _value(transaction, "value", None)
             fee_raw = _value(transaction, "fee", None)
             rows.append({
                 "id": str(_value(transaction, "id", "") or "")[:128],
                 "operation": _enum(_value(transaction, "operation", "")),
                 "direction": _enum(_value(transaction, "direction", "")),
-                "provider": str(_value(provider, "name", "") or "")[:100] or None,
+                "provider": str(provider_name or "")[:100] or None,
                 "status": _enum(_value(transaction, "status", "")),
-                "status_description": str(_value(transaction, "status_description", "") or "")[:180] or None,
-                # Не используем `or`: нулевая сумма/комиссия — валидное значение.
+                "status_description": str(_value(
+                    transaction, "status_description", _value(transaction, "statusDescription", "")
+                ) or "")[:180] or None,
+                # Preserve zero values: zero amount and fee are valid values.
                 "value": str(value_raw)[:40] if value_raw is not None else "",
                 "fee": str(fee_raw)[:40] if fee_raw is not None else "",
                 "created_at": _utc_iso(created) or (str(created)[:40] if created else None),
                 "verified_at": _utc_iso(verified) or (str(verified)[:40] if verified else None),
                 "completed_at": _utc_iso(completed) or (str(completed)[:40] if completed else None),
-                "is_suspicious": _value(transaction, "is_suspicious", None),
+                "is_suspicious": _value(transaction, "is_suspicious",
+                                         _value(transaction, "isSuspicious", None)),
             })
         has_next = _value(page, "has_next_page", None)
         if has_next is None:
-            has_next = _value(info, "has_next_page", False)
-        end_cursor = _value(page, "end_cursor", None) or _value(info, "end_cursor", None)
-        total = _value(page, "total_count", None)
+            has_next = _value(info, "has_next_page", _value(info, "hasNextPage", False))
+        end_cursor = _value(page, "end_cursor", None) or _value(
+            info, "end_cursor", _value(info, "endCursor", None)
+        )
+        total = _value(page, "total_count", _value(page, "totalCount", None))
         if total is None:
-            total = _value(info, "total_count", None)
+            total = _value(info, "total_count", _value(info, "totalCount", None))
         try:
             total = int(total) if total is not None else None
         except (TypeError, ValueError):
             total = None
-        # total_count — число записей во всей истории. Источник истины для
-        # курсорной пагинации — page_info.has_next_page, иначе последняя
-        # неполная страница ошибочно будет считаться имеющей продолжение.
+        # The continuation flag is authoritative; total_count is the full history count.
         if not end_cursor:
             has_next = False
         return {"items": rows, "has_next": bool(has_next),
@@ -2896,18 +3095,10 @@ class PlayerokClient:
         except Exception as error:   # noqa: BLE001
             raise _translate(error) from None
 
-        aliases = {
-            "value": ("value", "total", "total_balance", "totalBalance"),
-            "available": ("available", "spendable", "spendable_balance", "spendableBalance"),
-            "frozen": ("frozen", "locked", "locked_balance", "lockedBalance"),
-            "withdrawable": ("withdrawable", "withdrawable_balance", "withdrawableBalance"),
-            "pending_income": ("pending_income", "pendingIncome"),
-        }
         def extract_balance(source: Any) -> dict[str, str]:
             extracted: dict[str, str] = {}
-            for target, names in aliases.items():
-                raw = next((_value(source, name) for name in names
-                            if _value(source, name) is not None), None)
+            for target, names in _BALANCE_ALIASES.items():
+                raw = _balance_field(source, names)
                 if raw is not None:
                     extracted[target] = str(raw)
             return extracted

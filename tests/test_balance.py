@@ -147,6 +147,43 @@ class TestBalance(ListenerBase):
             await PlayerokClient(mk(types.SimpleNamespace(balance=None)), None).get_balance()
 
 
+    async def test_sdk_balance_missing_frozen_key_is_not_reported_as_zero(self):
+        from playerok.client import PlayerokClient
+
+        # PlayerokAPI 0.3.0 sets UserBalance.frozen=0.0 even when the JSON omits it.
+        # The retained raw payload must decide whether zero was really returned.
+        sdk_balance = types.SimpleNamespace(
+            value=1500, available=1200, frozen=0.0, withdrawable=1000, pending_income=0,
+            raw={"value": 1500, "available": 1200, "withdrawable": 1000, "pendingIncome": 0},
+        )
+
+        async def get_balance():
+            return sdk_balance
+
+        async def get_me():
+            return types.SimpleNamespace(id="seller", raw={"id": "seller"}, balance=sdk_balance)
+
+        client = PlayerokClient(types.SimpleNamespace(get_balance=get_balance, get_me=get_me), None)
+        result = await client.get_balance()
+        self.assertEqual(result["available"], "1200")
+        self.assertNotIn("frozen", result)
+
+        snapshot = await client.get_account_snapshot()
+        self.assertNotIn("frozen", snapshot.get("balance", {}))
+
+        actual_zero = types.SimpleNamespace(
+            value=1200, available=1200, frozen=0.0,
+            raw={"value": 1200, "available": 1200, "frozen": 0},
+        )
+        async def get_balance_with_real_zero():
+            return actual_zero
+
+        zero_client = PlayerokClient(
+            types.SimpleNamespace(get_balance=get_balance_with_real_zero), None,
+        )
+        self.assertEqual((await zero_client.get_balance())["frozen"], "0")
+
+
 def _async(value):
     async def fn():
         return value

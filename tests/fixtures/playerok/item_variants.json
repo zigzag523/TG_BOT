@@ -1,0 +1,14 @@
+{
+  "_comment": "Обезличенные карточки Playerok: счётчики могут быть null, статус — Enum или строкой.",
+  "approved_with_counters": {
+    "id": "item-1", "name": "Карточка", "price": 300, "raw_price": 400, "status": "APPROVED",
+    "user": {"id": "seller-1"}, "is_mine": true,
+    "approval_date": "2026-12-01T10:00:00+03:00",
+    "viewsCounter": 12, "dealsCount": 3, "priority": "high"
+  },
+  "expired_without_counters": {
+    "id": "item-2", "name": "Истёкшая", "price": 100, "status": "EXPIRED", "user": {"id": "seller-1"}
+  },
+  "unknown_status": {"id": "item-3", "name": "Странная", "status": "SOMETHING_NEW"},
+  "null_item": null
+}

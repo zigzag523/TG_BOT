@@ -38,10 +38,16 @@ class MiniAppJobLimitError(Exception):
 
 
 class MiniAppJobManager:
-    """Manage long-running background tasks with per-user/global concurrency and memory bounds."""
+    """Manage long-running background tasks with per-user/global concurrency and memory bounds.
+
+    При наличии `store` состояние заданий дополнительно сохраняется в SQLite
+    (`miniapp_jobs`), поэтому статус переживает рестарт процесса. Активные задания
+    хранятся в памяти; после падения процесса они помечаются как `interrupted`
+    и не повторяются автоматически.
+    """
 
     def __init__(self, *, max_active_per_user: int = 4, max_active_global: int = 100,
-                 max_retained_jobs: int = 1000, clock=time.monotonic) -> None:
+                 max_retained_jobs: int = 1000, clock=time.monotonic, store=None) -> None:
         if (int(max_active_per_user) < 1 or int(max_active_global) < 1
                 or int(max_retained_jobs) < int(max_active_global)):
             raise ValueError("Invalid Mini App job limits")
@@ -49,6 +55,7 @@ class MiniAppJobManager:
         self.max_active_global = int(max_active_global)
         self.max_retained_jobs = int(max_retained_jobs)
         self._clock = clock
+        self.store = store
         self._jobs: dict[str, dict] = {}
         self._idempotency: dict[tuple[int, str, str], str] = {}
         self._tasks: set[asyncio.Task] = set()
@@ -62,6 +69,11 @@ class MiniAppJobManager:
         for job_id, job in list(self._jobs.items()):
             if job["status"] != "running" and now - job["created_mono"] > JOB_TTL_SECONDS:
                 self._remove(job_id)
+        if self.store is not None:
+            try:
+                self.store.prune(keep_seconds=JOB_TTL_SECONDS)
+            except Exception as error:  # noqa: BLE001 — очистка истории не должна ломать новые задания
+                log.warning("miniapp_job_prune_failed exception=%s", type(error).__name__)
         # History is bounded independently of active jobs. Remove oldest completed
         # records first; active work is never evicted to make room.
         while len(self._jobs) >= self.max_retained_jobs:
@@ -99,10 +111,24 @@ class MiniAppJobManager:
         for job_id, job in self._jobs.items():
             if job["telegram_id"] == telegram_id and job["action"] == action and job["status"] == "running":
                 return {"job_id": job_id, "status": "running", "reused": True}
+        # Устойчивое хранилище: повтор запроса после рестарта возвращает существующее задание,
+        # а не запускает торговую мутацию второй раз.
+        if self.store is not None:
+            stored = None
+            if idempotency_key:
+                stored = self.store.find_by_idempotency(telegram_id, action, idempotency_key)
+            if stored is None:
+                stored = self.store.find_running(telegram_id, action)
+            if stored is not None:
+                return {"job_id": stored["job_id"], "status": stored["status"], "reused": True}
 
-        active_global = sum(job["status"] == "running" for job in self._jobs.values())
-        active_user = sum(job["telegram_id"] == telegram_id and job["status"] == "running"
-                          for job in self._jobs.values())
+        if self.store is not None:
+            active_global = self.store.count_running()
+            active_user = self.store.count_running(telegram_id)
+        else:
+            active_global = sum(job["status"] == "running" for job in self._jobs.values())
+            active_user = sum(job["telegram_id"] == telegram_id and job["status"] == "running"
+                              for job in self._jobs.values())
         if active_user >= self.max_active_per_user:
             raise MiniAppJobLimitError("У вас уже выполняется несколько операций. Дождитесь завершения текущих.")
         if active_global >= self.max_active_global:
@@ -111,6 +137,13 @@ class MiniAppJobManager:
             raise MiniAppJobLimitError("История фоновых операций временно переполнена. Повторите позже.")
 
         job_id = secrets.token_urlsafe(18)
+        if self.store is not None and not self.store.create(
+            job_id, telegram_id, action, idempotency_key=idempotency_key
+        ):
+            stored = self.store.find_by_idempotency(telegram_id, action, idempotency_key)
+            if stored is not None:
+                return {"job_id": stored["job_id"], "status": stored["status"], "reused": True}
+            raise MiniAppJobLimitError("Не удалось зарегистрировать фоновую операцию. Повторите позже.")
         self._jobs[job_id] = {
             "telegram_id": int(telegram_id), "action": action, "status": "running",
             "created_mono": now, "created_at": time.time(), "result": None,
@@ -136,11 +169,13 @@ class MiniAppJobManager:
             if job is not None:
                 job["result"] = result if isinstance(result, dict) else {"message": str(result)[:2000]}
                 job["status"] = "failed" if isinstance(result, dict) and result.get("success") is False else "succeeded"
+                self._persist(job_id, job["status"], job["result"])
         except asyncio.CancelledError:
             job = self._jobs.get(job_id)
             if job is not None:
                 job["status"] = "cancelled"
                 job["result"] = {"message": "Операция остановлена вместе с сервером. Проверьте статус товара перед повтором."}
+                self._persist(job_id, "cancelled", job["result"], error_code="job_cancelled")
             raise
         except asyncio.TimeoutError:
             job = self._jobs.get(job_id)
@@ -150,6 +185,7 @@ class MiniAppJobManager:
                     "message": "Фоновая операция превысила допустимое время. Проверьте подключение и повторите позже.",
                     "error": "job_timeout",
                 }
+                self._persist(job_id, "failed", job["result"], error_code="job_timeout")
         except Exception as error:  # noqa: BLE001 — не выдаём внутренние сообщения/секреты в Mini App
             log.warning("miniapp_job_failure action=%s exception=%s",
                         self._jobs.get(job_id, {}).get("action", "unknown"), type(error).__name__)
@@ -158,10 +194,25 @@ class MiniAppJobManager:
                 job["status"] = "failed"
                 job["result"] = {"message": "Операция не завершена. Проверьте состояние товара в Playerok и журнал операций.",
                                   "error": type(error).__name__}
+                self._persist(job_id, "failed", job["result"], error_code=type(error).__name__)
+
+    def _persist(self, job_id: str, status: str, result: dict | None, *, error_code: str | None = None) -> None:
+        """Сохраняет конечное состояние; сбой записи не должен терять ответ пользователю."""
+        if self.store is None:
+            return
+        try:
+            self.store.finish(job_id, status, result, error_code=error_code)
+        except Exception as error:  # noqa: BLE001
+            log.warning("miniapp_job_persist_failed status=%s exception=%s", status, type(error).__name__)
 
     def recent_for_user(self, telegram_id: int, limit: int = 10) -> list[dict]:
         """Метаданные фоновых заданий только текущего пользователя, без результатов и payload."""
         bounded = min(20, max(1, int(limit)))
+        if self.store is not None:
+            try:
+                return self.store.recent(telegram_id, bounded)
+            except Exception as error:  # noqa: BLE001 — память остаётся резервным источником
+                log.warning("miniapp_job_recent_failed exception=%s", type(error).__name__)
         rows = [
             (job_id, job) for job_id, job in self._jobs.items()
             if job["telegram_id"] == int(telegram_id)
@@ -176,9 +227,18 @@ class MiniAppJobManager:
 
     def get(self, telegram_id: int, job_id: str) -> dict | None:
         job = self._jobs.get(str(job_id))
-        if job is None or job["telegram_id"] != int(telegram_id):
-            return None
-        return {"job_id": str(job_id), "status": job["status"], "result": job["result"]}
+        if job is not None and job["telegram_id"] == int(telegram_id):
+            return {"job_id": str(job_id), "status": job["status"], "result": job["result"]}
+        if self.store is not None:
+            # Задание могло быть создано до рестарта процесса.
+            try:
+                stored = self.store.get(telegram_id, job_id)
+            except Exception as error:  # noqa: BLE001
+                log.warning("miniapp_job_lookup_failed exception=%s", type(error).__name__)
+                return None
+            if stored is not None:
+                return {"job_id": stored["job_id"], "status": stored["status"], "result": stored["result"]}
+        return None
 
     async def close(self) -> None:
         tasks = list(self._tasks)
@@ -189,9 +249,29 @@ class MiniAppJobManager:
         self._tasks.clear()
 
 
+def _build_job_store(service):
+    """SQLite-хранилище заданий, если у сервиса есть репозиторий; иначе память процесса."""
+    repo = getattr(service, "repo", None)
+    db = getattr(repo, "db", None)
+    clock = getattr(repo, "clock", None)
+    if db is None:
+        return None
+    try:
+        from database.jobs import MiniAppJobStore
+
+        store = MiniAppJobStore(db, clock if callable(clock) else None)
+        interrupted = store.interrupt_running()
+        if interrupted:
+            log.warning("Mini App: %s незавершённых заданий помечены как interrupted после рестарта", interrupted)
+        return store
+    except Exception as error:  # noqa: BLE001 — Mini App должен подняться даже без хранилища заданий
+        log.warning("Mini App job store unavailable: %s", type(error).__name__)
+        return None
+
+
 def create_app(config: Config, service) -> web.Application:
     limiter = RateLimiter(max(10, config.rate_limit_requests), max(10.0, config.rate_limit_window_seconds))
-    jobs = MiniAppJobManager()
+    jobs = MiniAppJobManager(store=_build_job_store(service))
     # One-shot authenticated template tickets allow WebView/Telegram to download
     # the file through a normal URL without exposing initData in a query string.
     template_tickets: dict[str, tuple[float, bytes, str]] = {}
