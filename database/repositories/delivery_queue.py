@@ -1,0 +1,196 @@
+"""Системные операции `Repository`: очереди выдачи: цифровые товары и автовыдача.
+
+Вынесено из `database/repository.py` (P1-03); поведение и SQL не менялись.
+"""
+from __future__ import annotations
+
+from ..models import Plan
+
+from .support import (
+    DeliveryStockEmpty,
+    redact,
+)
+
+class RepositoryDeliveryMixin:
+    """Очереди выдачи: цифровые товары и автовыдача."""
+
+    def begin_customer_delivery(self, user_id: int, deal_id: str, item_id: str, chat_id: str,
+                                secret_ref: str, stock_key: str | None = None,
+                                connection_id: int | None = None) -> tuple[int, bool]:
+        with self.db.tx() as c:
+            row = c.execute(
+                "SELECT id FROM customer_deliveries WHERE user_id=? AND playerok_deal_id=? "
+                "AND (? IS NULL OR connection_id=?)",
+                (user_id, str(deal_id), connection_id, connection_id),
+            ).fetchone()
+            if row:
+                return int(row["id"]), False
+            now = self.now_iso()
+            delivery_key = str(stock_key or item_id)
+            stock = c.execute("SELECT stock_left,stock_mode FROM customer_delivery_items WHERE user_id=? AND item_id=? "
+                              "AND (? IS NULL OR connection_id=?)",
+                              (user_id, delivery_key, connection_id, connection_id)).fetchone()
+            selected_secret_ref = str(secret_ref)
+            if stock is not None and stock["stock_mode"] == "pool":
+                pool_row = c.execute(
+                    "SELECT id,secret_ref FROM customer_delivery_stock_items WHERE user_id=? AND template_item_id=? "
+                    "AND (? IS NULL OR connection_id=?) AND status='available' ORDER BY id LIMIT 1",
+                    (user_id, delivery_key, connection_id, connection_id),
+                ).fetchone()
+                if pool_row is None:
+                    raise DeliveryStockEmpty(delivery_key)
+                reserved = c.execute(
+                    "UPDATE customer_delivery_stock_items SET status='reserved',deal_id=?,updated_at=? "
+                    "WHERE id=? AND user_id=? AND status='available' AND (? IS NULL OR connection_id=?)",
+                    (str(deal_id), now, int(pool_row["id"]), user_id, connection_id, connection_id),
+                ).rowcount
+                if reserved != 1:
+                    raise DeliveryStockEmpty(delivery_key)
+                selected_secret_ref = str(pool_row["secret_ref"])
+            elif stock is not None and stock["stock_left"] is not None:
+                if stock["stock_left"] <= 0:
+                    raise DeliveryStockEmpty(delivery_key)
+                c.execute("UPDATE customer_delivery_items SET stock_left=stock_left-1, updated_at=? "
+                          "WHERE user_id=? AND item_id=? AND (? IS NULL OR connection_id=?)",
+                          (now, user_id, delivery_key, connection_id, connection_id))
+            cur = c.execute(
+                "INSERT INTO customer_deliveries(user_id,connection_id,playerok_deal_id,item_id,chat_id,secret_ref,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (user_id, connection_id, str(deal_id), str(item_id), str(chat_id), selected_secret_ref, now, now),
+            )
+            return int(cur.lastrowid), True
+
+    def claim_customer_delivery(self, delivery_id: int, user_id: int, max_attempts: int = 5,
+                                connection_id: int | None = None) -> dict | None:
+        with self.db.tx() as c:
+            row = c.execute(
+                "SELECT * FROM customer_deliveries WHERE id=? AND user_id=? AND (? IS NULL OR connection_id=?)",
+                (delivery_id, user_id, connection_id, connection_id),
+            ).fetchone()
+            if row is None or row["status"] in ("sent", "sending", "abandoned") or row["attempts"] >= max_attempts:
+                return None
+            c.execute(
+                "UPDATE customer_deliveries SET status='sending',attempts=attempts+1,updated_at=? "
+                "WHERE id=? AND user_id=? AND (? IS NULL OR connection_id=?)",
+                (self.now_iso(), delivery_id, user_id, connection_id, connection_id),
+            )
+            updated = c.execute(
+                "SELECT * FROM customer_deliveries WHERE id=? AND user_id=? AND (? IS NULL OR connection_id=?)",
+                (delivery_id, user_id, connection_id, connection_id),
+            ).fetchone()
+            return dict(updated) if updated else None
+
+    def finish_customer_delivery(self, delivery_id: int, user_id: int, status: str, error: str = "",
+                                 next_attempt_at: str | None = None, connection_id: int | None = None) -> None:
+        if status not in ("sent", "failed", "unknown", "abandoned"):
+            raise ValueError("Недопустимый статус выдачи.")
+        now = self.now_iso()
+        with self.db.tx() as c:
+            delivery = c.execute(
+                "SELECT playerok_deal_id FROM customer_deliveries WHERE id=? AND user_id=? "
+                "AND (? IS NULL OR connection_id=?)",
+                (delivery_id, user_id, connection_id, connection_id),
+            ).fetchone()
+            c.execute(
+                "UPDATE customer_deliveries SET status=?,error=?,next_attempt_at=?,sent_at=?,updated_at=? "
+                "WHERE id=? AND user_id=? AND (? IS NULL OR connection_id=?)",
+                (status, redact(error), next_attempt_at, now if status == "sent" else None,
+                 now, delivery_id, user_id, connection_id, connection_id),
+            )
+            if delivery is not None and status in {"sent", "unknown", "abandoned"}:
+                pool_status = "sent" if status == "sent" else status
+                c.execute(
+                    "UPDATE customer_delivery_stock_items SET status=?,updated_at=? WHERE user_id=? "
+                    "AND deal_id=? AND (? IS NULL OR connection_id=?) AND status IN ('reserved','unknown')",
+                    (pool_status, now, user_id, str(delivery["playerok_deal_id"]), connection_id, connection_id),
+                )
+
+    def get_customer_delivery(self, user_id: int, deal_id: str,
+                              connection_id: int | None = None) -> dict | None:
+        with self.db.tx(write=False) as c:
+            row = c.execute(
+                "SELECT * FROM customer_deliveries WHERE user_id=? AND playerok_deal_id=? "
+                "AND (? IS NULL OR connection_id=?)",
+                (user_id, str(deal_id), connection_id, connection_id),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def recover_stale_customer_sending(self, older_than: str) -> int:
+        """Процесс упал во время отправки: исход неизвестен; безопасного автоповтора нет."""
+        with self.db.tx() as c:
+            return c.execute("UPDATE customer_deliveries SET status='unknown', error='interrupted' "
+                             "WHERE status='sending' AND updated_at < ?", (older_than,)).rowcount
+
+    def due_customer_deliveries(self, user_id: int, max_attempts: int = 5,
+                                connection_id: int | None = None) -> list[int]:
+        now = self.now_iso()
+        with self.db.tx(write=False) as c:
+            rows = c.execute(
+                "SELECT id FROM customer_deliveries WHERE user_id=? AND status='failed' AND attempts < ? "
+                "AND (? IS NULL OR connection_id=?) AND (next_attempt_at IS NULL OR next_attempt_at <= ?) ORDER BY id",
+                (user_id, max_attempts, connection_id, connection_id, now),
+            ).fetchall()
+            return [int(row["id"]) for row in rows]
+
+    def begin_delivery(self, deal_id: str, item_id: str, buyer_id: str | None, chat_id: str, code_hash: str, hint: str,
+                       plan: Plan, days: int, code_ref: str) -> tuple[int, bool]:
+        """Атомарно создаёт лицензию и запись о выдаче. Повторная сделка -> (id, False) без новой лицензии."""
+        with self.db.tx() as c:
+            r = c.execute("SELECT id FROM license_deliveries WHERE deal_id = ?", (deal_id,)).fetchone()
+            if r:
+                return r["id"], False
+            now = self.now_iso()
+            lic = c.execute("INSERT INTO licenses(code_hash, code_hint, plan, duration_days, created_at) VALUES (?,?,?,?,?)",
+                            (code_hash, hint, plan.value, days, now)).lastrowid
+            cur = c.execute("INSERT INTO license_deliveries(deal_id, item_id, buyer_id, chat_id, license_id, plan, "
+                            "duration_days, code_ref, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                            (deal_id, item_id, buyer_id, chat_id, lic, plan.value, days, code_ref, now, now))
+            return cur.lastrowid, True
+
+    def get_delivery(self, deal_id: str) -> dict | None:
+        with self.db.tx(write=False) as c:
+            r = c.execute("SELECT * FROM license_deliveries WHERE deal_id = ?", (str(deal_id),)).fetchone()
+            return dict(r) if r else None
+
+    def claim_delivery_for_send(self, delivery_id: int, max_attempts: int) -> dict | None:
+        """Атомарно захватывает только однозначно повторяемую выдачу; unknown требует сверки."""
+        now = self.now_iso()
+        with self.db.tx() as c:
+            if c.execute("UPDATE license_deliveries SET status = 'sending', attempts = attempts + 1, updated_at = ? "
+                         "WHERE id = ? AND status IN ('pending', 'failed') AND attempts < ? "
+                         "AND (next_attempt_at IS NULL OR next_attempt_at <= ?)",
+                         (now, delivery_id, max_attempts, now)).rowcount != 1:
+                return None
+            return dict(c.execute("SELECT * FROM license_deliveries WHERE id = ?", (delivery_id,)).fetchone())
+
+    def finish_delivery(self, delivery_id: int, status: str, error: str = "", next_attempt_at: str | None = None) -> None:
+        now = self.now_iso()
+        with self.db.tx() as c:
+            c.execute("UPDATE license_deliveries SET status = ?, error = ?, next_attempt_at = ?, updated_at = ?, "
+                      "sent_at = CASE WHEN ? = 'sent' THEN ? ELSE sent_at END, "
+                      "code_ref = CASE WHEN ? = 'sent' THEN NULL ELSE code_ref END WHERE id = ?",
+                      (status, error[:200], next_attempt_at, now, status, now, status, delivery_id))
+
+    def due_deliveries(self, max_attempts: int, limit: int = 20) -> list[int]:
+        now = self.now_iso()
+        with self.db.tx(write=False) as c:
+            return [r["id"] for r in c.execute(
+                "SELECT id FROM license_deliveries WHERE status IN ('pending', 'failed') AND attempts < ? "
+                "AND (next_attempt_at IS NULL OR next_attempt_at <= ?) ORDER BY id LIMIT ?", (max_attempts, now, limit))]
+
+    def recover_stale_sending(self, older_than: str) -> int:
+        """Процесс упал во время отправки: исход неизвестен -> 'unknown' (повторим тот же код, нового не выдаём)."""
+        with self.db.tx() as c:
+            return c.execute("UPDATE license_deliveries SET status = 'unknown', error = 'interrupted' "
+                             "WHERE status = 'sending' AND updated_at < ?", (older_than,)).rowcount
+
+    def reset_delivery(self, delivery_id: int, *, allow_unknown: bool = False) -> bool:
+        """Разрешает повтор только для известных неуспехов; unknown — лишь после явной сверки владельцем."""
+        allowed = ("failed", "abandoned", "unknown") if allow_unknown else ("failed", "abandoned")
+        placeholders = ",".join("?" for _ in allowed)
+        with self.db.tx() as c:
+            return c.execute(
+                "UPDATE license_deliveries SET status = 'pending', attempts = 0, next_attempt_at = NULL, "
+                "updated_at = ? WHERE id = ? AND status IN (" + placeholders + ") AND code_ref IS NOT NULL",
+                (self.now_iso(), delivery_id, *allowed),
+            ).rowcount == 1

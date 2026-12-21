@@ -131,17 +131,25 @@ class TestUserDataIsolation(Base):
             self.assertEqual(row.category if row else None, rec["cat"] if rec else None)
 
     def test_every_user_scope_query_filters_by_user_id(self):
-        """Структурная защита: любой SQL в UserScope обязан содержать user_id."""
-        tree = ast.parse(Path("database/repository.py").read_text(encoding="utf-8"))
-        scope_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "UserScope")
+        """Структурная защита: любой SQL в UserScope (и вынесенных миксинах) обязан содержать user_id."""
+        scope_files = [Path("database/repository.py")] + sorted(
+            Path("database/repositories").glob("scope_*.py"))
+        self.assertTrue(scope_files[1:], "миксины UserScope должны лежать в database/repositories/")
         checked = 0
-        for node in ast.walk(scope_cls):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "execute":
-                arg = node.args[0]
-                self.assertIsInstance(arg, ast.Constant, f"строка {node.lineno}: SQL должен быть литералом")
-                self.assertIn("user_id", arg.value, f"строка {node.lineno}: нет user_id в SQL")
-                checked += 1
-        self.assertGreater(checked, 25)
+        for path in scope_files:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            scope_classes = [n for n in tree.body if isinstance(n, ast.ClassDef)
+                             and (n.name == "UserScope" or (n.name.startswith("Scope") and n.name.endswith("Mixin")))]
+            for scope_cls in scope_classes:
+                for node in ast.walk(scope_cls):
+                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                            and node.func.attr == "execute"):
+                        arg = node.args[0]
+                        self.assertIsInstance(arg, ast.Constant,
+                                              f"{path}:{node.lineno}: SQL должен быть литералом")
+                        self.assertIn("user_id", arg.value, f"{path}:{node.lineno}: нет user_id в SQL")
+                        checked += 1
+        self.assertGreater(checked, 100)
 
 
 class TestConcurrentUsers(Base):

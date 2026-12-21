@@ -418,15 +418,24 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
         self.assertIn("styles.css?v=145", body)
-        self.assertIn("app.js?v=137", body)
+        self.assertIn("app.js?v=138", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
+
+    async def test_es_modules_are_served_as_javascript(self):
+        for path in ("/static/app.js", "/static/js/core.js", "/static/js/screens/items.js"):
+            response = await self.client.get(path)
+            self.assertEqual(response.status, 200, path)
+            self.assertIn("javascript", response.headers.get("Content-Type", ""), path)
+        body = await (await self.client.get("/static/js/core.js")).text()
+        self.assertIn("export const state", body)
 
     async def test_workspace_navigation_covers_every_rendered_section(self):
         static_dir = Path(__file__).resolve().parents[1] / "bot" / "miniapp" / "static"
         html = (static_dir / "index.html").read_text(encoding="utf-8")
         css = (static_dir / "styles.css").read_text(encoding="utf-8")
-        js = (static_dir / "app.js").read_text(encoding="utf-8")
+        js = "\n".join(path.read_text(encoding="utf-8")
+                        for path in sorted(static_dir.rglob("*.js")))
         self.assertIn("const timestamp = (value)", js)
         self.assertIn("error.status = response.status", js)
         self.assertIn("/api/analytics/jobs", js)

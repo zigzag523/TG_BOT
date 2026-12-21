@@ -81,3 +81,88 @@ def make_backup(db: Database, directory: Path | str, keep: int = 14,
     for path in old:
         path.unlink(missing_ok=True)
     return dest
+
+
+def _verify_backup(path: Path) -> None:
+    """Резервная копия должна открываться, проходить integrity_check и содержать миграции."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Резервная копия не найдена: {path}")
+    conn = sqlite3.connect(str(path))
+    try:
+        try:
+            result = conn.execute("PRAGMA integrity_check").fetchone()
+            has_migrations = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+            ).fetchone()
+        except sqlite3.DatabaseError as error:
+            raise RuntimeError(f"Файл не является базой SQLite ({type(error).__name__}).") from None
+        if not result or result[0] != "ok":
+            raise RuntimeError("Резервная копия не прошла PRAGMA integrity_check.")
+        if not has_migrations:
+            raise RuntimeError("В файле нет таблицы schema_migrations: это не база бота.")
+    finally:
+        conn.close()
+
+
+def restore_backup(db_path: Path | str, backup_path: Path | str, *,
+                   lock_root: Path | None = None, force: bool = False,
+                   clock=lambda: datetime.now(timezone.utc)) -> dict:
+    """Восстанавливает базу из проверенной копии, сохраняя текущую как .pre-restore.
+
+    Порядок: проверить копию → не дать работать при запущенном боте → сохранить текущую
+    базу → атомарно заменить файл → удалить устаревшие -wal/-shm → проверить результат.
+    `force=True` разрешает восстановление без проверки блокировки экземпляра (только для
+    скриптов/тестов; в CLI по умолчанию выключено).
+    """
+    from core.instance_lock import acquire_instance_lock
+
+    db_path, backup_path = Path(db_path), Path(backup_path)
+    _verify_backup(backup_path)
+
+    lock_handle = None
+    if not force:
+        try:
+            lock_handle = acquire_instance_lock(lock_root or db_path.resolve().parent)
+        except RuntimeError as error:
+            raise RuntimeError(f"{error}\nОстановите бота перед восстановлением базы.") from None
+    try:
+        stamp = clock().strftime("%Y%m%dT%H%M%SZ")
+        safety_copy: Path | None = None
+        if db_path.exists():
+            safety_copy = db_path.with_name(f"{db_path.name}.pre-restore-{stamp}")
+            safety_conn = sqlite3.connect(str(db_path))
+            try:
+                target = sqlite3.connect(str(safety_copy))
+                try:
+                    safety_conn.backup(target)
+                finally:
+                    target.close()
+            finally:
+                safety_conn.close()
+            _verify_backup(safety_copy)
+
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(prefix=f".{db_path.name}-restore-", dir=db_path.parent)
+        temp = Path(temp_name)
+        try:
+            with os.fdopen(fd, "wb") as target_stream, backup_path.open("rb") as source:
+                while True:
+                    chunk = source.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    target_stream.write(chunk)
+                target_stream.flush()
+                os.fsync(target_stream.fileno())
+            os.chmod(temp, 0o600)
+            os.replace(temp, db_path)
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+        for suffix in ("-wal", "-shm"):
+            Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+        _verify_backup(db_path)
+        return {"restored": str(db_path), "source": str(backup_path),
+                "safety_copy": str(safety_copy) if safety_copy else None}
+    finally:
+        if lock_handle is not None:
+            lock_handle.close()

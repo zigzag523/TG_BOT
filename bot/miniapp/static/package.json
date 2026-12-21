@@ -1,0 +1,6 @@
+{
+  "name": "playerok-miniapp-static",
+  "private": true,
+  "type": "module",
+  "description": "ES-модули статики Mini App; нужен только для того, чтобы node --check и браузер читали *.js как модули"
+}

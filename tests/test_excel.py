@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import unittest
 from datetime import timedelta, datetime, timezone
 from io import BytesIO
@@ -104,14 +105,19 @@ class TestExcelWorkbook(unittest.TestCase):
         wb.save(source)
 
         modified = BytesIO()
+        patched = False
         with zipfile.ZipFile(BytesIO(source.getvalue()), "r") as original, \
                 zipfile.ZipFile(modified, "w", compression=zipfile.ZIP_DEFLATED) as target:
             for info in original.infolist():
                 data = original.read(info.filename)
                 if info.filename == "xl/worksheets/sheet1.xml":
-                    data = data.replace(b'<dimension ref="A1:D2"/>',
-                                        b'<dimension ref="A1:XFD1048576"/>')
+                    # openpyxl пишет пробел перед "/>", поэтому подмена регулярным выражением:
+                    # без фактической подмены тест молча проверял бы исходный маленький файл.
+                    data, count = re.subn(rb'<dimension ref="[^"]+"\s*/>',
+                                          b'<dimension ref="A1:XFD1048576" />', data)
+                    patched = patched or count == 1
                 target.writestr(info.filename, data)
+        self.assertTrue(patched, "не удалось подменить dimension в тестовом файле")
 
         with self.assertRaisesRegex(ExcelInputError, "слишком большой"):
             parse_items_workbook(modified.getvalue())

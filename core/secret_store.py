@@ -115,16 +115,40 @@ class EncryptedFileSecretStore:
                 raise SecretOwnershipError("Нет доступа к этому секрету.")
             self._path(ref).unlink()
 
-    def reencrypt_all(self) -> int:
-        """Перешифровывает все секреты текущим (первым) ключом. Возвращает число файлов."""
-        count = 0
+    def _secret_files(self) -> list[Path]:
+        return [path for path in sorted(self.directory.glob("*.secret"))
+                if self._REF_RE.fullmatch(path.stem)]
+
+    def reencrypt_all(self, *, dry_run: bool = False) -> int:
+        """Перешифровывает все секреты текущим (первым) ключом. Возвращает число файлов.
+
+        Ротация выполняется в два прохода: сначала каждый файл проверяется (расшифровывается
+        одним из известных ключей и разбирается как корректная оболочка), и только если
+        проходят все, выполняется запись. Так один повреждённый или зашифрованный неизвестным
+        ключом файл не оставит хранилище частично перешифрованным: смесь ключей опаснее,
+        чем понятная ошибка.
+        """
         with self._lock:
-            for path in sorted(self.directory.glob("*.secret")):
-                if not self._REF_RE.fullmatch(path.stem):
-                    continue
+            files = self._secret_files()
+            broken: list[str] = []
+            for path in files:
+                try:
+                    payload = json.loads(self._cipher.decrypt(path.read_bytes()).decode("utf-8"))
+                    if (not isinstance(payload, dict) or not isinstance(payload.get("user_id"), int)
+                            or not isinstance(payload.get("secret"), str)):
+                        broken.append(path.stem)
+                except (InvalidToken, UnicodeDecodeError, ValueError):
+                    broken.append(path.stem)
+            if broken:
+                raise SecretCorrupted(
+                    "Ротация остановлена: часть секретов не расшифровывается (файлов: "
+                    f"{len(broken)}). Ничего не изменено. Проверьте PA_SECRET_ENCRYPTION_KEY."
+                )
+            if dry_run:
+                return len(files)
+            for path in files:
                 self._write(path, self._cipher.rotate(path.read_bytes()))
-                count += 1
-        return count
+            return len(files)
 
 
 def create_secret_store(config) -> EncryptedFileSecretStore:
