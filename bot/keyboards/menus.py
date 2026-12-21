@@ -40,7 +40,7 @@ def _b_all(text, section, action="open", arg="", *features):
 
 
 HUBS: dict[str, Hub] = {
-    "items": Hub("📦 ТОВАРЫ\n━━━━━━━━━━━━━━━━━━\nКарточки, дубли, цены и таблицы. Полный ID можно скопировать из списка.", (
+    "items": Hub("📦 Товары\n──────────────\nКарточки, дубли, цены и таблицы. Полный ID можно скопировать из списка.", (
         (_b("📋 Список", "items", "list", "", F.ITEMS_LIST), _b("🔎 Дубли", "items", "dups", "", F.RECONCILE)),
         (_b("✏️ Изменить", "items", "dlg", "edit", F.EDIT_ITEMS), _b("🧰 Массово", "items", "dlg", "bulk", F.BULK_MANAGE)),
         (_b("📄 Excel", "excel", "open", "", F.EXCEL_EXPORT, F.EXCEL_IMPORT_LISTING, F.RECONCILE, F.RECREATE_ITEMS), _b("💲 Цены", "price", "open", "", F.EDIT_ITEMS)),
@@ -51,7 +51,7 @@ HUBS: dict[str, Hub] = {
          _b("🏷️ Категории и теги", "items", "organized", "", F.ITEMS_LIST)),
     )),
     "listing": Hub(
-        "🛒 ВЫСТАВЛЕНИЕ ТОВАРОВ\n━━━━━━━━━━━━━━━━━━\n"
+        "🛒 Выставление товаров\n──────────────\n"
         "Создавайте товары прямо в Telegram: выберите свою карточку, задайте число копий и период. Excel оставлен для сложных вариантов и нескольких разных правил.", (
             (_b("📚 Каталог Playerok · поиск и категории", "listing", "catalog", "", F.EXCEL_IMPORT_LISTING),),
             (_b("📝 Выставить одиночный товар", "listing", "wizard", "", F.EXCEL_IMPORT_LISTING),),
@@ -63,12 +63,12 @@ HUBS: dict[str, Hub] = {
             (_b("🔗 Шаблон по ссылке или ID", "listing", "from", "", F.EXCEL_IMPORT_LISTING),),
             (_b("📄 Расширенный Excel", "excel", "open", "", F.EXCEL_EXPORT, F.EXCEL_IMPORT_LISTING, F.RECONCILE, F.RECREATE_ITEMS),),
         )),
-    "competitors": Hub("📉 МОНИТОРИНГ ЦЕН КОНКУРЕНТОВ\n━━━━━━━━━━━━━━━━━━\nДобавьте публичную карточку Playerok. Бот проверяет цену раз в 15 минут и уведомляет при изменении на 5% или больше.", (
+    "competitors": Hub("📉 Цены конкурентов\n──────────────\nДобавьте публичную карточку Playerok. Бот проверяет цену раз в 15 минут и уведомляет при изменении на 5% или больше.", (
         (_b("➕ Добавить карточку конкурента", "watch", "add", "", F.COMPETITOR_PRICES),),
         (_b("📋 Мои наблюдения", "watch", "list", "", F.COMPETITOR_PRICES),),
     )),
     "excel": Hub(
-        "📄 EXCEL · ТОВАРЫ И ТАБЛИЦЫ\n━━━━━━━━━━━━━━━━━━\n"
+        "📄 Excel · товары и таблицы\n──────────────\n"
         "⬇️ Экспорт — выберите статус и получите .xlsx-файл в чат. Во время работы видны этапы и время.\n"
         "🔎 Сверка сравнивает файл с той же выборкой Playerok и ничего не меняет.\n"
         "⬆️ Импорт и ✏️ правка сначала покажут предпросмотр; запись — только после подтверждения.", (
@@ -93,18 +93,18 @@ HUBS: dict[str, Hub] = {
             (_b("✅ Подтверждённые", "excel", "sales_export", "month_CONFIRMED", F.PROFIT),
              _b("↩️ Возвраты", "excel", "sales_export", "month_ROLLED_BACK", F.PROFIT)),
         )),
-    "price": Hub("💲 ЦЕНЫ И СКИДКИ\n━━━━━━━━━━━━━━━━━━\nРазовая или постепенная скидка. Цена читается с Playerok; снижение подтверждается отдельно.", (
+    "price": Hub("💲 Цены и скидки\n──────────────\nРазовая или постепенная скидка. Цена читается с Playerok; снижение подтверждается отдельно.", (
         (_b("🕓 Очередь изменений", "price", "queue", "", F.EDIT_ITEMS),),
         (_b("✏️ Изменить цену", "price", "dlg", "price", F.EDIT_ITEMS),),
         (_b("🏷 Разовая скидка", "price", "sale", "", F.EDIT_ITEMS),),
         (_b_all("⏱ Настроить автоскидку", "price", "discount", "", F.EDIT_ITEMS, F.AUTOMATION_REPEAT),),
         (_b_all("📋 Мои скидки", "price", "discounts", "", F.EDIT_ITEMS, F.AUTOMATION_REPEAT),),
     )),
-    "profit": Hub("💰 ПРИБЫЛЬ\n━━━━━━━━━━━━━━━━━━\nВыручка, себестоимость, комиссии и сумма к получению.", (
+    "profit": Hub("💰 Прибыль\n──────────────\nВыручка, себестоимость, комиссии и сумма к получению.", (
         (_b("📈 Отчёт за месяц", "profit", "report", "", F.PROFIT), _b("🧾 Продажи и себестоимость", "profit", "sales", "", F.PROFIT)),
         (_b("🏦 Комиссии и вывод", "profit", "fees", "", F.PROFIT), _b("💵 Общая себестоимость", "profit", "dlg", "costdef", F.PROFIT)),
     )),
-    "recreate": Hub("🔁 ПЕРЕСОЗДАНИЕ · ULTRA\n━━━━━━━━━━━━━━━━━━\n"
+    "recreate": Hub("🔁 Пересоздание карточек\n──────────────\n"
                     "Выберите карточки, у которых ориентировочно осталось не больше заданного числа дней\n"
                     "(расчётная модель: 30 дней от approvalDate, не гарантия даты EXPIRED).\n"
                     "Сначала предпросмотр. Старая карточка удаляется только после проверки новой.", (
@@ -114,11 +114,11 @@ HUBS: dict[str, Hub] = {
         (_b("⚠️ Закрыть неизвестную операцию", "recreate", "dlg", "recreate_ack", F.RECREATE_ITEMS),),
         (_b("⏳ До окончания (1–29 дн.)", "recreate", "dlg", "age", F.RECREATE_ITEMS), _b("🗓 Авто-режим", "recreate", "auto", "", F.RECREATE_ITEMS)),
     )),
-    "auto": Hub("🤖 АВТОМАТИЗАЦИЯ\n━━━━━━━━━━━━━━━━━━\nНастройте автоответы, автовыдачу и задачи по расписанию.", (
+    "auto": Hub("🤖 Автоматизация\n──────────────\nНастройте автоответы, автовыдачу и задачи по расписанию.", (
         (_b("💬 Автоответы", "auto", "replies", "", F.AUTOREPLY), _b("📦 Автовыдача", "auto", "delivery", "", F.AUTO_DELIVERY)),
         (_b("⏱ Задачи", "auto", "tasks", "", F.AUTOMATION_REPEAT), _b("✅ Автоподтверждение", "auto", "hint", "autoconfirm", F.AUTO_CONFIRM)),
     )),
-    "conn": Hub("🔗 ПОДКЛЮЧЕНИЕ PLAYEROK\n━━━━━━━━━━━━━━━━━━\nУправление безопасным подключением к вашему аккаунту.", (
+    "conn": Hub("🔗 Подключение Playerok\n──────────────\nУправление безопасным подключением к вашему аккаунту.", (
         (_b("ℹ️ Статус", "conn", "status"), _b("🔌 Подключить", "conn", "connect")),
         (_b("👥 Аккаунты", "acc", "list"),),
         (_b("⛔ Отключить", "disc"),),
@@ -126,18 +126,18 @@ HUBS: dict[str, Hub] = {
     "disc": Hub("⛔ Отключить аккаунт Playerok?\nУведомления и автоматизации перестанут работать.", (
         (_b("✅ Да, отключить", "conn", "disconnect"), _b("↩️ Нет", "conn")),
     )),
-    "settings": Hub("⚙️ НАСТРОЙКИ\n━━━━━━━━━━━━━━━━━━\nУведомления, часовой пояс, дайджест и профиль.", (
+    "settings": Hub("⚙️ Настройки\n──────────────\nУведомления, часовой пояс, дайджест и профиль.", (
         (_b("🔔 Уведомления", "settings", "nt"), _b("🕒 Часовой пояс", "settings", "tz")),
         (_b("☀️ Дайджест", "settings", "digest"), _b("👤 Профиль", "settings", "profile")),
         (_b("📜 Подписка", "settings", "status"), _b("🔑 Ввести ключ", MAIN, "activate")),
     )),
-    "admin": Hub("👑 АДМИН-ПАНЕЛЬ\n━━━━━━━━━━━━━━━━━━\nУправление лицензиями и доступом.", (
+    "admin": Hub("👑 Управление сервисом\n──────────────\nУправление лицензиями и доступом.", (
         (_b("🎫 Коды", "admin", "licenses"), _b("📊 Сводка", "admin", "stats")),
         (_b("➕ Создать коды", "admin", "generate"), _b("👥 Найти пользователя", "admin", "user")),
         (_b("💬 Обратная связь", "admin", "feedback"),),
         (_b("🚪 Воронка входа и ключей", "admin", "funnel"),),
     )),
-    "feedback": Hub("💬 ОБРАТНАЯ СВЯЗЬ\n━━━━━━━━━━━━━━━━━━\nМожно отправить жалобу, предложение по новой функции или любое замечание. Ответ не обязателен — обращение сохранится у владельца сервиса.", (
+    "feedback": Hub("💬 Обратная связь\n──────────────\nМожно отправить жалобу, предложение по новой функции или любое замечание. Ответ не обязателен — обращение сохранится у владельца сервиса.", (
         (_b("🚩 Жалоба", "feedback", "send", "complaint"), _b("💡 Предложить функцию", "feedback", "send", "suggestion")),
         (_b("✍️ Другое сообщение", "feedback", "send", "other"),),
     )),
@@ -145,7 +145,7 @@ HUBS: dict[str, Hub] = {
 
 MAIN_ROWS: tuple[tuple[Btn, ...], ...] = (
     (_b("📊 Статистика", "stats", "open", "", F.SALES_STATS), _b("💰 Прибыль", "profit", "open", "", F.PROFIT)),
-    (_b("📦 Товары", "items", "open", "", F.ITEMS_LIST), _b("♻️ EXPIRED", "relist", "open", "", F.RELIST_EXPIRED)),
+    (_b("📦 Товары", "items", "open", "", F.ITEMS_LIST), _b("♻️ Истёкшие", "relist", "open", "", F.RELIST_EXPIRED)),
     (_b("🛒 Выставление товаров", "listing", "open", "", F.EXCEL_IMPORT_LISTING),
      _b("🔁 Пересоздание", "recreate", "open", "", F.RECREATE_ITEMS)),
     (_b("🤖 Автоматизация", "auto", "open", "", F.AUTOREPLY, F.AUTO_DELIVERY, F.AUTOMATION_REPEAT, F.AUTO_CONFIRM),),
@@ -220,7 +220,7 @@ def main_markup(allowed: frozenset[F], *, has_plan: bool, is_owner: bool, mini_a
         rows = [[InlineKeyboardButton(**button_visuals("🔑 Активировать подписку", style="success"),
                                        callback_data=_p(MAIN, "activate"))]]
     if mini_app_url:
-        rows.insert(0, [InlineKeyboardButton(text="🚀 Открыть Cyber Panel", web_app=WebAppInfo(url=mini_app_url))])
+        rows.insert(0, [InlineKeyboardButton(text="📱 Открыть приложение", web_app=WebAppInfo(url=mini_app_url))])
     rows.append([InlineKeyboardButton(**button_visuals("❓ Помощь", style="primary"),
                                       callback_data=_p("help"))])
     rows.append([InlineKeyboardButton(**button_visuals("💬 Обратная связь", style="primary"),

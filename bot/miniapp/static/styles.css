@@ -881,3 +881,85 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 label { font-size: 12px; line-height: 1.5; }
 label .muted { font-size: 11px; }
 input[type="checkbox"], input[type="radio"] { accent-color: #61bff2; }
+
+
+/* Stage 145: clearer, calmer workspace UI and consistent mobile navigation. */
+:root {
+  --bg: #0b1220;
+  --panel: #121d2c;
+  --panel-soft: #192638;
+  --stroke: rgba(157, 178, 205, .17);
+  --text: #f1f5fa;
+  --muted: #a7b4c5;
+  --blue: #5b9be6;
+  --cyan: #70b9cf;
+  --violet: #8e85c5;
+  --green: #45b58a;
+  --red: #dc727d;
+  --shadow: 0 12px 32px rgba(0, 0, 0, .22);
+}
+body {
+  background: radial-gradient(ellipse at 8% 0%, rgba(55, 112, 181, .12), transparent 38%), var(--bg);
+}
+.ambient { opacity: .09; }
+.app-shell { max-width: 1120px; padding-inline: 18px; }
+.topbar { margin-bottom: 20px; }
+.brand-mark {
+  background: #192b40;
+  border-color: rgba(117, 164, 217, .3);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.06);
+}
+.brand-mark span { color: #d0e5fb; }
+.brand-name { letter-spacing: .1em; }
+.topbar-right { font-size: 10px; letter-spacing: .07em; }
+.sidebar-caption { font-size: 10px; letter-spacing: .09em; color: #91a2b8; }
+.sidebar-link { min-height: 44px; font-size: 13px; border-radius: 12px; }
+.sidebar-link.active { background: rgba(91, 155, 230, .13); border-color: rgba(117, 164, 217, .2); }
+.page-description { font-size: 14px; line-height: 1.6; }
+.panel {
+  background: var(--panel);
+  border-color: var(--stroke);
+  border-radius: 16px;
+  box-shadow: var(--shadow);
+}
+.hero-panel {
+  background: linear-gradient(115deg, #172c43, #172238 72%, #20263c);
+  border-color: rgba(112, 164, 219, .22);
+}
+.hero-panel:after { opacity: .28; }
+.hero-copy { font-size: 13px; line-height: 1.55; }
+.section-title { font-size: 14px; }
+.section-note { font-size: 11px; line-height: 1.5; }
+.btn { min-height: 42px; padding: 10px 14px; border-radius: 12px; font-size: 13px; }
+.quick-action { min-height: 68px; border-radius: 14px; }
+.quick-action strong { font-size: 13px; }
+.quick-action small { font-size: 11px; line-height: 1.4; }
+input, select, textarea { font-size: 14px; }
+input:not([type="checkbox"]):not([type="radio"]), select, textarea { min-height: 42px; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline: 2px solid rgba(117, 177, 235, .9);
+  outline-offset: 2px;
+}
+.bottom-nav {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 5px;
+  padding: 8px 10px calc(8px + env(safe-area-inset-bottom));
+  background: rgba(11, 18, 32, .96);
+  border-top-color: rgba(157, 178, 205, .18);
+}
+.nav-item { min-height: 50px; border-radius: 11px; color: #9aa9bc; }
+.nav-item.active { color: #d9ecff; background: rgba(91, 155, 230, .14); }
+.nav-item span:last-child { font-size: 9px; letter-spacing: 0; }
+.nav-icon { font-size: 19px; }
+@media (max-width: 760px) {
+  .app-shell { padding-left: 12px; padding-right: 12px; }
+  .topbar { margin-bottom: 16px; }
+  .page-description { font-size: 13px; }
+  .bottom-nav { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .nav-item span:last-child { font-size: 8px; }
+}
+@media (max-width: 360px) {
+  .brand-sub { font-size: 8px; letter-spacing: .1em; }
+  .topbar-right { font-size: 9px; }
+  .nav-item span:last-child { font-size: 7.5px; }
+}
