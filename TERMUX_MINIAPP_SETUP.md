@@ -31,7 +31,7 @@ pip install -r requirements.txt
 bash start_termux.sh
 ```
 
-Дождитесь в журнале строки `Cloudflare Quick Tunnel established host=...trycloudflare.com`, затем откройте чат с ботом и отправьте `/start`. В главном меню появится кнопка `🚀 Открыть Cyber Panel`.
+Дождитесь в журнале строки `Cloudflare Quick Tunnel established host=...trycloudflare.com`, затем откройте чат с ботом и отправьте `/start`. В главном меню появится кнопка `📱 Открыть приложение`.
 
 ## 4. Важные ограничения
 

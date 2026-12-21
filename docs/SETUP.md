@@ -97,7 +97,7 @@ python -m pytest -q             # тесты (нужен requirements-dev.txt)
 ```
 
 В Telegram: `/start` → `/status` → `/connect` (вход в Playerok по email и коду из письма).
-Если настроен Mini App — кнопка «Открыть Cyber Panel».
+Если настроен Mini App — кнопка «Открыть приложение».
 
 ## Обновление
 
