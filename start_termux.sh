@@ -34,4 +34,9 @@ export PA_MINI_APP_PORT="${PA_MINI_APP_PORT:-8090}"
 echo "Запускаю Playerok Assistant + Mini App через временный Cloudflare HTTPS Tunnel..."
 echo "После появления сообщения о созданном туннеле отправьте боту /start."
 echo "Не закрывайте Termux и не останавливайте этот процесс, пока пользуетесь Mini App."
-exec python main.py
+PYTHON_BIN="$(command -v python)"
+if [ -x "$PROJECT_DIR/.venv/bin/python" ]; then
+  PYTHON_BIN="$PROJECT_DIR/.venv/bin/python"
+fi
+
+exec "$PYTHON_BIN" main.py

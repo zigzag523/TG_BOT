@@ -7,15 +7,20 @@
 В Termux:
 
 ```bash
-pkg update
-pkg install python cloudflared
+pkg update && pkg upgrade -y
+pkg install -y python python-pip python-ensurepip-wheels python-cryptography cloudflared clang make pkg-config
 ```
 
-Если Python-зависимости проекта ещё не установлены:
+После установки перейдите в корень проекта — туда, где находится `main.py` — и создайте окружение проекта:
 
 ```bash
-pip install -r requirements.txt
+python -m venv --system-site-packages --clear .venv
+. .venv/bin/activate
+python -m pip install --upgrade pip setuptools wheel
+python -m pip install -r requirements.txt
 ```
+
+`python-cryptography` устанавливается через Termux, а `--system-site-packages` делает эту Android-сборку доступной внутри `.venv`. Не устанавливайте поверх неё `cryptography` отдельной командой pip.
 
 ## 2. Настроить .env
 
@@ -30,6 +35,8 @@ pip install -r requirements.txt
 ```bash
 bash start_termux.sh
 ```
+
+Скрипт автоматически запускает `.venv/bin/python`, если виртуальное окружение существует; иначе использует системный `python`.
 
 Дождитесь в журнале строки `Cloudflare Quick Tunnel established host=...trycloudflare.com`, затем откройте чат с ботом и отправьте `/start`. В главном меню появится кнопка `📱 Открыть приложение`.
 
