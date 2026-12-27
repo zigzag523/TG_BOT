@@ -318,6 +318,42 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(headers["Referer"], "https://playerok.com/sell")
         self.assertEqual(headers["x-gql-path"], "/sell")
 
+    async def test_obtaining_persisted_query_invalid_responses_do_not_raise_name_error(self):
+        """Regression: invalid HTTP/GraphQL responses must return [] and fall back, not NameError."""
+        import contextlib
+        from types import SimpleNamespace
+
+        from core.connections import ClientForbidden
+        from playerok.client import PlayerokClient
+
+        def malformed_json():
+            raise ValueError("bad json")
+
+        cases = {
+            "non_dict": "not-a-dict",
+            "malformed_json": SimpleNamespace(
+                raise_for_status=lambda: None, json=malformed_json,
+            ),
+            "graphql_errors": {"errors": [{"extensions": {"code": "BAD"}}], "data": None},
+        }
+
+        for name, response in cases.items():
+            with self.subTest(case=name):
+                async def obtaining_types(category_id):
+                    raise ClientForbidden("SDK POST denied")
+
+                async def request(method, url, *, params, headers):
+                    return response
+
+                account = SimpleNamespace(
+                    games=SimpleNamespace(obtaining_types=obtaining_types),
+                    http=SimpleNamespace(request=request),
+                )
+                with self.assertRaises(ClientForbidden):
+                    await PlayerokClient(
+                        account, contextlib.AsyncExitStack(),
+                    ).get_catalog_obtaining_types("cat-uc")
+
     async def test_obtaining_types_empty_sdk_result_uses_persisted_get_and_deduplicates_pages(self):
         import contextlib
         import json
