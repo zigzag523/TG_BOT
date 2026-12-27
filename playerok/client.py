@@ -38,6 +38,8 @@ _GRAPHQL_URL = "https://playerok.com/graphql"
 _OBTAINING_TYPES_PERSISTED_HASH = "94fbe1956ea1fc83c1645494b955456fa4f6d29df2d9d90482b1aef0cb27c46a"
 _TRANSACTIONS_PERSISTED_HASH = "bc345a7798c34e41ef1cf557d1b953afc16f28885a71b13c2d98e2313d156963"
 
+logger = logging.getLogger(__name__)
+
 _RECREATE_EXTRAS_QUERY = """
 query RecreateItemExtras($id: UUID) {
     item(id: $id) {
