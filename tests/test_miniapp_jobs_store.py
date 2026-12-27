@@ -76,6 +76,37 @@ class MiniAppJobStoreTests(Base):
         self.assertIsNotNone(self.store.get(A, "active"))
         self.assertIsNone(self.store.get(A, "done"))
 
+    def test_expired_lease_is_not_auto_retried_and_restart_interrupts(self):
+        self.store.create("job-expired", A, "relist", idempotency_key="key-expired")
+        self.now += timedelta(seconds=1000)  # default lease is 900s
+        self.assertTrue(self.store.held_lease("job-expired", A))
+
+        manager = MiniAppJobManager(store=self.store)
+        try:
+            # A still-running job must not be started twice just because its lease
+            # timestamp passed; the original execution remains the owner of the effect.
+            result = manager.start(A, "relist", lambda: asyncio.sleep(0),
+                                  idempotency_key="key-expired")
+            self.assertTrue(result["reused"])
+            self.assertEqual(result["job_id"], "job-expired")
+            self.assertEqual(self.store.count_running(A), 1)
+        finally:
+            asyncio.run(manager.close())
+
+        # Process restart is the safe recovery point: mark the old execution
+        # interrupted and reuse it instead of silently starting a new one.
+        self.assertEqual(self.store.interrupt_running(), 1)
+        restarted = MiniAppJobManager(store=self.store)
+        try:
+            result2 = restarted.start(A, "relist", lambda: asyncio.sleep(0),
+                                      idempotency_key="key-expired")
+            self.assertTrue(result2["reused"])
+            self.assertEqual(result2["status"], "interrupted")
+            self.assertEqual(self.store.count_running(A), 0)
+            self.assertEqual(restarted.get(A, "job-expired")["status"], "interrupted")
+        finally:
+            asyncio.run(restarted.close())
+
     def test_account_switch_does_not_change_job_owner(self):
         connection = self.connect_test_account(A, "account-1")
         self.store.create("job-1", A, "relist", connection_id=connection)
