@@ -1424,5 +1424,31 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         await manager.close()
 
 
+class TestMiniAppRateLimit(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.config = Config(
+            db_path=":memory:", owner_telegram_id=1, license_pepper="p" * 32,
+            telegram_bot_token=TOKEN, mini_app_auth_max_age_seconds=3600,
+            rate_limit_requests=10, rate_limit_window_seconds=10,
+        )
+        self.service = FakeService()
+        self.client = TestClient(TestServer(create_app(self.config, self.service)))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def test_api_rate_limit_returns_429_after_limit(self):
+        headers = {"Authorization": "tma " + signed_init_data(777)}
+        statuses = []
+        for _ in range(12):
+            response = await self.client.get("/api/bootstrap", headers=headers)
+            statuses.append(response.status)
+        # The server floor is 10 requests per window; the 11th and 12th are limited.
+        self.assertEqual(statuses[:10], [200] * 10)
+        self.assertEqual(statuses[10:], [429, 429])
+        body = await response.json()
+        self.assertEqual(body["error"], "rate_limited")
+        self.assertEqual(response.headers.get("Cache-Control"), "no-store, private")
+
+
 if __name__ == "__main__":
     unittest.main()
