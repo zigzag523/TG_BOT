@@ -11,6 +11,7 @@ import logging
 import re
 
 from bot.replies import DENIED_OWNER, GENERIC_ERROR, Reply
+from core.deal_safety import QUANTITY_NOTICE, QUANTITY_REVIEW
 from core.permissions import AccessDenied, Feature
 from database.models import Plan
 from modules.customer_delivery import NAME_PREFIX, CustomerDeliveryError
@@ -278,6 +279,7 @@ class DeliveryOpsMixin:
         names = {"sent": "✅ Код отправлен.", "issued": "✅ Код выдан и отправлен.", "already_sent": "Код по этой сделке уже отправлен.",
                  "not_paid": "Сделка не оплачена или отменена — код не выдан.", "not_subscription_item": "Это не товар-подписка из списка.",
                  "check_failed": "Не удалось проверить сделку — код не выдан.", "no_chat": "Неизвестен чат сделки.",
+                 QUANTITY_REVIEW: QUANTITY_NOTICE,
                  "needs_review": "⚠️ Результат прошлой отправки неизвестен. Сначала проверьте чат покупателя. Если код не получен, повторите: /deliver ID CONFIRM",
                  "chat_mismatch": "Чат сделки изменился. Повторная отправка заблокирована.",
                  "buyer_mismatch": "Покупатель сделки изменился. Повторная отправка заблокирована.",

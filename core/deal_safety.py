@@ -2,6 +2,10 @@
 import logging
 
 QUANTITY_REVIEW = "quantity_manual_review"
+QUANTITY_NOTICE = (
+    "⚠️ Количественный заказ. Автовыдача и выдача одного кода через /deliver заблокированы. "
+    "Проверьте уже переданные товары и выполните заказ вручную в Playerok."
+)
 
 
 def requires_manual_delivery(deal: dict) -> bool:

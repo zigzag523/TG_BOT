@@ -13,6 +13,7 @@ from typing import Awaitable, Callable
 
 Action = tuple[str, str, str]
 
+from core.deal_safety import QUANTITY_NOTICE
 from core.permissions import UserContext
 
 log = logging.getLogger(__name__)
@@ -75,6 +76,8 @@ class EventNotifier:
             return "off"
         text = (f"💰 Новая продажа\nТовар: {deal.get('item_name') or 'без названия'}\nСумма: {shown}\n"
                 f"Статус: {PAID_LIKE[status]}\nСделка: {deal_id}")
+        if status == "PAID" and deal.get("quantity") is not None:
+            text += "\n" + QUANTITY_NOTICE
         actions: list[Action] = []
         chat_id = str(deal.get("chat_id") or "")
         if chat_id:

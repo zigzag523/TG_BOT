@@ -82,6 +82,40 @@ class DeliveryBase(ServiceBase, unittest.IsolatedAsyncioTestCase):
 
 
 class TestDelivery(DeliveryBase):
+    async def test_manual_quantity_never_issues_or_resets(self):
+        from unittest.mock import AsyncMock, patch
+
+        self.svc.delivery = self.delivery
+        with (patch.object(self.ctx.scope.__class__, "list_connections", return_value=[1]),
+              patch.object(self.svc.connections, "get_client", AsyncMock(return_value=self.client)),
+              patch("modules.auto_delivery.generate_code") as generate):
+            for marker in ({}, 0, False, {"quantity": 3}):
+                DeliveryClient.deals["d1"] = dict(mk("d1"), quantity=marker)
+                reply = await self.svc.delivery_manual(OWNER, "d1 CONFIRM")
+                self.assertIn("вручную в Playerok", reply.text)
+            generate.assert_not_called()
+        self.assertEqual((self.n_licenses(), self.files()), (0, []))
+        self.assertIsNone(self.repo.get_delivery("d1"))
+        DeliveryClient.send_errors = [ClientRateLimited()]
+        await self.ev(mk("d1"))
+        before = self.repo.get_delivery("d1")
+        DeliveryClient.deals["d1"]["quantity"] = {}
+        for confirmed in (False, True):
+            result = await self.delivery.manual(self.ctx, self.client, "d1", confirm_unknown=confirmed)
+            self.assertEqual(result, "quantity_manual_review")
+            self.assertEqual(self.repo.get_delivery("d1"), before)
+        self.now += timedelta(minutes=2)
+        await self.delivery.retry_due(self.ctx, self.client)
+        parked = self.repo.get_delivery("d1")
+        self.assertEqual(parked["status"], "unknown")
+        # Even a later incomplete response cannot clear the persisted review reason.
+        DeliveryClient.deals["d1"] = mk("d1")
+        for confirmed in (False, True):
+            result = await self.delivery.manual(self.ctx, self.client, "d1", confirm_unknown=confirmed)
+            self.assertEqual(result, "quantity_manual_review")
+            self.assertEqual(self.repo.get_delivery("d1"), parked)
+        self.assertEqual((self.n_licenses(), DeliveryClient.sent), (1, []))
+
     async def test_quantity_new_and_pending_license(self):
         deal = mk("d1")
         self.assertEqual(await self.ev(dict(deal, quantity={})), "needs_review")

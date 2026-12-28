@@ -103,8 +103,8 @@ class AutoDelivery:
             status = str(existing.get("status") or "")
             if status == "sent":
                 return "already_sent"
-            if status == "unknown" and not confirm_unknown:
-                return "needs_review"
+            if existing.get("error") == QUANTITY_REVIEW:
+                return QUANTITY_REVIEW
             if status not in ("failed", "abandoned", "pending", "unknown"):
                 return "not_retryable"
             # Любой ручной повтор проверяет актуальную сделку и неизменность получателя.
@@ -112,6 +112,10 @@ class AutoDelivery:
                 fresh = await asyncio.wait_for(client.get_deal(deal_id), SEND_TIMEOUT)
             except (ClientError, asyncio.TimeoutError):
                 return "check_failed"
+            if requires_manual_delivery(fresh):
+                return QUANTITY_REVIEW
+            if status == "unknown" and not confirm_unknown:
+                return "needs_review"
             if fresh.get("direction") != "OUT" or fresh.get("status") not in PAID:
                 return "not_paid"
             if str(fresh.get("item_id") or "") != str(existing.get("item_id") or ""):
@@ -136,8 +140,8 @@ class AutoDelivery:
         except (ClientError, asyncio.TimeoutError):
             await self._tell(f"⚠️ Не удалось проверить сделку {deal_id}. Код НЕ выдан. Повторить: /deliver {deal_id}")
             return "check_failed"
-        if event_item_id is not None and requires_manual_delivery(fresh):
-            return "needs_review"
+        if requires_manual_delivery(fresh):
+            return QUANTITY_REVIEW if event_item_id is None else "needs_review"
         item_id = str(fresh.get("item_id") or "")
         if fresh.get("direction") != "OUT" or fresh.get("status") not in PAID:
             return "not_paid"                                              # неоплачена / отменена / возврат
