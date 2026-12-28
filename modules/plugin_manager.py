@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 import httpx
 
+from core.deal_safety import QUANTITY_REVIEW, requires_manual_delivery
 from core.permissions import UserContext
 from core.identifiers import is_uuid
 from core.connections import SecretStore
@@ -2073,8 +2074,23 @@ class PluginManager:
                 pass
         return {"status": "sent", "issue_id": issue_id, "deal_id": deal_id}
 
+    @staticmethod
+    async def _kosell_deal_block(playerok_client, deal_id: str) -> dict | None:
+        fresh = await playerok_client.get_deal(deal_id)
+        if requires_manual_delivery(fresh):
+            return {"status": "needs_review", "reason": QUANTITY_REVIEW}
+        if fresh.get("direction") != "OUT" or fresh.get("status") != "PAID":
+            return {"status": "skipped", "reason": "not_paid_outgoing"}
+        return None
+
     async def kosell_offline_resume_fulfillment(self, ctx: UserContext, playerok_client,
                                                 deal_id: str, *, created: bool = False) -> dict:
+        blocked = await self._kosell_deal_block(playerok_client, deal_id)
+        if blocked:
+            return blocked
+        return await self._resume_verified_offline(ctx, playerok_client, deal_id, created=created)
+
+    async def _resume_verified_offline(self, ctx: UserContext, playerok_client, deal_id: str, *, created: bool) -> dict:
         connection_id = ctx.scope.connection_id
         if connection_id is None:
             return {"status": "skipped", "reason": "playerok_connection_missing"}
@@ -2135,6 +2151,8 @@ class PluginManager:
             return {"status": "denied", "reason": "feature_disabled"}
         if str(deal.get("direction", "")).upper() != "OUT" or str(deal.get("status", "")).upper() != "PAID":
             return {"status": "skipped", "reason": "not_paid_outgoing"}
+        if requires_manual_delivery(deal):
+            return {"status": "needs_review", "reason": QUANTITY_REVIEW}
         connection_id = ctx.scope.connection_id
         item_id = str(deal.get("item_id") or deal.get("itemId") or "").strip()
         deal_id = str(deal.get("playerok_deal_id") or deal.get("deal_id") or deal.get("id") or "").strip()
@@ -2151,6 +2169,9 @@ class PluginManager:
         if mapping.get("updated_at", "") > paid.paid_at:
             return {"status": "skipped", "reason": "mapping_created_after_payment"}
 
+        blocked = await self._kosell_deal_block(playerok_client, deal_id)
+        if blocked:
+            return blocked
         # Opaque stable customer namespace; no Playerok buyer ID is stored in this fulfillment record.
         buyer_digest = hashlib.sha256(f"{ctx.user_id}:{connection_id}:{buyer_id}".encode()).hexdigest()[:48]
         buyer_ref = f"po_{buyer_digest}"
@@ -2162,7 +2183,7 @@ class PluginManager:
             return {"status": "failed", "error_code": row.get("error_code", "")}
         if row["status"] in {"sending", "unknown"} and row.get("issue_id"):
             return {"status": "unknown", "reason": "previous_delivery_outcome_requires_manual_check"}
-        return await self.kosell_offline_resume_fulfillment(ctx, playerok_client, deal_id, created=created)
+        return await self._resume_verified_offline(ctx, playerok_client, deal_id, created=created)
 
     async def kosell_auto_fulfill(self, ctx: UserContext, playerok_client, deal: dict) -> dict:
         """Fulfill a mapped PAID Playerok order with KOSell; safe on replay and startup history sync."""
@@ -2171,6 +2192,8 @@ class PluginManager:
             return {"status": "denied", "reason": "feature_disabled"}
         if str(deal.get("direction", "")).upper() != "OUT" or str(deal.get("status", "")).upper() != "PAID":
             return {"status": "skipped", "reason": "not_paid_outgoing"}
+        if requires_manual_delivery(deal):
+            return {"status": "needs_review", "reason": QUANTITY_REVIEW}
         item_id = str(deal.get("item_id") or deal.get("itemId") or "").strip()
         deal_id = str(deal.get("playerok_deal_id") or deal.get("deal_id") or deal.get("id") or "").strip()
         chat_id = str(deal.get("chat_id") or deal.get("chatId") or "").strip()
@@ -2196,6 +2219,9 @@ class PluginManager:
                     or (offline_mapping and offline_mapping.get("enabled"))):
                 return {"status": "skipped", "reason": "mapping_created_after_payment"}
             return {"status": "not_mapped"}
+        blocked = await self._kosell_deal_block(playerok_client, deal_id)
+        if blocked:
+            return blocked
         mapping = rental_mapping
         operation_key = str(uuid.uuid5(uuid.NAMESPACE_URL,
             f"playerok-assistant:kosell:{ctx.user_id}:{connection_id}:{deal_id}"))

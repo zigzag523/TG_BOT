@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from core.deal_safety import requires_manual_delivery
 from core.permissions import Feature, UserContext
 from modules.customer_delivery import resolve_template
 from playerok.ports import PlayerokWritePort
@@ -63,6 +64,8 @@ class AutoConfirm:
             return "skipped"
         if deal.get("direction") != "OUT":
             return "skipped"
+        if requires_manual_delivery(deal):
+            return "needs_review"
         incoming_status = str(deal.get("status") or "").upper()
         if incoming_status not in {"PAID", "SENT"}:
             return "skipped"
@@ -97,6 +100,8 @@ class AutoConfirm:
 
         try:
             fresh = await client.get_deal(deal_id)
+            if requires_manual_delivery(fresh):
+                return "needs_review"
             if fresh.get("direction") != "OUT":
                 await asyncio.to_thread(ctx.scope.release_event, "auto_confirm", deal_id)
                 return "stale"
@@ -113,9 +118,13 @@ class AutoConfirm:
                     await asyncio.to_thread(ctx.scope.release_event, "auto_confirm", deal_id)
                     return "delivery_pending"
                 sent = await client.mark_deal_sent(deal_id)
+                if requires_manual_delivery(sent):
+                    return "needs_review"
                 if sent.get("status") != "SENT":
                     raise RuntimeError("sent_status_not_verified")
                 fresh = await client.get_deal(deal_id)
+                if requires_manual_delivery(fresh):
+                    return "needs_review"
                 if fresh.get("direction") != "OUT" or (item_id and str(fresh.get("item_id") or "") != item_id):
                     await asyncio.to_thread(ctx.scope.release_event, "auto_confirm", deal_id)
                     return "stale"

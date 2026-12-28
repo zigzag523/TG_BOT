@@ -9,6 +9,7 @@ import re
 from datetime import timedelta
 from typing import Any
 
+from core.deal_safety import QUANTITY_REVIEW, requires_manual_delivery
 from core.permissions import Feature, UserContext
 from core.secret_store import SecretStoreError
 from playerok.ports import PlayerokWritePort
@@ -259,12 +260,19 @@ class CustomerDelivery:
         deal_id, item_id, chat_id = (str(deal.get(k) or "") for k in ("id", "item_id", "chat_id"))
         if not deal_id or not item_id or not chat_id:
             return "incomplete"
-        name = deal.get("item_name") or (await client.get_deal(deal_id)).get("item_name", "")
+        if requires_manual_delivery(deal):
+            return "needs_review"
+        details = deal if deal.get("item_name") else await client.get_deal(deal_id)
+        if requires_manual_delivery(details):
+            return "needs_review"
+        name = details.get("item_name", "")
         template = await resolve_template(ctx, item_id, name)
         if not template or not template.get("enabled"):
             return "not_configured"
         stock_key = str(template["item_id"])
         fresh = await client.get_deal(deal_id)
+        if requires_manual_delivery(fresh):
+            return "needs_review"
         if (fresh.get("direction") != "OUT" or fresh.get("status") not in ("PAID", "SENT")
                 or str(fresh.get("item_id") or "") != item_id
                 or (fresh.get("chat_id") and str(fresh["chat_id"]) != chat_id)):
@@ -380,6 +388,11 @@ class CustomerDelivery:
                 await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "failed", type(error).__name__)
                 if type(error).__name__ in {"ClientAuthError", "ClientRateLimited"}:
                     break
+                continue
+            if requires_manual_delivery(fresh):
+                await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
+                                        "unknown", QUANTITY_REVIEW, None, ctx.scope.connection_id)
+                await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "skipped", QUANTITY_REVIEW)
                 continue
             valid = (
                 fresh.get("direction") == "OUT"

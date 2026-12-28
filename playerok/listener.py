@@ -12,6 +12,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from typing import Awaitable, Callable
 
+from core.deal_safety import requires_manual_delivery
 from core.connections import (ClientAuthError, ClientError, ClientRateLimited, ClientTransientError, ConnectionManager, ConnectionNotFound)
 from modules.chat_resolver import resolve_chat_id
 from core.permissions import Feature, PermissionService, UserContext
@@ -453,6 +454,8 @@ class ListenerManager:
                             if not deal_id:
                                 continue
                             fresh_candidate = await client.get_deal(deal_id)
+                            if requires_manual_delivery(fresh_candidate):
+                                continue
                             if fresh_candidate.get("direction") != "OUT" or fresh_candidate.get("status") not in {"PAID", "SENT"}:
                                 continue
                             if await self.plugin_manager.is_kosell_mapped(confirm_ctx, fresh_candidate):
@@ -570,7 +573,8 @@ class ListenerManager:
                 async def on_deal(deal: dict) -> None:
                     result = await asyncio.to_thread(ingest_deal, ctx.scope, deal)
                     log.info("Сделка записана (user_id=%s): %s", ctx.user_id, result)
-                    if self.event_workflows is not None and deal.get("direction") == "OUT":
+                    manual = deal.get("direction") == "OUT" and requires_manual_delivery(deal)
+                    if not manual and self.event_workflows is not None and deal.get("direction") == "OUT":
                         try:
                             workflow_ctx = self.perms.authorize(
                                 ctx.telegram_id, Feature.AUTOMATION_REPEAT, audit=False
@@ -587,7 +591,7 @@ class ListenerManager:
                         if chat_id:
                             deal = {**deal, "chat_id": chat_id}
                     # Отдельный текстовый ответ после оплаты — не считается фактом выдачи товара.
-                    if self.auto_replies is not None and isinstance(deal.get("review"), dict):
+                    if not manual and self.auto_replies is not None and isinstance(deal.get("review"), dict):
                         try:
                             review_ctx = self.perms.authorize(ctx.telegram_id, Feature.AUTOREPLY).for_connection(connection_id)
                         except Exception:
@@ -599,7 +603,7 @@ class ListenerManager:
                                 raise
                             except Exception as error:  # noqa: BLE001
                                 log.error("review auto reply: %s", type(error).__name__)
-                    if self.auto_replies is not None and deal.get("status") == "PAID":
+                    if not manual and self.auto_replies is not None and deal.get("status") == "PAID":
                         try:
                             paid_ctx = self.perms.authorize(ctx.telegram_id, Feature.AUTOREPLY).for_connection(connection_id)
                         except Exception:
@@ -611,7 +615,7 @@ class ListenerManager:
                                 raise
                             except Exception as error:  # noqa: BLE001
                                 log.error("paid auto reply: %s", type(error).__name__)
-                    if self.auto_replies is not None and deal.get("status") in ("SENT", "CONFIRMED", "ROLLED_BACK", "REFUNDED", "REFUND", "FAILED", "CANCELLED", "CANCELED"):
+                    if not manual and self.auto_replies is not None and deal.get("status") in ("SENT", "CONFIRMED", "ROLLED_BACK", "REFUNDED", "REFUND", "FAILED", "CANCELLED", "CANCELED"):
                         try:
                             reply_ctx = self.perms.authorize(ctx.telegram_id, Feature.AUTOREPLY).for_connection(connection_id)
                         except Exception:
@@ -632,6 +636,8 @@ class ListenerManager:
                             raise
                         except Exception as error:   # noqa: BLE001
                             log.error("notifier: %s", type(error).__name__)
+                    if manual:
+                        return
                     delivery_verified = False
                     if self.delivery is not None and ctx.is_owner and deal.get("status") in ("PAID", "SENT"):
                         try:

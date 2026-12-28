@@ -82,6 +82,22 @@ class DeliveryBase(ServiceBase, unittest.IsolatedAsyncioTestCase):
 
 
 class TestDelivery(DeliveryBase):
+    async def test_quantity_new_and_pending_license(self):
+        deal = mk("d1")
+        self.assertEqual(await self.ev(dict(deal, quantity={})), "needs_review")
+        self.assertEqual(await self.ev(deal, put=False), "needs_review")
+        self.assertEqual(self.n_licenses(), 0)
+        DeliveryClient.send_errors = [ClientRateLimited()]
+        self.assertEqual(await self.ev(deal), "issued")
+        ref = self.repo.get_delivery("d1")["code_ref"]
+        DeliveryClient.deals["d1"]["quantity"] = {"quantity": 2}
+        self.now += timedelta(minutes=2)
+        await self.delivery.retry_due(self.ctx, self.client)
+        row = self.repo.get_delivery("d1")
+        self.assertEqual((row["status"], row["code_ref"]), ("unknown", ref))
+        self.assertEqual(DeliveryClient.sent, [])
+        self.assertEqual(self.n_licenses(), 1)
+
     async def test_success_code_works_and_secret_cleared(self):
         self.assertEqual(await self.ev(mk("d1")), "issued")
         self.assertEqual(len(DeliveryClient.sent), 1)

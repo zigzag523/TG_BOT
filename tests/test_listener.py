@@ -120,6 +120,24 @@ class ListenerBase(ServiceBase, unittest.IsolatedAsyncioTestCase):
 
 
 class TestListener(ListenerBase):
+    async def test_quantity_recorded_and_notified_without_automation(self):
+        from unittest.mock import AsyncMock
+
+        self.give(A, Plan.ULTRA, 30)
+        self.lm.notifier = AsyncMock()
+        self.lm.customer_delivery = AsyncMock()
+        self.lm.auto_replies = AsyncMock()
+        self.lm.auto_confirm = AutoConfirm()
+        await self.lm.auto_confirm.set_enabled(self.perms.authorize(A, Feature.AUTO_CONFIRM), True)
+        paid = dict(deal("bulk", "PAID"), quantity={"quantity": 2}, item_id="i", chat_id="chat")
+        self.factory.runs["tokA"] = [[paid]]
+        await self.lm.start(self.ctx[A], self.cid[A])
+        self.assertTrue(await until(lambda: self.lm.notifier.on_deal.await_count > 0))
+        self.assertEqual(self.ctx[A].scope.get_deal_by_playerok_id("bulk").status, "PAID")
+        self.lm.customer_delivery.handle.assert_not_awaited()
+        self.lm.auto_replies.handle_paid.assert_not_awaited()
+        self.assertEqual(self.factory.clients["tokA"].deals["bulk"]["status"], "PAID")
+
     async def test_real_delivery_triggers_paid_reply_then_sent_and_auto_confirm(self):
         self.give(A, Plan.ULTRA, 30)
         ctx = self.perms.authorize(A, Feature.AUTO_CONFIRM)

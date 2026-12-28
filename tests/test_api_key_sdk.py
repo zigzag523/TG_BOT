@@ -7,10 +7,10 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 from PlayerokAPI import Account
-from PlayerokAPI.types import Chat
+from PlayerokAPI.types import Chat, Deal
 
 from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited, ClientTransientError
-from playerok.client import PlayerokClientFactory
+from playerok.client import PlayerokClientFactory, _deal_dict
 from tests.test_connect_flow import KEY
 
 
@@ -49,6 +49,54 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.sdk.ws.url, "wss://public-api.playerok.com/v2/graphql")
             self.assertEqual(self.sdk.ws._init_params()["Authorization"], "Bearer " + KEY)
         self.assertTrue({"viewer", "viewerBalance", "MyItemsWithMetrics", "DealsWithUpdatedAt", "Chats"} <= set(calls))
+
+    async def test_quantity_scoped_history_and_detail(self):
+        marker = {"quantity": 2, "step": "ONE", "stepPriceMinor": 100, "totalMinor": 200, "unitName": "pcs"}
+        row = {"id": "d", "status": "PAID", "direction": "OUT", "quantity": marker,
+               "item": {"id": "i", "name": "pack"}, "transaction": {"value": 2}}
+        self.assertEqual(_deal_dict(Deal.from_dict(row))["quantity"], marker)
+        for malformed in ({}, 0, False, {"quantity": 0}):
+            self.assertIsNotNone(_deal_dict(Deal.from_dict(dict(row, quantity=malformed))).get("quantity"))
+        self.assertIsNone(_deal_dict(Deal.from_dict(dict(row, quantity=None))).get("quantity"))
+        pages = []
+
+        async def send(request, **kwargs):
+            body = json.loads(request.content)
+            op = body["operationName"]
+            data = {"viewer": {"id": "seller"}}
+            if op != "viewer":
+                self.assertIn("quantity { quantity step stepPriceMinor totalMinor unitName }", body["query"])
+                if op == "DealsWithUpdatedAt":
+                    variables = body["variables"]
+                    if variables["filter"] != {"userId": "seller", "direction": "OUT"}:
+                        return httpx.Response(403, request=request)
+                    pages.append(variables["pagination"])
+                    data = {"deals": {"edges": [{"node": row}], "pageInfo": {
+                        "hasNextPage": len(pages) == 1, "endCursor": "next"}}}
+                else:
+                    self.assertEqual(op, "DealWithUpdatedAt")
+                    data = {"deal": row}
+            return httpx.Response(200, request=request, json={"data": data})
+
+        with (patch.object(self.sdk.http.client, "send", send),
+              patch.object(self.client, "_deals_from_chats") as fallback):
+            page = await self.client.list_my_deals(first=100)
+            self.assertEqual(page["items"][0]["quantity"], marker)
+            self.assertTrue(page["has_next"])
+            self.assertFalse((await self.client.list_my_deals(page["end_cursor"], 50))["has_next"])
+            self.assertEqual((await self.client.get_deal("d"))["quantity"], marker)
+            for method in (self.client.mark_deal_sent, self.client.confirm_deal):
+                with self.assertRaises(ClientTransientError):
+                    await method("d")
+            fallback.assert_not_called()
+        self.assertEqual(pages, [{"first": 24, "after": None}, {"first": 24, "after": "next"}])
+
+    async def test_history_requires_identity(self):
+        with (patch.object(self.sdk, "get_me", return_value=SimpleNamespace(id=None)),
+              patch.object(self.sdk.http.client, "send") as send):
+            with self.assertRaises(ClientTransientError):
+                await self.client.list_my_deals()
+            send.assert_not_called()
 
     async def test_statuses_do_not_replay_or_leak(self):
         for status, kind in [(401, ClientAuthError), (403, ClientForbidden),

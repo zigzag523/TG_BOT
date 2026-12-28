@@ -93,6 +93,7 @@ _DEAL_FIELDS_WITH_UPDATED_AT = """
 id status prevStatus statusDescription direction hasProblem obtaining
 commentFromBuyer isAutomated createdAt updatedAt completedAt statusExpirationDate
 reportProblemEnabled
+quantity { quantity step stepPriceMinor totalMinor unitName }
 obtainingMask { masked canReveal }
 gameCategoryWarnings { id title text status gameCategoryId obtainingTypeId }
 obtainingTypeWarnings { id title text status gameCategoryId obtainingTypeId }
@@ -340,7 +341,18 @@ def _deal_dict(deal) -> dict | None:
     if not buyer_name:
         buyer_name = " ".join(str(_value(buyer, key, "") or "").strip()
                               for key in ("first_name", "last_name")).strip()[:160] or None
+    quantity = _value(deal, "quantity")
+    if quantity is None:
+        quantity = _value(_value(deal, "raw"), "quantity")
+    marker = {}
+    if quantity is not None:
+        marker["quantity"] = {
+            key: _value(quantity, key, _value(quantity, attr))
+            for key, attr in (("quantity", "quantity"), ("step", "step"), ("stepPriceMinor", "step_price_minor"),
+                              ("totalMinor", "total_minor"), ("unitName", "unit_name"))
+        }
     return {
+        **marker,
         "id": str(_value(deal, "id", "") or ""),
         "status": status,
         "direction": _enum(_value(deal, "direction")),
@@ -1738,16 +1750,20 @@ class PlayerokClient:
 
     async def list_my_deals(self, cursor: str | None = None, first: int = 20) -> dict:
         """История исходящих сделок с updatedAt для корректного учёта возвратов."""
+        deals_api = getattr(self._account, "deals", None)
+        graphql = getattr(self._account, "graphql", None) or getattr(deals_api, "_graphql", None)
+        execute = getattr(graphql, "execute", None)
+        safe_first = max(1, min(int(first), 24))
+        if callable(execute):
+            seller_id = await self._my_id()
+            if not seller_id:
+                raise ClientTransientError("Не удалось определить продавца.")
         try:
-            deals_api = getattr(self._account, "deals", None)
-            graphql = getattr(self._account, "graphql", None) or getattr(deals_api, "_graphql", None)
-            execute = getattr(graphql, "execute", None)
-            safe_first = max(1, min(int(first), 100))
             if callable(execute):
                 response = await self._api_call(
                     execute,
                     _DEALS_WITH_UPDATED_AT_QUERY,
-                    {"filter": {"direction": "OUT"},
+                    {"filter": {"direction": "OUT", "userId": seller_id},
                      "pagination": {"first": safe_first, "after": cursor}},
                     operation_name="DealsWithUpdatedAt", auth=True,
                 )
@@ -1772,7 +1788,7 @@ class PlayerokClient:
             translated = _translate(error)
             if isinstance(translated, ClientForbidden):
                 # Forbidden deals.search is a supported limitation; recover via chats.
-                return await self._deals_from_chats(cursor, first)
+                return await self._deals_from_chats(cursor, safe_first)
             raise translated from None
 
         if not isinstance(raw_deals, list):
@@ -1814,7 +1830,7 @@ class PlayerokClient:
             # Дополнительная карточка закрыта: оставляем недостающие данные неизвестными.
             pass
         if full:
-            for field in ("completed_at", "created_at", "refund_at", "item_name", "item_id", "item_price"):
+            for field in ("quantity", "completed_at", "created_at", "refund_at", "item_name", "item_id", "item_price"):
                 value = full.get(field)
                 if value not in (None, ""):
                     deal[field] = value
@@ -2268,6 +2284,8 @@ class PlayerokClient:
         """Фиксирует отправку товара продавцом только для свежей оплаченной исходящей сделки."""
         try:
             deal = await self.get_deal(deal_id)
+            if deal.get("quantity") is not None:
+                raise ClientTransientError("Количественная сделка требует ручной проверки.")
             if deal.get("direction") != "OUT":
                 raise ClientTransientError("Отправить можно только исходящую сделку.")
             status = str(deal.get("status") or "").upper()
@@ -2291,10 +2309,12 @@ class PlayerokClient:
         except Exception as error:  # noqa: BLE001 — запрос мутации не повторяем автоматически
             raise _translate(error) from None
 
-    async def confirm_deal(self, deal_id: str) -> dict:
+    async def confirm_deal(self, deal_id: str, *, manual: bool = False) -> dict:
         """Подтверждает только свежую исходящую сделку в статусе SENT."""
         try:
             deal = await self.get_deal(deal_id)
+            if not manual and deal.get("quantity") is not None:
+                raise ClientTransientError("Количественная сделка требует ручной проверки.")
             if deal.get("direction") != "OUT" or deal.get("status") != "SENT":
                 raise ClientTransientError("Подтвердить можно только исходящую сделку в статусе SENT.")
             raw = await self._api_call(

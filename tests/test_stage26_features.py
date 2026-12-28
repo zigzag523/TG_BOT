@@ -199,6 +199,36 @@ class TestStage26Features(Base):
             self.assertNotIn("pass-secret-value", str(queued))
         asyncio.run(scenario())
 
+    def test_quantity_blocks_customer_stock_retry_and_confirmation(self):
+        async def scenario():
+            ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
+            service = CustomerDelivery(self.secrets, self.repo)
+            await service.add_item(ctx, self.client, "item-1", "fixture")
+            await service.add_stock(ctx, "item-1", ["one", "two"])
+            available = ctx.scope.customer_delivery_stock_available_ids("item-1")
+            event = dict(self.client.deals["deal-1"], item_name="Demo")
+            fresh = self.client.deals["deal-1"]
+            fresh["quantity"] = {}
+            for incoming in (fresh, event):
+                self.assertEqual(await service.handle(ctx, self.client, incoming), "needs_review")
+            self.assertEqual(ctx.scope.customer_delivery_stock_available_ids("item-1"), available)
+            delivery, _ = self.repo.begin_customer_delivery(ctx.user_id, "deal-1", "item-1", "chat-1",
+                                                            "fixture", connection_id=ctx.scope.connection_id)
+            self.repo.finish_customer_delivery(delivery, ctx.user_id, "failed", connection_id=ctx.scope.connection_id)
+            before = self.repo.get_customer_delivery(ctx.user_id, "deal-1")
+            self.assertEqual(await service.retry_failed(ctx, self.client), 0)
+            after = self.repo.get_customer_delivery(ctx.user_id, "deal-1")
+            self.assertEqual((after["status"], after["secret_ref"]), ("unknown", before["secret_ref"]))
+            self.assertEqual(self.client.messages, [])
+            confirm = AutoConfirm()
+            ctx = self.perms.authorize(A, Feature.AUTO_CONFIRM)
+            await confirm.set_enabled(ctx, True)
+            for incoming in (fresh, event):
+                self.assertEqual(await confirm.handle_delivered(ctx, self.client, incoming), "needs_review")
+            self.assertEqual(fresh["status"], "PAID")
+            self.assertEqual(self.client.confirmed, [])
+        asyncio.run(scenario())
+
     def test_auto_confirm_requires_sent_and_opt_in_and_is_idempotent(self):
         async def scenario():
             ctx = self.perms.authorize(A, Feature.AUTO_CONFIRM)

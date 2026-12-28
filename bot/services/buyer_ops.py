@@ -340,7 +340,10 @@ class BuyerOpsMixin:
             try:
                 if progress:
                     await progress("✅ Передаю подтверждение Playerok…")
-                result = await client.confirm_deal(deal_id)
+                if deal.get("quantity") is not None:
+                    result = await client.confirm_deal(deal_id, manual=True)
+                else:
+                    result = await client.confirm_deal(deal_id)
                 if result.get("status") != "CONFIRMED":
                     raise RuntimeError("Playerok не подтвердил статус сделки")
             except BaseException:
