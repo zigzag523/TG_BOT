@@ -1,11 +1,13 @@
 """Offline SDK integration. No live credentials or requests."""
+import asyncio
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 from PlayerokAPI import Account
-from PlayerokAPI.updater.listener import Listener
+from PlayerokAPI.types import Chat
 
 from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited, ClientTransientError
 from playerok.client import PlayerokClientFactory
@@ -19,7 +21,7 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.client.close)
         self.sdk = self.client._account
 
-    async def test_v2_account_items_deals_chats_and_listener(self):
+    async def test_v2_account_items_deals_chats_and_history(self):
         calls = []
 
         async def send(request, **kwargs):
@@ -44,9 +46,6 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
             await self.client.list_chats()
             self.assertEqual((await self.client.get_chat("chat"))["messages"], [])
             await self.client.list_transactions()
-            with patch.object(Listener, "run", new_callable=AsyncMock) as run:
-                await self.client.run_deal_events(AsyncMock(), AsyncMock())
-                run.assert_awaited_once()
             self.assertEqual(self.sdk.ws.url, "wss://public-api.playerok.com/v2/graphql")
             self.assertEqual(self.sdk.ws._init_params()["Authorization"], "Bearer " + KEY)
         self.assertTrue({"viewer", "viewerBalance", "MyItemsWithMetrics", "DealsWithUpdatedAt", "Chats"} <= set(calls))
@@ -63,7 +62,6 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(KEY, str(result.exception))
 
     async def test_foreign_socket_gets_no_init_frame(self):
-        from types import SimpleNamespace
         socket = AsyncMock()
         socket.request = SimpleNamespace(headers={"Host": "example.org"}, path="/v2/graphql")
         with patch("websockets.asyncio.client.connect.__await__", lambda _: self._socket(socket).__await__()):
@@ -74,3 +72,52 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
 
     async def _socket(self, value):
         return value
+
+    async def test_listener_delivers_only_resolved_inbound_message(self):
+        rows = [
+            {"id": "unknown", "text": "lost", "user": {"id": "buyer"}},
+            {"id": "system", "text": "{{ITEM_SENT}}", "user": {"id": "buyer"}, "deal": {"id": "deal"}},
+            {"id": "notice", "text": "{{ITEM_SENT}}", "user": {"id": "buyer"}},
+            {"id": "mine", "text": "outgoing", "user": {"id": "seller"}},
+            {"id": "incoming", "text": "hello", "user": {"id": "buyer"}},
+        ]
+
+        async def subscribe(query, variables, *, operation_name):
+            if operation_name == "chatMessageCreated":
+                for row in rows:
+                    yield {"chatMessageCreated": row}
+            await asyncio.Event().wait()
+
+        # Real SDK ChatLookup must match message IDs, never guess by sender.
+        pages = [[]] + [[Chat.from_dict({"id": "chat-" + row["id"], "lastMessage": row})]
+                        for row in rows[1:]]
+        received = []
+        delivered = asyncio.Event()
+
+        async def on_message(message):
+            received.append(message)
+            if message["id"] == "incoming":
+                delivered.set()
+
+        with (patch.object(self.sdk.ws, "subscribe", subscribe),
+              patch.object(self.sdk, "get_me", return_value=SimpleNamespace(id="seller")),
+              patch("PlayerokAPI.updater.chat_lookup.RETRY_DELAYS", (0,)),
+              patch.object(self.sdk.chats, "search", side_effect=pages) as search,
+              patch.object(self.sdk.chats, "send") as send):
+            task = asyncio.create_task(self.client.run_deal_events(AsyncMock(), on_message))
+            try:
+                await asyncio.wait_for(delivered.wait(), 3)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            self.assertEqual(search.await_count, len(rows))
+            send.assert_not_called()
+        self.assertEqual([(m["id"], m["chat_id"], m["author_id"], m["text"]) for m in received],
+                         [("incoming", "chat-incoming", "buyer", "hello")])
+
+    async def test_removed_item_rating_has_no_request_or_synthetic_value(self):
+        with patch.object(self.sdk.http.client, "send") as send:
+            stats = await self.client.get_item_testimonial_stats("item")
+            send.assert_not_called()
+        self.assertEqual(stats, {"available": False, "reviews_count": None, "rating": None})

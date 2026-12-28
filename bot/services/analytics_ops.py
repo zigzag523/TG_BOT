@@ -34,6 +34,8 @@ class AnalyticsOpsMixin:
             if not owner_id or owner_id != own_id:
                 raise AccessDenied("item_not_owned", "Статистика доступна только для ваших карточек.")
         stats = await client.get_item_testimonial_stats(item_key)
+        if stats.get("available") is False:
+            return {"item_id": item_key, "available": False, "reviews_count": None, "rating": None}
         return {"item_id": item_key, "reviews_count": stats.get("reviews_count"),
                 "rating": stats.get("rating"), "source": "Playerok"}
     async def miniapp_analytics(self, telegram_id: int) -> dict:

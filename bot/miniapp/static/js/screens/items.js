@@ -347,6 +347,11 @@ export function paintItems() {
     button.disabled = true; box.innerHTML = `<div class="muted">Загружаем отзывы и оценку товара из Playerok…</div>`;
     try {
       const stats = await api(`/api/items/${encodeURIComponent(button.dataset.itemStats)}/testimonial-stats`);
+      if (stats.available === false) {
+        button.hidden = true;
+        box.textContent = "Playerok не предоставляет статистику отзывов по отдельному товару.";
+        return;
+      }
       box.innerHTML = `<div class="kpi-grid">${metric("Отзывов по товару", stats.reviews_count == null ? "Нет данных" : number(stats.reviews_count))}${metric("Рейтинг товара", stats.rating == null ? "Нет оценок" : `${Number(stats.rating).toFixed(2)} / 5`)}</div>`;
     } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
     finally { button.disabled = false; }

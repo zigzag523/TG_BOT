@@ -235,7 +235,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([field["id"] for field in fields], ["field-1"])
         self.assertEqual(calls["fields"], ("cat-1", "obt-1", 24))
 
-    async def test_catalog_uses_playerokapi_030_games_namespace_end_to_end(self):
+    async def test_catalog_uses_playerokapi_061_games_namespace_end_to_end(self):
         import contextlib
         from types import SimpleNamespace
         from playerok.client import PlayerokClient
@@ -330,7 +330,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["id"] for row in result], ["own-obt-1"])
         self.assertEqual(calls, [("my_items", "cat-own", 24), ("get_item", "own-item-1")])
 
-    async def test_obtaining_types_403_uses_playerokapi_030_items_search_for_own_cards(self):
+    async def test_obtaining_types_403_uses_playerokapi_061_items_search_for_own_cards(self):
         import contextlib
         from types import SimpleNamespace
         from core.connections import ClientForbidden
@@ -679,7 +679,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page["items"][0]["value"], "0")
         self.assertEqual(page["items"][0]["fee"], "0")
 
-    async def test_reviews_and_transactions_use_playerokapi_030_namespaces(self):
+    async def test_reviews_and_transactions_use_playerokapi_061_namespaces(self):
         import contextlib
         from types import SimpleNamespace
         from playerok.client import PlayerokClient
@@ -1043,7 +1043,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent[0][0], ("chat-1",))
         self.assertEqual(sent[0][1]["images"][0].content, b"\x89PNG\r\n\x1a\nimg")
 
-    async def test_public_user_profile_uses_playerok_030_viewer_contract(self):
+    async def test_public_user_profile_uses_playerok_061_viewer_contract(self):
         import contextlib
         from types import SimpleNamespace
         from playerok.client import PlayerokClient
@@ -1244,7 +1244,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
             await client.edit_item("item-1", {"price": 25.0})
         self.assertEqual(lib.Account.instances[0].items.current.price, 10)
 
-    async def test_create_remove_item_and_confirm_deal_use_playerokapi_030_methods(self):
+    async def test_create_remove_item_and_confirm_deal_use_playerokapi_061_methods(self):
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
         client = await PlayerokClientFactory().create("plk_test")
@@ -1377,7 +1377,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
             captured.update(query=query, variables=variables, operation_name=operation_name)
             return {"items": {
                 "edges": [{"node": {
-                    # PlayerokAPI 0.3.0 uses MyItemProfile as the list typename.
+                    # PlayerokAPI 0.6.1 uses MyItemProfile as the list typename.
                     "__typename": "MyItemProfile", "id": "item-7", "name": "Test",
                     "price": 100, "rawPrice": 100, "status": "APPROVED",
                     "user": {"id": "seller-7"}, "viewsCounter": 1234,

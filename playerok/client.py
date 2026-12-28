@@ -393,6 +393,10 @@ def _message_dict(message, me_id: str) -> dict | None:
     Свои, системные, автоответы и рассылки отбрасываются (как в good37)."""
     if message is None or any(getattr(message, f, False) for f in ("is_system", "is_auto_response", "is_bulk_messaging")):
         return None
+    chat_id = str(_value(message, "chat_id", "") or "").strip()
+    # Don't route unresolved events or reply to a deal notice missing its deal metadata.
+    if not chat_id or str(_value(message, "text", "") or "").strip() == "{{ITEM_SENT}}":
+        return None
     author_obj = _value(message, "author", None) or _value(message, "user", None)
     author = str(_value(message, "author_id", None) or _value(author_obj, "id", "") or "")
     if me_id and author == me_id:
@@ -402,7 +406,7 @@ def _message_dict(message, me_id: str) -> dict | None:
     if not buyer_name:
         buyer_name = " ".join(str(_value(author_obj, key, "") or "").strip()
                               for key in ("first_name", "last_name")).strip()[:160] or None
-    return {"id": str(_value(message, "id", "") or ""), "chat_id": str(_value(message, "chat_id", "") or ""),
+    return {"id": str(_value(message, "id", "") or ""), "chat_id": chat_id,
             "text": str(_value(message, "text", "") or ""), "author_id": author,
             "buyer_name": buyer_name, "buyer_username": username}
 
@@ -2621,7 +2625,7 @@ class PlayerokClient:
         try:
             method = getattr(self._account.items, "testimonial_stat", None)
             if not callable(method):
-                raise ClientTransientError("В установленном PlayerokAPI недоступна статистика отзывов товара.")
+                return {"available": False, "reviews_count": None, "rating": None}
             result = await self._api_call(method, str(item_id))
             if isinstance(result, (list, tuple)) and len(result) >= 2:
                 count_raw, rating_raw = result[0], result[1]
