@@ -10,7 +10,9 @@ from database.models import Plan
 
 from tests.base import A, B
 from tests.test_bot_service import ServiceBase
-from tests.test_connect_flow import CODE, EMAIL, TOKEN, FakeAuth
+from tests.test_connect_flow import KEY
+
+EMAIL = "test@example.org"
 from tools import check_playerok as cp
 
 
@@ -19,24 +21,21 @@ class TestConnectDiagnostics(ServiceBase, unittest.IsolatedAsyncioTestCase):
         super().setUp()
         self.give(A, Plan.START)
         self.give(B, Plan.START)
-        self.svc = BotService(self.repo, self.perms, self.users, self.lic, self.mgr, self.config, auth=FakeAuth())
+        self.svc = BotService(self.repo, self.perms, self.users, self.lic, self.mgr, self.config)
 
     def test_hint_instead_of_silence_only_for_login_like_text(self):
-        self.assertIn("/connect", self.svc.not_waiting_hint(A, EMAIL).text)
-        self.assertIn("/connect", self.svc.not_waiting_hint(A, "123456").text)
+        self.assertIn("/connect", self.svc.not_waiting_hint(A, KEY).text)
         for other in ("привет", "как дела?", "", "12", "a b"):
             self.assertIsNone(self.svc.not_waiting_hint(A, other))
         self.svc.connect_begin(A)
-        self.assertIsNone(self.svc.not_waiting_hint(A, EMAIL))               # ввод ждём — подсказка не нужна
+        self.assertIsNone(self.svc.not_waiting_hint(A, KEY))               # ввод ждём — подсказка не нужна
 
     async def test_status_shows_version_and_step_per_user(self):
         t0 = self.svc.connect_status(A).text
         self.assertIn(BOT_VERSION, t0)
         self.assertIn("ввода не жду", t0)
         self.svc.connect_begin(A)
-        self.assertIn("жду ваш email", self.svc.connect_status(A).text)
-        await self.svc.connect_input(A, EMAIL)
-        self.assertIn("жду код из письма", self.svc.connect_status(A).text)
+        self.assertIn("жду API-ключ", self.svc.connect_status(A).text)
         self.assertIn("ввода не жду", self.svc.connect_status(B).text)       # состояние A у B не видно
         self.now += timedelta(minutes=11)
         self.assertIn("ввода не жду", self.svc.connect_status(A).text)
@@ -44,13 +43,10 @@ class TestConnectDiagnostics(ServiceBase, unittest.IsolatedAsyncioTestCase):
     async def test_every_step_is_logged_without_secrets(self):
         with self.assertLogs("bot.service", level="INFO") as logs:
             self.svc.connect_begin(A)
-            await self.svc.connect_input(A, EMAIL)
-            await self.svc.connect_input(A, CODE)
+            await self.svc.connect_input(A, KEY)
         text = "\n".join(logs.output)
-        for expected in ("жду email", "email принят", "Playerok принял запрос кода", "код получен"):
-            self.assertIn(expected, text)
-        for secret in (EMAIL, CODE, TOKEN):
-            self.assertNotIn(secret, text)
+        self.assertIn("completed", text)
+        self.assertNotIn(KEY, text)
 
 
 class TestCheckTool(unittest.TestCase):
@@ -84,20 +80,6 @@ class TestCheckTool(unittest.TestCase):
         res, out = self.run_capture(cp.check_tcp, [("IPv4", "1.2.3.4"), ("IPv6", "::1")], connector)
         self.assertEqual(res, {"IPv4": True, "IPv6": False})
         self.assertIn("TCP IPv6: ОШИБКА", out)
-
-    def test_send_otp_explains_status_and_never_prints_email(self):
-        mk = lambda status, data: SimpleNamespace(post=lambda url, json: SimpleNamespace(status_code=status, json=lambda: data))
-        for status, word in ((200, "письмо должно прийти"), (409, "уже отправлялся"), (429, "слишком много"), (403, "отклонён")):
-            _, out = self.run_capture(cp.check_send_otp, mk(status, {"code": "X"}), EMAIL)
-            self.assertIn(f"HTTP {status}", out)
-            self.assertIn(word, out)
-            self.assertNotIn(EMAIL, out)
-
-        def boom(url, json):
-            raise TimeoutError(EMAIL)
-        _, out = self.run_capture(cp.check_send_otp, SimpleNamespace(post=boom), EMAIL)
-        self.assertIn("ОШИБКА (TimeoutError)", out)
-        self.assertNotIn(EMAIL, out)
 
     def test_explain_gives_actionable_advice(self):
         _, out = self.run_capture(cp.explain, {"IPv4": False})

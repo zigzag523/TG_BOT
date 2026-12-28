@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js";
+import { api, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js";
 
 export function renderAccount() {
   const data = state.bootstrap.dashboard;
@@ -18,12 +18,24 @@ export function renderAccount() {
     </section>
     <div class="section-head"><div class="section-title">Подключения Playerok</div><div class="section-note">${(data.connections || []).length} шт.</div></div>
     <section class="panel">${connectionRows(data.connections, true)}</section>
+    <section class="panel" ${data.active_connection_status === "not_available" ? "hidden" : ""}>
+      <label for="key-target">Подключение Playerok</label>
+        <select id="key-target" class="field select-field">
+          <option value="">Новый аккаунт</option>
+          ${(data.connections || []).filter(row => row.status !== "disabled").map(row =>
+            `<option value="${Number(row.id)}">Заменить ключ · ${esc(row.label)}</option>`).join("")}
+        </select>
+        <label for="playerok-key">API-ключ Playerok</label>
+        <input id="playerok-key" type="password" class="field" placeholder="plk_…" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="1024">
+      <p class="muted">При смене способа входа выберите прежний аккаунт, чтобы сохранить настройки и историю.</p>
+      <button id="save-key" class="btn">Проверить и сохранить</button>
+    </section>
     <p class="muted" style="margin:8px 3px">Смена активного аккаунта переключает каталог, сделки, шаблоны выдачи и автоматизации. Подключить или переподключить аккаунт можно в Telegram-боте.</p>
     <div class="section-head"><div class="section-title">Состояние аккаунта Playerok</div><button id="seller-account-refresh" class="btn btn-quiet">Обновить</button></div>
     <section class="panel"><div id="seller-account-state"><div class="loader"></div><div class="muted">Загружаем профиль и состояние кошелька…</div></div></section>
     <div class="section-head"><div class="section-title">Доступные функции</div></div>
     <section class="panel">${(data.features || []).map((feature) => `<span class="tag" style="margin:3px">${esc(featureName(feature))}</span>`).join("") || `<div class="muted">Пока нет активных функций.</div>`}</section>
-    <div class="muted" style="margin:12px 3px">Подключить, отключить или переподключить аккаунт и изменить тариф можно через Telegram-бота. Секреты подключения не доступны в Mini App.</div>
+    <div class="muted" style="margin:12px 3px">Подключить, отключить или переподключить аккаунт и изменить тариф можно через Telegram-бота. Сохранённый ключ не отображается.</div>
     <div class="section-head"><div class="section-title">👥 Команда магазина</div><div class="section-note">Сотрудники и права</div></div>
     <section class="panel"><div id="team-settings"><div class="loader"></div><div class="muted">Загружаем команду…</div></div></section>
     <div class="section-head"><div class="section-title">🔔 Центр уведомлений</div><div class="section-note">Продажи · сообщения · инциденты · дайджест</div></div>
@@ -31,6 +43,26 @@ export function renderAccount() {
     <div class="section-head"><div class="section-title">🩺 Диагностика</div><div class="section-note">Без торговых изменений</div></div>
     <section class="panel"><div id="account-diagnostics"><div class="loader"></div><div class="muted">Проверяем локальное состояние…</div></div></section>`;
   bindConnectionSwitch();
+  document.getElementById("save-key").addEventListener("click", async event => {
+    const field = document.getElementById("playerok-key");
+    const target = document.getElementById("key-target").value;
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const request = api("/api/accounts/key", {
+        method: "POST", body: { api_key: field.value.trim(), connection_id: target ? Number(target) : null }
+      });
+      field.value = "";
+      const result = await request;
+      toast(result.message);
+      if (result.ok) await runAppAction("bootstrap");
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      field.value = "";
+      button.disabled = false;
+    }
+  });
   loadSellerAccount();
   document.getElementById("seller-account-refresh")?.addEventListener("click", loadSellerAccount);
   loadNotificationSettings();

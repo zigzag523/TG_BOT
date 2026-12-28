@@ -97,7 +97,7 @@ export async function api(path, options = {}) {
   const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     response = await fetch(path, {
-      method, cache: "no-store", credentials: "omit", headers,
+      method, cache: "no-store", credentials: "omit", redirect: "error", headers,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
       signal: controller.signal
     });

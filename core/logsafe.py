@@ -17,6 +17,7 @@ PATTERNS = (
 
 
 def redact(text: str) -> str:
+    text = re.sub(r"plk_[^\s\x22\x27]+", "[скрыто]", text)
     text = PATTERNS[0].sub("[скрыто]", text)
     text = PATTERNS[1].sub("[скрыто]", text)
     text = PATTERNS[2].sub(r"\1 [скрыто]", text)

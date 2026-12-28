@@ -1,8 +1,6 @@
 """Подключение аккаунта Playerok, переключение и отключение (P1-02).
 
 Публичный интерфейс не изменился: методы вызываются через `BotService` (mixin).
-Пароль не сохраняется, OTP живёт только в памяти, в логи и чат попадают лишь безопасные
-коды диагностики (`bot.safe_errors`). Ошибки 401/403/429 не маскируются под успех.
 """
 from __future__ import annotations
 
@@ -10,12 +8,12 @@ import asyncio
 import logging
 
 from bot.login_flow import (CONNECT_MAX_FAILURES, CONNECT_WINDOW, LOGIN_TTL,
-                            LoginState as _Login, schedule_close as _schedule_close)
+                            LoginState as _Login)
 from bot.replies import GENERIC_ERROR, Reply
 from bot.safe_errors import (connect_error_reply as _connect_error_reply,
                              log_connect_failure as _log_connect_failure)
 from bot.version import BOT_VERSION
-from core.connections import (ClientAuthError, ClientRateLimited, ClientTransientError,
+from core.connections import (ClientAuthError, ClientForbidden, ClientValidationError, ClientRateLimited, ClientTransientError,
                               ConnectionNotFound)
 from core.permissions import AccessDenied, Feature
 from database.repository import (ConnectionConflictError, ConnectionLimitError, account_label,
@@ -148,168 +146,108 @@ class AccountOpsMixin:
             return self.accounts(telegram_id)
         suffix = "" if ctx.team_role not in (None, "operator") else "\nОтключить: /disconnect"
         return Reply("🔗 Аккаунт Playerok: " + names.get(rows[0].status, rows[0].status) + "." + suffix)
-    def connect_begin(self, telegram_id: int) -> Reply:
-        stage = "authorize_user"
-        log.info("Playerok connect_begin stage=start telegram_id=%s auth_flow=SDK-0.3.0-auth_service", telegram_id)
+    def _connect_context(self, telegram_id: int):
+        ctx = self._team_operator_ctx(telegram_id)
         try:
-            ctx = self._team_operator_ctx(telegram_id)
-            try:
-                self.perms.authorize(telegram_id, Feature.ITEMS_LIST)
-            except AccessDenied:
-                # Без подписки вход разрешён только при ещё доступном пробном периоде.
-                if not (self.config.trial_days > 0 and ctx.scope.trial_eligible()):
-                    raise
-            stage = "load_accounts"
-            if self.auth is None:
-                return Reply("Подключение аккаунта сейчас недоступно.")
-            reauth_id = None
-            rows = ctx.scope.list_connections()
-            failed = [r for r in rows if r.status == "auth_failed"]
-            if failed:
-                reauth_id = next((r.id for r in failed if r.id == ctx.scope.connection_id), failed[0].id)
-            elif len(rows) >= self._conn_limit(ctx):
-                return Reply(f"Достигнут лимит аккаунтов на вашем тарифе: {self._conn_limit(ctx)}. "
-                             "Отключить лишний: /accounts.")
-            stage = "replace_login_state"
-            old = self._login.pop(telegram_id, None)
-            if old:
-                _schedule_close(old.session)
-            self._login[telegram_id] = _Login("email", self.repo.clock() + LOGIN_TTL, reauth_id=reauth_id)
-            log.info("Playerok connect_begin stage=email_wait user_id=%s: жду email", ctx.user_id)
-            log.info("Playerok connect_begin stage=ready user_id=%s reauth=%s accounts=%s limit=%s",
-                     ctx.user_id, bool(reauth_id), len(rows), self._conn_limit(ctx))
-            intro = "🔄 Playerok отклонил сохранённый доступ к вашему аккаунту. Войдите заново.\n\n" if reauth_id else ""
-            return Reply(intro + "🔗 Подключение аккаунта Playerok\n\n"
-                         "1) Отправьте email, на который зарегистрирован ваш аккаунт Playerok.\n"
-                         "2) Playerok пришлёт на него код — отправьте код мне.\n\n"
-                         "• Сообщения с email и кодом я сразу удаляю из чата.\n"
-                         "• Пароль не нужен. Код никому больше не сообщайте.\n"
-                         "• Если включена двухфакторная защита, понадобится код из приложения-аутентификатора.\n"
-                         "• Я сохраню только доступ к аккаунту, в зашифрованном виде; стереть его можно командой /disconnect.\n"
-                         "• Отмена: /cancel. Ожидание — 10 минут.")
-        except AccessDenied as error:
-            return Reply(f"🚫 {error}")
-        except Exception as error:  # noqa: BLE001
-            _log_connect_failure(stage, error)
-            return _connect_error_reply(stage, error)
-    def connect_status(self, telegram_id: int) -> Reply:
-        """/connect_status: версия бота и на каком шаге подключения находится пользователь."""
-        try:
-            ctx = self._ctx(telegram_id)
-        except AccessDenied as error:
-            return Reply(f"🚫 {error}")
-        state = self._login.get(telegram_id) if self.awaiting_input(telegram_id) else None
-        steps = {"email": "жду ваш email", "code": "жду код из письма", "twofactor": "жду код аутентификатора"}
-        left = max(0, int((state.expires - self.repo.clock()).total_seconds() // 60)) if state else 0
-        now = f"{steps.get(state.step, state.step)} (ещё ~{left} мин)" if state else "ввода не жду"
-        current = self._active_conn(ctx)
-        return Reply(f"ℹ️ Версия бота: {BOT_VERSION}\nПодключение Playerok: {current.status if current else 'нет'}\nСейчас: {now}")
-    async def _end_login(self, telegram_id: int) -> None:
-        state = self._login.pop(telegram_id, None)
-        if state and state.session is not None:
-            await state.session.close()
-    async def connect_input(self, telegram_id: int, text: str) -> Reply:
-        """Email/OTP. Весь путь входа находится под единым безопасным обработчиком исключений."""
-        stage = "state"
-        try:
-            if not self.awaiting_input(telegram_id):
-                return Reply("Сначала отправьте /connect.", delete_source=True)
-            state, text = self._login[telegram_id], (text or "").strip()
-            stage = "authorize_user"
-            ctx = self._team_operator_ctx(telegram_id)
             self.perms.authorize(telegram_id, Feature.ITEMS_LIST)
-            stage = "rate_limit_check"
-            since = self.repo.clock() - CONNECT_WINDOW
-            if self.repo.count_recent(ctx.user_id, "connect_submit", "fail", since) >= CONNECT_MAX_FAILURES:
-                await self._end_login(telegram_id)
-                return Reply("🔒 Слишком много неудачных попыток. Повторите позже.", delete_source=True)
-            stage = f"step_{state.step}"
-            log.info("Playerok connect_input stage=%s user_id=%s", state.step, ctx.user_id)
-            if state.step == "email":
-                return await self._step_email(ctx, state, telegram_id, text, since)
-            if state.step == "twofactor":
-                return await self._step_twofactor(ctx, state, telegram_id, text)
-            return await self._step_code(ctx, state, telegram_id, text)
         except AccessDenied as error:
-            try:
-                await self._end_login(telegram_id)
-            except Exception as cleanup_error:  # noqa: BLE001
-                _log_connect_failure("access_denied_cleanup", cleanup_error)
-            return Reply(f"🚫 {error}", delete_source=True)
-        except Exception as error:  # noqa: BLE001 — исключение не содержит email/OTP в логах
-            _log_connect_failure(stage, error)
-            try:
-                await self._end_login(telegram_id)
-            except Exception as cleanup_error:  # noqa: BLE001
-                _log_connect_failure("login_cleanup", cleanup_error)
-            return _connect_error_reply(stage, error)
-    async def _complete_login(self, ctx, state: _Login, telegram_id: int, token: str) -> Reply:
-        await self._end_login(telegram_id)            # сессию входа закрываем сразу
-        if state.reauth_id is not None:               # повторный вход: старое (отклонённое) подключение заменяем
-            try:
-                if self.listeners is not None:
-                    await self.listeners.stop_connection(state.reauth_id)
-                await self.connections.disconnect(ctx, state.reauth_id)
-            except Exception as error:   # noqa: BLE001
-                log.error("reauth_disconnect: %s", type(error).__name__)
-        return await self._finish_connect(ctx, token)
-    async def _finish_connect(self, ctx, token: str) -> Reply:
-        connection_id: int | None = None
-        try:
-            log.info("Playerok connect stage=save_secret user_id=%s", ctx.user_id)
-            connection_id = await self.connections.add_connection_async(ctx, token)
-            log.info("Playerok connect stage=validate_account user_id=%s connection_id=%s",
-                     ctx.user_id, connection_id)
-        except ConnectionLimitError:
-            return Reply("Достигнут лимит аккаунтов на вашем тарифе. Отключить лишний: /accounts.", delete_source=True)
-        except Exception as error:  # noqa: BLE001 — включая SecretStore и SQLite
-            _log_connect_failure("save_secret_or_connection_row", error)
-            return _connect_error_reply("save_secret", error)
+            if error.code != "no_subscription" or not (self.config.trial_days > 0 and ctx.scope.trial_eligible()):
+                raise
+        return ctx
 
+    def connect_begin(self, telegram_id: int, *, replace_active: bool = False) -> Reply:
+        try:
+            ctx = self._connect_context(telegram_id)
+            rows = ctx.scope.list_connections()
+            active = self._active_conn(ctx)
+            target = active if replace_active else None
+            if not target:
+                failed = [r for r in rows if r.status == "auth_failed"]
+                target = active if active in failed else next(iter(failed), None)
+            if not target and len(rows) >= self._conn_limit(ctx):
+                return Reply("Достигнут лимит аккаунтов. Для замены ключа активного аккаунта — /reauth.")
+            self._login[telegram_id] = _Login(self.repo.clock() + LOGIN_TTL, target.id if target else None)
+            action = f"Заменить ключ подключения №{target.id}" if target else "Добавить аккаунт"
+            return Reply(f"{action}. Откройте Mini App → Аккаунт → API-ключ Playerok. "
+                         "Если панель недоступна, отправьте ключ plk_… в этот личный чат. "
+                         "Я попробую удалить сообщение. Отмена /cancel. Ожидание 10 минут.")
+        except AccessDenied as error:
+            return Reply(f"🚫 {error}")
+
+    def connect_status(self, telegram_id: int) -> Reply:
+        try:
+            current = self._active_conn(self._ctx(telegram_id))
+        except AccessDenied as error:
+            return Reply(f"🚫 {error}")
+        now = "жду API-ключ" if self.awaiting_input(telegram_id) else "ввода не жду"
+        return Reply(f"Версия бота: {BOT_VERSION}\nPlayerok: {current.status if current else 'нет'}\nСейчас: {now}")
+
+    async def _end_login(self, telegram_id: int) -> None:
+        self._login.pop(telegram_id, None)
+
+    async def connect_input(self, telegram_id: int, text: str) -> Reply:
+        if not self.awaiting_input(telegram_id):
+            return Reply("Сначала отправьте /connect.", delete_source=True)
+        state = self._login.pop(telegram_id)
+        try:
+            return await self.submit_playerok_key(telegram_id, text, state.reauth_id)
+        except AccessDenied as error:
+            return Reply(f"🚫 {error}", delete_source=True)
+
+    async def submit_playerok_key(self, telegram_id: int, text: str, target: int | None) -> Reply:
+        from playerok.auth import api_key_from_secret
+
+        ctx = self._connect_context(telegram_id)
+        self._login.pop(telegram_id, None)
+        since = self.repo.clock() - CONNECT_WINDOW
+        if self.repo.count_recent(ctx.user_id, "connect_submit", "fail", since) >= CONNECT_MAX_FAILURES:
+            return Reply("🔒 Слишком много неудачных попыток. Повторите позже.", delete_source=True)
+        if target is None and len(ctx.scope.list_connections()) >= self._conn_limit(ctx):
+            return Reply("Достигнут лимит аккаунтов. Выберите замену ключа.", delete_source=True)
+        connection_id = None
         problem = None
         try:
-            await self.connections.connect(ctx, connection_id)
-            log.info("Playerok connect stage=validated user_id=%s connection_id=%s",
-                     ctx.user_id, connection_id)
+            key = api_key_from_secret(text.strip())
+            connection_id = await self.connections.verify_and_save(ctx, key, target)
+            if target is None:
+                await self.connections.connect(ctx, connection_id)
+        except ClientValidationError:
+            problem = "❌ Аккаунт не совпадает с выбранным подключением. Проверьте ключ."
+        except ClientAuthError:
+            problem = "❌ Нужен действующий API-ключ Playerok (plk_…). Повторите /connect."
+        except ClientForbidden:
+            problem = "🚫 Playerok запретил доступ. Проверьте разрешения API-ключа."
+        except ClientRateLimited:
+            problem = "⚠️ Лимит запросов Playerok. Повторите позже."
+        except (ClientTransientError, asyncio.TimeoutError):
+            problem = "⚠️ Нет ответа от Playerok. Проверьте сеть и повторите позже."
+        except ConnectionLimitError:
+            problem = "Достигнут лимит аккаунтов."
+        except ConnectionConflictError:
+            problem = "Этот аккаунт Playerok уже подключён."
+        except ConnectionNotFound:
+            problem = "Подключение не найдено или изменилось. Обновите список."
         except AccessDenied:
-            problem = "🚫 Для подключения требуется действующая подписка. Пробный период для этого профиля Playerok уже использован."
-        except ClientAuthError as error:
-            log.warning("Playerok connect stage=auth_rejected connection_id=%s exception=%s",
-                        connection_id, type(error).__name__)
-            problem = "❌ Playerok не принял полученный доступ. Повторите /connect."
-        except ConnectionConflictError as error:
-            log.warning("Playerok connect stage=account_conflict connection_id=%s exception=%s",
-                        connection_id, type(error).__name__)
-            problem = "❌ Этот аккаунт Playerok уже подключён другим пользователем."
-        except (ClientTransientError, ClientRateLimited) as error:
-            log.warning("Playerok connect stage=api_unavailable connection_id=%s exception=%s",
-                        connection_id, type(error).__name__)
-            problem = "⚠️ Не удалось проверить подключение (Playerok не ответил). Повторите /connect позже."
-        except Exception as error:  # noqa: BLE001
-            _log_connect_failure("validate_account", error)
-            problem = _connect_error_reply("validate_account", error).text
+            problem = "🚫 Нет доступа или пробный период уже использован."
+        except Exception as error:
+            _log_connect_failure("verify_key", error)
+            problem = GENERIC_ERROR
 
         if problem:
-            try:
-                ctx.scope.log("connect_submit", "fail", "rejected")
-            except Exception as error:  # noqa: BLE001
-                _log_connect_failure("audit_failed_connection", error)
-            try:
+            ctx.scope.log("connect_submit", "fail", "rejected")
+            if target is None and connection_id is not None:
                 await self.connections.disconnect(ctx, connection_id)
-            except Exception as error:  # noqa: BLE001
-                _log_connect_failure("cleanup_failed_connection", error)
             return Reply(problem, delete_source=True)
 
         try:
             if not ctx.scope.set_active_connection(connection_id):
                 raise RuntimeError("set_active_connection returned false")
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:
             _log_connect_failure("set_active_connection", error)
-            try:
+            if target is None:
                 await self.connections.disconnect(ctx, connection_id)
-            except Exception as cleanup_error:  # noqa: BLE001
-                _log_connect_failure("cleanup_after_activation_failure", cleanup_error)
             return _connect_error_reply("set_active_connection", error)
+
 
         try:
             ctx.scope.log("connect_submit", "ok")
@@ -319,6 +257,8 @@ class AccountOpsMixin:
         listener_warning = ""
         if self.listeners is not None:
             try:
+                if target is not None:
+                    await self.listeners.stop_connection(target)
                 await self.listeners.start(ctx, connection_id)
             except Exception as error:  # noqa: BLE001 — клиент уже валиден и сохранён; не откатываем вход из-за listener
                 _log_connect_failure("start_listener", error)

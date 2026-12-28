@@ -113,6 +113,58 @@ class ConnectionManager:
         ctx.scope.log("add_connection", "ok")
         return connection.id
 
+    async def verify_and_save(self, ctx: UserContext, credentials: str, target: int | None) -> int:
+        """Probe before writing. A replacement must match the original account and reference."""
+        original = self._own(ctx, target) if target is not None else None
+        timeout = self.config.connect_timeout_seconds
+        installed = False
+        candidate = await asyncio.wait_for(self.factory.create(credentials), timeout)
+        try:
+            if hasattr(candidate, "priority"):
+                candidate.priority = ctx.plan.rank if ctx.plan else 0
+            account_id = await asyncio.wait_for(candidate.whoami(), timeout)
+            if not account_id:
+                raise ClientTransientError()
+            if not self._perms.has_access(ctx.user_id) and not (
+                self.config.trial_days > 0 and ctx.scope.trial_eligible()
+            ):
+                raise AccessDenied("no_access", "Нет доступа.")
+            if original is None:
+                if any(row.playerok_account_id == str(account_id) for row in ctx.scope.list_connections()):
+                    raise ConnectionConflictError("Аккаунт уже подключён.")
+                return await self.add_connection_async(ctx, credentials)
+            if not self._perms.has_access(ctx.user_id):
+                raise AccessDenied("no_access", "Нет доступа.")
+            if not original.playerok_account_id or str(original.playerok_account_id) != str(account_id):
+                raise ClientValidationError("Не совпадает аккаунт Playerok.")
+            async with self._lock(original.id):
+                current = self._own(ctx, original.id)
+                if current != original:
+                    raise ConnectionNotFound("Подключение изменилось.")
+                ref = await asyncio.to_thread(self.secrets.put, ctx.user_id, credentials)
+                try:
+                    if not ctx.scope.replace_connection_credentials_ref(
+                        original.id, original.credentials_ref, ref, verified_id=str(account_id)
+                    ):
+                        raise ConnectionNotFound("Подключение изменилось.")
+                except Exception:
+                    await asyncio.to_thread(self.secrets.delete, ref, ctx.user_id)
+                    raise
+                old = self._clients.get(original.id)
+                self._clients[original.id] = (ctx.user_id, candidate)
+                installed = True
+                if old:
+                    await self._safe_close(old[1])
+                try:
+                    if original.credentials_ref:
+                        await asyncio.to_thread(self.secrets.delete, original.credentials_ref, ctx.user_id)
+                except Exception:
+                    ctx.scope.log("replace_key", "cleanup_warning")
+                return original.id
+        finally:
+            if not installed:
+                await self._safe_close(candidate)
+
     async def connect(self, ctx: UserContext, connection_id: int) -> Any:
         conn = self._own(ctx, connection_id)
         # Пробный период выдаётся по Playerok-профилю: сначала подключаемся, чтобы узнать ID профиля.
@@ -126,6 +178,7 @@ class ConnectionManager:
             ctx.scope.log("connect", "denied", "no_access")
             raise AccessDenied("no_access", "Нет действующей подписки или доступ заблокирован.")
         async with self._lock(connection_id):
+            conn = self._own(ctx, connection_id)
             cached = self._clients.get(connection_id)
             if cached and cached[0] == ctx.user_id:
                 return cached[1]
@@ -153,55 +206,20 @@ class ConnectionManager:
                     if hasattr(client, "priority"):       # приоритет очереди запросов = ранг тарифа (запросов не больше)
                         client.priority = ctx.plan.rank if ctx.plan else 0
 
-                    persist_session = getattr(client, "set_session_persist_callback", None)
-                    if callable(persist_session) and conn.credentials_ref:
-                        current_secret_ref = conn.credentials_ref
-                        persist_lock = asyncio.Lock()
-
-                        async def persist_refreshed_session(credentials: str) -> None:
-                            nonlocal current_secret_ref
-                            async with persist_lock:
-                                new_ref = await asyncio.to_thread(self.secrets.put, ctx.user_id, credentials)
-                                try:
-                                    swapped = await asyncio.to_thread(
-                                        ctx.scope.replace_connection_credentials_ref,
-                                        connection_id, current_secret_ref, new_ref,
-                                    )
-                                except Exception:
-                                    try:
-                                        await asyncio.to_thread(self.secrets.delete, new_ref, ctx.user_id)
-                                    except Exception:
-                                        pass
-                                    raise
-                                if not swapped:
-                                    try:
-                                        await asyncio.to_thread(self.secrets.delete, new_ref, ctx.user_id)
-                                    except Exception:
-                                        pass
-                                    raise RuntimeError("Connection session reference changed")
-
-                                old_ref = current_secret_ref
-                                current_secret_ref = new_ref
-                                try:
-                                    await asyncio.to_thread(self.secrets.delete, old_ref, ctx.user_id)
-                                except Exception:
-                                    # Старая ссылка больше не используется БД; возможен только orphan-файл.
-                                    ctx.scope.log("session_refresh", "cleanup_warning")
-                                ctx.scope.log("session_refresh", "ok")
-
-                        persist_session(persist_refreshed_session)
                     account_id = await asyncio.wait_for(client.whoami(), timeout)
+                    if conn.playerok_account_id and str(conn.playerok_account_id) != str(account_id):
+                        raise ClientAuthError("Ключ принадлежит другому аккаунту.")
                 except ClientAuthError:
                     if client:
                         await self._safe_close(client)
                     ctx.scope.set_connection_status(connection_id, "auth_failed")
                     ctx.scope.log("connect", "fail", "auth_failed")
                     raise
-                except ClientRateLimited:
+                except (ClientForbidden, ClientRateLimited):
                     if client:
                         await self._safe_close(client)
                     ctx.scope.set_connection_status(connection_id, "error")
-                    ctx.scope.log("connect", "fail", "rate_limited")
+                    ctx.scope.log("connect", "fail", "permission_or_rate_limit")
                     raise
                 except (ClientTransientError, asyncio.TimeoutError) as error:
                     if client:
@@ -286,7 +304,7 @@ class ConnectionManager:
             entry = self._clients.get(connection_id)
             if entry and entry[0] == ctx.user_id:
                 await self._drop(connection_id)
-            # CAS с refresh callback исключает удаление новой сессии по устаревшей ссылке.
+            # Забираем текущую ссылку атомарно с отключением.
             credentials_ref = ctx.scope.disable_connection_and_take_credentials_ref(connection_id)
             if credentials_ref:
                 try:

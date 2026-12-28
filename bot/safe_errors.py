@@ -42,20 +42,6 @@ def safe_error_detail(error: BaseException) -> str:
     return type(error).__name__
 
 
-def otp_reason(error: Exception) -> str:
-    """Безопасная причина для пользователя и консоли: без email, кода и текста исходной ошибки."""
-    text = str(error)
-    code = getattr(error, "code", "")
-    if text.startswith("HTTP "):
-        return text + (f", {code}" if code else "")
-    name = type(error).__name__ if not text else text
-    if "Connect" in name or "Network" in name:
-        return "нет соединения с Playerok (сервер недоступен из вашей сети)"
-    if "Timeout" in name:
-        return "нет ответа от Playerok (таймаут)"
-    return name[:60]
-
-
 def connect_error_reply(stage, error: BaseException):
     """Безопасный код ошибки виден в чате, даже если пользователь не видит консоль."""
     from bot.replies import Reply
@@ -66,5 +52,5 @@ def connect_error_reply(stage, error: BaseException):
 
 
 def log_connect_failure(stage, error: BaseException) -> None:
-    log.error("Playerok connect failed stage=%s exception=%s detail=%s traceback=%s",
-              stage, type(error).__name__, safe_error_detail(error), safe_traceback(error))
+    log.error("Playerok connect failed stage=%s exception=%s traceback=%s",
+              stage, type(error).__name__, safe_traceback(error))

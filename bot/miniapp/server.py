@@ -920,6 +920,17 @@ def create_app(config: Config, service) -> web.Application:
             idempotency_key=request_id,
         ), status=202)
 
+    async def account_key(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        target = body.get("connection_id")
+        if (set(body) != {"api_key", "connection_id"} or not isinstance(body["api_key"], str)
+                or (target is not None and (type(target) is not int or target <= 0))):
+            raise ValueError("invalid_key_payload")
+        reply = await service.submit_playerok_key(current.telegram_id, body["api_key"], target)
+        return web.json_response({"ok": reply.text.startswith("✅"), "message": reply.text})
+
     async def account_switch(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
@@ -2103,6 +2114,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/items/promotion/bulk/confirm", bulk_promotion_confirm)
     app.router.add_post("/api/bulk/preview", bulk_preview)
     app.router.add_post("/api/bulk/confirm", bulk_confirm)
+    app.router.add_post("/api/accounts/key", account_key)
     app.router.add_post("/api/accounts/active", account_switch)
     app.router.add_get("/api/team", team_state)
     app.router.add_post("/api/team", team_add)

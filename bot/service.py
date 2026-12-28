@@ -30,7 +30,6 @@ from core.connections import (ClientAuthError, ClientForbidden, ClientItemNotFou
                               ClientNotSent, ClientRateLimited, ClientTransientError, ClientValidationError,
                               ConnectionManager, ConnectionNotFound)
 from core.secret_store import SecretStoreError
-from playerok.auth import AuthFlowError, OtpRejected, TwoFactorRequired
 from core.permissions import AccessDenied, FEATURE_MIN_PLAN, Feature, PermissionService, UserContext
 from core.subscriptions import ActivationLocked, LicenseService
 from core.users import UserService
@@ -74,11 +73,10 @@ from database.repository import (ConnectionConflictError, ConnectionLimitError, 
 from bot.dialog_state import DIALOG_TTL, DialogState
 from bot.formatting import fmt_money as _fmt_money, fmt_time as _fmt_time   # noqa: F401 — прежние имена
 from bot.version import BOT_VERSION   # noqa: F401 — прежнее имя, используется в /status
-from bot.login_flow import (CONNECT_MAX_FAILURES, CONNECT_WINDOW, LOGIN_TTL,  # noqa: F401 — прежние имена
-                            OTP_SEND_MAX, LoginState as _Login, schedule_close as _schedule_close)
+from bot.login_flow import LoginState as _Login
 from bot.safe_errors import (connect_error_reply as _connect_error_reply,  # noqa: F401 — прежние имена
                              log_connect_failure as _log_connect_failure,
-                             otp_reason as _otp_reason, safe_error_detail as _safe_error_detail,
+                             safe_error_detail as _safe_error_detail,
                              safe_traceback as _safe_traceback)
 from bot.safe_value import (exact_positive_price as _exact_positive_price,  # noqa: F401
                              safe_metric_int as _safe_metric_int)
@@ -108,7 +106,6 @@ FEEDBACK_SECRET_LABEL_RE = re.compile(
 )
 FEEDBACK_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 FEEDBACK_TELEGRAM_TOKEN_RE = re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{30,}\b")
-EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,189}\.[^@\s]{2,}$")
 
 
 def sanitize_feedback_message(value: str) -> str:
@@ -117,7 +114,6 @@ def sanitize_feedback_message(value: str) -> str:
     text = FEEDBACK_SECRET_LABEL_RE.sub(r"\1\2[скрыто]", text)
     text = FEEDBACK_BEARER_RE.sub("Bearer [скрыто]", text)
     return FEEDBACK_TELEGRAM_TOKEN_RE.sub("[токен скрыт]", text)
-CODE_RE = re.compile(r"^\d{4,8}$")
 
 FEATURE_LABELS: dict[Feature, str] = {
     Feature.ITEMS_LIST: "Список товаров",
@@ -185,7 +181,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                  CatalogOpsMixin, ListingOpsMixin, ListingDialogMixin, PluginOpsMixin,
                  DeliveryOpsMixin, NotificationOpsMixin, ItemOpsMixin, CompetitorOpsMixin):
     def __init__(self, repo: Repository, perms: PermissionService, users: UserService,
-                 licenses: LicenseService, connections: ConnectionManager, config: Config, mock=None, auth=None,
+                 licenses: LicenseService, connections: ConnectionManager, config: Config, mock=None,
                  listeners=None, delivery=None, relist=None, auto_replies=None, customer_delivery=None,
                  auto_confirm=None, automation=None, recreate=None, pricing=None,
                  recreate_schedule=None, digest=None, feedback_notify=None, notify_user=None,
@@ -195,7 +191,6 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         # Runtime public URL may be filled by a Cloudflare Quick Tunnel at startup.
         self.mini_app_url = config.mini_app_url
         self.mock = mock   # MockPlayerokService | None
-        self.auth = auth    # PlayerokOtpAuth | None
         self.listeners = listeners   # ListenerManager | None
         self.delivery = delivery     # AutoDelivery | None — выдача лицензий сервиса
         self.relist = relist         # RelistService | None
@@ -1862,16 +1857,10 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                      f"Сделок: {d.deals_total}, подтверждено: {d.deals_completed}\nВыручка: {d.revenue:g} ₽\n"
                      f"Непрочитанных сообщений: {d.messages_unread}")
 
-    # --- подключение аккаунта: email -> код из письма -> токен получает бот ---
-
     def not_waiting_hint(self, telegram_id: int, text: str) -> Reply | None:
-        """Человек прислал email или код, а бот ввода не ждёт (перезапуск, истёк срок, не было /connect): подсказка вместо тишины."""
-        value = (text or "").strip()
-        if self.awaiting_input(telegram_id) or not (EMAIL_RE.fullmatch(value) or CODE_RE.fullmatch(value)):
-            return None
-        return Reply("Сейчас я не жду email или код. Чтобы подключить аккаунт Playerok, отправьте /connect "
-                     "(после перезапуска бота или через 10 минут ожидания нужно начать заново).")
-
+        if not self.awaiting_input(telegram_id) and text.strip().startswith("plk_"):
+            return Reply("Сначала откройте /connect или раздел Аккаунт в Mini App.")
+        return None
 
     def awaiting_input(self, telegram_id: int) -> bool:
         state = self._login.get(telegram_id)
@@ -1879,7 +1868,6 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             return False
         if self.repo.clock() >= state.expires:
             self._login.pop(telegram_id, None)
-            _schedule_close(state.session)
             return False
         return True
 
@@ -1889,76 +1877,6 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         await self._end_login(telegram_id)
         return Reply("Отменено.")
 
-
-    async def _step_email(self, ctx, state: _Login, telegram_id: int, text: str, since) -> Reply:
-        if len(text) > 254 or not EMAIL_RE.fullmatch(text):
-            ctx.scope.log("connect_submit", "fail", "bad_email")
-            return Reply("❌ Это не похоже на email. Отправьте email или /cancel.", delete_source=True)
-        log.info("Playerok connect_input stage=email_accepted user_id=%s: email принят", ctx.user_id)
-        if self.repo.count_recent(ctx.user_id, "otp_send", "ok", since) >= OTP_SEND_MAX:
-            await self._end_login(telegram_id)
-            return Reply("🔒 Слишком много запросов кода. Повторите позже.", delete_source=True)
-        session = None
-        log.info("Playerok connect_input stage=otp_send user_id=%s", ctx.user_id)
-        try:
-            session = self.auth.begin()
-            sent = await session.send(text)
-        except Exception as error:   # noqa: BLE001 — AuthFlowError и любые сбои: текст наружу не отдаём
-            if session is not None:
-                await session.close()
-            await self._end_login(telegram_id)
-            ctx.scope.log("otp_send", "fail", f"{type(error).__name__}:{getattr(error, 'code', '')}")
-            reason = _otp_reason(error)
-            log.warning("Playerok connect_input stage=otp_send_failed exception=%s reason=%s",
-                        type(error).__name__, reason)
-            return Reply(f"⚠️ Не удалось запросить код у Playerok: {reason}. Проверьте email и повторите /connect позже.",
-                         delete_source=True)
-        ctx.scope.log("otp_send", "ok")
-        log.info("connect user_id=%s: Playerok принял запрос кода (%s), жду код от пользователя", ctx.user_id, sent)
-        state.step, state.session, state.expires = "code", session, self.repo.clock() + LOGIN_TTL
-        head = ("📧 Код уже отправлялся ранее — используйте последнее письмо." if sent == "already_sent"
-                else "📧 Код отправлен на указанную почту.")
-        return Reply(head + " Отправьте его сюда (только цифры). Отмена: /cancel", delete_source=True)
-
-    async def _step_code(self, ctx, state: _Login, telegram_id: int, text: str) -> Reply:
-        if not CODE_RE.fullmatch(text):
-            ctx.scope.log("connect_submit", "fail", "bad_code_format")
-            return Reply("❌ Код — это 4–8 цифр. Отправьте код ещё раз или /cancel.", delete_source=True)
-        log.info("connect user_id=%s: код получен, проверяю у Playerok", ctx.user_id)
-        try:
-            token = await state.session.confirm(text)
-        except OtpRejected as error:
-            ctx.scope.log("connect_submit", "fail", f"otp_rejected:{error.code}")
-            return Reply("❌ Неверный или просроченный код. Отправьте код ещё раз или /cancel.", delete_source=True)
-        except TwoFactorRequired:
-            if getattr(state.session, "supports_two_factor", False):
-                state.step, state.expires = "twofactor", self.repo.clock() + LOGIN_TTL
-                return Reply("🔐 У аккаунта включена двухфакторная защита. Отправьте код из приложения-аутентификатора "
-                             "(только цифры). Отмена: /cancel", delete_source=True)
-            await self._end_login(telegram_id)
-            return Reply("❌ У аккаунта включена двухфакторная защита — такие аккаунты пока не поддерживаются.",
-                         delete_source=True)
-        except AuthFlowError:
-            await self._end_login(telegram_id)
-            ctx.scope.log("connect_submit", "fail", "auth_unavailable")
-            return Reply("⚠️ Playerok не ответил. Повторите /connect позже.", delete_source=True)
-        return await self._complete_login(ctx, state, telegram_id, token)
-
-    async def _step_twofactor(self, ctx, state: _Login, telegram_id: int, text: str) -> Reply:
-        if not CODE_RE.fullmatch(text):
-            ctx.scope.log("connect_submit", "fail", "bad_2fa_format")
-            return Reply("❌ Код — это 4–8 цифр. Отправьте код ещё раз или /cancel.", delete_source=True)
-        try:
-            token = await state.session.confirm_two_factor(text)
-        except OtpRejected as error:
-            ctx.scope.log("connect_submit", "fail", f"2fa_rejected:{error.code}")
-            return Reply("❌ Неверный код аутентификатора. Подождите следующий код и отправьте его или /cancel.",
-                         delete_source=True)
-        except AuthFlowError:
-            await self._end_login(telegram_id)
-            ctx.scope.log("connect_submit", "fail", "2fa_unavailable")
-            return Reply("⚠️ Не удалось подтвердить второй фактор. Повторите /connect позже.", delete_source=True)
-        return await self._complete_login(ctx, state, telegram_id, token)
 
 
     # --- панель владельца (доступ только по Telegram ID владельца; каждая команда проверяет это заново) ---

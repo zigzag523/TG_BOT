@@ -14,7 +14,7 @@ from playerok.listener import ListenerManager
 
 from tests.base import A, B
 from tests.test_bot_service import ServiceBase
-from tests.test_connect_flow import CODE, EMAIL, TOKEN, FakeAuth
+from tests.test_connect_flow import KEY as TOKEN
 
 
 def deal(i, status, direction="OUT", price=100.0, name="Товар"):
@@ -393,11 +393,10 @@ class TestListener(ListenerBase):
     async def test_connect_flow_starts_listener_and_disconnect_stops_it(self):
         self.give(5001, Plan.START)
         self.factory.runs[TOKEN] = [[deal("n1", "PAID", price=40), deal("n1", "CONFIRMED", price=40)]]
-        svc = BotService(self.repo, self.perms, self.users, self.lic, self.mgr, self.config, auth=FakeAuth(),
+        svc = BotService(self.repo, self.perms, self.users, self.lic, self.mgr, self.config,
                          listeners=self.lm)
         svc.connect_begin(5001)
-        await svc.connect_input(5001, EMAIL)
-        self.assertIn("✅", (await svc.connect_input(5001, CODE)).text)
+        self.assertIn("✅", (await svc.connect_input(5001, TOKEN)).text)
         uid = self.repo.find_user_by_telegram_id(5001).id
         scope = self.repo.scope(uid)
         self.assertTrue(await until(lambda: (scope.get_deal_by_playerok_id("n1") is not None

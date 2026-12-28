@@ -45,17 +45,19 @@ class ScopeConnectionsMixin:
             return [_conn(r) for r in rows]
 
     def replace_connection_credentials_ref(
-        self, connection_id: int, expected_ref: str, new_ref: str
+        self, connection_id: int, expected_ref: str | None, new_ref: str, *, verified_id: str | None = None
     ) -> bool:
         """Атомарно обновляет ссылку на зашифрованную сессию только своего подключения."""
-        if not expected_ref or not new_ref or expected_ref == new_ref:
+        if not new_ref or expected_ref == new_ref or (not expected_ref and not verified_id):
             return False
         with self._db.tx() as c:
             return c.execute(
-                "UPDATE playerok_connections SET encrypted_credentials_reference = ?, updated_at = ? "
-                "WHERE user_id = ? AND id = ? AND encrypted_credentials_reference = ? "
+                "UPDATE playerok_connections SET encrypted_credentials_reference = ?, updated_at = ?, "
+                "connection_status = CASE WHEN ? IS NULL THEN connection_status ELSE 'active' END "
+                "WHERE user_id = ? AND id = ? AND encrypted_credentials_reference IS ? "
+                "AND (? IS NULL OR playerok_account_id = ?) "
                 "AND connection_status <> 'disabled'",
-                (new_ref, self._now(), self.user_id, int(connection_id), expected_ref),
+                (new_ref, self._now(), verified_id, self.user_id, int(connection_id), expected_ref, verified_id, verified_id),
             ).rowcount == 1
 
     def disable_connection_and_take_credentials_ref(self, connection_id: int) -> str | None:

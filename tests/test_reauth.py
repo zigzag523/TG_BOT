@@ -1,88 +1,53 @@
 import unittest
-from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
-from bot.service import BotService
+from core.connections import ClientAuthError
 from database.models import Plan
-from playerok.auth import OtpRejected, OtpSendError
-
 from tests.base import A, B
 from tests.test_bot_service import ServiceBase
-from tests.test_connect_flow import CODE, EMAIL, EMAIL_B, CODE_B, TOKEN, FakeAuth
-
-TOKEN2 = "TOKEN2-" + "y" * 25
+from tests.test_connect_flow import KEY
 
 
-class TestReauth(ServiceBase, unittest.IsolatedAsyncioTestCase):
+class TestReplaceKey(ServiceBase, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         super().setUp()
         self.give(A, Plan.START)
         self.give(B, Plan.START)
-        self.auth = FakeAuth()
-        self.auth.codes[(EMAIL_B, CODE_B)] = "TOKEN-B-" + "z" * 24          # у B свой аккаунт
-        self.svc = BotService(self.repo, self.perms, self.users, self.lic, self.mgr, self.config, auth=self.auth)
-        self.sec = Path(self.tmp.name) / "sec"
+        ctx = self.perms.authorize_basic(A)
+        self.cid = self.mgr.add_connection(ctx, "old-cookie")
+        ctx.scope.set_connection_status(self.cid, "auth_failed", "acc-" + KEY)
+        ctx.scope.set_active_connection(self.cid)
+        self.shop = self.scope(A)
+        self.shop.update_settings({"sales_sync_cursor": "page42"})
+        self.shop.record_deal("sale-1", "CONFIRMED", "item", 500)
+        self.original = self.shop.get_connection(self.cid)
+        self.svc.listeners = AsyncMock()
 
-    def files(self):
-        return list(self.sec.glob("*.secret"))
+    async def test_wrong_key_foreign_id_and_rejected_key_preserve_data(self):
+        self.mgr.factory.script[KEY] = [ClientAuthError()]
+        for tid, key in [(A, KEY), (A, KEY + "other"), (B, KEY)]:
+            result = await self.svc.submit_playerok_key(tid, key, self.cid)
+            self.assertFalse(result.text.startswith("✅"))
+            self.assertEqual(self.shop.get_connection(self.cid), self.original)
+            self.assertEqual(self.secrets.get(self.original.credentials_ref, self.shop.user_id), "old-cookie")
+        self.svc.listeners.stop_connection.assert_not_called()
 
-    async def flow(self, tid, email=EMAIL, code=CODE):
-        self.svc.connect_begin(tid)
-        await self.svc.connect_input(tid, email)
-        return await self.svc.connect_input(tid, code)
-
-    async def break_access(self, tid):
-        ctx = self.perms.authorize_basic(tid)
-        await self.mgr.on_auth_error(ctx, ctx.scope.list_connections()[0].id)   # Playerok отклонил токен
-
-    async def test_reauth_replaces_rejected_connection(self):
-        await self.flow(A)
-        await self.break_access(A)
-        self.assertIn("отклонил", self.svc.connect_begin(A).text)             # раньше был тупик «уже подключён»
-        self.auth.codes[(EMAIL, CODE)] = TOKEN2
-        await self.svc.connect_input(A, EMAIL)
-        self.assertIn("✅", (await self.svc.connect_input(A, CODE)).text)
-        rows = self.scope(A).list_connections()
-        self.assertEqual([(r.status) for r in rows], ["active"])
-        self.assertEqual(self.secrets.get(rows[0].credentials_ref, self.scope(A).user_id), TOKEN2)
-        self.assertEqual(len(self.files()), 1)                                  # старый токен стёрт
-
-    async def test_no_reauth_while_connection_is_healthy(self):
-        await self.flow(A)
-        self.assertIn("/accounts", self.svc.connect_begin(A).text)
-
-    async def test_failed_reauth_keeps_state_for_retry(self):
-        await self.flow(A)
-        await self.break_access(A)
+    async def test_replace_preserves_id_settings_and_sales(self):
         self.svc.connect_begin(A)
-        self.auth.send_error = OtpSendError("HTTP 500", "X")
-        self.assertIn("Не удалось запросить код", (await self.svc.connect_input(A, EMAIL)).text)
-        self.assertEqual(self.scope(A).list_connections()[0].status, "auth_failed")   # старая запись не потеряна
-        self.assertEqual(len(self.files()), 1)
-        self.auth.send_error = None
-        self.assertIn("отклонил", self.svc.connect_begin(A).text)                     # можно повторить
+        reply = await self.svc.connect_input(A, KEY)
+        self.assertTrue(reply.text.startswith("✅"), reply.text)
+        row, = self.scope(A).list_connections()
+        self.assertEqual((row.id, row.status), (self.cid, "active"))
+        self.assertNotEqual(row.credentials_ref, self.original.credentials_ref)
+        self.assertEqual(self.secrets.get(row.credentials_ref, row.user_id), KEY)
+        self.assertEqual(self.scope(A).get_settings()["sales_sync_cursor"], "page42")
+        self.assertIsNotNone(self.scope(A).get_deal_by_playerok_id("sale-1"))
+        self.svc.listeners.stop_connection.assert_awaited_once_with(self.cid)
+        self.svc.listeners.start.assert_awaited_once()
 
-    async def test_reauth_of_one_user_does_not_touch_other(self):
-        await self.flow(A)
-        await self.flow(B, EMAIL_B, CODE_B)
-        b_row = self.scope(B).list_connections()[0]
-        await self.break_access(A)
-        self.auth.codes[(EMAIL, CODE)] = TOKEN2
-        await self.flow(A)
-        self.assertEqual(self.scope(B).list_connections()[0].id, b_row.id)
-        self.assertEqual(self.scope(B).list_connections()[0].status, "active")
-        self.assertEqual(self.secrets.get(b_row.credentials_ref, self.scope(B).user_id), "TOKEN-B-" + "z" * 24)
-        self.assertEqual(len(self.files()), 2)
-
-    async def test_error_codes_go_to_log_without_secrets(self):
-        self.svc.connect_begin(A)
-        await self.svc.connect_input(A, EMAIL)
-        self.auth.confirm_error = OtpRejected("HTTP 401", "INVALID_OTP")
-        await self.svc.connect_input(A, CODE)
-        logs = " ".join(l["details"] for l in self.scope(A).list_logs())
-        self.assertIn("otp_rejected:INVALID_OTP", logs)
-        for secret in (EMAIL, CODE):
-            self.assertNotIn(secret, logs)
-
-
-if __name__ == "__main__":
-    unittest.main()
+    async def test_failed_cas_keeps_old_reference(self):
+        with patch.object(type(self.shop), "replace_connection_credentials_ref", return_value=False):
+            reply = await self.svc.submit_playerok_key(A, KEY, self.cid)
+        self.assertFalse(reply.text.startswith("✅"))
+        self.assertEqual(self.shop.get_connection(self.cid), self.original)
+        self.svc.listeners.stop_connection.assert_not_called()

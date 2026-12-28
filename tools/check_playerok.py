@@ -1,16 +1,12 @@
 """Проверка связи с Playerok с ВАШЕГО устройства, без бота: python -m tools.check_playerok
-Показывает, где обрыв: DNS, TCP (IPv4/IPv6), HTTPS и (по желанию) запрос кода на ваш email.
-Email и коды на экран не выводятся. Нужен httpx (pip install httpx)."""
+Проверяет DNS, TCP и HTTPS без учётных данных."""
 from __future__ import annotations
 
 import socket
 import sys
 import time
 
-HOST = "sapi.playerok.com"
-AUTH_BASE = f"https://{HOST}/auth/v1/auth"
-HEADERS = {"Origin": "https://playerok.com", "Referer": "https://playerok.com/profile/auth",
-           "Accept": "application/json, text/plain, */*", "Content-Type": "application/json"}
+HOST = "public-api.playerok.com"
 
 
 def check_dns(host: str = HOST, resolver=socket.getaddrinfo) -> list[tuple[str, str]]:
@@ -63,24 +59,6 @@ def check_https(client) -> bool:
         return False
 
 
-def check_send_otp(client, email: str) -> None:
-    started = time.monotonic()
-    try:
-        response = client.post(f"{AUTH_BASE}/send-otp", json={"email": email})
-    except Exception as error:   # noqa: BLE001
-        print(f"send-otp: ОШИБКА ({type(error).__name__}) за {time.monotonic() - started:.1f} с")
-        return
-    try:
-        data = response.json()
-        code = data.get("code") if isinstance(data, dict) else None
-    except ValueError:
-        code = None
-    meaning = {200: "принято, письмо должно прийти", 201: "принято", 202: "принято", 204: "принято",
-               409: "код уже отправлялся — используйте прежнее письмо, новое не придёт", 429: "слишком много запросов, подождите"}
-    print(f"send-otp: HTTP {response.status_code}" + (f", code={str(code)[:60]}" if code else "")
-          + f" за {time.monotonic() - started:.1f} с — {meaning.get(response.status_code, 'отклонён')}")
-
-
 def main() -> int:
     print(f"Python {sys.version.split()[0]}\n")
     addresses = check_dns()
@@ -91,15 +69,8 @@ def main() -> int:
     except ImportError:
         print("\nHTTPS-проверка пропущена: нужен httpx (pip install httpx).")
         return 0
-    with httpx.Client(headers=HEADERS, timeout=25.0, follow_redirects=True) as client:
+    with httpx.Client(timeout=25.0, follow_redirects=True) as client:
         check_https(client)
-        try:
-            email = input("\nEmail для проверки отправки кода (Enter — пропустить): ").strip()
-        except EOFError:
-            email = ""
-        if email:
-            check_send_otp(client, email)
-    print("\nГотово. Пришлите этот вывод целиком (email в нём не выводится).")
     return 0
 
 

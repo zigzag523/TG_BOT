@@ -56,10 +56,10 @@ class TestStage116TeamAccessGuards(Base):
 
         self.service._login = {
             771116: SimpleNamespace(
-                step="email", expires=self.repo.clock() + timedelta(minutes=5), session=None,
+                reauth_id=None, expires=self.repo.clock() + timedelta(minutes=5),
             )
         }
-        input_reply = asyncio.run(self.service.connect_input(771116, "seller@example.com"))
+        input_reply = asyncio.run(self.service.connect_input(771116, "plk_invalid"))
         self.assertIn("только владельцу магазина и оператору", input_reply.text)
         self.assertNotIn(771116, self.service._login)
 

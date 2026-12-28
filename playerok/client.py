@@ -1,10 +1,8 @@
-"""Адаптер PlayerokAPI 0.3.0 для ConnectionManager и доменных портов.
+"""Адаптер PlayerokAPI 0.6.1 для ConnectionManager и доменных портов.
 
 Результаты SDK нормализуются в DTO проекта; модули не вызывают PlayerokAPI напрямую.
 Реальные операции с аккаунтом Playerok в этой сборке не проходили live smoke-test —
 мутации нужно вводить осторожно, начиная с одной тестовой карточки.
-Защита от возможного «синглтона» Account: после создания проверяется, что клиент работает именно с
-переданным токеном; иначе подключение отклоняется (чужой токен не используется).
 Библиотека импортируется внутри функций — сервис и тесты работают и без неё.
 """
 from __future__ import annotations
@@ -12,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import heapq
 import itertools
-import json
 import re
 import contextlib
 import tempfile
@@ -30,13 +27,6 @@ import httpx
 from core.connections import (ClientAuthError, ClientError, ClientForbidden, ClientNotSent, ClientRateLimited,
                               ClientItemNotFound, ClientItemNotOwned, ClientTransientError, ClientValidationError)
 
-PREFLIGHT_HEADERS = {"Apollo-Require-Preflight": "true"}
-
-# Persisted query observed in the official Playerok seller UI (/sell) HAR.
-# SDK 0.3.0 sends this operation as an unpersisted POST; the web client uses GET + APQ.
-_GRAPHQL_URL = "https://playerok.com/graphql"
-_OBTAINING_TYPES_PERSISTED_HASH = "94fbe1956ea1fc83c1645494b955456fa4f6d29df2d9d90482b1aef0cb27c46a"
-_TRANSACTIONS_PERSISTED_HASH = "bc345a7798c34e41ef1cf557d1b953afc16f28885a71b13c2d98e2313d156963"
 
 _RECREATE_EXTRAS_QUERY = """
 query RecreateItemExtras($id: UUID) {
@@ -77,7 +67,7 @@ query ListingItemStructure($id: UUID) {
 """
 _STRUCTURE_OPTION_KEYS = ("id", "group", "label", "type", "field", "value", "value_range_limit")
 
-# PlayerokAPI 0.3.0's ItemProfile projection is the safe baseline for items.search.
+# PlayerokAPI 0.6.1's ItemProfile projection is the safe baseline for items.search.
 # Add only fields that ItemProfile.from_dict already supports. Do not request `description`:
 # it belongs to the full Item model and is not part of the list profile projection.
 _MY_ITEMS_WITH_METRICS_QUERY = """
@@ -144,7 +134,7 @@ _BALANCE_ALIASES: dict[str, tuple[str, ...]] = {
 def _balance_field(source: Any, aliases: tuple[str, ...]) -> Any:
     """Read only fields actually present in SDK raw payloads.
 
-    PlayerokAPI 0.3.0 normalizes a missing UserBalance.frozen to 0.0.
+    PlayerokAPI 0.6.1 normalizes a missing UserBalance.frozen to 0.0.
     Its raw payload preserves the distinction between absent and real zero.
     """
     payload = source if isinstance(source, dict) else _value(source, "raw", None)
@@ -248,13 +238,6 @@ def _status_code(error: BaseException) -> int | None:
     return status if isinstance(status, int) else None
 
 
-def _is_unauthorized_error(error: BaseException) -> bool:
-    """Совместимо с экспортом исключений через PlayerokAPI.exceptions в 0.3.0."""
-    return _status_code(error) == 401 or type(error).__name__ in {
-        "UnauthorizedError", "AuthRequiredError", "TokenError",
-    }
-
-
 def _is_retryable_read_error(error: BaseException) -> bool:
     """Только сетевой сбой до ответа или 5xx; мутации этим helper не повторяются."""
     status = _status_code(error)
@@ -274,10 +257,10 @@ def _translate(error: BaseException) -> ClientError:
         return error
     status = _status_code(error)
     error_name = type(error).__name__
-    # В 0.3.0 HTTP-исключения находятся в PlayerokAPI.exceptions; распознаём также
+    # В 0.6.1 HTTP-исключения находятся в PlayerokAPI.exceptions; распознаём также
     # по имени/коду, чтобы не зависеть от реэкспорта классов в PlayerokAPI.__init__.
     if status == 401 or error_name in {"UnauthorizedError", "AuthRequiredError", "TokenError"}:
-        return ClientAuthError("Playerok отклонил доступ.")
+        return ClientAuthError("Playerok отклонил API-ключ. Замените его через /connect.")
     if status == 429 or error_name == "RateLimitError":
         return ClientRateLimited("Playerok ограничил частоту запросов.")
     if status == 403 or error_name == "ForbiddenError":
@@ -363,7 +346,7 @@ def _deal_dict(deal) -> dict | None:
         "direction": _enum(_value(deal, "direction")),
         "created_at": _value(deal, "created_at") or _value(deal, "createdAt"),
         "completed_at": _value(deal, "completed_at") or _value(deal, "completedAt"),
-        # SDK 0.3.0 does not select logs in deals.search. updatedAt is present on Deal
+        # SDK 0.6.1 does not select logs in deals.search. updatedAt is present on Deal
         # and is the best historical event timestamp available for a rolled-back deal.
         "refund_at": max(refund_times) if refund_times else (
             _utc_iso(_value(deal, "updated_at") or _value(deal, "updatedAt"))
@@ -497,9 +480,6 @@ class PlayerokClient:
         self._blocked_until = 0.0
         self._rate_limit_streak = 0
         self._owned_item_ids: set[str] = set()
-        self._auth_refresh_lock = asyncio.Lock()
-        self._auth_generation = 0
-        self._session_persist_callback: Callable[[str], Awaitable[None]] | None = None
 
     async def _reserve_api_slot(self) -> None:
         """Резервирует общий слот частоты, не удерживая lock во время сетевого I/O."""
@@ -537,64 +517,20 @@ class PlayerokClient:
         )
         return delay
 
-    def set_session_persist_callback(self, callback: Callable[[str], Awaitable[None]]) -> None:
-        """Подключает сохранение обновлённой SDK-сессии в зашифрованное хранилище."""
-        self._session_persist_callback = callback
-
-    async def _refresh_session(self, observed_generation: int) -> bool:
-        """Один refresh на группу конкурентных 401; False означает, что нужен повторный вход."""
-        async with self._auth_refresh_lock:
-            if self._auth_generation != observed_generation:
-                return True  # другой запрос уже обновил access/refresh
-            auth_service = getattr(self._account, "auth_service", None)
-            refresh = getattr(auth_service, "refresh", None)
-            if not callable(refresh):
-                return False
-            try:
-                session = await refresh()
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # SDK ошибки могут содержать URL/payload
-                translated = _translate(error)
-                if isinstance(translated, ClientAuthError):
-                    return False
-                if isinstance(translated, ClientRateLimited):
-                    raise translated from None
-                raise ClientTransientError("Не удалось обновить сессию Playerok.") from None
-            if session is None:
-                return False
-
-            if self._session_persist_callback is not None:
-                try:
-                    from playerok.auth import _pack_sdk_session
-                    credentials = _pack_sdk_session(self._account)
-                    await self._session_persist_callback(credentials)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    raise ClientTransientError(
-                        "Сессия Playerok обновлена, но её не удалось безопасно сохранить."
-                    ) from None
-            self._auth_generation += 1
-            logging.getLogger(__name__).info("Playerok session refreshed")
-            return True
-
     async def _api_call(self, method, *args, retry_on_rate_limit: bool = True, **kwargs):
         """Единый retry/rate-limit слой; SDK retries отключены в фабрике.
 
         Повторяются только чтения: сетевой сбой, 5xx и один раз 429 после
-        Retry-After. 401 у чтения сначала пытается обновить access/refresh.
+        Retry-After. При 401 нужен новый ключ.
         Любая мутация выполняется ровно один раз — неопределённый результат
         нельзя повторять автоматически.
         """
         max_attempts = self._read_retry_attempts if retry_on_rate_limit else 1
         attempt = 0
         rate_limit_retry_used = False
-        auth_refreshed = False
-        observed_auth_generation = self._auth_generation
 
         async def invoke():
-            nonlocal attempt, max_attempts, rate_limit_retry_used, auth_refreshed
+            nonlocal attempt, max_attempts, rate_limit_retry_used
             while attempt < max_attempts:
                 attempt += 1
                 await self._reserve_api_slot()
@@ -603,11 +539,6 @@ class PlayerokClient:
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:  # noqa: BLE001
-                    if _is_unauthorized_error(error) and retry_on_rate_limit and not auth_refreshed:
-                        if await self._refresh_session(observed_auth_generation):
-                            auth_refreshed = True
-                            max_attempts += 1  # отдельная попытка после обновления сессии
-                            continue
 
                     translated = _translate(error)
                     if isinstance(translated, ClientRateLimited):
@@ -752,7 +683,7 @@ class PlayerokClient:
 
     async def search_catalog_games(self, query: str | None = None, cursor: str | None = None,
                                    first: int = 24) -> dict[str, Any]:
-        """Каталог игр через PlayerokAPI 0.3.x games.search; legacy fallback оставлен."""
+        """Каталог игр через PlayerokAPI 0.6.1 games.search; legacy fallback оставлен."""
         games_api = getattr(self._account, "games", None)
         modern_method = getattr(games_api, "search", None)
         legacy_method = getattr(self._account, "get_games", None)
@@ -926,121 +857,6 @@ class PlayerokClient:
         return {"id": type_id, "name": name[:160],
                 "description": str(_value(obtaining, "description", "") or "")[:1000]}
 
-    async def _obtaining_types_via_persisted_query(self, category_id: str) -> list[dict[str, Any]]:
-        """Read the obtaining catalog using the same persisted GET as Playerok /sell."""
-        http = getattr(self._account, "http", None)
-        request = getattr(http, "request", None)
-        if not callable(request):
-            return []
-
-        headers = {
-            "Accept": "*/*",
-            "Content-Type": "application/json",
-            "Referer": "https://playerok.com/sell",
-            "Apollo-Require-Preflight": "true",
-            "x-gql-op": "gameCategoryObtainingTypes",
-            "x-gql-path": "/sell",
-            "x-timezone-offset": "-360",
-            "Sec-Fetch-Dest": "empty",
-            "Sec-Fetch-Mode": "cors",
-            "Sec-Fetch-Site": "same-origin",
-        }
-        extensions = {
-            "persistedQuery": {
-                "version": 1,
-                "sha256Hash": _OBTAINING_TYPES_PERSISTED_HASH,
-            }
-        }
-        result: dict[str, dict[str, str]] = {}
-        cursor: str | None = None
-
-        # The seller UI requests 16 rows per page. Keep the same page size and
-        # impose a finite cap in case Playerok returns a very large catalog.
-        for _ in range(3):
-            pagination: dict[str, Any] = {"first": 16}
-            if cursor:
-                pagination["after"] = cursor
-            variables = {
-                "pagination": pagination,
-                "filter": {"gameCategoryId": str(category_id)},
-            }
-            response = await self._api_call(
-                request,
-                "GET",
-                _GRAPHQL_URL,
-                params={
-                    "operationName": "gameCategoryObtainingTypes",
-                    "variables": json.dumps(variables, ensure_ascii=False, separators=(",", ":")),
-                    "extensions": json.dumps(extensions, separators=(",", ":")),
-                },
-                headers=headers,
-            )
-
-            # httpx.AsyncClient.request() returns Response, not decoded JSON.
-            # Check HTTP status explicitly: request() does not raise on 403/500.
-            if not isinstance(response, dict):
-                raise_for_status = getattr(response, "raise_for_status", None)
-                if callable(raise_for_status):
-                    try:
-                        raise_for_status()
-                    except Exception as error:  # noqa: BLE001
-                        raise _translate(error) from None
-                json_method = getattr(response, "json", None)
-                if not callable(json_method):
-                    logger.warning(
-                        "Playerok obtaining persisted query invalid_response response_type=%s",
-                        type(response).__name__,
-                    )
-                    return []
-                try:
-                    payload = json_method()
-                except Exception as error:  # noqa: BLE001
-                    logger.warning(
-                        "Playerok obtaining persisted query invalid_json response_type=%s error=%s",
-                        type(response).__name__, type(error).__name__,
-                    )
-                    return []
-            else:
-                payload = response
-
-            if not isinstance(payload, dict):
-                return []
-            if payload.get("errors"):
-                error_codes = [
-                    str((row.get("extensions") or {}).get("code") or "UNKNOWN")
-                    for row in payload["errors"] if isinstance(row, dict)
-                ][:5]
-                logger.warning(
-                    "Playerok obtaining persisted query graphql_errors codes=%s",
-                    ",".join(error_codes) or "UNKNOWN",
-                )
-                return []
-            data = payload.get("data")
-            connection = data.get("gameCategoryObtainingTypes") if isinstance(data, dict) else None
-            if not isinstance(connection, dict):
-                return []
-
-            for edge in connection.get("edges") or []:
-                node = edge.get("node") if isinstance(edge, dict) else None
-                if not isinstance(node, dict):
-                    continue
-                type_id = str(node.get("id") or "").strip()
-                name = str(node.get("name") or "").strip()
-                if type_id and name:
-                    result.setdefault(type_id, {
-                        "id": type_id,
-                        "name": name[:160],
-                        "description": str(node.get("description") or "")[:1000],
-                    })
-
-            page_info = connection.get("pageInfo") or {}
-            next_cursor = str(page_info.get("endCursor") or "").strip()
-            if not page_info.get("hasNextPage") or not next_cursor or next_cursor == cursor:
-                break
-            cursor = next_cursor
-
-        return list(result.values())[:48]
-
     async def _obtaining_types_from_my_items(self, category_id: str) -> list[dict[str, Any]]:
         """Recover methods from seller cards, including a bounded seller-wide fallback."""
         list_items = getattr(self._account, "get_my_items", None)
@@ -1182,7 +998,7 @@ class PlayerokClient:
                 )
                 continue
             rows, has_next, _cursor, _total = self._catalog_page_rows(page, "items")
-            # PlayerokAPI 0.3.0's REST Page wrapper does not populate total_count.
+            # PlayerokAPI 0.6.1's REST Page wrapper does not populate total_count.
             logger.warning(
                 "Playerok obtaining fallback public_items_%s_result category_id=%s count=%s total=unknown has_next=%s",
                 source, str(category_id), len(rows), has_next,
@@ -1320,25 +1136,7 @@ class PlayerokClient:
                 try:
                     raw_result = await self._api_call(method, str(category_id))
                 except ClientForbidden:
-                    # The website uses a persisted GET for this operation, while SDK 0.3.0
-                    # sends an unpersisted POST. Try the observed web request before item fallbacks.
                     fallback_errors: list[ClientForbidden] = []
-                    try:
-                        web_rows = await self._obtaining_types_via_persisted_query(str(category_id))
-                    except ClientForbidden as web_error:
-                        fallback_errors.append(web_error)
-                    except (ClientTransientError, ClientValidationError) as web_error:
-                        logging.getLogger(__name__).warning(
-                            "Playerok obtaining persisted query unavailable error=%s",
-                            type(web_error).__name__,
-                        )
-                    else:
-                        if web_rows:
-                            logging.getLogger(__name__).info(
-                                "Playerok obtaining types recovered from persisted_query count=%s",
-                                len(web_rows),
-                            )
-                            return web_rows
                     # Still no catalog: recover real IDs only from seller/public listing records.
                     for loader in (self._obtaining_types_from_my_items,
                                    self._obtaining_types_from_public_items):
@@ -1365,33 +1163,19 @@ class PlayerokClient:
                     _value(raw_result, "items", None) or _value(raw_result, "obtaining_types", None) or []
                 )
                 if not rows:
-                    # Some SDK/API combinations return a successful empty POST even
-                    # though the seller UI's persisted GET has the current catalogue.
-                    try:
-                        web_rows = await self._obtaining_types_via_persisted_query(str(category_id))
-                    except (ClientForbidden, ClientTransientError, ClientValidationError) as web_error:
-                        logging.getLogger(__name__).warning(
-                            "Playerok obtaining persisted query unavailable error=%s",
-                            type(web_error).__name__,
-                        )
-                    else:
-                        if web_rows:
-                            rows = web_rows
-
-                    if not rows:
-                        for loader in (self._obtaining_types_from_my_items,
-                                       self._obtaining_types_from_public_items):
-                            try:
-                                recovered = await loader(str(category_id))
-                            except ClientForbidden as fallback_error:
-                                logging.getLogger(__name__).warning(
-                                    "Playerok obtaining empty-result fallback forbidden source=%s",
-                                    fallback_error.source or "unknown",
-                                )
-                                continue
-                            if recovered:
-                                rows = recovered
-                                break
+                    for loader in (self._obtaining_types_from_my_items,
+                                   self._obtaining_types_from_public_items):
+                        try:
+                            recovered = await loader(str(category_id))
+                        except ClientForbidden as fallback_error:
+                            logging.getLogger(__name__).warning(
+                                "Playerok obtaining empty-result fallback forbidden source=%s",
+                                fallback_error.source or "unknown",
+                            )
+                            continue
+                        if recovered:
+                            rows = recovered
+                            break
             else:
                 page = await self._api_call(method, game_category_id=str(category_id), count=24)
                 rows, has_next, cursor, _total = self._catalog_page_rows(page, "obtaining_types")
@@ -1716,7 +1500,7 @@ class PlayerokClient:
 
         real_id = d["id"] or str(item_id)
         details = await self._graphql(_RECREATE_SNAPSHOT_DETAILS_QUERY, real_id, "RecreateItemSnapshotDetails")
-        # PlayerokAPI 0.3.x нормализует отсутствующий `attributes` в `{}`.
+        # PlayerokAPI 0.6.1 нормализует отсутствующий `attributes` в `{}`.
         # Отличаем реально прочитанный пустой объект (у категории нет опций)
         # от отсутствующего в ответе поля — иначе валидные карточки нельзя копировать.
         raw_payload = raw if isinstance(raw, dict) else _value(raw, "raw", {})
@@ -1726,7 +1510,7 @@ class PlayerokClient:
         details_attributes_present = "attributes" in details
         details_attributes = details.get("attributes")
         # У Playerok для категорий без характеристик поле может приходить как null,
-        # а PlayerokAPI 0.3.x нормализует его в {}. Явный null — это прочитанное
+        # а PlayerokAPI 0.6.1 нормализует его в {}. Явный null — это прочитанное
         # отсутствие характеристик; полное отсутствие ключа таким подтверждением не является.
         if isinstance(details_attributes, dict) and details_attributes:
             attributes = details_attributes
@@ -1750,7 +1534,7 @@ class PlayerokClient:
             attributes = None
             attributes_read = False
 
-        # В 0.3.x Item.data_fields уже содержит разобранные ItemDataField.
+        # В 0.6.1 Item.data_fields уже содержит разобранные ItemDataField.
         # Используем его как резерв, если details query вернул пустой набор.
         details_fields_key = next((key for key in ("dataFields", "data_fields", "fields") if key in details), None)
         details_fields_present = details_fields_key is not None
@@ -1827,7 +1611,7 @@ class PlayerokClient:
         try:
             from PlayerokAPI.transport import Upload
         except ImportError as error:
-            raise ClientNotSent("PlayerokAPI 0.3.0 не содержит документированный тип Upload.") from error
+            raise ClientNotSent("PlayerokAPI 0.6.1 не содержит документированный тип Upload.") from error
 
         async def download(client: httpx.AsyncClient, index: int, url: str, folder: Path) -> Path:
             response = await client.get(url)
@@ -1934,7 +1718,7 @@ class PlayerokClient:
     async def publish_item(self, item_id: str, priority_status_id: str, *, keep_in_sale: bool = False) -> None:
         """Публикует черновик; keepInSale меняется отдельным документированным items.update."""
         try:
-            # PlayerokAPI 0.3.0 документирует keepInSale в items.update, не как
+            # PlayerokAPI 0.6.1 документирует keepInSale в items.update, не как
             # параметр publish. Сначала фиксируем настройку идемпотентным update,
             # затем один раз запускаем публикацию — без повторов POST.
             if keep_in_sale:
@@ -2091,7 +1875,7 @@ class PlayerokClient:
         user_id = str(user_id or "").strip()
         if not user_id or len(user_id) > 128 or any(ch.isspace() for ch in user_id):
             raise ClientValidationError("Некорректный ID пользователя Playerok.")
-        # PlayerokAPI 0.3.0 использует viewer.get_user(user_id=...), старые сборки
+        # PlayerokAPI 0.6.1 использует viewer.get_user(user_id=...), старые сборки
         # предоставляли Account.get_user(id=...). Поддерживаем оба публичных интерфейса.
         viewer = getattr(self._account, "viewer", None)
         getter = getattr(viewer, "get_user", None)
@@ -2128,16 +1912,10 @@ class PlayerokClient:
             raise ClientItemNotOwned("Обращение доступно только по собственной продаже.")
         finished = deal.get("status") in {"CONFIRMED", "CONFIRMED_AUTOMATICALLY", "ROLLED_BACK"}
         try:
-            from PlayerokAPI.enums import MessageTemplateTypes
-            template_type = (MessageTemplateTypes.FINISHED_DEAL_PROBLEM if finished
-                             else MessageTemplateTypes.ACTIVE_DEAL_PROBLEM)
-            page = await self._api_call(
-                self._account.get_message_templates, type=template_type, count=24, after_cursor=None
-            )
+            page = await self._api_call(self._account.deals.problem_types, finished=finished)
         except Exception as error:  # noqa: BLE001
             raise _translate(error) from None
-        raw_rows = (_value(page, "message_templates", None) or _value(page, "items", None)
-                    or _value(page, "templates", None) or [])
+        raw_rows = page
         info = _value(page, "page_info", None)
         rows: list[dict[str, Any]] = []
         for template in raw_rows if isinstance(raw_rows, (list, tuple)) else []:
@@ -2171,12 +1949,12 @@ class PlayerokClient:
         templates = await self.list_deal_problem_templates(deal_id)
         if not any(row.get("id") == problem_type_id for row in templates.get("items", [])):
             raise ClientValidationError("Выбранный тип обращения больше недоступен. Обновите список.")
-        method = getattr(self._account, "report_deal_problem", None)
+        method = getattr(self._account.deals, "report_problem", None)
         if not callable(method):
             raise ClientValidationError("Текущая версия Playerok SDK не поддерживает обращения по сделкам.")
         try:
             updated = await self._api_call(
-                method, deal_id, description, problem_type_id, retry_on_rate_limit=False,
+                method, deal_id, problem_type_id, description, retry_on_rate_limit=False,
             )
             normalized = _deal_dict(updated)
             if normalized is None or normalized.get("id") != deal_id:
@@ -2198,12 +1976,15 @@ class PlayerokClient:
             if chat is None:
                 raise ClientTransientError("Чат не найден.")
             deals = list(getattr(chat, "deals", None) or [])
-            single = getattr(chat, "deal", None)
-            if single is not None:
+            single = getattr(chat, "active_deal", None) or getattr(chat, "deal", None)
+            if single is not None and single not in deals:
                 deals.append(single)
             raw_messages = _value(chat, "messages", None)
             if raw_messages is None:
                 raw_messages = _value(chat, "items", None)
+            if raw_messages is None and callable(getattr(chats_api, "messages", None)):
+                page = await self._api_call(chats_api.messages, str(chat_id), limit=30)
+                raw_messages = page.items
             messages = []
             if isinstance(raw_messages, (list, tuple)):
                 for raw_message in list(raw_messages)[-50:]:
@@ -2233,21 +2014,21 @@ class PlayerokClient:
             raise _translate(error) from None
 
     async def list_chats(self, cursor: str | None = None, first: int = 20) -> dict:
-        """Страница чатов через документированный PlayerokAPI 0.3.0 chats.search."""
+        """Страница чатов через документированный PlayerokAPI 0.6.1 chats.search."""
         try:
             page = await self._api_call(self._account.chats.search, first=first, after=cursor)
         except ClientError:
             raise
         except Exception as error:   # noqa: BLE001
             raise _translate(error) from None
-        raw_chats = getattr(page, "items", None) or getattr(page, "chats", None)
+        raw_chats = getattr(page, "items", getattr(page, "chats", None))
         if not isinstance(raw_chats, list):
             raise ClientTransientError("Playerok вернул некорректную страницу чатов.")
         items = []
         for chat in raw_chats:
             deals = list(getattr(chat, "deals", None) or [])
-            single = getattr(chat, "deal", None)
-            if single is not None:
+            single = getattr(chat, "active_deal", None) or getattr(chat, "deal", None)
+            if single is not None and single not in deals:
                 deals.append(single)
             items.append({"id": str(getattr(chat, "id", "") or ""),
                           "user_ids": [str(getattr(u, "id", "") or "") for u in
@@ -2322,7 +2103,7 @@ class PlayerokClient:
             raise _translate(error) from None
 
     async def create_item(self, payload: dict[str, Any]) -> dict:
-        """Создаёт черновик через сигнатуру items.create из PlayerokAPI 0.3.0."""
+        """Создаёт черновик через сигнатуру items.create из PlayerokAPI 0.6.1."""
         required = {"game_category_id", "name", "price", "description"}
         if not isinstance(payload, dict) or required - payload.keys():
             raise ClientTransientError("Недостаточно данных для создания товара.")
@@ -2740,119 +2521,14 @@ class PlayerokClient:
         # total_count относится ко всей истории, а не к текущей странице.
         # Нельзя выводить has_next из сравнения total_count с len(rows): на
         # последней странице это снова включит кнопку пагинации. В PlayerokAPI
-        # 0.3.0 признак следующей страницы находится в TransactionPageInfo.
+        # 0.6.1 признак следующей страницы находится в TransactionPageInfo.
         if not end_cursor:
             has_next = False
         return {"items": rows, "has_next": bool(has_next),
                 "end_cursor": str(end_cursor) if end_cursor else None, "total": total}
 
-    async def _transactions_via_persisted_query(
-        self, user_id: str, cursor: str | None, first: int
-    ) -> dict[str, Any]:
-        """Read own wallet transactions using the persisted GET observed in Playerok /wallet."""
-        http = getattr(self._account, "http", None)
-        request = getattr(http, "request", None)
-        if not callable(request):
-            raise ClientForbidden(
-                "Playerok запретил SDK-запрос истории кошелька; web transport недоступен.",
-                source="transactions_persisted_transport_missing",
-            )
-
-        headers = {
-            "Accept": "*/*",
-            "Content-Type": "application/json",
-            "Referer": "https://playerok.com/wallet/add",
-            "Apollo-Require-Preflight": "true",
-            "apollographql-client-name": "web",
-            "x-gql-op": "transactions",
-            "x-gql-path": "/wallet/add",
-            "x-timezone-offset": "-360",
-            "Sec-Fetch-Dest": "empty",
-            "Sec-Fetch-Mode": "cors",
-            "Sec-Fetch-Site": "same-origin",
-        }
-        pagination: dict[str, Any] = {"first": int(first)}
-        if cursor:
-            pagination["after"] = str(cursor)
-        variables = {
-            "pagination": pagination,
-            "filter": {"userId": str(user_id)},
-            "hasSupportAccess": False,
-        }
-        extensions = {
-            "persistedQuery": {
-                "version": 1,
-                "sha256Hash": _TRANSACTIONS_PERSISTED_HASH,
-            }
-        }
-        response = await self._api_call(
-            request,
-            "GET",
-            _GRAPHQL_URL,
-            params={
-                "operationName": "transactions",
-                "variables": json.dumps(variables, ensure_ascii=False, separators=(",", ":")),
-                "extensions": json.dumps(extensions, separators=(",", ":")),
-            },
-            headers=headers,
-        )
-
-        # PlayerokAPI 0.3.0 HttpTransport returns decoded JSON; accept Response
-        # objects too, so this adapter remains compatible with alternate transports.
-        if not isinstance(response, dict):
-            raise_for_status = getattr(response, "raise_for_status", None)
-            if callable(raise_for_status):
-                try:
-                    raise_for_status()
-                except Exception as error:  # noqa: BLE001
-                    raise _translate(error) from None
-            json_method = getattr(response, "json", None)
-            if not callable(json_method):
-                raise ClientTransientError("Playerok вернул некорректный ответ истории кошелька.")
-            try:
-                response = json_method()
-            except Exception as error:  # noqa: BLE001
-                raise ClientTransientError(
-                    "Playerok вернул некорректный JSON истории кошелька."
-                ) from None
-
-        if not isinstance(response, dict):
-            raise ClientTransientError("Playerok вернул пустой ответ истории кошелька.")
-        errors = response.get("errors")
-        if errors:
-            codes = {
-                str((row.get("extensions") or {}).get("code") or "").upper()
-                for row in errors if isinstance(row, dict)
-            }
-            if codes.intersection({"FORBIDDEN", "ACCESS_DENIED", "UNAUTHORIZED"}):
-                raise ClientForbidden(
-                    "Playerok запретил чтение истории кошелька.",
-                    source="transactions_persisted_graphql_forbidden",
-                )
-            raise ClientTransientError("Playerok вернул GraphQL-ошибку истории кошелька.")
-
-        data = response.get("data")
-        connection = data.get("transactions") if isinstance(data, dict) else None
-        if not isinstance(connection, dict):
-            raise ClientTransientError("Playerok не вернул список операций кошелька.")
-
-        rows = []
-        for edge in connection.get("edges") or []:
-            node = edge.get("node") if isinstance(edge, dict) else None
-            if isinstance(node, dict):
-                rows.append(node)
-        page_info = connection.get("pageInfo") or {}
-        return {
-            "transactions": rows,
-            "total_count": connection.get("totalCount"),
-            "page_info": {
-                "has_next_page": page_info.get("hasNextPage"),
-                "end_cursor": page_info.get("endCursor"),
-            },
-        }
-
     async def list_transactions(self, cursor: str | None = None, first: int = 24) -> dict[str, Any]:
-        """История собственного кошелька; Forbidden SDK читаем через seller UI persisted GET."""
+        """История собственного кошелька через SDK."""
         safe_first = max(1, min(int(first), 24))
         legacy = getattr(self._account, "get_transactions", None)
         search = getattr(getattr(self._account, "transactions", None), "search", None)
@@ -2868,14 +2544,9 @@ class PlayerokClient:
                 raise ClientTransientError(
                     "Playerok не вернул ID текущего аккаунта для истории кошелька."
                 )
-            try:
-                return await self._safe_history_read(
-                    search, filter={"userId": seller_id}, first=safe_first, after=cursor
-                )
-            except ClientForbidden:
-                return await self._transactions_via_persisted_query(
-                    seller_id, cursor=cursor, first=safe_first
-                )
+            return await self._safe_history_read(
+                search, filter={"userId": seller_id}, first=safe_first, after=cursor
+            )
 
         try:
             if callable(legacy):
@@ -3005,7 +2676,7 @@ class PlayerokClient:
             })
         return {"item_id": item_id, "item_name": item.get("name"), "item_price": str(price),
                 "options": rows,
-                "purchase_available": callable(getattr(self._account, "increase_item_priority_status", None)),
+                "purchase_available": callable(getattr(getattr(self._account, "items", None), "promote", None)),
                 "note": "Цены получены из Playerok. Покупка доступна после отдельного подтверждения."}
 
     async def purchase_promotion(self, item_id: str, priority_status_id: str) -> dict[str, Any]:
@@ -3035,11 +2706,12 @@ class PlayerokClient:
             if isinstance(error, ClientValidationError):
                 raise
             raise ClientTransientError("Не удалось проверить цену или доступный баланс.") from None
-        method = getattr(self._account, "increase_item_priority_status", None)
+        method = getattr(getattr(self._account, "items", None), "promote", None)
         if not callable(method):
             raise ClientValidationError("SDK не поддерживает покупку статуса продвижения.")
         try:
-            mutation = await self._api_call(method, item_id, priority_status_id, retry_on_rate_limit=False)
+            mutation = await self._api_call(method, item_id, priority_statuses=[priority_status_id],
+                                            transaction_provider_id="LOCAL", retry_on_rate_limit=False)
         except (ClientNotSent, ClientValidationError):
             raise
         except Exception as error:  # noqa: BLE001 — списание могло состояться, повторять нельзя
@@ -3065,14 +2737,15 @@ class PlayerokClient:
                     "price": str(amount), "error_code": type(error).__name__}
 
     async def send_message_with_image(self, chat_id: str, image_bytes: bytes, text: str | None = None) -> None:
-        """Отправляет изображение через документированный Account.send_message; без повторов."""
+        """Отправляет изображение через chats.send без повторов."""
         if not isinstance(image_bytes, bytes) or not image_bytes or len(image_bytes) > 4 * 1024 * 1024:
             raise ClientValidationError("Размер изображения должен быть до 4 МБ.")
+        from PlayerokAPI.transport import Upload
         try:
-            await self._api_call(
-                self._account.send_message, str(chat_id), text=str(text or "").strip() or None,
-                images=[image_bytes], retry_on_rate_limit=False,
-            )
+            png = image_bytes.startswith(b"\x89PNG")
+            image = Upload(image_bytes, "image.png" if png else "image.jpg", "image/png" if png else "image/jpeg")
+            await self._api_call(self._account.chats.send, str(chat_id), text=str(text or "").strip() or None,
+                                 images=[image], retry_on_rate_limit=False)
         except Exception as error:  # noqa: BLE001 — отправка могла пройти, повторять нельзя
             raise _translate(error) from None
 
@@ -3145,7 +2818,7 @@ class PlayerokClient:
             if deal is None:
                 return
             if deal.get("status") == "ROLLED_BACK" and not deal.get("refund_at"):
-                # PlayerokAPI 0.3.0's DEAL_UPDATED subscription omits updatedAt.
+                # PlayerokAPI 0.6.1's DEAL_UPDATED subscription omits updatedAt.
                 # Re-read only rollback events to recover the best API timestamp.
                 try:
                     fresh = await self.get_deal(deal["id"])
@@ -3197,59 +2870,23 @@ class PlayerokClientFactory:
     async def create(self, credentials: str) -> PlayerokClient:
         from PlayerokAPI import Account
 
-        token = credentials
-        cookies: list[dict[str, Any]] = []
-        try:
-            payload = json.loads(credentials)
-        except (TypeError, ValueError):
-            payload = None
-        if isinstance(payload, dict) and payload.get("__playerok_session_v1__") == 1:
-            token = payload.get("token")
-            raw_cookies = payload.get("cookies")
-            if isinstance(raw_cookies, list):
-                cookies = [row for row in raw_cookies if isinstance(row, dict)]
-            if not isinstance(token, str) or not token.strip():
-                raise ClientAuthError("Сохранённая сессия Playerok повреждена.")
+        from playerok.auth import api_key_from_secret
 
+        key = api_key_from_secret(credentials)
         stack = contextlib.AsyncExitStack()
         try:
-            # В SDK 0.3.0 retries=3 по умолчанию. Отключаем внутренние retries:
-            # все повторы должны проходить через общий лимитер/ApiGate адаптера.
             account = await stack.enter_async_context(
-                Account(token=token, headers=dict(PREFLIGHT_HEADERS), retries=0, rate_limit=None)
+                Account(api_key=key, retries=0, rate_limit=None)
             )
-            # Для новой схемы PlayerokAPI 0.3.x одной cookie token недостаточно:
-            # auth_service использует пару access/refresh на sapi.playerok.com.
-            client = getattr(getattr(account, "http", None), "client", None)
-            jar = getattr(getattr(client, "cookies", None), "jar", None)
-            if jar is not None:
-                from http.cookiejar import Cookie
-                for row in cookies:
-                    name, value = row.get("name"), row.get("value")
-                    domain, path = row.get("domain"), row.get("path")
-                    # cookie token уже восстановлена через Account(token=...). Повторное
-                    # добавление host-only token поверх .playerok.com может дать дубликаты.
-                    if name not in {"access", "refresh"} or not isinstance(value, str) or not value:
-                        continue
-                    if not isinstance(domain, str) or not (domain == "playerok.com" or domain.endswith(".playerok.com")):
-                        continue
-                    if not isinstance(path, str) or not path.startswith("/"):
-                        path = "/"
-                    expires = row.get("expires")
-                    expires = expires if isinstance(expires, int) else None
-                    cookie = Cookie(
-                        version=0, name=name, value=value, port=None, port_specified=False,
-                        domain=domain, domain_specified=True, domain_initial_dot=domain.startswith("."),
-                        path=path, path_specified=True, secure=bool(row.get("secure")),
-                        expires=expires, discard=expires is None, comment=None, comment_url=None,
-                        rest={}, rfc2109=False,
-                    )
-                    jar.set_cookie(cookie)
-            if getattr(account, "token", token) != token:
-                raise ClientError("Клиент работает не с переданной сессией — подключение отклонено.")
+            if account.api_key != key:
+                raise ClientAuthError("Клиент использует другой ключ.")
+            account.http.client.follow_redirects = False
+            if hasattr(account, "ws"):
+                from playerok.auth import secure_subscriptions
+                secure_subscriptions(account)
         except BaseException as error:
             await stack.aclose()
-            if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            if isinstance(error, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
                 raise
             raise _translate(error) from None
         return PlayerokClient(account, stack, min_request_interval=self.min_request_interval,
