@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 from bot.replies import GENERIC_ERROR, Reply
+from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item
 from core.connections import (ClientForbidden, ClientItemNotFound, ClientNotSent,
                               ClientTransientError)
 from core.permissions import AccessDenied, Feature, UserContext
@@ -335,7 +336,8 @@ class ExcelOpsMixin:
             items = await asyncio.to_thread(parser, payload)
             if mode == "recreate":
                 for item in items:
-                    await client.get_item(item["old_item_id"])
+                    if is_quantity_item(await client.get_item(item["old_item_id"])):
+                        raise ExcelInputError(QUANTITY_ITEM_NOTICE)
             token = secrets.token_hex(6)
             pending = {"telegram_id": int(telegram_id), "user_id": ctx.user_id,
                        "connection_id": connection_id, "mode": mode, "items": items,
@@ -391,6 +393,8 @@ class ExcelOpsMixin:
                 after_price = int(price)
                 before_name, after_name = str(current.get("name") or ""), str(row["name"])
                 price_changed = before_price is None or before_price != price
+                if price_changed and is_quantity_item(current):
+                    raise ExcelInputError(QUANTITY_ITEM_NOTICE)
                 name_changed = before_name != after_name
                 if name_changed or price_changed:
                     changes.append({"row": index, "id": str(row["id"]), "before_name": before_name,
@@ -611,6 +615,9 @@ class ExcelOpsMixin:
             item_id = str(row["id"])
             try:
                 fresh = await client.get_item(item_id)
+                if row.get("change_price") and is_quantity_item(fresh):
+                    skipped.append(f"{item_id}: {QUANTITY_ITEM_NOTICE}")
+                    continue
                 try:
                     same_price = Decimal(str(fresh.get("price"))) == Decimal(str(row.get("before_price")))
                 except (InvalidOperation, ValueError, TypeError):

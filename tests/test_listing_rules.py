@@ -273,6 +273,14 @@ class TestScheduleService(Base):
     def task(self):
         return self.run_async(self.svc.status(self.ctx))[0]
 
+    def test_quantity_source_never_creates_scheduled_copy(self):
+        rules = self.rules()
+        rules[0]["source_snapshot"] = {"id": "source", "quantity": {}}
+        self.run_async(self.svc.apply(self.ctx, 1, rules))
+        self.tick()
+        self.assertFalse(self.client.created_payloads)
+        self.assertTrue(any("Количественный" in message for message in self.notices))
+
     def test_source_snapshot_creates_multiple_copies_through_copy_adapter(self):
         snapshot = {"id": "source-1", "name": "Исходный", "description": "Описание", "price": 125,
                     "category_id": "cat1", "obtaining_id": "obt1", "attributes": {"options": []},

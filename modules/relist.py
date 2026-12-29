@@ -12,6 +12,7 @@ import asyncio
 from datetime import timedelta
 from typing import Awaitable, Callable
 
+from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item
 from core.connections import ClientAuthError, ClientError, ClientRateLimited
 from core.permissions import UserContext
 from database.repository import parse_iso
@@ -137,6 +138,9 @@ class RelistService:
                     rep["skipped"].append((name, "предыдущая операция ещё не подтверждена или товар уже активен"))
                     continue
                 fresh = await client.get_item(item_id)                     # статус перед записью
+                if is_quantity_item(item) or is_quantity_item(fresh):
+                    rep["skipped"].append((name, QUANTITY_ITEM_NOTICE))
+                    continue
                 if fresh["status"] != "EXPIRED" or fresh["price"] is None:
                     rep["skipped"].append((name, "статус уже не EXPIRED или не известна цена"))
                     continue

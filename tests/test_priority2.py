@@ -37,6 +37,42 @@ class TestPriority2(Base):
         self.ctx = self.perms.authorize(A, Feature.EDIT_ITEMS)
         self.svc = PricingService(self.repo, nosleep)
 
+    def test_quantity_blocks_price_queue_recovery_and_discount(self):
+        async def go():
+            client = PriceClient()
+            task = await self.svc.add_discount(self.ctx, client, "p1", 10, 24, 500)
+            await self.svc.enqueue(self.ctx, client, "p1", 900)
+            client.items["p1"]["quantity"] = {}
+            self.now += timedelta(hours=25)
+            self.assertEqual((await self.svc.process_queue(self.ctx, client))["cancelled"], 1)
+            self.assertEqual(await self.svc.run_discounts(self.ctx, client), 0)
+            self.assertIn("Playerok", self.ctx.scope.get_task(task.id).settings["last_result"])
+            with self.assertRaisesRegex(PricingInputError, "Playerok"):
+                await self.svc.enqueue(self.ctx, client, "p1", 700)
+            self.assertEqual(client.items["p1"]["price"], 1000)
+        asyncio.run(go())
+
+    def test_quantity_original_blocks_recreation_and_pending_cleanup(self):
+        from tests.test_priority1 import OldCardClient
+
+        async def go():
+            ctx = self.perms.authorize(A, Feature.RECREATE_ITEMS)
+            service = RecreateService(nosleep, clock=lambda: self.now)
+            client = OldCardClient()
+            client.items["old"]["quantity"] = False
+            client.snapshots["old"].update(quantity={}, status="SOLD")
+            self.assertIn("Playerok", await service.recreate_one(ctx, client, dict(ROW)))
+            self.assertEqual((await service._recreate_old_one(ctx, client, "old", 15))[0], "skipped")
+            client.items["new"] = {"id": "new", "status": "DRAFT"}
+            ctx.scope.recreate_begin("old", '{"mode":"auto","old":{"id":"old"}}')
+            ctx.scope.recreate_update("old", "created", "new")
+            self.now += timedelta(minutes=11)
+            report = await service.retry_pending(ctx, client)
+            self.assertIn("Playerok", report["failed"][0][1])
+            self.assertEqual(client.calls, [])
+            self.assertEqual(set(client.items), {"old", "new"})
+        asyncio.run(go())
+
     def test_price_queue_applies_cancels_on_external_change_and_retries(self):
         async def go():
             c = PriceClient()

@@ -19,6 +19,7 @@ from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
 from bot.formatting import fmt_money as _fmt_money
 from bot.replies import GENERIC_ERROR, Reply
 from bot.safe_value import safe_metric_int as _safe_metric_int
+from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
 from core.connections import (ClientAuthError, ClientForbidden, ClientNotSent, ClientRateLimited,
                               ClientTransientError, ClientValidationError)
 from core.permissions import AccessDenied, Feature
@@ -152,6 +153,7 @@ class ItemOpsMixin:
                 "name": str(item.get("name") or "Без названия")[:180],
                 "status": str(item.get("status") or "UNKNOWN")[:40].upper(),
                 "price": price_value,
+                **({"quantity_listing": True} if is_quantity_item(item) else {}),
                 "views": _safe_metric_int(item.get("views_counter")),
                 "deals": _safe_metric_int(item.get("deals_counter")),
                 "cost_price": cost_defaults.get(item_id),
@@ -468,6 +470,8 @@ class ItemOpsMixin:
             folder = str(organization.get("folder") or "")
             tags = ", ".join(organization.get("tags") or [])
             crm = (f"\n  📁 {folder}" if folder else "") + (f" · 🏷 {tags}" if tags else "")
+            if is_quantity_item(item):
+                price += " за минимальный заказ"
             lines.append(f"• {'⭐ ' if organization.get('favorite') else ''}{name} — {price} [{item.get('status') or 'UNKNOWN'}]"
                          f"\n  🆔 {item_id}\n  Создан: {created} UTC · Опубликован: {published} UTC{crm}")
             if item_id != "—" and len(item_id) <= 40:
@@ -515,6 +519,8 @@ class ItemOpsMixin:
             if progress:
                 await progress("🔐 Проверяю доступ к карточке и подключение…")
             _ctx, _cid, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
+            if field == "price" and is_quantity_item(await client.get_item(item_id)):
+                return Reply(QUANTITY_ITEM_NOTICE)
             if progress:
                 await progress("✏️ Отправляю изменение в Playerok…")
             updated = await client.edit_item(item_id, changes)
@@ -523,6 +529,8 @@ class ItemOpsMixin:
             label = {"name": "Название", "price": "Цена", "description": "Описание"}[field]
             shown = _fmt_money(float(updated.get("price"))) if field == "price" and updated.get("price") is not None else value
             return Reply(f"✅ Карточка обновлена.\nID: {item_id}\n{label}: {shown}\nСтатус: {updated.get('status') or 'неизвестен'}")
+        except QuantityItemError:
+            return Reply(QUANTITY_ITEM_NOTICE)
         except ClientValidationError:
             if field == "price":
                 return Reply("⚠️ Playerok отклонил новую цену. Проверьте допустимый диапазон для этой карточки: площадка может не разрешать цену выше установленной или требовать другой шаг цены. Карточка не изменена.")
@@ -561,6 +569,8 @@ class ItemOpsMixin:
             rows = []
             for item_id in ids:
                 item = await client.get_item(item_id)  # адаптер возвращает только карточку владельца
+                if field == "price" and is_quantity_item(item):
+                    return Reply(QUANTITY_ITEM_NOTICE)
                 current = item.get(field)
                 rows.append({"id": item_id, "before": current, "after": normalized,
                              "name": str(item.get("name") or item_id)[:48]})
@@ -672,6 +682,9 @@ class ItemOpsMixin:
         for row in pending["rows"]:
             try:
                 current = await client.get_item(row["id"])
+                if field == "price" and is_quantity_item(current):
+                    skipped.append((row["id"], QUANTITY_ITEM_NOTICE))
+                    continue
                 if current.get(field) != row["before"]:
                     skipped.append((row["id"], "значение изменилось после предпросмотра"))
                     continue

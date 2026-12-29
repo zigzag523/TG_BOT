@@ -49,7 +49,7 @@ class ItemsClient:
         if self.w.get_error:
             raise self.w.get_error
         i = self.w.items[self.creds][item_id]
-        return {k: i[k] for k in ("id", "name", "price", "status")}
+        return {k: i[k] for k in ("id", "name", "price", "status", "quantity") if k in i}
 
     async def free_priority_status(self, item_id, price):
         return self.w.free.get(self.creds, "free-1")
@@ -148,6 +148,20 @@ class TestItems(ItemsBase):
 
 
 class TestEditItems(ItemsBase):
+    async def test_quantity_keeps_text_edit_but_blocks_price_and_relist(self):
+        self.now += timedelta(minutes=1)
+        self.give(B, Plan.PRO)
+        self.world.add("tokB", 1)
+        item = self.world.items["tokB"]["i0"]
+        item["quantity"] = 0
+        self.assertIn("Количественный", (await self.svc.edit_item(B, "i0", "price", "90")).text)
+        self.assertEqual(item["price"], 100)
+        self.assertIn("Карточка обновлена", (await self.svc.edit_item(B, "i0", "name", "Updated")).text)
+        self.world.add("tokA", 1)
+        self.world.items["tokA"]["i0"]["quantity"] = {}
+        await self.svc.relist_run(A)
+        self.assertFalse(self.world.publish_calls)
+
     async def test_edit_one_owned_item_for_pro(self):
         self.now += timedelta(minutes=1)
         self.give(B, Plan.PRO)  # более высокий тариф включается сразу, остаток START продолжится после него

@@ -50,6 +50,51 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.sdk.ws._init_params()["Authorization"], "Bearer " + KEY)
         self.assertTrue({"viewer", "viewerBalance", "MyItemsWithMetrics", "DealsWithUpdatedAt", "Chats"} <= set(calls))
 
+    async def test_quantity_listing_readable_but_never_copied_or_repriced(self):
+        from PlayerokAPI.types import Item, ItemProfile
+        from core.listing_safety import QuantityItemError
+        from playerok.client import _item_dict
+
+        marker = {"minOrder": 5, "step": "ONE", "stepPriceMinor": 100, "stock": 0, "unitName": "pcs"}
+        row = {"id": "i", "user": {"id": "seller"}, "price": 5, "name": "pack",
+               "status": "APPROVED", "quantity": marker}
+        for factory in (Item.from_dict, ItemProfile.from_dict, dict):
+            self.assertEqual(_item_dict(factory(row))["quantity"], marker)
+            self.assertIsNone(_item_dict(factory(dict(row, quantity=None))).get("quantity"))
+            for value in ({}, 0, False, {"minOrder": 0}):
+                self.assertIsNotNone(_item_dict(factory(dict(row, quantity=value))).get("quantity"))
+        calls = []
+
+        async def send(request, **kwargs):
+            body = json.loads(request.content)
+            calls.append(body["operationName"])
+            page = {"edges": [{"node": row}], "pageInfo": {"hasNextPage": False}}
+            if calls[-1] != "viewer":
+                self.assertIn("minOrder step stepPriceMinor stock unitName", body["query"])
+            return httpx.Response(200, request=request, json={"data": {
+                "viewer": {"id": "seller"}, "items": page, "item": row}})
+
+        with (patch.object(self.sdk.http.client, "send", send),
+              patch("httpx.AsyncClient.get") as download):
+            page = await self.client.list_my_items(None, None)
+            self.assertEqual(page["items"][0]["quantity"], marker)
+            self.assertEqual((await self.client.get_item("i"))["quantity"], marker)
+            self.assertEqual((await self.client.get_public_item_summary("i"))["quantity"], marker)
+            snapshot = await self.client.get_recreate_snapshot("i")
+            self.assertIn("Playerok", snapshot["blockers"][0])
+            for source in (snapshot, {"quantity": False}, {"id": "i", "photo_urls": ["fixture"]}):
+                with self.assertRaises(QuantityItemError):
+                    await self.client.create_recreated_item(source)
+            with self.assertRaises(QuantityItemError):
+                await self.client.edit_item("i", {"price": 4, "name": "changed"})
+            with self.assertRaises(QuantityItemError):
+                await self.client.free_priority_status("i", 5)
+            with self.assertRaises(QuantityItemError):
+                await self.client.publish_item("i", "free", keep_in_sale=True)
+            self.assertFalse(await self.client.remove_item("i", expected_status="APPROVED"))
+            download.assert_not_called()
+        self.assertEqual(set(calls), {"viewer", "MyItemsWithMetrics", "Item"})
+
     async def test_quantity_scoped_history_and_detail(self):
         marker = {"quantity": 2, "step": "ONE", "stepPriceMinor": 100, "totalMinor": 200, "unitName": "pcs"}
         row = {"id": "d", "status": "PAID", "direction": "OUT", "quantity": marker,

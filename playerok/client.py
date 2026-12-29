@@ -24,6 +24,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
+from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, require_standard_item
 from core.connections import (ClientAuthError, ClientError, ClientForbidden, ClientNotSent, ClientRateLimited,
                               ClientItemNotFound, ClientItemNotOwned, ClientTransientError, ClientValidationError)
 
@@ -42,6 +43,7 @@ _RECREATE_SNAPSHOT_DETAILS_QUERY = """
 query RecreateItemSnapshotDetails($id: UUID) {
     item(id: $id) {
         id
+        quantity { minOrder step stepPriceMinor stock unitName }
         attributes
         dataMask { masked canReveal }
         dataFields { id label value type inputType required hidden copyable }
@@ -75,6 +77,7 @@ query MyItemsWithMetrics($filter: ItemFilter, $pagination: Pagination, $sort: So
     items(filter: $filter, pagination: $pagination, sort: $sort) {
         edges { node {
             __typename id slug name price rawPrice status priority
+            quantity { minOrder step stepPriceMinor stock unitName }
             game { id slug name type }
             category { id slug name }
             user { id username avatarURL }
@@ -382,7 +385,17 @@ def _item_dict(item) -> dict | None:
     """Карточка товара. «Свой» определяется как в good37 is_owned_item_profile: user.id или is_mine."""
     if item is None:
         return None
-    return {"id": str(_value(item, "id", "") or ""), "name": str(_value(item, "name", "") or ""),
+    quantity = _value(item, "quantity")
+    if quantity is None:
+        quantity = _value(_value(item, "raw"), "quantity")
+    marker = {}
+    if quantity is not None:
+        marker["quantity"] = {
+            key: _value(quantity, key, _value(quantity, attr))
+            for key, attr in (("minOrder", "min_order"), ("step", "step"), ("stepPriceMinor", "step_price_minor"),
+                              ("stock", "stock"), ("unitName", "unit_name"))
+        }
+    return {**marker, "id": str(_value(item, "id", "") or ""), "name": str(_value(item, "name", "") or ""),
             "slug": str(_value(item, "slug", "") or ""),
             "price": _value(item, "price"), "raw_price": _value(item, "raw_price"),
             "prev_price": _value(item, "prev_price"), "status": _enum(_value(item, "status")),
@@ -1370,8 +1383,8 @@ class PlayerokClient:
                 self._owned_item_ids.add(d["id"])
                 items.append({k: d[k] for k in (
                     "id", "name", "slug", "price", "raw_price", "prev_price", "status",
-                    "created_at", "approval_date", "description", "views_counter", "deals_counter"
-                )})
+                    "created_at", "approval_date", "description", "views_counter", "deals_counter", "quantity"
+                ) if k in d})
         return {"items": items, "has_next": has_next,
                 "end_cursor": str(end_cursor) if end_cursor else None,
                 "total": int(total) if isinstance(total, (int, float)) else None}
@@ -1383,8 +1396,8 @@ class PlayerokClient:
             me_id = await self._my_id()
             if not me_id:
                 raise ClientTransientError("Не удалось определить подключённый аккаунт Playerok.")
-            owner_id = str(getattr(getattr(raw, "user", None), "id", "") or "")
-            is_mine = getattr(raw, "is_mine", None) is True
+            owner_id = str(_value(_value(raw, "user"), "id", "") or "")
+            is_mine = _value(raw, "is_mine") is True
             if not ((owner_id and owner_id == me_id) or (not owner_id and is_mine)):
                 raise ClientTransientError("Товар не принадлежит подключённому аккаунту.")
         except ClientTransientError:
@@ -1393,7 +1406,9 @@ class PlayerokClient:
             raise _translate(error) from None
         if d is None:
             raise ClientTransientError("Товар не найден.")
-        return {k: d[k] for k in ("id", "name", "price", "raw_price", "prev_price", "status", "created_at", "approval_date", "description")}
+        fields = ("id", "name", "price", "raw_price", "prev_price", "status", "created_at",
+                  "approval_date", "description", "quantity")
+        return {key: d[key] for key in fields if key in d}
 
     async def get_public_item_summary(self, item_id: str) -> dict[str, Any]:
         """Минимальные публичные поля товара конкурента; приватные данные и поля выдачи не читаются."""
@@ -1404,7 +1419,9 @@ class PlayerokClient:
             raise _translate(error) from None
         if data is None or not data.get("id"):
             raise ClientItemNotFound("Товар не найден.")
-        return {key: data.get(key) for key in ("id", "name", "price", "status", "created_at", "approval_date", "views_counter", "deals_counter")}
+        fields = ("id", "name", "price", "status", "created_at", "approval_date",
+                  "views_counter", "deals_counter", "quantity")
+        return {key: data[key] for key in fields if key in data}
 
     async def _graphql(self, query: str, item_id: str, operation_name: str) -> dict[str, Any]:
         graphql = getattr(self._account, "graphql", None) or getattr(self._account.items, "_graphql", None)
@@ -1493,8 +1510,8 @@ class PlayerokClient:
             raw = await self._get_raw_item(str(item_id))
             d = _item_dict(raw)
             me_id = await self._my_id()
-            owner_id = str(getattr(getattr(raw, "user", None), "id", "") or "")
-            is_mine = getattr(raw, "is_mine", None) is True
+            owner_id = str(_value(_value(raw, "user"), "id", "") or "")
+            is_mine = _value(raw, "is_mine") is True
             if not me_id:
                 raise ClientTransientError("Не удалось определить подключённый аккаунт Playerok.")
             if not ((owner_id and owner_id == me_id) or (not owner_id and is_mine)):
@@ -1514,8 +1531,12 @@ class PlayerokClient:
                 raise ClientItemNotFound("Товар не найден.") from None
             raise _translate(error) from None
 
+        if is_quantity_item(d):
+            return {**d, "blockers": [QUANTITY_ITEM_NOTICE]}
         real_id = d["id"] or str(item_id)
         details = await self._graphql(_RECREATE_SNAPSHOT_DETAILS_QUERY, real_id, "RecreateItemSnapshotDetails")
+        if is_quantity_item(details):
+            return {**d, "quantity": details["quantity"], "blockers": [QUANTITY_ITEM_NOTICE]}
         # PlayerokAPI 0.6.1 нормализует отсутствующий `attributes` в `{}`.
         # Отличаем реально прочитанный пустой объект (у категории нет опций)
         # от отсутствующего в ответе поля — иначе валидные карточки нельзя копировать.
@@ -1622,8 +1643,12 @@ class PlayerokClient:
 
     async def create_recreated_item(self, snapshot: dict[str, Any]) -> dict[str, Any]:
         """Создаёт точную копию карточки. Секретные dataFields не сохраняются вне памяти."""
+        require_standard_item(snapshot)
         if snapshot.get("blockers"):
             raise ClientNotSent("Карточка не готова к безопасному копированию.")
+        # Encrypted copy drafts can predate quantity support.
+        if snapshot.get("id"):
+            require_standard_item(await self.get_item(str(snapshot["id"])))
         try:
             from PlayerokAPI.transport import Upload
         except ImportError as error:
@@ -1683,7 +1708,7 @@ class PlayerokClient:
         result = _item_dict(created)
         if not result or not result.get("id"):
             raise ClientTransientError("Playerok не вернул ID новой карточки; проверьте черновики.")
-        return {k: result[k] for k in ("id", "name", "price", "status")}
+        return {k: result[k] for k in ("id", "name", "price", "status", "quantity") if k in result}
 
     async def edit_item(self, item_id: str, changes: dict[str, Any]) -> dict:
         """Изменяет только собственную карточку. Разрешены name, price и description."""
@@ -1695,11 +1720,13 @@ class PlayerokClient:
             if not me_id:
                 raise ClientTransientError("Не удалось определить подключённый аккаунт Playerok.")
             raw = await self._api_call(self._account.items.get, item_id=item_id)
-            owner_id = str(getattr(getattr(raw, "user", None), "id", "") or "")
-            is_mine = getattr(raw, "is_mine", None) is True
+            owner_id = str(_value(_value(raw, "user"), "id", "") or "")
+            is_mine = _value(raw, "is_mine") is True
             if not ((owner_id and owner_id == me_id) or (not owner_id and is_mine)):
                 raise ClientTransientError("Товар не принадлежит подключённому аккаунту.")
             current = _item_dict(raw) or {}
+            if "price" in changes:
+                require_standard_item(current)
             if "price" in changes and str(current.get("status") or "").upper() == "APPROVED":
                 try:
                     old_price = Decimal(str(current.get("price")))
@@ -1718,11 +1745,12 @@ class PlayerokClient:
         result = _item_dict(updated)
         if result is None or result.get("id") != str(item_id):
             raise ClientTransientError("Playerok вернул неожиданный результат редактирования.")
-        return {k: result[k] for k in ("id", "name", "price", "status")}
+        return {k: result[k] for k in ("id", "name", "price", "status", "quantity") if k in result}
 
     async def free_priority_status(self, item_id: str, price) -> str | None:
         """Бесплатный обычный тариф (is_free и type=DEFAULT), как good37 pick_free_priority_status. Иначе None."""
         try:
+            require_standard_item(await self.get_item(item_id))
             statuses = await self._api_call(self._account.items.priority_statuses, float(price), item_id=item_id)
         except Exception as error:   # noqa: BLE001
             raise _translate(error) from None
@@ -1734,6 +1762,7 @@ class PlayerokClient:
     async def publish_item(self, item_id: str, priority_status_id: str, *, keep_in_sale: bool = False) -> None:
         """Публикует черновик; keepInSale меняется отдельным документированным items.update."""
         try:
+            require_standard_item(await self.get_item(item_id))
             # PlayerokAPI 0.6.1 документирует keepInSale в items.update, не как
             # параметр publish. Сначала фиксируем настройку идемпотентным update,
             # затем один раз запускаем публикацию — без повторов POST.
@@ -2128,6 +2157,8 @@ class PlayerokClient:
         if not isinstance(payload, dict) or required - payload.keys():
             raise ClientTransientError("Недостаточно данных для создания товара.")
 
+        require_standard_item(payload)
+
         def normalize_data_fields(raw_fields: Any) -> dict[str, str]:
             if raw_fields in (None, []):
                 return {}
@@ -2206,7 +2237,7 @@ class PlayerokClient:
             result = _item_dict(raw)
             if not result or not result.get("id"):
                 raise ClientTransientError("Playerok не вернул ID созданного товара.")
-            return {k: result[k] for k in ("id", "name", "price", "status")}
+            return {k: result[k] for k in ("id", "name", "price", "status", "quantity") if k in result}
         except ClientError:
             raise
         except Exception as error:  # noqa: BLE001
@@ -2240,6 +2271,8 @@ class PlayerokClient:
             if expected_status and is_not_found(error):
                 return True
             raise
+        if expected_status and is_quantity_item(current):
+            return False
         if expected_status and current.get("status") != str(expected_status).upper():
             return False
 

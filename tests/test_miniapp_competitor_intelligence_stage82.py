@@ -56,6 +56,20 @@ class TestMiniAppCompetitorIntelligenceStage82(Base):
         self.watch_id = self.scope.competitor_watch_add("aaaaaaaaaaaa-competitor", "Конкурент", 90, 5)
         self.scope.competitor_price_rule_save(self.watch_id, "own-item", "undercut", 2, 70, None)
 
+    def test_quantity_invalidates_cached_competitor_or_own_price(self):
+        from unittest.mock import AsyncMock, patch
+
+        for method in ("get_public_item_summary", "get_item"):
+            result = {"quantity": {}, "price": 80, "status": "ACTIVE"}
+            with patch.object(self.client, method, AsyncMock(return_value=result)):
+                row = asyncio.run(self.service.miniapp_competitor_recommendations(A))["items"][0]
+                self.assertEqual(row["status"], "unavailable")
+                self.assertIn("Playerok", row["message"])
+                with self.assertRaisesRegex(ValueError, "Playerok"):
+                    asyncio.run(self.service.miniapp_competitor_apply(A, self.watch_id))
+        self.assertEqual(self.client.edits, [])
+        self.assertEqual(self.scope.price_list(10), [])
+
     def test_recommendation_uses_fresh_own_price_and_cached_competitor_price(self):
         result = asyncio.run(self.service.miniapp_competitor_recommendations(A))
         item = result["items"][0]

@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from config import Config
+from core.listing_safety import QUANTITY_ITEM_NOTICE, QuantityItemError
 from core.connections import ClientAuthError, ClientForbidden, ConnectionNotFound
 from core.identifiers import is_uuid
 from core.permissions import AccessDenied
@@ -395,7 +396,9 @@ def create_app(config: Config, service) -> web.Application:
                 {"error": "playerok_connection_required", "message": "Подключите или переподключите аккаунт Playerok в Telegram-боте."},
                 status=409,
             )
-        except (ValueError, TypeError) as error:
+        except (ValueError, TypeError, QuantityItemError) as error:
+            if str(error) == QUANTITY_ITEM_NOTICE:
+                return web.json_response({"error": "invalid_request", "message": QUANTITY_ITEM_NOTICE}, status=400)
             if request.path == "/api/listings/template-ticket":
                 detail = str(error).strip()
                 safe_messages = {

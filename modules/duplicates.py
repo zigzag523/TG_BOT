@@ -75,6 +75,8 @@ async def fetch_details(client, items: list[dict], cap: int = MAX_DETAILS, pause
             try:
                 async with semaphore:
                     full = await client.get_item(str(item["id"]))
+                if full.get("quantity") is not None:
+                    item = {**item, "quantity": full["quantity"]}
                 results[index] = {**item, "login": extract_login(full.get("description"))}
             except ClientAuthError as error:
                 auth_error = error
@@ -110,7 +112,8 @@ def find_duplicates(items: list[dict]) -> dict:
     for it in items:
         if it.get("login"):
             by_login[it["login"]].append(it)
-        by_name[(_norm_name(it.get("name")), str(it.get("price")))].append(it)
+        if it.get("quantity") is None:
+            by_name[(_norm_name(it.get("name")), str(it.get("price")))].append(it)
     shown = lambda g: [{"id": x["id"], "status": x.get("status", ""), "name": str(x.get("name") or "")[:45]} for x in g]
     return {"by_login": [{"login": mask_login(k), "items": shown(v)} for k, v in by_login.items() if len(v) > 1],
             "by_name_price": [{"name": k[0][:45], "price": k[1], "items": shown(v)}

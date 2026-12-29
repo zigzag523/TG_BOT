@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
 from bot.replies import GENERIC_ERROR, Reply
 from bot.safe_value import exact_positive_price as _exact_positive_price
+from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item
 from core.connections import ClientAuthError, ClientTransientError
 from core.permissions import AccessDenied, Feature, UserContext
 from database.repository import iso
@@ -212,6 +213,8 @@ class CompetitorOpsMixin:
         except ExcelInputError:
             raise ValueError("Укажите публичную ссылку или ID карточки Playerok.") from None
         summary = await client.get_public_item_summary(item_id)
+        if is_quantity_item(summary):
+            raise ValueError(QUANTITY_ITEM_NOTICE)
         try:
             price = float(summary.get("price"))
             if not math.isfinite(price) or price <= 0:
@@ -260,6 +263,8 @@ class CompetitorOpsMixin:
         if not own_item_id or len(own_item_id) > 128:
             raise ValueError("Укажите ID своего товара.")
         own_item = await client.get_item(own_item_id)  # owner-check against active Playerok account
+        if is_quantity_item(own_item):
+            raise ValueError(QUANTITY_ITEM_NOTICE)
         try:
             _exact_positive_price(own_item.get("price"))
         except ValueError:
@@ -333,8 +338,11 @@ class CompetitorOpsMixin:
         watch_id, competitor_id = int(watch["id"]), str(watch["item_id"])
         competitor_price = watch.get("last_price")
         checked_at = watch.get("last_checked_at")
+        # Legacy watch rows store a number without its pricing model.
+        summary = await client.get_public_item_summary(competitor_id)
+        if is_quantity_item(summary):
+            raise ValueError(QUANTITY_ITEM_NOTICE)
         if refresh_competitor:
-            summary = await client.get_public_item_summary(competitor_id)
             competitor_price = summary.get("price")
             checked_at = self.repo.now_iso()
             try:
@@ -349,6 +357,8 @@ class CompetitorOpsMixin:
         except ValueError:
             raise ValueError("У конкурента пока нет корректной целой цены.") from None
         own = await client.get_item(str(rule["own_item_id"]))
+        if is_quantity_item(own):
+            raise ValueError(QUANTITY_ITEM_NOTICE)
         try:
             current_price = _exact_positive_price(own.get("price"))
         except ValueError:
@@ -386,7 +396,8 @@ class CompetitorOpsMixin:
                 recommendations.append(await self._miniapp_competitor_recommendation(ctx, client, watch, rule))
             except Exception as error:  # noqa: BLE001 - per-rule failure must not hide other suggestions
                 recommendations.append({"watch_id": int(rule["watch_id"]), "status": "unavailable",
-                                        "message": ("Недостаточно данных для расчёта: " + type(error).__name__)})
+                                        "message": (QUANTITY_ITEM_NOTICE if str(error) == QUANTITY_ITEM_NOTICE else
+                                                    "Недостаточно данных для расчёта: " + type(error).__name__)})
         return {"items": recommendations, "count": len(recommendations),
                 "note": "Рекомендации в этом блоке применяются вручную; отдельно включённые правила авторепрайсинга работают по порогу изменения цены конкурента."}
     async def miniapp_competitor_apply(self, telegram_id: int, watch_id: int) -> dict:
@@ -512,6 +523,8 @@ class CompetitorOpsMixin:
             except ExcelInputError as error:
                 return self._dialog_reply(str(error))
             summary = await client.get_public_item_summary(item_id)
+            if is_quantity_item(summary):
+                return Reply(QUANTITY_ITEM_NOTICE)
             item_id = str(summary.get("id") or item_id)
             try:
                 price = float(summary.get("price"))
@@ -638,6 +651,8 @@ class CompetitorOpsMixin:
         if not own_item_id:
             return {"status": "skipped_no_item"}
         own = await client.get_item(own_item_id)
+        if is_quantity_item(own):
+            return {"status": "skipped_quantity", "message": QUANTITY_ITEM_NOTICE}
         if str(own.get("status") or "").upper() not in {"APPROVED", "ACTIVE"}:
             return {"status": "skipped_inactive"}
         current_price = _exact_positive_price(own.get("price"))
@@ -730,6 +745,8 @@ class CompetitorOpsMixin:
                         continue
                     try:
                         summary = await client.get_public_item_summary(str(watch["item_id"]))
+                        if is_quantity_item(summary):
+                            continue
                         current = float(summary.get("price"))
                         if current <= 0:
                             continue

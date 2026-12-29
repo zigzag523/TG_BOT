@@ -26,6 +26,7 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from config import Config
+from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
 from core.connections import (ClientAuthError, ClientForbidden, ClientItemNotFound, ClientItemNotOwned,
                               ClientNotSent, ClientRateLimited, ClientTransientError, ClientValidationError,
                               ConnectionManager, ConnectionNotFound)
@@ -2108,6 +2109,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         return ctx, active.id, await self.connections.get_client(ctx, active.id)
 
     async def _api_error(self, telegram_id: int, error: Exception) -> Reply:
+        if isinstance(error, QuantityItemError):
+            return Reply(QUANTITY_ITEM_NOTICE)
         if isinstance(error, AccessDenied):
             return Reply(f"🚫 {error}")
         if isinstance(error, ConnectionNotFound):
@@ -2356,6 +2359,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             selected = items[position]
             item_id = str(selected.get("id") or "")
             fresh = await client.get_item(item_id)  # owner-check адаптера на текущем аккаунте
+            if is_quantity_item(selected) or is_quantity_item(fresh):
+                return Reply(QUANTITY_ITEM_NOTICE)
             if str(fresh.get("status") or "").upper() != "APPROVED":
                 return Reply("Карточка уже не активна. Обновите список и выберите APPROVED.")
             if fresh.get("price") is None:
@@ -2418,6 +2423,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 self._dialog.pop(tid, None)
                 return Reply("Активный аккаунт изменился. Скидка не поставлена в очередь.")
             fresh = await client.get_item(str(state.data["item_id"]))
+            if is_quantity_item(fresh):
+                return Reply(QUANTITY_ITEM_NOTICE)
             if str(fresh.get("status") or "").upper() != "APPROVED":
                 self._dialog.pop(tid, None)
                 return Reply("Карточка больше не активна. Скидка не применена.")
@@ -2513,6 +2520,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             selected = items[position]
             item_id = str(selected.get("id") or "")
             fresh = await client.get_item(item_id)  # повторная проверка владельца и цены на текущем аккаунте
+            if is_quantity_item(selected) or is_quantity_item(fresh):
+                return Reply(QUANTITY_ITEM_NOTICE)
             if str(fresh.get("status") or "").upper() != "APPROVED":
                 return Reply("Товар уже не активен. Обновите список и выберите карточку со статусом APPROVED.")
             if fresh.get("price") is None:

@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable
 
+from core.listing_safety import QUANTITY_ITEM_NOTICE, QuantityItemError, is_quantity_item, require_standard_item
 from core.connections import (ClientAuthError, ClientError, ClientItemNotFound, ClientNotSent,
                               ClientRateLimited, ClientTransientError)
 from core.permissions import UserContext
@@ -185,6 +186,8 @@ class RecreateService:
         expected = {k: item[k] for k in ("name", "price", "description")}
         payload = {k: v for k, v in item.items() if k != "old_item_id"}
         old = await client.get_item(old_id)                        # owner-check и снимок до записи
+        if is_quantity_item(old) or is_quantity_item(item):
+            return QUANTITY_ITEM_NOTICE
         backup = json.dumps({"old": {k: old.get(k) for k in ("id", "name", "price", "status", "description")},
                              "expected": expected}, ensure_ascii=False)
         mode, op = await asyncio.to_thread(scope.recreate_begin, old_id, backup)
@@ -211,13 +214,19 @@ class RecreateService:
                 scope.recreate_update(old_id, "unknown", error="no_new_id")
                 return "Playerok не вернул ID новой карточки; проверьте черновики"
             scope.recreate_update(old_id, "created", new_item_id=new_id)
+            if is_quantity_item(created):
+                scope.recreate_update(old_id, "failed", error=QUANTITY_ITEM_NOTICE)
+                return QUANTITY_ITEM_NOTICE
         return await self._continue(ctx, client, old_id, new_id, op["status"], expected)
 
     async def _continue(self, ctx: UserContext, client, old_id: str, new_id: str, op_status: str, expected: dict) -> str:
         """Публикация, ожидание APPROVED, сравнение и удаление старой; используется и для повтора после сбоя."""
         scope = ctx.scope
         if op_status not in ("published", "approved"):
-            if (await client.get_item(new_id)).get("status") != "DRAFT":        # уже опубликована (исход прошлой попытки был неясен)
+            draft = await client.get_item(new_id)
+            if is_quantity_item(draft):
+                return QUANTITY_ITEM_NOTICE
+            if draft.get("status") != "DRAFT":        # уже опубликована (исход прошлой попытки был неясен)
                 op_status = "published"
                 scope.recreate_update(old_id, "published")
         if op_status not in ("published", "approved"):
@@ -244,6 +253,8 @@ class RecreateService:
         if fresh.get("status") in BAD_FINAL:
             scope.recreate_update(old_id, "failed", error=f"final_{fresh.get('status')}")
             return f"{new_id} получила статус {fresh.get('status')}; старая осталась"
+        if is_quantity_item(fresh):
+            return QUANTITY_ITEM_NOTICE
         diff = compare_item(expected, fresh)
         if diff:
             scope.recreate_update(old_id, "failed", error="mismatch:" + ",".join(diff))
@@ -257,7 +268,8 @@ class RecreateService:
         if not ok_backup:
             scope.recreate_update(old_id, "approved", error="backup_missing")
             return "резервная копия не найдена — старую не удаляю"
-        await client.get_item(old_id)                                           # владелец непосредственно перед удалением
+        if is_quantity_item(await client.get_item(old_id)):
+            return QUANTITY_ITEM_NOTICE
         if not await client.remove_item(old_id, expected_status="APPROVED"):
             scope.recreate_update(old_id, "approved", error="remove_refused")
             return f"{new_id} опубликована, но старую удалить не удалось"
@@ -297,7 +309,7 @@ class RecreateService:
                 raise ClientError("Playerok вернул некорректный список товаров.")
             for row in rows:
                 item_id = str(row.get("id") or "")
-                if not item_id or item_id in excluded_ids:
+                if not item_id or item_id in excluded_ids or is_quantity_item(row):
                     continue
                 approved_text = row.get("approval_date")
                 if not approved_text:
@@ -370,6 +382,8 @@ class RecreateService:
                                                  time.monotonic() - item_started)
                 rep["stopped"] = "Playerok ограничил частоту запросов; серия остановлена."
                 break
+            except QuantityItemError:
+                outcome, detail = "skipped", QUANTITY_ITEM_NOTICE
             except Exception as error:  # noqa: BLE001 — до удаления старой карточки не доходим
                 ctx.scope.recreate_update(str(old_id), "unknown", error=type(error).__name__)
                 outcome, detail = "failed", f"ошибка {type(error).__name__}; старая карточка сохранена"
@@ -395,6 +409,8 @@ class RecreateService:
             self._log_stage("old_snapshot", stage_started, "error")
             raise
         self._log_stage("old_snapshot", stage_started)
+        if is_quantity_item(snapshot):
+            return "skipped", QUANTITY_ITEM_NOTICE
         if snapshot.get("status") != "APPROVED":
             return "skipped", f"статус изменился на {snapshot.get('status') or 'неизвестен'}"
         approved = _parse_utc(snapshot.get("approval_date"))
@@ -438,6 +454,9 @@ class RecreateService:
                 self._log_stage("create_copy", stage_started, "rate_limited")
                 await asyncio.to_thread(ctx.scope.recreate_update, old_id, "failed", None, "rate_limited_on_create")
                 return "failed", "лимит запросов при создании; оригинал оставлен"
+            except QuantityItemError:
+                await asyncio.to_thread(scope.recreate_update, old_id, "failed", error=QUANTITY_ITEM_NOTICE)
+                return "skipped", QUANTITY_ITEM_NOTICE
             except ClientNotSent as error:   # до items.create не дошли: побочных эффектов нет → пропуск, серия продолжается
                 self._log_stage("create_copy", stage_started, "not_sent")
                 await asyncio.to_thread(ctx.scope.recreate_update, old_id, "failed", None, "not_sent")
@@ -461,10 +480,13 @@ class RecreateService:
     async def _continue_old(self, ctx: UserContext, client, old_id: str, new_id: str, op_status: str,
                             old_snapshot: dict, initial_profile: dict | None = None) -> tuple[str, str]:
         scope = ctx.scope
+        require_standard_item(old_snapshot)
+        require_standard_item(initial_profile or {})
         if op_status not in ("published", "approved"):
             # Ответ create уже содержит статус. Не делаем лишний GET после успешного создания.
             new_profile = (initial_profile if initial_profile and initial_profile.get("status") is not None
                            else await client.get_item(new_id))
+            require_standard_item(new_profile)
             if str(new_profile.get("status") or "").upper() != "DRAFT":
                 op_status = "published"
                 await asyncio.to_thread(scope.recreate_update, old_id, "published")
@@ -502,6 +524,8 @@ class RecreateService:
 
         stage_started = time.monotonic()
         fresh = await self._wait_approved(client, new_id)
+        if is_quantity_item(fresh):
+            return "failed", QUANTITY_ITEM_NOTICE
         self._log_stage("approval_wait", stage_started, "approved" if fresh else "pending")
         if fresh is None:
             await asyncio.to_thread(scope.recreate_update, old_id, "published", None, "not_approved_yet")
@@ -517,6 +541,7 @@ class RecreateService:
             self._log_stage("verify_copy_snapshot", stage_started, "error")
             raise
         self._log_stage("verify_copy_snapshot", stage_started)
+        require_standard_item(new_snapshot)
         differences = compare_recreate_snapshots(old_snapshot, new_snapshot)
         if new_snapshot.get("blockers") or differences:
             detail = ", ".join(differences or new_snapshot.get("blockers", []))
@@ -546,6 +571,7 @@ class RecreateService:
             # Статус читаем только при отказе условного удаления — обычно это означает SOLD/изменение статуса.
             try:
                 old_now = await client.get_item(old_id)
+                require_standard_item(old_now)
                 old_status = str(old_now.get("status") or "").upper()
             except ClientItemNotFound:
                 old_status = "DELETED"
@@ -569,6 +595,7 @@ class RecreateService:
         перед удалением старой карточки остаётся); ('ambiguous', None) — кандидатов несколько; ('none', None) — не найдено
         (отсутствие среди DRAFT не доказывает, что копии нет, поэтому снятие блокировки остаётся ручным: /recreate_ack).
         """
+        require_standard_item(expected)
         name, price = str(expected.get("name") or ""), expected.get("price")
         if not name:
             return "none", None
@@ -578,7 +605,7 @@ class RecreateService:
         for page_no in range(3):
             page = await client.list_my_items("DRAFT", cursor, 24)
             for item in page.get("items", []):
-                if (str(item.get("id")) not in known and str(item.get("name") or "") == name
+                if (not is_quantity_item(item) and str(item.get("id")) not in known and str(item.get("name") or "") == name
                         and _same_price(item.get("price"), price)):
                     matches.append(str(item["id"]))
             if not page.get("has_next") or not page.get("end_cursor"):
@@ -648,13 +675,17 @@ class RecreateService:
             old_id = row["old_item_id"]
             try:
                 backup = json.loads(row["backup_json"])
+                require_standard_item(backup.get("old") or {})
+                require_standard_item(backup.get("expected") or {})
                 await asyncio.to_thread(ctx.scope.recreate_bump, old_id)
                 if backup.get("mode") == "auto":
                     old_snapshot = await client.get_recreate_snapshot(old_id)
+                    require_standard_item(old_snapshot)
                     old_status = str(old_snapshot.get("status") or "").upper()
                     if old_status == "SOLD":
                         # Если оригинал успели купить, копию убираем только пока она сама ещё не продана.
                         copy = await client.get_item(row["new_item_id"])
+                        require_standard_item(copy)
                         copy_status = str(copy.get("status") or "").upper()
                         if copy_status in {"APPROVED", "DRAFT", "PENDING"} and await client.remove_item(
                             row["new_item_id"], expected_status=copy_status
@@ -670,12 +701,16 @@ class RecreateService:
                     else:
                         outcome = await self._continue_old(ctx, client, old_id, row["new_item_id"], row["status"], old_snapshot)
                 else:
+                    require_standard_item(await client.get_item(old_id))
                     outcome = await self._continue(ctx, client, old_id, row["new_item_id"], row["status"], backup["expected"])
             except ClientAuthError:
                 raise
             except ClientRateLimited:
                 rep["stopped"] = "лимит запросов Playerok"
                 break
+            except QuantityItemError:
+                await asyncio.to_thread(ctx.scope.recreate_update, old_id, "failed", error=QUANTITY_ITEM_NOTICE)
+                outcome = QUANTITY_ITEM_NOTICE
             except Exception as error:   # noqa: BLE001
                 ctx.scope.recreate_update(old_id, row["status"], error=type(error).__name__)
                 outcome = f"сбой повтора ({type(error).__name__})"
