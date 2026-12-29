@@ -292,6 +292,34 @@ class ModuleLoadTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
             self.assertIn("mini app modules: OK", result.stdout)
 
+    def test_populated_screens(self):
+        script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
+const responses = {
+  "/api/buyers": { items: [{ buyer_id: "buyer-42", tags: ["vip"] }], total: 1 },
+  "/api/delivery": { templates: [{ item_id: "old", label: "Товар old" }] },
+  "/api/analytics/jobs": { job_id: "a" },
+  "/api/jobs/a": { status: "succeeded", result: { all_time: {}, items_count: 2,
+    conversion_sample: { count: 1, percent: 0.25 }, top_items: [{ name: "A", conversion_percent: 0.25 }] } },
+};
+globalThis.fetch = async path => ({ok: true, json: async () => responses[path.split("?")[0]] || {}});
+for (const [screen, fn, id, words] of [
+  ["crm", "loadBuyerCRM", "crm-content", ["buyer-42"]],
+  ["delivery", "loadDelivery", "delivery-templates", ["Товар old"]],
+  ["analytics", "loadAnalytics", "analytics-results", ["Конверсия 0,25%", "по 1 из 2", "FAILED"]],
+]) {
+  await (await import(`${base}/js/screens/${screen}.js`))[fn]();
+  const html = document.getElementById(id).innerHTML;
+  if (!words.every(word => html.includes(word))) throw Error(id + ": " + html.slice(0, 300));
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "populated.mjs"
+            script.write_text(script_body, encoding="utf-8")
+            result = subprocess.run(["node", str(script), str(STATIC)], capture_output=True,
+                                    text=True, timeout=15, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js required")
     def test_every_screen_renders_on_a_dom_stub(self):
         """Сценарий P2-10: каждый экран отрисовывается на заглушке DOM без ссылочных ошибок."""
         with tempfile.TemporaryDirectory() as directory:

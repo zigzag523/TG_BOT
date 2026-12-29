@@ -118,6 +118,27 @@ class ScopeConnectionsMixin:
                             c.execute("UPDATE recreate_operations SET connection_id=? WHERE user_id=? AND connection_id=?", params)
                             c.execute("UPDATE listing_drafts SET connection_id=? WHERE user_id=? AND connection_id=?", params)
                             c.execute("UPDATE item_metric_snapshots SET connection_id=? WHERE user_id=? AND connection_id=?", params)
+                            # Только вместе с переносимым шаблоном. Чужой или уже
+                            # настроенный склад назначения не пополняем старыми кодами.
+                            c.execute(
+                                "UPDATE customer_delivery_stock_items AS stock SET connection_id=? "
+                                "WHERE stock.user_id=? AND stock.connection_id=? "
+                                "AND EXISTS (SELECT 1 FROM customer_delivery_items t "
+                                "WHERE t.user_id=stock.user_id AND t.connection_id=stock.connection_id "
+                                "AND t.item_id=stock.template_item_id) "
+                                "AND NOT EXISTS (SELECT 1 FROM customer_delivery_items dest "
+                                "WHERE dest.user_id=stock.user_id AND dest.connection_id=? "
+                                "AND dest.item_id=stock.template_item_id)",
+                                (*params, connection_id),
+                            )
+                            c.execute(
+                                "UPDATE buyer_profiles AS profile SET connection_id=? "
+                                "WHERE profile.user_id=? AND profile.connection_id=? "
+                                "AND NOT EXISTS (SELECT 1 FROM buyer_profiles dest "
+                                "WHERE dest.user_id=profile.user_id AND dest.connection_id=? "
+                                "AND dest.buyer_id=profile.buyer_id)",
+                                (*params, connection_id),
+                            )
                             # При совпадении товара сохраняем шаблон/настройку нового подключения.
                             c.execute(
                                 "UPDATE customer_delivery_items SET connection_id=? WHERE user_id=? AND connection_id=? "

@@ -85,6 +85,25 @@ class AnalyticsOpsMixin:
             log.debug("miniapp_analytics_cache_read: %s", type(error).__name__)
         if items is None:
             items = await self._fetch_all_items(client, None)
+        # SDK list profiles can omit counters. Use a bounded number of owned
+        # details, taking both values from one response, never from local sales.
+        detail = getattr(client, "get_item", None)
+        if callable(detail):
+            missing = [item for item in items if item.get("id") and any(
+                _safe_metric_int(item.get(key)) is None for key in ("views_counter", "deals_counter")
+            )]
+            try:
+                async with asyncio.timeout(12):
+                    for item in missing[:8]:
+                        fresh = await detail(str(item["id"]))
+                        if str(fresh.get("id")) != str(item["id"]):
+                            continue
+                        views = _safe_metric_int(fresh.get("views_counter"))
+                        deals = _safe_metric_int(fresh.get("deals_counter"))
+                        if views is not None and deals is not None:
+                            item.update(views_counter=views, deals_counter=deals)
+            except Exception as error:  # noqa: BLE001 — partial coverage is still useful
+                log.debug("analytics_item_details: %s", type(error).__name__)
         history = await asyncio.to_thread(ctx.scope.item_metric_history, 1000)
         local_sales_by_item = await asyncio.to_thread(ctx.scope.item_success_counts)
         if catalog_source == "snapshot_cache":
@@ -106,6 +125,11 @@ class AnalyticsOpsMixin:
         total_views = sum(value for value in view_values if value is not None) if views_known == len(items) and items else None
         total_deals = sum(value for value in deal_values if value is not None) if deals_known == len(items) and items else None
         expired_count = sum(str(item.get("status") or "").upper() == "EXPIRED" for item in items)
+        pairs = [(v, d) for v, d in zip(view_values, deal_values) if v is not None and d is not None]
+        paired_views = sum(v for v, _ in pairs)
+        sample = None
+        if paired_views and not metrics_complete:
+            sample = {"count": len(pairs), "percent": round(sum(d for _, d in pairs) * 100 / paired_views, 2)}
         no_deals = sum(views is not None and deals is not None and views >= 30 and deals == 0
                        for views, deals in zip(view_values, deal_values))
         top = sorted(items, key=lambda item: (
@@ -260,7 +284,8 @@ class AnalyticsOpsMixin:
             "deals_known_count": deals_known,
             "metrics_complete": metrics_complete,
             "expired_count": expired_count,
-            "high_views_no_deals_count": no_deals if views_known and deals_known else None,
+            "high_views_no_deals_count": no_deals if pairs else None,
+            "conversion_sample": sample,
             "conversion_percent": round(total_deals / total_views * 100, 2)
             if total_views is not None and total_views > 0 and total_deals is not None else None,
             "top_items": top_items,

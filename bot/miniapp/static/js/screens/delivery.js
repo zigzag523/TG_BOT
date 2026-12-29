@@ -43,6 +43,11 @@ export async function loadDelivery() {
   if (!templatesBox || !attentionBox) return;
   try {
     const data = await api("/api/delivery");
+    if (data.available === false) {
+      templatesBox.textContent = "Автовыдача недоступна. Проверьте активное подключение Playerok.";
+      attentionBox.textContent = "";
+      return;
+    }
     const templates = data.templates || [];
     templatesBox.innerHTML = `<label class="metric-row"><span class="metric-name">Автопауза правила автовыдачи при нулевом остатке</span><input id="delivery-auto-pause" type="checkbox" ${data.auto_pause_on_empty ? "checked" : ""}></label><p class="muted">Останавливает только шаблон выдачи в боте. Карточка Playerok остаётся опубликованной.</p>` + (templates.length ? `<div class="delivery-list">${templates.map((item) => `
       <article class="delivery-template">

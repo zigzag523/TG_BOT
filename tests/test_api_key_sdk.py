@@ -50,6 +50,16 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.sdk.ws._init_params()["Authorization"], "Bearer " + KEY)
         self.assertTrue({"viewer", "viewerBalance", "MyItemsWithMetrics", "DealsWithUpdatedAt", "Chats"} <= set(calls))
 
+    async def test_detail_preserves_own_counters(self):
+        async def send(request, **kwargs):
+            return httpx.Response(200, request=request, json={"data": {
+                "viewer": {"id": "seller"}, "item": {"id": "i", "user": {"id": "seller"},
+                "viewsCounter": 400, "dealsCounter": 1}}})
+
+        with patch.object(self.sdk.http.client, "send", send):
+            item = await self.client.get_item("i")
+            self.assertEqual((item["views_counter"], item["deals_counter"]), (400, 1))
+
     async def test_quantity_listing_readable_but_never_copied_or_repriced(self):
         from PlayerokAPI.types import Item, ItemProfile
         from core.listing_safety import QuantityItemError

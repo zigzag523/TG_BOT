@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
 from bot.replies import Reply
+from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited, ConnectionNotFound
 from core.permissions import Feature
 from database.repository import iso
 from modules.playerok_compliance import review_text as review_playerok_text
@@ -18,11 +19,16 @@ from modules.playerok_compliance import review_text as review_playerok_text
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
 
 
+CRM_LOOKUP_SECONDS = 4
+
+
 class BuyerOpsMixin:
     async def miniapp_buyers(self, telegram_id: int, *, limit: int = 50, offset: int = 0,
                              sort: str = "spent") -> dict:
         """Buyer CRM по сделкам аккаунта; публичные профили Playerok кэшируются ограниченно."""
-        ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_SALES)
+        ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.NEW_SALES)
+        if ctx.scope.connection_id is None:
+            raise ConnectionNotFound("Выберите подключённый аккаунт Playerok.")
         settings = await asyncio.to_thread(ctx.scope.get_settings)
         last_sync = str(settings.get("buyer_crm_sync_at") or "")
         now = self.repo.clock().astimezone(timezone.utc)
@@ -37,42 +43,53 @@ class BuyerOpsMixin:
         backfilled = 0
         profiles_checked = 0
         if should_backfill:
-            # Buyer ID мог не попасть в краткую модель старой сделки. Поднимаем
-            # ограниченный пакет за проход, иначе CRM годами остаётся неполной.
-            missing = await asyncio.to_thread(ctx.scope.deals_missing_buyer_ids, 30)
-            for row in missing:
-                deal_id = str(row.get("playerok_deal_id") or "")
-                if not deal_id:
-                    continue
-                try:
-                    fresh = await client.get_deal(deal_id)
-                    buyer_id = str(fresh.get("buyer_id") or "").strip()
-                    if fresh.get("direction") == "OUT" and str(fresh.get("id") or "") == deal_id and buyer_id:
-                        backfilled += int(await asyncio.to_thread(ctx.scope.set_deal_buyer_id, deal_id, buyer_id))
-                except Exception as error:  # noqa: BLE001 — CRM не должен падать из-за старой сделки
-                    log.debug("buyer_crm_backfill: %s", type(error).__name__)
+            try:
+                async with asyncio.timeout(CRM_LOOKUP_SECONDS):
+                    _, connection_id, client = await self._api(telegram_id, Feature.NEW_SALES)
+                    if connection_id != ctx.scope.connection_id:
+                        raise ConnectionNotFound("Сменился активный аккаунт.")
+                    # Buyer ID мог не попасть в краткую модель старой сделки. Поднимаем
+                    # ограниченный пакет за проход, иначе CRM годами остаётся неполной.
+                    missing = await asyncio.to_thread(ctx.scope.deals_missing_buyer_ids, 3)
+                    for row in missing:
+                        deal_id = str(row.get("playerok_deal_id") or "")
+                        if not deal_id:
+                            continue
+                        try:
+                            fresh = await client.get_deal(deal_id)
+                            buyer_id = str(fresh.get("buyer_id") or "").strip()
+                            if fresh.get("direction") == "OUT" and str(fresh.get("id") or "") == deal_id and buyer_id:
+                                backfilled += int(await asyncio.to_thread(ctx.scope.set_deal_buyer_id, deal_id, buyer_id))
+                        except (ClientAuthError, ClientForbidden, ClientRateLimited):
+                            raise
+                        except Exception as error:  # noqa: BLE001 — CRM не должен падать из-за старой сделки
+                            log.debug("buyer_crm_backfill: %s", type(error).__name__)
 
-            # get_user возвращает только публичный профиль. Не опрашиваем более пяти покупателей
-            # за час и повторяем отсутствующие профили не чаще раза в 30 дней.
-            profile_cutoff = iso(now - timedelta(days=30))
-            candidates = await asyncio.to_thread(ctx.scope.buyers_missing_public_profiles, profile_cutoff, 5)
-            for row in candidates:
-                buyer_id = str(row.get("buyer_id") or "").strip()
-                if not buyer_id:
-                    continue
-                try:
-                    profile = await client.get_user_profile(buyer_id)
-                    if str(profile.get("id") or "") != buyer_id:
-                        continue
-                    profiles_checked += int(await asyncio.to_thread(
-                        ctx.scope.save_buyer_public_profile, buyer_id,
-                        username=profile.get("username"), display_name=profile.get("display_name"),
-                    ))
-                except Exception as error:  # noqa: BLE001 — временные API ошибки не кэшируем
-                    log.debug("buyer_crm_profile: %s", type(error).__name__)
+                    # get_user возвращает только публичный профиль. Не опрашиваем более пяти покупателей
+                    # за час и повторяем отсутствующие профили не чаще раза в 30 дней.
+                    profile_cutoff = iso(now - timedelta(days=30))
+                    candidates = await asyncio.to_thread(ctx.scope.buyers_missing_public_profiles, profile_cutoff, 5)
+                    for row in candidates:
+                        buyer_id = str(row.get("buyer_id") or "").strip()
+                        if not buyer_id:
+                            continue
+                        try:
+                            profile = await client.get_user_profile(buyer_id)
+                            if str(profile.get("id") or "") != buyer_id:
+                                continue
+                            profiles_checked += int(await asyncio.to_thread(
+                                ctx.scope.save_buyer_public_profile, buyer_id,
+                                username=profile.get("username"), display_name=profile.get("display_name"),
+                            ))
+                        except (ClientAuthError, ClientForbidden, ClientRateLimited):
+                            raise
+                        except Exception as error:  # noqa: BLE001 — временные API ошибки не кэшируем
+                            log.debug("buyer_crm_profile: %s", type(error).__name__)
 
-            # В том числе фиксируем пустой проход, иначе CRM опрашивал бы Playerok на каждом открытии.
-            await asyncio.to_thread(ctx.scope.update_settings, {"buyer_crm_sync_at": iso(now)})
+                    # В том числе фиксируем пустой проход, иначе CRM опрашивал бы Playerok на каждом открытии.
+                    await asyncio.to_thread(ctx.scope.update_settings, {"buyer_crm_sync_at": iso(now)})
+            except Exception as error:  # noqa: BLE001 — локальная история доступна без обогащения
+                log.debug("buyer_crm_sync: %s", type(error).__name__)
 
         bounded_limit = max(1, min(int(limit), 50))
         bounded_offset = max(0, min(int(offset), 1_000_000))
@@ -118,6 +135,8 @@ class BuyerOpsMixin:
         if len(note) > 500 or len(str(buyer_id or "")) > 128:
             raise ValueError("invalid_buyer_profile")
         ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.NEW_SALES)
+        if ctx.scope.connection_id is None:
+            raise ConnectionNotFound("Выберите подключённый аккаунт Playerok.")
         result = await asyncio.to_thread(
             ctx.scope.buyer_profile_save, buyer_id, payload.get("segment", "regular"), tags, note
         )

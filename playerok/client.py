@@ -354,6 +354,11 @@ def _deal_dict(deal) -> dict | None:
             for key, attr in (("quantity", "quantity"), ("step", "step"), ("stepPriceMinor", "step_price_minor"),
                               ("totalMinor", "total_minor"), ("unitName", "unit_name"))
         }
+    if status == "FAILED":
+        marker["cancel_at"] = (
+            _utc_iso(_value(deal, "completed_at") or _value(deal, "completedAt"))
+            or _utc_iso(_value(deal, "updated_at") or _value(deal, "updatedAt"))
+        )
     return {
         **marker,
         "id": str(_value(deal, "id", "") or ""),
@@ -1324,7 +1329,7 @@ class PlayerokClient:
                         {"filter": filters, "pagination": {"first": safe_first, "after": cursor}},
                         operation_name="MyItemsWithMetrics",
                     )
-                except ClientTransientError:
+                except (ClientTransientError, ClientValidationError):
                     # Ошибка дополнительной GraphQL-проекции не должна останавливать
                     # синхронизацию всего каталога. Возвращаемся к штатному SDK-запросу;
                     # счётчики в этом режиме могут быть недоступны, но карточки синхронизируются.
@@ -1407,7 +1412,7 @@ class PlayerokClient:
         if d is None:
             raise ClientTransientError("Товар не найден.")
         fields = ("id", "name", "price", "raw_price", "prev_price", "status", "created_at",
-                  "approval_date", "description", "quantity")
+                  "approval_date", "description", "quantity", "views_counter", "deals_counter")
         return {key: d[key] for key in fields if key in d}
 
     async def get_public_item_summary(self, item_id: str) -> dict[str, Any]:
@@ -1846,6 +1851,7 @@ class PlayerokClient:
         needs_details = (
             deal.get("item_price") is None or not deal.get("item_name") or not deal.get("item_id")
             or (deal.get("status") == "CONFIRMED" and not deal.get("completed_at"))
+            or (deal.get("status") == "FAILED" and not deal.get("cancel_at"))
             or (deal.get("status") == "ROLLED_BACK" and not deal.get("refund_at"))
         )
         if not needs_details:
@@ -1859,7 +1865,7 @@ class PlayerokClient:
             # Дополнительная карточка закрыта: оставляем недостающие данные неизвестными.
             pass
         if full:
-            for field in ("quantity", "completed_at", "created_at", "refund_at", "item_name", "item_id", "item_price"):
+            for field in ("quantity", "completed_at", "created_at", "refund_at", "cancel_at", "item_name", "item_id", "item_price"):
                 value = full.get(field)
                 if value not in (None, ""):
                     deal[field] = value
@@ -2874,15 +2880,15 @@ class PlayerokClient:
             deal = _deal_dict(getattr(event, "deal", None))
             if deal is None:
                 return
-            if deal.get("status") == "ROLLED_BACK" and not deal.get("refund_at"):
+            stamp = {"ROLLED_BACK": "refund_at", "FAILED": "cancel_at"}.get(deal.get("status"))
+            if stamp and not deal.get(stamp):
                 # PlayerokAPI 0.6.1's DEAL_UPDATED subscription omits updatedAt.
-                # Re-read only rollback events to recover the best API timestamp.
                 try:
                     fresh = await self.get_deal(deal["id"])
                 except (ClientForbidden, ClientRateLimited, ClientTransientError):
                     fresh = None
-                if fresh and fresh.get("refund_at"):
-                    deal["refund_at"] = fresh["refund_at"]
+                if fresh and fresh.get(stamp):
+                    deal[stamp] = fresh[stamp]
             try:
                 await on_deal(deal)
             except Exception as error:   # noqa: BLE001 — сбой записи не должен рвать соединение
