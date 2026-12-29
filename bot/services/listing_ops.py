@@ -308,7 +308,7 @@ class ListingOpsMixin:
                             "old_item_id": str(row.get("old_item_id") or "")[:128] if mode == "recreate" else None})
         return {"ready": True, "mode": mode, "count": len(items), "preview": preview,
                 "confirmation_token": token, "expires_in_seconds": int(self.EXCEL_UPLOAD_TTL.total_seconds()),
-                "message": "Импорт новых товаров создаёт черновики. Recreate удаляет старую карточку только после проверки новой APPROVED."}
+                "message": "Импорт новых товаров создаёт черновики. Пересоздание удаляет старую карточку только после проверки, что новая прошла модерацию и стала активной."}
     async def miniapp_excel_listing_confirm(self, telegram_id: int, token: str) -> dict:
         reply = await self.excel_write_confirm(telegram_id, token)
         return {"success": reply.text.startswith("Пересоздано:") or reply.text.startswith("📄 Импорт завершён:"),
@@ -392,7 +392,7 @@ class ListingOpsMixin:
         items = list(state.data.get("items") or [])
         if not items:
             return self._dialog_reply("В подключённом аккаунте не найдено товаров для копирования.")
-        lines = ["📋 ВЫБЕРИТЕ СВОЮ КАРТОЧКУ", "Нажмите на товар — ID и JSON вводить не нужно.", ""]
+        lines = ["📋 Выберите свою карточку", "Откройте карточку из списка — ID и JSON вводить не нужно.", ""]
         buttons: list[tuple[str, str]] = []
         for index, item in enumerate(items):
             name = str(item.get("name") or "Без названия").strip()

@@ -883,7 +883,7 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         self.client.get_recreate_snapshot = get_snapshot
         self.client.create_recreated_item = create_copy
         prompt = await self.svc.listing_copy_start(A)
-        self.assertIn("ВЫБЕРИТЕ СВОЮ КАРТОЧКУ", prompt.text)
+        self.assertIn("Выберите свою карточку", prompt.text)
         self.assertTrue(any("copy_pick:0" in callback for _label, callback in prompt.menu))
         action = await self.svc.listing_copy_pick(A, "0")
         self.assertIn("Что сделать", action.text)
@@ -915,7 +915,7 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         self.client.create_recreated_item = create_copy
 
         picker = await self.svc.listing_copy_start(A)
-        self.assertIn("ВЫБЕРИТЕ СВОЮ КАРТОЧКУ", picker.text)
+        self.assertIn("Выберите свою карточку", picker.text)
         await self.svc.listing_copy_pick(A, "0")
         await self.svc.listing_copy_bulk_start(A)
         await self.svc.listing_bulk_input(A, "3")

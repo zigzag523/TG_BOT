@@ -536,7 +536,7 @@ class CompetitorOpsMixin:
             ctx = self.perms.authorize(telegram_id, Feature.COMPETITOR_PRICES)
             rows = ctx.scope.competitor_watches(50)
             if not rows:
-                return Reply("Список наблюдений пуст. Нажмите «Добавить карточку конкурента».")
+                return Reply("Наблюдений пока нет. Добавьте карточку конкурента — бот проверяет её цену раз в 15 минут и сообщает, если она изменилась на 5% или больше.")
             lines = ["📉 МОНИТОРИНГ ЦЕН КОНКУРЕНТОВ"]
             buttons = []
             for row in rows[:15]:

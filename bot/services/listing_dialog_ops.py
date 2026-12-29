@@ -693,7 +693,7 @@ class ListingDialogMixin:
             payload = await self._listing_payload(ctx, draft)
             photos = list(payload.get("photos") or [])
             if len(photos) >= 10:
-                return self._dialog_reply("Достигнут лимит 10 фото. Нажмите «Фото готовы».", (("📷 Фото готовы", "m:listing:photos_done:"),))
+                return self._dialog_reply("К карточке уже добавлено 10 фото — это предел для одной карточки. Нажмите «Фото готовы», чтобы перейти к описанию и цене.", (("📷 Фото готовы", "m:listing:photos_done:"),))
             photos.append(base64.b64encode(image_bytes).decode("ascii"))
             payload["photos"] = photos
             await self._listing_save_payload(ctx, draft, payload)

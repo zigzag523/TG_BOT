@@ -61,7 +61,7 @@ class ItemOpsMixin:
             "limit": limit, "truncated": bool(truncated),
             "items": [{"name": str(item.get("name") or item.get("id") or "Без названия")[:120],
                        "price": item.get("price")} for item in chosen],
-            "message": ("Это массовое бесплатное повторное размещение только карточек со статусом EXPIRED. "
+            "message": ("Это массовое бесплатное повторное размещение только истёкших карточек. "
                         "Будет обработано до 20 карточек за запуск (или меньше по тарифу). "
                         "Для первой проверки нового аккаунта действует защитный лимит 1 карточка. "
                         "Активные товары и платное поднятие в эту операцию не входят. "
@@ -741,10 +741,10 @@ class ItemOpsMixin:
         except Exception as error:   # noqa: BLE001
             return await self._api_error(telegram_id, error)
         if not expired:
-            return Reply("♻️ Товаров со статусом EXPIRED нет.")
+            return Reply("♻️ Истёкших товаров нет.")
         names = "\n".join(f"• {(i['name'] or i['id'])[:50]}" for i in expired[:10])
         first = " (первый запуск: только 1 товар, чтобы проверить результат)" if limit == 1 else ""
-        return Reply(f"♻️ EXPIRED-товаров: {len(expired)}{'+' if truncated else ''}\n{names}\n\n"
+        return Reply(f"♻️ Истёкших товаров: {len(expired)}{'+' if truncated else ''}\n{names}\n\n"
                      f"За один запуск будет перевыставлено: {limit}{first}.\n"
                      "Это публикация тех же карточек бесплатным тарифом: копии не создаются, оригиналы не удаляются. "
                      "Остановить запуск: /relist_stop", (("▶ Перевыставить", "relist_go"),))
@@ -773,7 +773,7 @@ class ItemOpsMixin:
         finally:
             self._relist_running.discard(telegram_id)
             self._relist_stop.discard(telegram_id)
-        lines = [f"♻️ Найдено EXPIRED: {rep['found']}. Лимит запуска: {rep['limit']}.",
+        lines = [f"♻️ Найдено истёкших: {rep['found']}. Лимит запуска: {rep['limit']}.",
                  f"✅ Перевыставлено и подтверждено: {len(rep['verified'])}"] + [f"  • {n[:50]}" for n in rep["verified"]]
         if rep["skipped"]:
             lines.append(f"⏭ Пропущено: {len(rep['skipped'])}")

@@ -378,7 +378,7 @@ class NotificationOpsMixin:
             if self.automation is None:
                 return Reply("Планировщик автоматизаций недоступен.")
             task = await self.automation.create_relist_task(ctx, int(interval), int(limit))
-            return Reply(f"✅ Задача #{task.id} создана: перевыставление EXPIRED каждые {task.settings['interval_minutes']} мин.")
+            return Reply(f"✅ Задача #{task.id} создана: автоподнятие истёкших карточек каждые {task.settings['interval_minutes']} мин.")
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
         except (ValueError, TypeError, AutomationInputError) as error:
@@ -391,14 +391,14 @@ class NotificationOpsMixin:
             ctx = self.perms.authorize(telegram_id, Feature.AUTOMATION_REPEAT)
             tasks = await self.automation.list_tasks(ctx)
             intro = ("🤖 Автоматизации — действия, которые бот выполняет сам по расписанию.\n"
-                     "• ♻️ Перевыставление просроченных — возвращает в продажу товары со статусом EXPIRED.\n"
+                     "• ♻️ Автоподнятие истёкших — возвращает в продажу карточки с истёкшим сроком публикации.\n"
                      "• 🔄 Пересоздание — заменяет одобренные карточки, которым осталось не больше заданного срока.\n")
             can_create_relist = self.perms.allows(ctx, Feature.RELIST_EXPIRED)
             menu: list[tuple[str, str]] = []
             if can_create_relist:
-                menu.append(("➕ Создать перевыставление EXPIRED", "m:auto:dlg:autotask"))
+                menu.append(("➕ Создать автоподнятие истёкших", "m:auto:dlg:autotask"))
             if not tasks:
-                empty_note = "Задач пока нет. Для создания перевыставления нужен доступ к EXPIRED." if not can_create_relist else "Задач пока нет."
+                empty_note = "Задач пока нет. Для автоподнятия нужен доступ к разделу «Истёкшие»." if not can_create_relist else "Задач пока нет."
                 return Reply((note + "\n\n" if note else "") + intro + "\n" + empty_note, tuple(menu))
             connections = ctx.scope.list_connections(include_disabled=True)
             positions = {row.id: index for index, row in enumerate(connections, 1)}

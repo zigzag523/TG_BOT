@@ -489,7 +489,7 @@ class ExcelOpsMixin:
                 lines += [f"• {old}: {why}" for old, why in rep["failed"][:10]]
                 if rep["stopped"]:
                     lines.append("⛔ " + rep["stopped"])
-                lines.append("Старая карточка удалялась только после подтверждения новой APPROVED и сверки.")
+                lines.append("Старая карточка удалялась только после подтверждения, что новая активна, и сверки.")
                 return Reply("\n".join(lines))
             if mode == "edit":
                 return await self._excel_apply_edits(ctx, client, pending["items"], progress=progress)
@@ -545,7 +545,7 @@ class ExcelOpsMixin:
                         await asyncio.to_thread(ctx.scope.update_excel_import_row, connection_id, row_hash,
                                                 "unknown", new_item_id=new_id, error="draft_verification_mismatch")
                         report_rows.append({"row": row_no, "name": name, "result": "Неопределённый результат",
-                                            "new_id": new_id, "error": "Карточка создана, но чтение не подтвердило статус DRAFT и значения из файла."})
+                                            "new_id": new_id, "error": "Карточка создана, но чтение не подтвердило, что она осталась черновиком с данными из файла."})
                         stopped = True
                         break
                     await asyncio.to_thread(ctx.scope.update_excel_import_row, connection_id, row_hash,
