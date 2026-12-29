@@ -1,4 +1,4 @@
-"""Text formatters for the Cyber Premium Telegram interface."""
+"""Text formatters for the Playerok Assistant Telegram interface."""
 from __future__ import annotations
 
 from bot.ui.theme import BRAND_LINE, DIVIDER, SECTION_LABELS, SUBDIVIDER
@@ -15,67 +15,66 @@ def _clean_lines(text: str) -> list[str]:
     return lines
 
 
-def format_screen(text: str, *, section: str, footer: str = "PLAYEROK • SELLER CONTROL") -> str:
+def format_screen(text: str, *, section: str, footer: str = "Playerok Assistant · интерфейс продавца") -> str:
     """Apply one consistent visual hierarchy without changing business wording."""
     lines = _clean_lines(text)
+    label = SECTION_LABELS.get(section, section.replace("_", " "))
     if not lines:
-        lines = [SECTION_LABELS.get(section, section.replace("_", " ").upper())]
+        lines = [label]
     title = lines[0]
     body = "\n".join(lines[1:]).strip()
-    label = SECTION_LABELS.get(section, section.replace("_", " ").upper())
-    parts = [BRAND_LINE, f"{label}  /  WORKSPACE", "", title, DIVIDER]
+    parts = [BRAND_LINE, label, "", title, DIVIDER]
     if body:
         parts.extend((body, ""))
-    parts.extend((SUBDIVIDER, f"⌁ {footer}"))
+    parts.extend((SUBDIVIDER, footer))
     return "\n".join(parts)
 
 
 def format_main_screen(*, plan: str | None, is_owner: bool, feature_count: int) -> str:
     if is_owner:
-        profile = "OWNER CONSOLE  •  ALL FEATURES"
+        profile = "Режим владельца · доступны все функции"
         plan_line = "Роль: владелец сервиса"
     elif plan:
-        profile = f"SUBSCRIPTION  •  {plan.upper()}"
-        plan_line = f"Тариф: {plan}"
+        profile = f"Тариф: {plan}"
+        plan_line = "Подписка активна"
     else:
-        profile = "ACCESS REQUIRED"
-        plan_line = "Подписка: не активирована"
+        profile = "Подписка не активирована"
+        plan_line = "Доступ появится после ввода ключа"
 
     return "\n".join((
         BRAND_LINE,
-        "CONTROL CENTER  /  COMMAND DECK",
+        "Обзор",
         "",
-        "ПАНЕЛЬ УПРАВЛЕНИЯ",
+        "Главное меню",
         DIVIDER,
         profile,
         plan_line,
         f"Доступных функций: {feature_count}",
         "",
-        "Выберите рабочую область ниже.",
-        "Магазин · аналитика · автоматизация · настройки",
+        "Выберите раздел ниже: в каждом есть подсказка, что он делает и что произойдёт.",
         "",
         SUBDIVIDER,
-        "⌁ YOUR STORE. UNDER CONTROL.",
+        "Playerok Assistant · ассистент продавца",
     ))
 
 
 def format_blocked_screen() -> str:
     return "\n".join((
         BRAND_LINE,
-        "SECURITY GATE  /  ACCESS DENIED",
+        "Доступ ограничен",
         "",
-        "🚫 ДОСТУП ЗАБЛОКИРОВАН",
+        "🚫 Доступ заблокирован",
         DIVIDER,
         "Доступ к функциям Playerok Assistant ограничен.",
         "Для уточнения статуса обратитесь к владельцу сервиса.",
     ))
 
 
-def format_action_result(text: str, *, context: str = "OPERATION RESULT") -> str:
-    """Brand ordinary operation responses while preserving their original wording."""
+def format_action_result(text: str, *, context: str = "Результат операции") -> str:
+    """Frame ordinary operation responses while preserving their original wording."""
     value = str(text or "").strip()
     if not value:
         value = "Операция завершена."
     if value.startswith(BRAND_LINE):
         return value
-    return "\n".join((BRAND_LINE, context, "", value, "", SUBDIVIDER, "⌁ PLAYEROK • ACTION CENTER"))
+    return "\n".join((BRAND_LINE, context, "", value, "", SUBDIVIDER, "Playerok Assistant · результат"))

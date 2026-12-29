@@ -40,104 +40,110 @@ def _b_all(text, section, action="open", arg="", *features):
 
 
 HUBS: dict[str, Hub] = {
-    "items": Hub("📦 Товары\n──────────────\nКарточки, дубли, цены и таблицы. Полный ID можно скопировать из списка.", (
-        (_b("📋 Список", "items", "list", "", F.ITEMS_LIST), _b("🔎 Дубли", "items", "dups", "", F.RECONCILE)),
-        (_b("✏️ Изменить", "items", "dlg", "edit", F.EDIT_ITEMS), _b("🧰 Массово", "items", "dlg", "bulk", F.BULK_MANAGE)),
-        (_b("📄 Excel", "excel", "open", "", F.EXCEL_EXPORT, F.EXCEL_IMPORT_LISTING, F.RECONCILE, F.RECREATE_ITEMS), _b("💲 Цены", "price", "open", "", F.EDIT_ITEMS)),
+    "items": Hub("📦 Мои товары\n"
+                 "Карточки, цены, дубли и таблицы. Полный ID можно скопировать из списка — он пригодится в командах и диалогах.", (
+        (_b("📋 Список товаров", "items", "list", "", F.ITEMS_LIST), _b("🔎 Дубли и совпадения", "items", "dups", "", F.RECONCILE)),
+        (_b("✏️ Изменить товар", "items", "dlg", "edit", F.EDIT_ITEMS), _b("🧰 Массовое изменение", "items", "dlg", "bulk", F.BULK_MANAGE)),
+        (_b("📄 Excel: товары и таблицы", "excel", "open", "", F.EXCEL_EXPORT, F.EXCEL_IMPORT_LISTING, F.RECONCILE, F.RECREATE_ITEMS), _b("💲 Цены и скидки", "price", "open", "", F.EDIT_ITEMS)),
         (_b("📊 Аналитика карточек", "items", "analytics", "", F.ITEMS_LIST),
          _b("🧠 Рекомендации", "items", "recommendations", "", F.ITEMS_LIST)),
-        (_b("📉 Цены конкурентов", "competitors", "open", "", F.COMPETITOR_PRICES),),
+        (_b("📉 Конкуренты", "competitors", "open", "", F.COMPETITOR_PRICES),),
         (_b("⭐ Избранное", "items", "favorites", "", F.ITEMS_LIST),
          _b("🏷️ Категории и теги", "items", "organized", "", F.ITEMS_LIST)),
     )),
     "listing": Hub(
-        "🛒 Выставление товаров\n──────────────\n"
-        "Создавайте товары прямо в Telegram: выберите свою карточку, задайте число копий и период. Excel оставлен для сложных вариантов и нескольких разных правил.", (
-            (_b("📚 Каталог Playerok · поиск и категории", "listing", "catalog", "", F.EXCEL_IMPORT_LISTING),),
-            (_b("📝 Выставить одиночный товар", "listing", "wizard", "", F.EXCEL_IMPORT_LISTING),),
-            (_b("📋 Дублировать товар (одна / много копий)", "listing", "copy", "", F.EXCEL_IMPORT_LISTING),),
-            (_b("▶️ Продолжить сохранённый черновик", "listing", "resume", "", F.EXCEL_IMPORT_LISTING),),
+        "🛒 Выставление товаров\n"
+        "Создавайте товары прямо в Telegram: выберите карточку, задайте число копий и период. Excel нужен для сложных случаев и нескольких правил.", (
+            (_b("📚 Каталог Playerok: поиск и категории", "listing", "catalog", "", F.EXCEL_IMPORT_LISTING),),
+            (_b("📝 Выставить один товар", "listing", "wizard", "", F.EXCEL_IMPORT_LISTING),),
+            (_b("📋 Дублировать товар", "listing", "copy", "", F.EXCEL_IMPORT_LISTING),),
+            (_b("▶️ Продолжить черновик", "listing", "resume", "", F.EXCEL_IMPORT_LISTING),),
             (_b("➕ Новый черновик", "listing", "new", "", F.EXCEL_IMPORT_LISTING),),
             (_b("📄 Массовые правила из Excel", "listing", "rules_template", "", F.EXCEL_IMPORT_LISTING),),
-            (_b("📋 Мои правила выставления", "listing", "rules_status", "", F.EXCEL_IMPORT_LISTING),),
+            (_b("📋 Мои правила", "listing", "rules_status", "", F.EXCEL_IMPORT_LISTING),),
             (_b("🔗 Шаблон по ссылке или ID", "listing", "from", "", F.EXCEL_IMPORT_LISTING),),
             (_b("📄 Расширенный Excel", "excel", "open", "", F.EXCEL_EXPORT, F.EXCEL_IMPORT_LISTING, F.RECONCILE, F.RECREATE_ITEMS),),
         )),
-    "competitors": Hub("📉 Цены конкурентов\n──────────────\nДобавьте публичную карточку Playerok. Бот проверяет цену раз в 15 минут и уведомляет при изменении на 5% или больше.", (
-        (_b("➕ Добавить карточку конкурента", "watch", "add", "", F.COMPETITOR_PRICES),),
+    "competitors": Hub("📉 Конкуренты\n"
+                       "Добавьте публичную карточку Playerok. Бот проверяет цену раз в 15 минут и сообщает об изменении на 5% и больше.", (
+        (_b("➕ Добавить конкурента", "watch", "add", "", F.COMPETITOR_PRICES),),
         (_b("📋 Мои наблюдения", "watch", "list", "", F.COMPETITOR_PRICES),),
     )),
     "excel": Hub(
-        "📄 Excel · товары и таблицы\n──────────────\n"
-        "⬇️ Экспорт — выберите статус и получите .xlsx-файл в чат. Во время работы видны этапы и время.\n"
-        "🔎 Сверка сравнивает файл с той же выборкой Playerok и ничего не меняет.\n"
-        "⬆️ Импорт и ✏️ правка сначала покажут предпросмотр; запись — только после подтверждения.", (
-            (_b("⬇️ Все товары (ALL)", "excel", "export", "ALL", F.EXCEL_EXPORT),
-             _b("🟢 Активные (APPROVED)", "excel", "export", "APPROVED", F.EXCEL_EXPORT)),
-            (_b("💰 Проданные (SOLD)", "excel", "export", "SOLD", F.EXCEL_EXPORT),
-             _b("⌛ Истёкшие (EXPIRED)", "excel", "export", "EXPIRED", F.EXCEL_EXPORT)),
-            (_b("📝 Черновики (DRAFT)", "excel", "export", "DRAFT", F.EXCEL_EXPORT),
+        "📄 Excel: товары и таблицы\n"
+        "Экспорт выгружает таблицу в чат, сверка сравнивает её с Playerok и ничего не меняет. Импорт и правка сначала показывают предпросмотр, запись начинается только после подтверждения.", (
+            (_b("⬇️ Все товары", "excel", "export", "ALL", F.EXCEL_EXPORT),
+             _b("🟢 Активные", "excel", "export", "APPROVED", F.EXCEL_EXPORT)),
+            (_b("💰 Проданные", "excel", "export", "SOLD", F.EXCEL_EXPORT),
+             _b("⌛ Истёкшие", "excel", "export", "EXPIRED", F.EXCEL_EXPORT)),
+            (_b("📝 Черновики", "excel", "export", "DRAFT", F.EXCEL_EXPORT),
              _b("⏳ Ожидают проверки", "excel", "export", "PENDING_APPROVAL", F.EXCEL_EXPORT)),
-            (_b("🛠 Проверка изменений", "excel", "export", "PENDING_MODERATION", F.EXCEL_EXPORT),
+            (_b("🛠 На проверке изменений", "excel", "export", "PENDING_MODERATION", F.EXCEL_EXPORT),
              _b("🚫 Отклонённые", "excel", "export", "DECLINED", F.EXCEL_EXPORT)),
             (_b("⛔ Заблокированные", "excel", "export", "BLOCKED", F.EXCEL_EXPORT),
              _b("🔎 Сверка с Playerok", "excel", "reconcile", "", F.RECONCILE)),
-            (_b("⬆️ Импорт новых — шаблон", "excel", "tpl_new", "", F.EXCEL_IMPORT_LISTING),
+            (_b("⬆️ Шаблон для импорта", "excel", "tpl_new", "", F.EXCEL_IMPORT_LISTING),
              _b("🔁 Пересоздать из Excel", "recreate", "tpl", "", F.RECREATE_ITEMS)),
             (_b("✏️ Правка из Excel", "excel", "edit_select", "", F.EDIT_ITEMS),
              _b("🧩 Шаблон из моей карточки", "excel", "hint", "import_from", F.EXCEL_IMPORT_LISTING)),
-            (_b("🔢 N товаров / по расписанию", "excel", "tpl_rules", "", F.EXCEL_IMPORT_LISTING),
+            (_b("🔢 Серия товаров по расписанию", "excel", "tpl_rules", "", F.EXCEL_IMPORT_LISTING),
              _b("📋 Мои правила", "excel", "rules_status", "", F.EXCEL_IMPORT_LISTING)),
             (_b("💰 Сделки за месяц", "excel", "sales_export", "month_ALL", F.PROFIT),
              _b("🗓 Сделки за неделю", "excel", "sales_export", "week_ALL", F.PROFIT)),
             (_b("✅ Подтверждённые", "excel", "sales_export", "month_CONFIRMED", F.PROFIT),
              _b("↩️ Возвраты", "excel", "sales_export", "month_ROLLED_BACK", F.PROFIT)),
         )),
-    "price": Hub("💲 Цены и скидки\n──────────────\nРазовая или постепенная скидка. Цена читается с Playerok; снижение подтверждается отдельно.", (
+    "price": Hub("💲 Цены и скидки\n"
+                 "Разовое или постепенное снижение цены. Цена читается с Playerok, а перед записью бот показывает предпросмотр.", (
         (_b("🕓 Очередь изменений", "price", "queue", "", F.EDIT_ITEMS),),
         (_b("✏️ Изменить цену", "price", "dlg", "price", F.EDIT_ITEMS),),
         (_b("🏷 Разовая скидка", "price", "sale", "", F.EDIT_ITEMS),),
         (_b_all("⏱ Настроить автоскидку", "price", "discount", "", F.EDIT_ITEMS, F.AUTOMATION_REPEAT),),
         (_b_all("📋 Мои скидки", "price", "discounts", "", F.EDIT_ITEMS, F.AUTOMATION_REPEAT),),
     )),
-    "profit": Hub("💰 Прибыль\n──────────────\nВыручка, себестоимость, комиссии и сумма к получению.", (
+    "profit": Hub("💰 Прибыль\n"
+                  "Выручка, себестоимость, комиссии и сумма к получению. Отчёт строится по подтверждённым продажам.", (
         (_b("📈 Отчёт за месяц", "profit", "report", "", F.PROFIT), _b("🧾 Продажи и себестоимость", "profit", "sales", "", F.PROFIT)),
         (_b("🏦 Комиссии и вывод", "profit", "fees", "", F.PROFIT), _b("💵 Общая себестоимость", "profit", "dlg", "costdef", F.PROFIT)),
     )),
-    "recreate": Hub("🔁 Пересоздание карточек\n──────────────\n"
-                    "Выберите карточки, у которых ориентировочно осталось не больше заданного числа дней\n"
-                    "(расчётная модель: 30 дней от approvalDate, не гарантия даты EXPIRED).\n"
-                    "Сначала предпросмотр. Старая карточка удаляется только после проверки новой.", (
-        tuple(_b(f"🔍 {n}", "recreate", "scan", str(n), F.RECREATE_ITEMS) for n in (1, 5, 10, 15)),
-        (_b("📄 Из Excel (шаблон)", "recreate", "tpl", "", F.RECREATE_ITEMS),),
+    "recreate": Hub("🔁 Пересоздание\n"
+                    "Бот берёт карточки, у которых по расчётной модели осталось не больше заданного числа дней (30 дней с даты одобрения — это оценка, а не гарантия истечения). Сначала покажет предпросмотр, а старую карточку удалит только после проверки новой.", (
+        tuple(_b(f"🔍 За {n} дн.", "recreate", "scan", str(n), F.RECREATE_ITEMS) for n in (1, 5, 10, 15)),
+        (_b("📄 Шаблон из Excel", "recreate", "tpl", "", F.RECREATE_ITEMS),),
         (_b("🔄 Повторить неудачные", "recreate", "retry", "", F.RECREATE_ITEMS),),
         (_b("⚠️ Закрыть неизвестную операцию", "recreate", "dlg", "recreate_ack", F.RECREATE_ITEMS),),
-        (_b("⏳ До окончания (1–29 дн.)", "recreate", "dlg", "age", F.RECREATE_ITEMS), _b("🗓 Авто-режим", "recreate", "auto", "", F.RECREATE_ITEMS)),
+        (_b("⏳ Порог до окончания", "recreate", "dlg", "age", F.RECREATE_ITEMS), _b("🗓 Автопересоздание", "recreate", "auto", "", F.RECREATE_ITEMS)),
     )),
-    "auto": Hub("🤖 Автоматизация\n──────────────\nНастройте автоответы, автовыдачу и задачи по расписанию.", (
+    "auto": Hub("🤖 Автоматизации\n"
+                "Автоответы, автовыдача, автоподтверждение и задачи по расписанию. Всё включается и выключается кнопками.", (
         (_b("💬 Автоответы", "auto", "replies", "", F.AUTOREPLY), _b("📦 Автовыдача", "auto", "delivery", "", F.AUTO_DELIVERY)),
-        (_b("⏱ Задачи", "auto", "tasks", "", F.AUTOMATION_REPEAT), _b("✅ Автоподтверждение", "auto", "hint", "autoconfirm", F.AUTO_CONFIRM)),
+        (_b("⏱ Задачи по расписанию", "auto", "tasks", "", F.AUTOMATION_REPEAT), _b("✅ Автоподтверждение", "auto", "hint", "autoconfirm", F.AUTO_CONFIRM)),
     )),
-    "conn": Hub("🔗 Подключение Playerok\n──────────────\nУправление безопасным подключением к вашему аккаунту.", (
+    "conn": Hub("🔗 Подключение\n"
+                "Статус и безопасное подключение к аккаунту Playerok. Пароль не сохраняется, код из письма живёт только до входа.", (
         (_b("ℹ️ Статус", "conn", "status"), _b("🔌 Подключить", "conn", "connect")),
         (_b("👥 Аккаунты", "acc", "list"),),
         (_b("⛔ Отключить", "disc"),),
     )),
-    "disc": Hub("⛔ Отключить аккаунт Playerok?\nУведомления и автоматизации перестанут работать.", (
+    "disc": Hub("⛔ Отключить аккаунт Playerok?\n"
+                "Уведомления и автоматизации по нему перестанут работать. Подключить аккаунт можно снова в любой момент.", (
         (_b("✅ Да, отключить", "conn", "disconnect"), _b("↩️ Нет", "conn")),
     )),
-    "settings": Hub("⚙️ Настройки\n──────────────\nУведомления, часовой пояс, дайджест и профиль.", (
+    "settings": Hub("⚙️ Аккаунт и настройки\n"
+                    "Уведомления, часовой пояс, дайджест, профиль и подписка.", (
         (_b("🔔 Уведомления", "settings", "nt"), _b("🕒 Часовой пояс", "settings", "tz")),
         (_b("☀️ Дайджест", "settings", "digest"), _b("👤 Профиль", "settings", "profile")),
         (_b("📜 Подписка", "settings", "status"), _b("🔑 Ввести ключ", MAIN, "activate")),
     )),
-    "admin": Hub("👑 Управление сервисом\n──────────────\nУправление лицензиями и доступом.", (
+    "admin": Hub("👑 Админ\n"
+                 "Лицензии, коды доступа, пользователи и обращения. Раздел доступен только владельцу сервиса.", (
         (_b("🎫 Коды", "admin", "licenses"), _b("📊 Сводка", "admin", "stats")),
         (_b("➕ Создать коды", "admin", "generate"), _b("👥 Найти пользователя", "admin", "user")),
         (_b("💬 Обратная связь", "admin", "feedback"),),
         (_b("🚪 Воронка входа и ключей", "admin", "funnel"),),
     )),
-    "feedback": Hub("💬 Обратная связь\n──────────────\nМожно отправить жалобу, предложение по новой функции или любое замечание. Ответ не обязателен — обращение сохранится у владельца сервиса.", (
+    "feedback": Hub("💬 Обратная связь\n"
+                    "Жалоба, предложение или просто замечание — обращение сохранится у владельца сервиса. Ответ не обязателен.", (
         (_b("🚩 Жалоба", "feedback", "send", "complaint"), _b("💡 Предложить функцию", "feedback", "send", "suggestion")),
         (_b("✍️ Другое сообщение", "feedback", "send", "other"),),
     )),
@@ -145,12 +151,12 @@ HUBS: dict[str, Hub] = {
 
 MAIN_ROWS: tuple[tuple[Btn, ...], ...] = (
     (_b("📊 Статистика", "stats", "open", "", F.SALES_STATS), _b("💰 Прибыль", "profit", "open", "", F.PROFIT)),
-    (_b("📦 Товары", "items", "open", "", F.ITEMS_LIST), _b("♻️ Истёкшие", "relist", "open", "", F.RELIST_EXPIRED)),
+    (_b("📦 Мои товары", "items", "open", "", F.ITEMS_LIST), _b("♻️ Истёкшие", "relist", "open", "", F.RELIST_EXPIRED)),
     (_b("🛒 Выставление товаров", "listing", "open", "", F.EXCEL_IMPORT_LISTING),
      _b("🔁 Пересоздание", "recreate", "open", "", F.RECREATE_ITEMS)),
-    (_b("🤖 Автоматизация", "auto", "open", "", F.AUTOREPLY, F.AUTO_DELIVERY, F.AUTOMATION_REPEAT, F.AUTO_CONFIRM),),
+    (_b("🤖 Автоматизации", "auto", "open", "", F.AUTOREPLY, F.AUTO_DELIVERY, F.AUTOMATION_REPEAT, F.AUTO_CONFIRM),),
     (_b("🛡 Состояние операций", "operations", "open", "", F.OPERATIONS_HEALTH),),
-    (_b("🔗 Подключение", "conn"), _b("⚙️ Настройки", "settings")),
+    (_b("🔗 Подключение", "conn"), _b("⚙️ Аккаунт и настройки", "settings")),
 )
 
 PARENT = {"stats": MAIN, "profit": MAIN, "items": MAIN, "listing": MAIN, "relist": MAIN, "recreate": MAIN, "auto": MAIN, "conn": MAIN,
@@ -158,16 +164,16 @@ PARENT = {"stats": MAIN, "profit": MAIN, "items": MAIN, "listing": MAIN, "relist
           "excel": "items", "price": "items", "disc": "conn", "acc": "conn", "competitors": "items", "watch": "competitors"}
 
 HINTS = {
-    "edit": "✏️ Изменить карточку\nСкопируйте полный 🆔 из раздела «📋 Список».\n/edit_item ID name|price|description ЗНАЧЕНИЕ\nПример: /edit_item abc123 price 250",
+    "edit": "✏️ Изменить товар\nСкопируйте полный ID из раздела «📋 Список товаров».\n/edit_item ID name|price|description ЗНАЧЕНИЕ\nПоля: name — название, price — цена, description — описание.\nПример: /edit_item abc123 price 250",
     "bulk": "🧰 Массовое изменение (до 50 карточек)\n/bulk_edit ID1,ID2 FIELD VALUE\nСначала предпросмотр, затем подтверждение.",
     "reconcile": "🔎 Сверка\nСкачайте товары нужного статуса в Excel, нажмите «Сверка с Playerok» и отправьте файл следующим сообщением. Бот сравнит только выбранный статус и ничего не меняет на площадке. Режим действует 15 минут.",
     "import_from": "📄 Шаблон из существующей карточки\nВ разделе «🛒 Выставление товаров» нажмите «Шаблон по ссылке или ID» и отправьте ссылку вида https://playerok.com/products/ID-название либо короткий ID.\nБот подставит ID категории, способ получения и доступные опции.\nДва JSON-поля: «Опции» и «Данные товара». Если категория не требует их, оставьте [] (пустой массив). Примеры — на листе «Примеры JSON».",
-    "price_set": "✏️ Изменить цену\nСкопируйте полный 🆔 из раздела «📋 Список».\n/price_set ID ЦЕНА",
-    "discount": "🏷 Автоматическая скидка\nВыберите «Настроить автоскидку» в меню «Цены и скидки». Выберите активный товар, шаг снижения в процентах, интервал в часах и минимальную цену.\nКоманда: /discount_add ID % ЧАСОВ МИН",
+    "price_set": "✏️ Изменить цену\nСкопируйте полный ID из раздела «📋 Список товаров».\n/price_set ID ЦЕНА",
+    "discount": "🏷 Автоматическая скидка\nВ меню «Цены и скидки» выберите «Настроить автоскидку»: товар, шаг снижения в процентах, интервал в часах и минимальную цену.\nКоманда: /discount_add ID % ЧАСОВ МИН",
     "cost": "💵 Себестоимость: «🧾 Продажи и себестоимость» → нажмите продажу → число.",
     "commission": "🏦 Комиссии: «🏦 Комиссии и вывод» в разделе «Прибыль».",
-    "autoconfirm": "✅ Автоподтверждение: 🤖 Автоматизация → «Автоподтверждение вкл/выкл».",
-    "notify": "🔔 Уведомления\n/notify sales on|off — новые продажи с кнопками подтверждения/возврата.\n"
+    "autoconfirm": "✅ Автоподтверждение: «Автоматизации» → «Автоподтверждение вкл/выкл».",
+    "notify": "🔔 Уведомления\n/notify sales on|off — новые продажи с кнопками подтверждения и возврата.\n"
                "/notify messages on|off — сообщения покупателей с кнопкой ответа.\n"
                "Ответ проверяется через подключённый аккаунт Playerok.",
     "tz": "🕒 Часовой пояс\n/timezone Europe/Moscow",

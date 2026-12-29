@@ -129,8 +129,8 @@ async def emoji_ids(message: Message) -> None:
     if not found:
         await answer_text(
             message,
-            "Не вижу Custom Emoji в сообщении. Отправьте /emoji_ids и вставьте после команды "
-            "анимированные эмодзи из своего набора. Обычные Unicode-эмодзи ID не имеют.",
+            "Не вижу анимированных эмодзи Telegram в сообщении. Отправьте /emoji_ids и вставьте после команды "
+            "анимированные эмодзи из своего набора. У обычных эмодзи ID нет.",
         )
         return
     await answer_text(message, "ID анимированных эмодзи:\n" + "\n".join(found))
@@ -406,7 +406,7 @@ async def plain_text(message: Message, service: BotService) -> None:
         ) or "no-traceback"
         log.error("connect_input handler failed exception=%s traceback=%s", type(error).__name__, location)
         reply = Reply(f"{GENERIC_ERROR}\nКод диагностики: CONNECT_HANDLER_{type(error).__name__}", delete_source=True)
-    text = reply.text if deleted else reply.text + "\n\n⚠️ Не удалось удалить ваше сообщение (в нём email или код) — удалите его вручную."
+    text = reply.text if deleted else reply.text + "\n\n⚠️ Не удалось удалить ваше сообщение (в нём почта или код) — удалите его вручную."
     await _delete_quietly(wait)
     sent = await answer_text(message, text, reply_markup=reply_markup((), MAIN) if not service.awaiting_input(uid) else None)
     if service.awaiting_input(uid):
@@ -522,7 +522,10 @@ async def bulk_edit(message: Message, command: CommandObject, service: BotServic
         return
     args = (command.args or "").split(maxsplit=2)
     if len(args) != 3:
-        await answer_text(message, "Формат: /bulk_edit ID1,ID2 FIELD VALUE\nПример: /bulk_edit abc123,def456 price 250\nДо 50 собственных товаров; перед изменением будет предпросмотр и подтверждение.")
+        await answer_text(message, "Формат: /bulk_edit ID1,ID2 FIELD VALUE\n"
+                                   "Поле FIELD: name — название, price — цена, description — описание.\n"
+                                   "Пример: /bulk_edit abc123,def456 price 250\n"
+                                   "До 50 собственных товаров; перед изменением будет предпросмотр и подтверждение.")
         return
     reply = await _tracked_reply(
         message, "Проверяю карточки перед массовым изменением",
@@ -595,7 +598,10 @@ async def excel_sales(message: Message, command: CommandObject, service: BotServ
         return
     args = (command.args or "month ALL").split()
     if len(args) > 2:
-        await answer_text(message, "Формат: /excel_sales day|week|month [ALL|PAID|SENT|CONFIRMED|ROLLED_BACK|FAILED]")
+        await answer_text(message, "Формат: /excel_sales day|week|month [ALL|PAID|SENT|CONFIRMED|ROLLED_BACK|FAILED]\n"
+                                   "Период: day — день, week — неделя, month — месяц.\n"
+                                   "Статус: ALL — все, PAID — оплачены, SENT — отправлены, CONFIRMED — подтверждены, "
+                                   "ROLLED_BACK — возвраты, FAILED — неудачные.")
         return
     kind = args[0].lower()
     status = args[1].upper() if len(args) > 1 else "ALL"
@@ -899,7 +905,7 @@ async def recreate_old(message: Message, command: CommandObject, service: BotSer
         return
     try:
         reply = await _tracked_reply(
-            message, "Ищу старые APPROVED-карточки",
+            message, "Ищу старые активные карточки",
             lambda progress: service.recreate_old_preview(message.from_user.id, command.args or 1, progress=progress),
         )
     except Exception as error:   # noqa: BLE001 — раньше необработанное исключение давало тишину
@@ -981,7 +987,7 @@ async def profit(message: Message, command: CommandObject, service: BotService) 
     if message.from_user:
         args = (command.args or "").strip().lower().split()
         if len(args) > 1:
-            await answer_text(message, "Формат: /profit [day|week|month]")
+            await answer_text(message, "Формат: /profit [day|week|month]\nПериод: day — день, week — неделя, month — месяц.")
             return
         await _send(message, await _run(service.profit_report, message.from_user.id, args[0] if args else "month"))
 
