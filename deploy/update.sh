@@ -1,41 +1,125 @@
 #!/usr/bin/env bash
-# Обновление: бэкап -> стоп -> новая версия -> миграции -> старт -> проверка -> откат при сбое.
-# Использование: ./update.sh /путь/к/новой_версии.zip
+# bash deploy/update.sh /путь/к/новой_версии.zip
+# Штатная схема systemd: current и venv под ROOT, все изменяемые данные в shared.
 set -euo pipefail
-ROOT=/opt/playerok-assistant; SVC=playerok-assistant; ZIP="${1:?укажите zip с новой версией}"
-STAMP=$(date -u +%Y%m%dT%H%M%SZ); NEW="$ROOT/releases/$STAMP"; PREV=$(readlink -f "$ROOT/current" || true)
+ROOT=/opt/playerok-assistant
+SVC=playerok-assistant
+ZIP="${1:?укажите zip с новой версией}"
+SHARED="$ROOT/shared"
 mkdir -p "$ROOT/releases" "$ROOT/backups"
+exec 9>"$ROOT/.update.lock"
+flock -n 9 || { echo "Обновление уже выполняется" >&2; exit 1; }
 
-# 1. бэкап базы и секретов (секреты хранить копией и отдельно от базы)
-if [ -f "$ROOT/shared/assistant.db" ]; then
-  python3 - <<PY
-import sqlite3; s=sqlite3.connect("$ROOT/shared/assistant.db"); d=sqlite3.connect("$ROOT/backups/pre-$STAMP.db"); s.backup(d); d.close()
-PY
+PREV=
+if [[ -L "$ROOT/current" ]]; then
+  PREV=$(readlink "$ROOT/current")
+  test -d "$ROOT/current"
+  test -x "$ROOT/venv/bin/python"
+  # Не подменять локальную базу или хранилище прежнего релиза пустыми данными.
+  for name in assistant.db secret_store; do
+    if [[ -e "$ROOT/current/$name" && ! "$ROOT/current/$name" -ef "$SHARED/$name" ]]; then
+      echo "Перенесите $name в shared до обновления" >&2
+      exit 1
+    fi
+  done
+elif [[ -e "$ROOT/current" ]]; then
+  echo "current должен быть символической ссылкой" >&2
+  exit 1
 fi
-tar -czf "$ROOT/backups/secrets-$STAMP.tgz" -C "$ROOT/shared" secret_store .env 2>/dev/null || true
-chmod 600 "$ROOT"/backups/*"$STAMP"* || true
+test -f "$SHARED/.env"
+for path in "$SHARED" "$SHARED"/{.env,secret_store,assistant.db}; do
+  [[ ! -L "$path" ]] || { echo "Внешние данные требуют отдельного резервирования" >&2; exit 1; }
+done
 
+# Сначала подготовим релиз. Скрипты venv навсегда сохраняют исходный путь в shebang.
+NEW=$(mktemp -d "$ROOT/releases/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
+STAMP=${NEW##*/}
+SAVE="$ROOT/backups/$STAMP"
+ENV_DIR="$ROOT/venv-$STAMP"
+mkdir -m 700 "$SAVE"
+unzip -q "$ZIP" -d "$NEW"
+test -f "$NEW/main.py"
+test -f "$NEW/requirements.txt"
+chmod 755 "$NEW"
+ln -sT "$SHARED/.env" "$NEW/.env"
+ln -sT "$SHARED/secret_store" "$NEW/secret_store"
+ln -sT "$SHARED/assistant.db" "$NEW/assistant.db"
+PYTHON=python3
+if [[ -x "$ROOT/venv/bin/python" ]]; then PYTHON="$ROOT/venv/bin/python"; fi
+"$PYTHON" -m venv "$ENV_DIR"
+"$ENV_DIR/bin/python" -m pip install -q -r "$NEW/requirements.txt"
+
+# Как в unit-файле, БД и её служебные файлы должен создавать пользователь pa.
+RUN=()
+if (( EUID == 0 )); then RUN=(runuser -u pa --); fi
+cd "$NEW"
+"${RUN[@]}" "$ENV_DIR/bin/python" - "$SHARED" <<'PY'
+import sys
+from pathlib import Path
+from bootstrap_env import parse_env
+shared = Path(sys.argv[1])
+settings = parse_env(Path(".env").read_text(encoding="utf-8"))
+for key, name in (("PA_DB_PATH", "assistant.db"), ("PA_SECRET_STORE_PATH", "secret_store")):
+    if Path(settings.get(key, name)).resolve() != shared / name:
+        raise SystemExit(f"{key}: путь вне штатной схемы shared, обновление отменено")
+PY
+
+dirty=0
+starting=0
 rollback() {
-  echo "ОШИБКА: откат" >&2
-  systemctl stop "$SVC" || true
-  [ -f "$ROOT/backups/pre-$STAMP.db" ] && cp "$ROOT/backups/pre-$STAMP.db" "$ROOT/shared/assistant.db"
-  [ -n "$PREV" ] && ln -sfn "$PREV" "$ROOT/current"
-  systemctl start "$SVC" || true
+  trap - EXIT
+  trap '' INT TERM HUP
+  echo "Ошибка обновления. Откат из $SAVE" >&2
+  # При ошибке остановки нельзя заменять данные работающего процесса.
+  if (( starting )); then systemctl stop "$SVC"; fi
+  if (( dirty )); then
+    mv -T "$SHARED" "$SAVE/failed-shared"
+    mv -T "$SAVE/shared" "$SHARED"
+  fi
+  if [[ -L "$ROOT/venv" && $(readlink "$ROOT/venv") == "$ENV_DIR" ]]; then
+    unlink "$ROOT/venv"
+  fi
+  if [[ -e "$SAVE/venv" || -L "$SAVE/venv" ]]; then
+    mv -T "$SAVE/venv" "$ROOT/venv"
+  fi
+  if [[ -n "$PREV" ]]; then
+    ln -sfnT "$PREV" "$ROOT/current"
+    systemctl start "$SVC"
+    systemctl is-active --quiet "$SVC"
+  elif [[ -L "$ROOT/current" ]]; then
+    unlink "$ROOT/current"
+  fi
   exit 1
 }
-trap rollback ERR
 
-systemctl stop "$SVC"                                   # 2. стоп
-mkdir -p "$NEW" && unzip -q "$ZIP" -d "$NEW"            # 3. новая версия
-"$ROOT/venv/bin/pip" install -q -r "$NEW/requirements.txt"
-ln -sfn "$ROOT/shared/.env" "$NEW/.env"
-ln -sfn "$ROOT/shared/secret_store" "$NEW/secret_store"
-ln -sfn "$NEW" "$ROOT/current"
-(cd "$NEW" && PA_DB_PATH="$ROOT/shared/assistant.db" "$ROOT/venv/bin/python" -c \
-  "from config import Config; from bootstrap_env import load_env_file; from pathlib import Path; from database.engine import Database; \
-load_env_file(Path('.env')); print(Database(Config.from_env().db_path).migrate())")   # 4. миграции
-systemctl start "$SVC"                                  # 5. старт
+trap 'exit 1' INT TERM HUP
+trap rollback EXIT
+if ! systemctl stop "$SVC"; then
+  trap - EXIT
+  exit 1
+fi
+# Копируем после остановки, вместе с WAL, правами, .env и хранилищем секретов.
+cp -a "$SHARED" "$SAVE/shared"
+if [[ -e "$ROOT/venv" || -L "$ROOT/venv" ]]; then
+  mv -T "$ROOT/venv" "$SAVE/venv"
+fi
+ln -sT "$ENV_DIR" "$ROOT/venv"
+ln -sfnT "$NEW" "$ROOT/current"
+dirty=1
+run_release() {
+  "${RUN[@]}" env PA_DB_PATH="$SHARED/assistant.db" PA_SECRET_STORE_PATH="$SHARED/secret_store" \
+    "$ROOT/venv/bin/python" "$@"
+}
+run_release -c 'from config import Config
+from bootstrap_env import load_env_file
+from pathlib import Path
+from database.engine import Database
+load_env_file(Path(".env"))
+print(Database(Config.from_env().db_path).migrate())'
+starting=1
+systemctl start "$SVC"
 sleep 8
-systemctl is-active --quiet "$SVC"                      # 6. проверка
-(cd "$NEW" && "$ROOT/venv/bin/python" -m tools.healthcheck)
-trap - ERR; echo "Готово: $STAMP"
+systemctl is-active --quiet "$SVC"
+run_release -m tools.healthcheck
+trap - EXIT INT TERM HUP
+echo "Готово: $STAMP"
