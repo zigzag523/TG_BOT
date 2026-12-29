@@ -14,8 +14,8 @@ export function renderOperations() {
   view.innerHTML = `
     ${pageHeader("УПРАВЛЕНИЕ МАГАЗИНОМ", "Управление", "Единый центр состояния, диагностики и управления операциями магазина.")}
     <section class="panel section-spaced"><div class="section-head"><div><div class="section-title">🛡 Control Center</div><div class="section-note">Очереди, фоновые задания, Seller Radar и журнал событий</div></div><button id="control-refresh" class="btn btn-quiet">Обновить</button></div><div id="control-center-state" class="operation-result"><div class="loader"></div><div class="muted">Собираем локальный снимок операций…</div></div></section>
-    ${canRelist ? `<section class="panel section-spaced"><div class="section-title">♻️ Массовое автоподнятие просроченных карточек (EXPIRED)</div><p class="muted">Автоподнятие здесь означает повторную публикацию только товаров со статусом EXPIRED, а не покупку платного продвижения. Можно выбрать до 20 карточек за запуск (для первого пробного запуска — 1); перед каждой операцией проверяется статус и доступность бесплатного тарифа. Для регулярного запуска создайте автоматизацию ниже.</p><button id="relist-preview" class="btn">Проверить EXPIRED</button><div id="relist-box" class="operation-result"></div></section>` : ""}
-    ${canRecreate ? `<section class="panel section-spaced"><div class="section-title">🔄 Пересоздание карточки</div><p class="muted">Копия и исходная карточка проверяются существующим сценарием подтверждения. Необратимая операция.</p><button id="recreate-preview" class="btn">Подготовить предпросмотр</button><div id="recreate-box" class="operation-result"></div></section>` : ""}
+    ${canRelist ? `<section class="panel section-spaced"><div class="section-title">♻️ Массовое автоподнятие просроченных карточек (EXPIRED)</div><p class="muted">Автоподнятие здесь означает повторную публикацию только товаров со статусом EXPIRED, а не покупку платного продвижения. Можно выбрать до 20 карточек за запуск (для первого пробного запуска — 1); перед каждой операцией проверяется статус и доступность бесплатного тарифа. Для регулярного запуска создайте автоматизацию ниже.</p><label class="field-label">Лимит за запуск (1–20, сохранится при проверке)<input id="relist-limit" class="field" type="number" min="1" max="20" step="1" required value="${esc(state.bootstrap.dashboard.relist_limit ?? 20)}"></label><button id="relist-preview" class="btn">Проверить EXPIRED</button><div id="relist-box" class="operation-result"></div></section>` : ""}
+    ${canRecreate ? `<section class="panel section-spaced"><div class="section-title">🔄 Пересоздание карточки</div><p class="muted">Копия и исходная карточка проверяются существующим сценарием подтверждения. Необратимая операция.</p><p class="muted">Playerok может отклонить одинаковую карточку. Если создание не подтверждено, проверьте оригинал и черновики в Playerok перед повтором.</p><button id="recreate-preview" class="btn">Подготовить предпросмотр</button><div id="recreate-box" class="operation-result"></div></section>` : ""}
     ${canAutomation ? `<section class="panel section-spaced"><div class="section-title">⚙️ Автоматизации</div><div class="muted">Управление задачами, которые уже поддерживаются планировщиком.</div><div id="automation-list" class="operation-result"><div class="loader"></div></div>
       <div id="automation-create-area" class="automation-create"></div><div class="section-head"><div class="section-title">История сценариев</div><button id="workflow-history-refresh" class="btn btn-quiet">Обновить</button></div><div id="workflow-history" class="operation-result"><div class="loader"></div></div></section>` : `<section class="panel section-spaced"><div class="muted">Повторные автоматизации недоступны на текущем тарифе или выключены владельцем.</div></section>`}
     ${canListingRules ? `<section class="panel section-spaced"><div class="section-title">🧩 Конструктор расписания создания товаров</div><p class="muted">Это не редактор существующей карточки. Здесь один раз задаёте шаблон имени, игру, категорию, цену и количество; бот затем создаёт новые карточки по расписанию. Выберите «Черновики», чтобы сначала проверить их вручную, или «Публиковать» — только если готовы размещать их автоматически. Для изменения уже сохранённого расписания используйте ту же метку правила.</p>
@@ -27,7 +27,13 @@ export function renderOperations() {
   const controlRefresh = document.getElementById("control-refresh");
   if (controlRefresh) controlRefresh.addEventListener("click", loadControlCenter);
   loadControlCenter();
-  if (canRelist) document.getElementById("relist-preview").addEventListener("click", loadRelistPreview);
+  if (canRelist) {
+    document.getElementById("relist-preview").addEventListener("click", loadRelistPreview);
+    document.getElementById("relist-limit").addEventListener("input", () => {
+      state.relistPreview = null;
+      document.getElementById("relist-box").textContent = "Проверьте список заново после изменения лимита.";
+    });
+  }
   if (canRecreate) document.getElementById("recreate-preview").addEventListener("click", loadRecreatePreview);
   if (canAutomation) {
     loadAutomations(features); loadAutomationHistory();
@@ -254,15 +260,24 @@ export function renderListingRuleBuilder(container) {
 export async function loadRelistPreview() {
   const box = document.getElementById("relist-box");
   if (!box) return;
+  const input = document.getElementById("relist-limit");
+  if (!input.reportValidity()) return;
+  const limit = Number(input.value);
+  const button = document.getElementById("relist-preview");
+  button.disabled = input.disabled = true;
+  state.relistPreview = null;
   box.innerHTML = `<div class="muted">Проверяем список EXPIRED…</div>`;
   try {
-    const data = await api("/api/actions/relist/preview", { method: "POST", body: {} });
+    const data = await api("/api/actions/relist/preview", { method: "POST", body: { limit } });
+    if (!box.isConnected) return;
+    state.bootstrap.dashboard.relist_limit = data.requested_limit;
     state.relistPreview = data;
     const rows = (data.items || []).map((item) => `<div class="metric-row"><span class="metric-name">${esc(item.name)}</span><span class="metric-value">${money(item.price)}</span></div>`).join("");
     box.innerHTML = `<div class="muted" style="margin:10px 0">Найдено EXPIRED: ${number(data.found)} · Лимит: ${number(data.limit)}${data.truncated ? " · список неполный" : ""}</div>${rows || `<div class="empty-state">Просроченных карточек нет.</div>`}<p class="muted">${esc(data.message)}</p>${data.found ? `<button id="relist-confirm" class="btn">Подтвердить перевыставление</button>` : ""}`;
     const confirm = document.getElementById("relist-confirm");
     if (confirm) confirm.addEventListener("click", runRelist);
   } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  finally { button.disabled = input.disabled = false; }
 }
 
 export async function runRelist() {

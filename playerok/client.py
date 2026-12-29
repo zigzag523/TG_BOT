@@ -1558,7 +1558,16 @@ class PlayerokClient:
         if is_quantity_item(d):
             return {**d, "blockers": [QUANTITY_ITEM_NOTICE]}
         real_id = d["id"] or str(item_id)
-        details = await self._graphql(_RECREATE_SNAPSHOT_DETAILS_QUERY, real_id, "RecreateItemSnapshotDetails")
+        # The pinned Item query already selects all copy fields. Never combine a
+        # complete response with a second, potentially different revision.
+        payload = _value(raw, "raw", {})
+        required = {"quantity", "attributes", "dataFields", "dataMask", "obtainingType", "approvalDate"}
+        if isinstance(payload, dict) and payload.get("id") == real_id and required <= payload.keys():
+            details = payload
+        else:
+            details = await self._graphql(_RECREATE_SNAPSHOT_DETAILS_QUERY, real_id, "RecreateItemSnapshotDetails")
+            if details.get("id", real_id) != real_id:
+                raise ClientTransientError("Playerok вернул другую карточку.")
         if is_quantity_item(details):
             return {**d, "quantity": details["quantity"], "blockers": [QUANTITY_ITEM_NOTICE]}
         # PlayerokAPI 0.6.1 нормализует отсутствующий `attributes` в `{}`.

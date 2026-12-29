@@ -88,7 +88,8 @@ class CatalogOpsMixin:
             items.append({"id": option_id, "group": group, "label": label, "type": option_type,
                           "field": field, "value": str(value), "multiple": bool(raw.get("multiple")),
                           "value_range_limit": limit})
-        return {"items": items[:100]}
+        # Limit selected IDs on submission, never truncate the available groups.
+        return {"items": items}
     async def miniapp_listing_catalog_data_fields(
         self, telegram_id: int, category_id: str, obtaining_id: str, mode: str = "create",
     ) -> dict:

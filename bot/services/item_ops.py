@@ -44,12 +44,21 @@ BULK_DESC_HELP = ("📝 Массовое изменение описания (UL
 class ItemOpsMixin:
     """Список карточек, правка, массовые операции и перевыставление."""
 
-    async def miniapp_relist_preview(self, telegram_id: int) -> dict:
+    async def miniapp_relist_preview(self, telegram_id: int, *, limit: int | None = None) -> dict:
         if self.relist is None:
             raise ValueError("relist_unavailable")
         ctx, connection_id, client = await self._api(telegram_id, Feature.RELIST_EXPIRED)
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 20):
+            raise ValueError("Лимит EXPIRED должен быть целым числом от 1 до 20.")
+        if limit is None:
+            settings = await asyncio.to_thread(ctx.scope.get_settings) if hasattr(ctx, "scope") else {}
+            requested = settings.get("relist_limit", 20)
+        else:
+            requested = limit
         expired, truncated = await self.relist.find_expired(client)
-        limit = self.relist.effective_limit(ctx, 20)
+        if limit is not None:
+            await asyncio.to_thread(ctx.scope.update_settings, {"relist_limit": requested})
+        limit = self.relist.effective_limit(ctx, requested)
         chosen = expired[:limit]
         token = secrets.token_urlsafe(24)
         self._miniapp_relist_pending[int(telegram_id)] = {
@@ -59,11 +68,11 @@ class ItemOpsMixin:
         }
         return {
             "confirmation_token": token, "expires_in": 300, "found": len(expired),
-            "limit": limit, "truncated": bool(truncated),
+            "limit": limit, "requested_limit": requested, "truncated": bool(truncated),
             "items": [{"name": str(item.get("name") or item.get("id") or "Без названия")[:120],
                        "price": item.get("price")} for item in chosen],
             "message": ("Это массовое бесплатное повторное размещение только карточек со статусом EXPIRED. "
-                        "Будет обработано до 20 карточек за запуск (или меньше по тарифу). "
+                        f"Сохранённый лимит: {requested}. В этом запуске — до {limit}. "
                         "Для первой проверки нового аккаунта действует защитный лимит 1 карточка. "
                         "Активные товары и платное поднятие в эту операцию не входят. "
                         "Перевыставляется исходная карточка; статус каждой позиции проверяется до и после публикации."),

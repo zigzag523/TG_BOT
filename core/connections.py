@@ -132,7 +132,20 @@ class ConnectionManager:
             if original is None:
                 if any(row.playerok_account_id == str(account_id) for row in ctx.scope.list_connections()):
                     raise ConnectionConflictError("Аккаунт уже подключён.")
-                return await self.add_connection_async(ctx, credentials)
+                connection_id = await self.add_connection_async(ctx, credentials)
+                # A newly inserted row is still private to this event-loop turn.
+                # connect() rechecks access. Trials still use its claim path.
+                if self._perms.has_access(ctx.user_id):
+                    try:
+                        if not ctx.scope.set_connection_status(connection_id, "active", str(account_id)):
+                            raise ConnectionNotFound("Подключение изменилось.")
+                        ctx.scope.log("connect", "ok")
+                    except Exception:
+                        await self.disconnect(ctx, connection_id)
+                        raise
+                    self._clients[connection_id] = (ctx.user_id, candidate)
+                    installed = True
+                return connection_id
             if not self._perms.has_access(ctx.user_id):
                 raise AccessDenied("no_access", "Нет доступа.")
             if not original.playerok_account_id or str(original.playerok_account_id) != str(account_id):

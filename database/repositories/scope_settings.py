@@ -16,7 +16,7 @@ from .support import (
 
 # Old user-wide snapshots have no trustworthy shop ID. Never migrate them
 # to the first connected shop via migrate_account_settings.
-_SCOPED_KEYS = ACCOUNT_KEYS + ("seller_transactions_cache", "seller_reviews_cache")
+_SCOPED_KEYS = ACCOUNT_KEYS + ("seller_transactions_cache", "seller_reviews_cache", "relist_limit")
 
 
 class ScopeSettingsMixin:

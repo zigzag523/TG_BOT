@@ -31,51 +31,69 @@ class AnalyticsOpsMixin:
         summary = await asyncio.to_thread(ctx.scope.item_review_summary, item_key)
         return {"item_id": item_key, **summary}
 
+    def _dashboard_metrics(self, telegram_id, active):
+        try:
+            ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST, audit=False)
+            if ctx.scope.connection_id == active.id:
+                return ctx.scope.latest_metric_totals()
+        except Exception as error:  # noqa: BLE001 — a local preview is optional
+            log.debug("dashboard_metrics: %s", type(error).__name__)
+            return None
+
     async def miniapp_analytics(self, telegram_id: int) -> dict:
         """Live-метрики карточек и финансовая история активного аккаунта пользователя."""
         ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
-        now_utc = self.repo.clock().astimezone(timezone.utc)
-        items: list[dict] | None = None
-        catalog_source = "playerok"
-        catalog_cache_age_seconds: int | None = None
-        try:
-            settings = await asyncio.to_thread(ctx.scope.get_settings)
-            cached_catalog = await asyncio.to_thread(ctx.scope.items_cache_list)
-            metric_snapshot = await asyncio.to_thread(ctx.scope.latest_item_metric_snapshot)
+        # Never wait on Playerok for a fresh cache hit. For a miss, join
+        # this connection's in-flight sync once, then recheck the snapshot.
+        manager = getattr(self, "listeners", None)
+        current_pass = getattr(manager, "catalog_pass", None)
+        ready = current_pass(ctx.user_id, _connection_id) if callable(current_pass) else None
+        for attempt in range(2):
+            now_utc = self.repo.clock().astimezone(timezone.utc)
+            items: list[dict] | None = None
+            catalog_source = "playerok"
+            catalog_cache_age_seconds: int | None = None
+            try:
+                settings = await asyncio.to_thread(ctx.scope.get_settings)
+                cached_catalog = await asyncio.to_thread(ctx.scope.items_cache_list)
+                metric_snapshot = await asyncio.to_thread(ctx.scope.latest_item_metric_snapshot)
 
-            def parsed_utc(value: object) -> datetime | None:
-                if not isinstance(value, str) or not value:
-                    return None
-                try:
-                    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-                except (TypeError, ValueError, OverflowError):
-                    return None
-                return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+                def parsed_utc(value: object) -> datetime | None:
+                    if not isinstance(value, str) or not value:
+                        return None
+                    try:
+                        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                    except (TypeError, ValueError, OverflowError):
+                        return None
+                    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
-            catalog_synced = parsed_utc(settings.get("own_items_catalog_synced_at"))
-            metrics_collected = parsed_utc(metric_snapshot.get("collected_at"))
-            catalog_age = (now_utc - catalog_synced).total_seconds() if catalog_synced else None
-            metrics_age = (now_utc - metrics_collected).total_seconds() if metrics_collected else None
-            cached_ids = {str(row.get("id") or "") for row in cached_catalog if row.get("id")}
-            snapshot_rows = metric_snapshot.get("items") if isinstance(metric_snapshot, dict) else []
-            snapshot_by_id = {
-                str(row.get("id") or ""): row for row in snapshot_rows
-                if isinstance(row, dict) and row.get("id")
-            } if isinstance(snapshot_rows, list) else {}
-            # Reuse only a full, matching catalog and a metric batch younger than 30 minutes.
-            # A partial cache or mismatched IDs always falls back to Playerok pagination.
-            cache_is_complete = bool(cached_catalog) and cached_ids == set(snapshot_by_id)
-            if (catalog_age is not None and 0 <= catalog_age <= 1800
-                    and metrics_age is not None and 0 <= metrics_age < 1800
-                    and cache_is_complete):
-                items = [{**row,
-                          "views_counter": snapshot_by_id[str(row["id"])].get("views_counter"),
-                          "deals_counter": snapshot_by_id[str(row["id"])].get("deals_counter")}
-                         for row in cached_catalog]
-                catalog_source = "snapshot_cache"
-                catalog_cache_age_seconds = max(0, int(metrics_age))
-        except Exception as error:  # noqa: BLE001 — повреждённый кэш не должен ломать аналитику
-            log.debug("miniapp_analytics_cache_read: %s", type(error).__name__)
+                catalog_synced = parsed_utc(settings.get("own_items_catalog_synced_at"))
+                metrics_collected = parsed_utc(metric_snapshot.get("collected_at"))
+                catalog_age = (now_utc - catalog_synced).total_seconds() if catalog_synced else None
+                metrics_age = (now_utc - metrics_collected).total_seconds() if metrics_collected else None
+                cached_ids = {str(row.get("id") or "") for row in cached_catalog if row.get("id")}
+                snapshot_rows = metric_snapshot.get("items") if isinstance(metric_snapshot, dict) else []
+                snapshot_by_id = {
+                    str(row.get("id") or ""): row for row in snapshot_rows
+                    if isinstance(row, dict) and row.get("id")
+                } if isinstance(snapshot_rows, list) else {}
+                # Reuse only a full, matching catalog and a metric batch younger than 30 minutes.
+                # A partial cache or mismatched IDs always falls back to Playerok pagination.
+                cache_is_complete = bool(cached_catalog) and cached_ids == set(snapshot_by_id)
+                if (catalog_age is not None and 0 <= catalog_age <= 1800
+                        and metrics_age is not None and 0 <= metrics_age < 1800
+                        and cache_is_complete):
+                    items = [{**row,
+                              "views_counter": snapshot_by_id[str(row["id"])].get("views_counter"),
+                              "deals_counter": snapshot_by_id[str(row["id"])].get("deals_counter")}
+                             for row in cached_catalog]
+                    catalog_source = "snapshot_cache"
+                    catalog_cache_age_seconds = max(0, int(metrics_age))
+            except Exception as error:  # noqa: BLE001 — повреждённый кэш не должен ломать аналитику
+                log.debug("miniapp_analytics_cache_read: %s", type(error).__name__)
+            if items is not None or attempt or ready is None:
+                break
+            await asyncio.wait_for(ready.wait(), timeout=30)
         if items is None:
             items = await self._fetch_all_items(client, None)
         # SDK list profiles can omit counters. Use a bounded number of owned

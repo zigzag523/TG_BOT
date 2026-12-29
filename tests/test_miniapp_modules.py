@@ -292,6 +292,62 @@ class ModuleLoadTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
             self.assertIn("mini app modules: OK", result.stdout)
 
+    def test_termux_controls_and_immediate_snapshot(self):
+        script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
+const node = id => document.getElementById(id);
+const calls = [];
+const ops = await import(`${base}/js/screens/operations.js`);
+const analytics = await import(`${base}/js/screens/analytics.js`);
+const items = await import(`${base}/js/screens/items.js`);
+const dashboard = core.state.bootstrap.dashboard;
+dashboard.features = ["relist_expired", "excel_import_listing"];
+dashboard.analytics_snapshot = {views: 812, deals: null, items: 4, collected_at: "2026-12-01T00:00:00Z"};
+const options = ["EU", "Asia"].map(id => ({id, field:"region", label:id, group:"Регион", type:"SELECTOR"}));
+globalThis.fetch = async (path, opts) => {
+  if (opts.method === "POST") calls.push([path, JSON.parse(opts.body)]);
+  const data = path.includes("/options?") ? {items:options} : path.includes("/obtaining?") ?
+    {items:[{id:"method",name:"Method"}]} : path.includes("/relist/preview") ?
+    {requested_limit:3, limit:1, found:1, items:[]} : {items:[]};
+  return {ok:true, json:async () => data};
+};
+for (const id of ["listing-category","listing-obtaining","listing-template","relist-limit"]) {
+  node(id).addEventListener = (event, fn) => {node(id)[event] = fn;};
+}
+ops.renderOperations();
+node("relist-box").isConnected = true;
+node("relist-limit").reportValidity = () => true;
+node("relist-limit").value = "3";
+await ops.loadRelistPreview();
+if (calls[0][1].limit !== 3 || dashboard.relist_limit !== 3) throw Error("limit");
+node("relist-limit").input();
+if (core.state.relistPreview) throw Error("stale confirmation");
+items.renderItems();
+node("listing-game").value = "game";
+node("listing-upload-mode").value = "create";
+node("listing-category").value = "cat";
+const region = {value:"", addEventListener(event, fn) {this.change = fn;}};
+node("listing-option-fields").querySelectorAll = query => query.includes("select") ? [region] : [];
+await node("listing-category").change();
+if (!node("listing-option-fields").innerHTML.includes("Asia")) throw Error("options");
+node("listing-obtaining").value = "method";
+await node("listing-obtaining").change();
+if (!node("listing-template").disabled) throw Error("missing region");
+region.value = "EU";
+region.change();
+if (node("listing-template").disabled) throw Error("blocked export");
+await node("listing-template").click();
+if (!calls.some(([url,b]) => url.endsWith("template-ticket") && b.option_ids[0] === "EU")) throw Error("ticket");
+analytics.renderAnalytics();
+if (!core.view.innerHTML.includes("812") || !core.view.innerHTML.includes("Локальный снимок")) throw Error("preview");
+process.exit(0);
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "termux.mjs"
+            script.write_text(script_body, encoding="utf-8")
+            result = subprocess.run(["node", str(script), str(STATIC)], capture_output=True,
+                                    text=True, timeout=15, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
     def test_local_changes_require_explicit_confirmation(self):
         script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
 const items = await import(`${base}/js/screens/items.js`);

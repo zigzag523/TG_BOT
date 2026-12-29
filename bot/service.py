@@ -357,7 +357,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         }.get(task_type)
 
     async def miniapp_refresh_dashboard_balance(self, telegram_id: int) -> bool:
-        """Refresh the active account's real frozen balance before rendering the home screen."""
+        """Refresh the active account balance for the next dashboard snapshot."""
         try:
             ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
             active = self._active_conn(ctx)
@@ -457,6 +457,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                                      and ctx.scope.trial_eligible()),
             "features": sorted(feature.value for feature in Feature if self.perms.allows(ctx, feature)),
             "connections": [] if is_read_only_team_member else connection_rows,
+            "relist_limit": settings.get("relist_limit", 20),
+            "analytics_snapshot": self._dashboard_metrics(telegram_id, active)
+                                  if active and active.status == "active" else None,
             "active_connection_status": "not_available" if is_read_only_team_member else (active.status if active else "not_connected"),
             "sales": sales,
             "sales_sync_state": sales_sync_state,

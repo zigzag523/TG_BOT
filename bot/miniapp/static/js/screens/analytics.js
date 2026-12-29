@@ -9,9 +9,12 @@ const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits:
 const failedNote = "Неудачные сделки (FAILED) учитываются отдельно от возвратов. Их стоимость не входит в выручку. Если даты завершения нет, для истории используется дата обновления сделки.";
 
 export function renderAnalytics() {
+  const snapshot = state.bootstrap.dashboard.analytics_snapshot;
+  const preview = snapshot ? `<section class="panel"><div class="section-note">Локальный снимок от ${esc(timestamp(snapshot.collected_at))}. Данные могут быть устаревшими.</div>
+    <div class="kpi-grid">${metric("Карточек в снимке", number(snapshot.items))}${metric("Просмотры", number(snapshot.views))}${metric("Сделки", number(snapshot.deals))}</div></section>` : "";
   view.innerHTML = `
-    ${pageHeader("ПОКАЗАТЕЛИ И ДАННЫЕ", "Аналитика", "Показатели карточек формируются из текущего ответа Playerok. Финансовые данные берутся только из локальной истории сделок.")}
-    <div id="analytics-results"><section class="panel loading-card"><div class="loader"></div><div class="loading-title">Анализируем магазин</div><div class="muted">Получаем счётчики и сравниваем с предыдущим замером</div></section></div>`;
+    ${pageHeader("ПОКАЗАТЕЛИ И ДАННЫЕ", "Аналитика", "Показатели карточек берутся из снимка каталога или ответа Playerok. Финансовые данные берутся только из локальной истории сделок.")}
+    <div id="analytics-preview">${preview}</div><div id="analytics-results"><section class="panel loading-card"><div class="loader"></div><div class="loading-title">Анализируем магазин</div><div class="muted">Получаем счётчики и сравниваем с предыдущим замером</div></section></div>`;
   loadAnalytics();
 }
 
@@ -19,6 +22,7 @@ export async function waitForAnalyticsJob(jobId, container) {
   const startedAt = Date.now();
   while (Date.now() - startedAt < 45 * 60 * 1000) {
     await new Promise((resolve) => window.setTimeout(resolve, 1800));
+    if (container && container.isConnected === false) return null;
     const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`, { timeoutMs: 10000 });
     if (job.status === "running") {
       if (container && container.isConnected) {
@@ -39,6 +43,8 @@ export async function loadAnalytics() {
   try {
     const started = await api("/api/analytics/jobs", { method: "POST", body: {}, timeoutMs: 10000 });
     const data = await waitForAnalyticsJob(started.job_id, container);
+    if (!data || container.isConnected === false) return;
+    document.getElementById("analytics-preview")?.replaceChildren?.();
     state.analytics = data;
     const cacheAge = Number.isFinite(Number(data.catalog_cache_age_seconds)) ? Number(data.catalog_cache_age_seconds) : null;
     const freshness = data.catalog_source === "snapshot_cache"

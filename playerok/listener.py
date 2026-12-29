@@ -73,6 +73,7 @@ class ListenerManager:
         self.delivery = delivery          # AutoDelivery | None — выдача лицензий сервиса
         self.auto_replies = auto_replies  # AutoReplies | None — пользовательские правила чата
         self.customer_delivery = customer_delivery  # CustomerDelivery | None — цифровые товары пользователя
+        self._catalog_passes: dict[tuple[int, int], asyncio.Event] = {}
         self.item_sync = item_sync                  # ItemSync | None — кэш товаров при подключении
         self.auto_confirm = auto_confirm            # AutoConfirm | None — после статуса SENT и явного opt-in
         self.plugin_manager = plugin_manager        # PluginManager | None — external integrations/auto-fulfillment
@@ -388,9 +389,15 @@ class ListenerManager:
                 log.warning("Синхронизация отзывов user_id=%s: %s", ctx.user_id, type(error).__name__)
             await self._sleep(SELLER_REVIEW_SYNC_EVERY)
 
+    def catalog_pass(self, user_id: int, connection_id: int) -> asyncio.Event | None:
+        """Completion of the current sync only, scoped to one seller account."""
+        return self._catalog_passes.get((user_id, connection_id))
+
     async def _sync_items_loop(self, ctx: UserContext, client, connection_id: int) -> None:
         """Сразу при подключении и далее раз в ITEMS_SYNC_EVERY секунд обновляет кэш товаров; сбой не рвёт слушатель."""
         while True:
+            key = (ctx.user_id, connection_id)
+            ready = self._catalog_passes[key] = asyncio.Event()
             try:
                 await self.item_sync.run(ctx, client)
             except asyncio.CancelledError:
@@ -400,6 +407,9 @@ class ListenerManager:
             except Exception as error:   # noqa: BLE001
                 log.warning("Синхронизация товаров user_id=%s connection_id=%s: %s",
                             ctx.user_id, connection_id, _safe_error_detail(error))
+            finally:
+                ready.set()
+                self._catalog_passes.pop(key, None)
             await self._sleep(ITEMS_SYNC_EVERY)
 
     async def _online_keepalive_loop(self, ctx: UserContext, client) -> None:
@@ -524,6 +534,8 @@ class ListenerManager:
             await client.run_deal_events(on_deal, on_message=on_message)
 
         event_task = asyncio.create_task(listen())
+        balance_task = (asyncio.create_task(self.refresh_balance(ctx, connection_id))
+                        if connection_id is not None else None)
         sync_task = asyncio.create_task(self._sync_sales_history_until_success(ctx, client))
         items_task = (asyncio.create_task(self._sync_items_loop(ctx, client, connection_id))
                       if self.item_sync is not None and connection_id is not None else None)
@@ -556,7 +568,7 @@ class ListenerManager:
                 log.warning("Сверка истории user_id=%s: %s", ctx.user_id, type(error).__name__)
             await event_task
         finally:
-            extra = tuple(t for t in (items_task, online_task, auto_confirm_task, review_task) if t is not None)
+            extra = tuple(t for t in (items_task, online_task, auto_confirm_task, review_task, balance_task) if t is not None)
             for task in (event_task, sync_task, *extra):
                 if not task.done():
                     task.cancel()
@@ -568,7 +580,6 @@ class ListenerManager:
             started = self._clock()
             try:
                 client = await self.connections.get_client(ctx, connection_id)
-                await self.refresh_balance(ctx, connection_id)
 
                 async def on_deal(deal: dict) -> None:
                     result = await asyncio.to_thread(ingest_deal, ctx.scope, deal)

@@ -186,6 +186,7 @@ class ListingOpsMixin:
                 if (all(option.get(key) is not None for key in required)
                         and str(option.get("type") or "").upper() in {"SELECTOR", "SWITCH"}):
                     normalized = {key: option.get(key) for key in required}
+                    normalized["id"] = str(option["id"]).strip()
                     normalized["multiple"] = bool(option.get("multiple"))
                     limit = option.get("value_range_limit")
                     if isinstance(limit, dict):

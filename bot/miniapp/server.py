@@ -503,17 +503,32 @@ def create_app(config: Config, service) -> web.Application:
         if origin.rstrip("/") != expected.rstrip("/"):
             raise web.HTTPForbidden(reason="Cross-origin request rejected")
 
+    balance_tasks = {}
+
+    async def refresh_home_balance(refresh, telegram_id):
+        try:
+            await asyncio.wait_for(refresh(telegram_id), timeout=5.0)
+        except Exception as error:  # noqa: BLE001 — keep the last verified snapshot
+            log.warning("Mini App balance refresh: %s", type(error).__name__)
+
+    async def close_balances(_app):
+        pending = list(balance_tasks.values())
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    app.on_cleanup.append(close_balances)
+
     async def bootstrap(request: web.Request) -> web.Response:
         current = identity(request)
-        refresh_balance = getattr(service, "miniapp_refresh_dashboard_balance", None)
-        if callable(refresh_balance):
-            try:
-                # A slow wallet endpoint must not hold the whole home screen hostage.
-                # On timeout the dashboard still renders the last verified snapshot.
-                await asyncio.wait_for(refresh_balance(current.telegram_id), timeout=5.0)
-            except asyncio.TimeoutError:
-                log.warning("Mini App dashboard balance refresh timed out")
         dashboard = await asyncio.to_thread(service.miniapp_dashboard, current.telegram_id)
+        refresh = getattr(service, "miniapp_refresh_dashboard_balance", None)
+        active = next((row["id"] for row in dashboard.get("connections", []) if row.get("active")), None)
+        key = (current.telegram_id, active)
+        if callable(refresh) and key not in balance_tasks:
+            task = asyncio.create_task(refresh_home_balance(refresh, current.telegram_id))
+            balance_tasks[key] = task
+            task.add_done_callback(lambda _: balance_tasks.pop(key, None))
         return web.json_response({
             "user": {
                 "first_name": current.first_name,
@@ -1343,7 +1358,11 @@ def create_app(config: Config, service) -> web.Application:
     async def relist_preview(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
-        return web.json_response(await service.miniapp_relist_preview(current.telegram_id))
+        body = await json_body(request)
+        if set(body) - {"limit"} or ("limit" in body and
+                                     (type(body["limit"]) is not int or not 1 <= body["limit"] <= 20)):
+            raise ValueError("Лимит EXPIRED должен быть целым числом от 1 до 20.")
+        return web.json_response(await service.miniapp_relist_preview(current.telegram_id, **body))
 
     async def relist_start(request: web.Request) -> web.Response:
         check_write_origin(request)

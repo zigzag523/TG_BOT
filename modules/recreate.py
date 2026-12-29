@@ -222,6 +222,9 @@ class RecreateService:
     async def _continue(self, ctx: UserContext, client, old_id: str, new_id: str, op_status: str, expected: dict) -> str:
         """Публикация, ожидание APPROVED, сравнение и удаление старой; используется и для повтора после сбоя."""
         scope = ctx.scope
+        if new_id == old_id:
+            await asyncio.to_thread(scope.recreate_update, old_id, "failed", error="same_item_id")
+            return "Playerok вернул ID оригинала. Копия не подтверждена, оригинал сохранён."
         if op_status not in ("published", "approved"):
             draft = await client.get_item(new_id)
             if is_quantity_item(draft):
@@ -455,7 +458,7 @@ class RecreateService:
                 await asyncio.to_thread(ctx.scope.recreate_update, old_id, "failed", None, "rate_limited_on_create")
                 return "failed", "лимит запросов при создании; оригинал оставлен"
             except QuantityItemError:
-                await asyncio.to_thread(scope.recreate_update, old_id, "failed", error=QUANTITY_ITEM_NOTICE)
+                await asyncio.to_thread(ctx.scope.recreate_update, old_id, "failed", error=QUANTITY_ITEM_NOTICE)
                 return "skipped", QUANTITY_ITEM_NOTICE
             except ClientNotSent as error:   # до items.create не дошли: побочных эффектов нет → пропуск, серия продолжается
                 self._log_stage("create_copy", stage_started, "not_sent")
@@ -480,6 +483,9 @@ class RecreateService:
     async def _continue_old(self, ctx: UserContext, client, old_id: str, new_id: str, op_status: str,
                             old_snapshot: dict, initial_profile: dict | None = None) -> tuple[str, str]:
         scope = ctx.scope
+        if new_id == old_id:
+            await asyncio.to_thread(scope.recreate_update, old_id, "failed", error="same_item_id")
+            return "failed", "Playerok вернул ID оригинала. Копия не подтверждена, оригинал сохранён."
         require_standard_item(old_snapshot)
         require_standard_item(initial_profile or {})
         if op_status not in ("published", "approved"):
@@ -543,6 +549,8 @@ class RecreateService:
         self._log_stage("verify_copy_snapshot", stage_started)
         require_standard_item(new_snapshot)
         differences = compare_recreate_snapshots(old_snapshot, new_snapshot)
+        if new_snapshot.get("id") != new_id:
+            differences.append("ID")
         if new_snapshot.get("blockers") or differences:
             detail = ", ".join(differences or new_snapshot.get("blockers", []))
             await asyncio.to_thread(scope.recreate_update, old_id, "failed", None, "mismatch:" + detail[:150])
