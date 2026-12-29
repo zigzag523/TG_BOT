@@ -7,8 +7,13 @@ import re
 import shutil
 from asyncio.subprocess import Process
 
+import httpx
+
 log = logging.getLogger(__name__)
 _QUICK_TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
+
+DEFAULT_READINESS_TIMEOUT = 45.0
+DEFAULT_READINESS_INTERVAL = 1.5
 
 
 def extract_quick_tunnel_url(line: str) -> str | None:
@@ -17,12 +22,55 @@ def extract_quick_tunnel_url(line: str) -> str | None:
     return match.group(0).rstrip(".") if match else None
 
 
+async def wait_for_tunnel_ready(
+    url: str,
+    *,
+    timeout: float = DEFAULT_READINESS_TIMEOUT,
+    interval: float = DEFAULT_READINESS_INTERVAL,
+    client: httpx.AsyncClient | None = None,
+) -> bool:
+    """Wait until a freshly issued Quick Tunnel hostname actually answers over HTTPS.
+
+    Cloudflare publishes the random hostname before its DNS record becomes resolvable;
+    opening the Mini App from Telegram during that window shows ``ERR_NAME_NOT_RESOLVED``.
+    The probe retries until the public URL responds (any status below 500) or time runs out.
+    """
+    deadline = asyncio.get_running_loop().time() + max(0.05, float(timeout))
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=5.0, follow_redirects=False)
+    try:
+        while True:
+            try:
+                response = await http.get(url.rstrip("/") + "/", headers={"Cache-Control": "no-cache"})
+                if response.status_code < 500:
+                    return True
+            except httpx.HTTPError:
+                pass
+            if asyncio.get_running_loop().time() >= deadline:
+                return False
+            await asyncio.sleep(max(0.01, float(interval)))
+    finally:
+        if owns_client:
+            await http.aclose()
+
+
 class CloudflareQuickTunnel:
     """Own a cloudflared child process and expose its generated HTTPS origin."""
 
-    def __init__(self, *, executable: str = "cloudflared", startup_timeout: float = 60.0) -> None:
+    def __init__(
+        self,
+        *,
+        executable: str = "cloudflared",
+        startup_timeout: float = 60.0,
+        readiness_timeout: float = DEFAULT_READINESS_TIMEOUT,
+        readiness_interval: float = DEFAULT_READINESS_INTERVAL,
+        ready_probe=None,
+    ) -> None:
         self.executable = executable
         self.startup_timeout = max(10.0, float(startup_timeout))
+        self.readiness_timeout = max(0.0, float(readiness_timeout))
+        self.readiness_interval = max(0.01, float(readiness_interval))
+        self._ready_probe = ready_probe
         self.process: Process | None = None
         self._reader_task: asyncio.Task | None = None
         self._url_future: asyncio.Future[str] | None = None
@@ -48,6 +96,7 @@ class CloudflareQuickTunnel:
         try:
             self.url = await asyncio.wait_for(asyncio.shield(self._url_future), timeout=self.startup_timeout)
             log.info("Cloudflare Quick Tunnel established host=%s", self.url.removeprefix("https://"))
+            await self._wait_until_ready(self.url)
             return self.url
         except asyncio.TimeoutError as error:
             await self.stop()
@@ -55,6 +104,25 @@ class CloudflareQuickTunnel:
         except Exception:
             await self.stop()
             raise
+
+    async def _wait_until_ready(self, url: str) -> bool:
+        """Give the new hostname time to resolve before Telegram offers the Mini App button."""
+        if self.readiness_timeout <= 0:
+            return True
+        probe = self._ready_probe or wait_for_tunnel_ready
+        try:
+            ready = await probe(url, timeout=self.readiness_timeout, interval=self.readiness_interval)
+        except Exception as error:  # noqa: BLE001 — проверка доступности не должна ронять туннель
+            log.warning("Cloudflare Quick Tunnel readiness probe failed: %s", type(error).__name__)
+            return False
+        if ready:
+            log.info("Cloudflare Quick Tunnel is reachable: %s", url.removeprefix("https://"))
+        else:
+            log.warning(
+                "Cloudflare Quick Tunnel host is not resolvable yet: %s; Mini App may show ERR_NAME_NOT_RESOLVED until DNS propagates",
+                url.removeprefix("https://"),
+            )
+        return bool(ready)
 
     async def _read_output(self) -> None:
         process = self.process
