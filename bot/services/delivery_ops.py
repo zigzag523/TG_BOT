@@ -31,11 +31,8 @@ class DeliveryOpsMixin:
         rows = await self.customer_delivery.list_items(ctx)
         stock_rows = await asyncio.to_thread(ctx.scope.customer_delivery_stock_summary)
         stock_by_template = {str(row["item_id"]): row for row in stock_rows}
-        stock_ids_by_template = {}
-        for stock_row in stock_rows:
-            stock_ids_by_template[str(stock_row["item_id"])] = await asyncio.to_thread(
-                ctx.scope.customer_delivery_stock_available_ids, str(stock_row["item_id"]), 50
-            )
+        stock_ids_by_template = (await asyncio.to_thread(ctx.scope.delivery_stock_preview)
+                                 if any(row.get("available") for row in stock_rows) else {})
         specific_item_ids = [str(row.get("item_id") or "") for row in rows
                              if row.get("item_id") and row.get("item_id") != "*"
                              and not str(row.get("item_id") or "").startswith(NAME_PREFIX)]

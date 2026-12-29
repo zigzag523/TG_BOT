@@ -39,11 +39,11 @@ class CompetitorOpsMixin:
         name_reader = getattr(ctx.scope, "items_cache_names", None)
         linked_item_names = (await asyncio.to_thread(name_reader, linked_item_ids)
                              if callable(name_reader) else {})
+        history = await asyncio.to_thread(ctx.scope.competitor_recent_points, [row["id"] for row in watches])
         items = []
         for watch in watches:
             watch_id = int(watch["id"])
             rule = rules.get(watch_id)
-            history = await asyncio.to_thread(ctx.scope.competitor_watch_history, watch_id, 12)
             items.append({
                 "id": watch_id, "item_id": str(watch["item_id"])[:128],
                 "label": str(watch.get("label") or "")[:140],
@@ -51,8 +51,7 @@ class CompetitorOpsMixin:
                 "baseline_price": watch.get("baseline_price"), "last_price": watch.get("last_price"),
                 "last_alert_price": watch.get("last_alert_price"),
                 "last_checked_at": watch.get("last_checked_at"), "enabled": bool(watch.get("enabled")),
-                "history": [{"price": point["price"], "recorded_at": point["recorded_at"]}
-                            for point in (history or {}).get("points", [])[-12:]],
+                "history": history.get(watch_id, []),
                 "rule": ({"own_item_id": str(rule["own_item_id"]),
                           "own_item_name": linked_item_names.get(str(rule["own_item_id"]), ""),
                           "strategy": rule["strategy"], "adjustment": int(rule["adjustment"]),

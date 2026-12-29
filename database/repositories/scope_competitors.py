@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 
 
@@ -99,6 +100,25 @@ class ScopeCompetitorsMixin:
                 (int(watch_id), self.user_id, *self._cxp, max(1, min(int(limit), 120))),
             )]
             return {"watch": dict(watch), "points": list(reversed(rows))}
+
+    def competitor_recent_points(self, watch_ids: list[int]) -> dict[int, list[dict]]:
+        """Latest 12 points per visible watch in chronological order."""
+        grouped: dict[int, list[dict]] = {}
+        if not watch_ids or self.connection_id is None:
+            return grouped
+        ids = tuple(int(value) for value in watch_ids[:60])
+        with self._db.tx(write=False) as c:
+            for row in c.execute(
+                "SELECT watch_id,price,recorded_at FROM ("
+                "SELECT watch_id,price,recorded_at,id,"
+                "ROW_NUMBER() OVER (PARTITION BY watch_id ORDER BY id DESC) AS position "
+                "FROM competitor_price_history WHERE user_id=? AND connection_id=? "
+                "AND watch_id IN (SELECT value FROM json_each(?))) WHERE position<=12 ORDER BY id",
+                (self.user_id, self.connection_id, json.dumps(ids)),
+            ):
+                grouped.setdefault(row["watch_id"], []).append(
+                    {"price": row["price"], "recorded_at": row["recorded_at"]})
+        return grouped
 
     def competitor_watches(self, limit: int = 50) -> list[dict]:
         with self._db.tx(write=False) as c:

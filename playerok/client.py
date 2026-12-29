@@ -1300,12 +1300,15 @@ class PlayerokClient:
         account_id = getattr(me, "id", None)
         if not account_id:
             raise ClientTransientError("Playerok не вернул ID аккаунта.")
-        return str(account_id)
+        # A client belongs to one credential. ConnectionManager verifies it
+        # on connect and replaces the client on rotation. Cache only the ID.
+        self._me_id = str(account_id)
+        return self._me_id
 
     async def _my_id(self) -> str:
         if getattr(self, "_me_id", None):
             return self._me_id
-        self._me_id = str(getattr(await self._api_call(self._account.get_me), "id", "") or "")
+        self._me_id = _identifier(await self._api_call(self._account.get_me))
         return self._me_id
 
     async def list_my_items(self, status: str | None, cursor: str | None, first: int = 20) -> dict:
@@ -2522,14 +2525,12 @@ class PlayerokClient:
                 except (ClientForbidden, ClientTransientError):
                     if not callable(search):
                         raise
-                    me = await self._api_call(self._account.get_me)
-                    seller_id = str(_value(me, "id", "") or "").strip()
+                    seller_id = await self._my_id()
                     if not seller_id:
                         raise ClientTransientError("Playerok не вернул ID текущего аккаунта для резервного поиска отзывов.")
                     page = await self._safe_history_read(search, filter={"userId": seller_id}, first=safe_first, after=cursor)
             elif callable(search):
-                me = await self._api_call(self._account.get_me)
-                seller_id = str(_value(me, "id", "") or "").strip()
+                seller_id = await self._my_id()
                 if not seller_id:
                     raise ClientTransientError("Playerok не вернул ID текущего аккаунта для фильтра отзывов.")
                 page = await self._safe_history_read(search, filter={"userId": seller_id}, first=safe_first, after=cursor)
@@ -2607,8 +2608,7 @@ class PlayerokClient:
         async def read_search() -> dict[str, Any]:
             get_me = getattr(self._account, "get_me", None)
             if callable(get_me):
-                me = await self._api_call(get_me)
-                seller_id = _identifier(me)
+                seller_id = await self._my_id()
             else:
                 seller_id = str(_value(self._account, "id", "") or "").strip()
             if not seller_id:

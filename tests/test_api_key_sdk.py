@@ -247,7 +247,11 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(kind) as caught:
                         await read()
                     self.assertNotIn(KEY, str(caught.exception))
-                    self.assertEqual(http.await_count, 1 if read == self.client.get_balance else 2)
+                    operations = [json.loads(call.args[0].content)["operationName"] for call in http.await_args_list]
+                    expected = {self.client.get_balance: "viewerBalance", self.client.list_transactions: "Transactions",
+                                self.client.list_my_reviews: "Testimonials"}[read]
+                    first_lookup = code == 401 and read == self.client.list_transactions
+                    self.assertEqual(operations, ["viewer", expected] if first_lookup else [expected])
 
     async def test_statuses_do_not_replay_or_leak(self):
         for status, kind in [(401, ClientAuthError), (403, ClientForbidden),
