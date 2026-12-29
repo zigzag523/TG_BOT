@@ -513,20 +513,20 @@ async def main() -> None:
     miniapp_ready_task: asyncio.Task | None = None
 
     async def announce_mini_app_ready(tunnel: CloudflareQuickTunnel, url: str) -> None:
-        """Ждём публикации DNS нового Quick Tunnel и только тогда показываем кнопку Mini App."""
+        """Кнопка Mini App доступна сразу; в фоне дожидаемся DNS и сообщаем владельцу, что адрес готов."""
+        service.mini_app_url = url
         ready = await tunnel.wait_until_ready()
         if not ready:
             log.warning(
-                "Mini App: адрес %s ещё не резолвится после ожидания; кнопка появится, но может не открыться до обновления DNS",
+                "Mini App: адрес %s ещё не резолвится после ожидания; если окно не открылось — нажмите «Обновить» позже",
                 url.removeprefix("https://"),
             )
-        service.mini_app_url = url
-        if not ready:
             return
         try:
             await bot.send_message(
                 config.owner_telegram_id,
-                "✅ Mini App готово. Отправьте /start и нажмите «Открыть приложение».",
+                "✅ Адрес Mini App уже доступен в DNS. Отправьте /start и нажмите «Открыть приложение». "
+                "Если окно было открыто раньше и показало ошибку загрузки — нажмите «Обновить».",
             )
         except Exception as error:  # noqa: BLE001 — уведомление не должно ронять бота
             log.warning("Mini App ready notify failed: %s", type(error).__name__)
@@ -550,9 +550,8 @@ async def main() -> None:
                         await miniapp_runner.cleanup()
                         miniapp_runner = None
                 else:
-                    # Новый адрес Quick Tunnel появляется в DNS только через несколько минут
-                    # (Cloudflare до этого отвечает NXDOMAIN). Не задерживаем приём команд:
-                    # кнопка Mini App появится, когда публичный адрес реально ответит.
+                    # Адрес Quick Tunnel появляется в DNS Cloudflare с задержкой (минуты).
+                    # Кнопку показываем сразу, а в фоне ждём готовности DNS и пишем владельцу.
                     miniapp_ready_task = asyncio.create_task(
                         announce_mini_app_ready(cloudflare_tunnel, tunnel_url),
                         name="miniapp-ready-announce",

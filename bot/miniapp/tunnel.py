@@ -36,6 +36,8 @@ async def wait_for_tunnel_ready(
     The probe retries until the public URL responds (any status below 500) or time runs out.
     """
     deadline = asyncio.get_running_loop().time() + max(0.05, float(timeout))
+    started = asyncio.get_running_loop().time()
+    next_log = started + 30.0
     owns_client = client is None
     http = client or httpx.AsyncClient(timeout=5.0, follow_redirects=False)
     try:
@@ -46,8 +48,15 @@ async def wait_for_tunnel_ready(
                     return True
             except httpx.HTTPError:
                 pass
-            if asyncio.get_running_loop().time() >= deadline:
+            now = asyncio.get_running_loop().time()
+            if now >= deadline:
                 return False
+            if now >= next_log:
+                log.info(
+                    "Cloudflare Quick Tunnel: DNS is still not ready for %s (%.0fs of %.0fs)",
+                    url.removeprefix("https://"), now - started, float(timeout),
+                )
+                next_log = now + 30.0
             await asyncio.sleep(max(0.01, float(interval)))
     finally:
         if owns_client:
