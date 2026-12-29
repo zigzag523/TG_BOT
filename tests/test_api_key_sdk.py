@@ -324,3 +324,89 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
             stats = await self.client.get_item_testimonial_stats("item")
             send.assert_not_called()
         self.assertEqual(stats, {"available": False, "reviews_count": None, "rating": None})
+
+    async def test_pinned_sdk_call_shapes(self):
+        from inspect import signature
+        from operator import attrgetter
+        # Positional arguments are represented by underscores. No method is invoked.
+        calls = {
+            "get_me": "", "get_balance": "", "listener": "events",
+            "graphql.execute": "_ _ operation_name auth", "viewer.get_user": "user_id",
+            "games.search": "name first after", "games.get": "game_id", "games.get_category": "category_id",
+            "games.obtaining_types": "_", "games.data_fields": "_ obtaining_type_id",
+            "items.get": "item_id slug", "items.top": "category_id page_size",
+            "items.official": "category_id page_size", "items.search": "user_id status first after category_id game_id",
+            "items.create": "game_category_id name price description obtaining_type_id data_fields keep_in_sale fields attachments",
+            "items.update": "_ _", "items.priority_statuses": "_ item_id", "items.remove": "_",
+            "items.publish": "_ priority_statuses", "items.promote": "_ priority_statuses transaction_provider_id",
+            "deals.search": "filter first after", "deals.get": "_", "deals.problem_types": "finished",
+            "deals.report_problem": "_ _ _", "deals.update": "_ _",
+            "chats.search": "first after", "chats.get": "_", "chats.messages": "_ limit",
+            "chats.mark_read": "_", "chats.send": "_ text images",
+            "testimonials.search": "filter first after", "transactions.search": "filter first after",
+        }
+        for path, shape in calls.items():
+            with self.subTest(path=path):
+                args = shape.split()
+                signature(attrgetter(path)(self.sdk)).bind(*([None] * args.count("_")),
+                                                           **dict.fromkeys(set(args) - {"_"}))
+
+    async def test_mark_all_stops_at_rejected_write(self):
+        for status, kind in ((401, ClientAuthError), (403, ClientForbidden), (429, ClientRateLimited)):
+            ops = []
+
+            async def send(request, **kwargs):
+                op = json.loads(request.content)["operationName"]
+                ops.append(op)
+                if op == "Chats":
+                    page = {"edges": [{"node": {"id": c, "unreadMessagesCounter": 1}} for c in ("a", "b")],
+                            "pageInfo": {"hasNextPage": False}}
+                    return httpx.Response(200, request=request, json={"data": {"chats": page}})
+                return httpx.Response(status, request=request, json={"message": KEY})
+
+            with patch.object(self.sdk.http.client, "send", send), self.assertRaises(kind):
+                await self.client.mark_all_chats_read()
+            self.assertEqual(ops, ["Chats", "MarkChatAsRead"])
+
+    async def test_chat_restrictions_and_missing_counters(self):
+        marked = {"id": "a"}
+
+        async def send(request, **kwargs):
+            return httpx.Response(200, request=request, json={"data": {
+                "viewer": {"id": "seller"}, "markChatAsRead": marked,
+                "chats": {"edges": [{"node": {"id": "a"}}], "pageInfo": {"hasNextPage": False}},
+                "chat": {"id": "a", "isTextingAllowed": False},
+                "chatMessages": {"edges": [], "pageInfo": {"hasNextPage": False}},
+            }})
+
+        with patch.object(self.sdk.http.client, "send", send):
+            chat = await self.client.get_chat("a")
+            self.assertIs(chat["texting_allowed"], False)
+            self.assertTrue(chat["messages_available"])
+            self.assertEqual(await self.client.count_unread_chats(), -1)
+            self.assertIsNone((await self.client.list_chats())["items"][0]["unread"])
+            self.assertFalse(await self.client.mark_chat_read("a"))
+            marked["unreadMessagesCounter"] = 0
+            self.assertFalse(await self.client.mark_chat_read("b"))
+            self.assertTrue(await self.client.mark_chat_read("a"))
+
+    async def test_repeated_cursor_does_not_repeat_writes(self):
+        page = {"items": [{"id": "a", "unread": 1}], "has_next": True, "end_cursor": "same"}
+        with patch.object(self.client, "list_chats", AsyncMock(side_effect=[page, page])), \
+                patch.object(self.client, "mark_chat_read", AsyncMock(return_value=True)) as mark:
+            with self.assertRaises(ClientTransientError):
+                await self.client.mark_all_chats_read()
+            mark.assert_awaited_once_with("a")
+
+    async def test_webp_upload_denied_before_message_creation(self):
+        bodies = []
+
+        async def send(request, **kwargs):
+            bodies.append(await request.aread())
+            return httpx.Response(403, request=request, json={"message": KEY})
+
+        with patch.object(self.sdk.http.client, "send", send), self.assertRaises(ClientForbidden):
+            await self.client.send_message_with_image("chat", b"RIFF0000WEBPfixture")
+        self.assertEqual(len(bodies), 1)
+        for expected in (b"UploadChatImage", b"image.webp", b"image/webp"):
+            self.assertIn(expected, bodies[0])

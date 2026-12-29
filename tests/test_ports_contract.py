@@ -14,3 +14,35 @@ class PortsContractTests(unittest.TestCase):
         declared = _methods(ports.PlayerokReadPort) | _methods(ports.PlayerokWritePort)
         self.assertTrue(declared)
         self.assertEqual(sorted(m for m in declared if not hasattr(PlayerokClient, m)), [])
+
+    def test_port_signatures_and_public_inventory(self):
+        from playerok.mock import MockPlayerokClient
+        declared = _methods(ports.PlayerokReadPort) | _methods(ports.PlayerokWritePort)
+        public = {m for m in _methods(PlayerokClient) if not m.startswith("_")}
+        self.assertEqual(public, declared | {"list_chats_raw", "run_deal_events"})
+        for name in sorted(declared):
+            params = inspect.signature(getattr(ports.PlayerokWritePort, name)).parameters
+            for client in (PlayerokClient, MockPlayerokClient):
+                with self.subTest(client=client.__name__, method=name):
+                    inspect.signature(getattr(client, name)).bind(**dict.fromkeys(params))
+
+    def test_mutations_do_not_retry(self):
+        import ast
+        tree = ast.parse(inspect.getsource(PlayerokClient))
+        aliases = {"purchase_promotion", "mark_chat_read", "report_deal_problem"}
+        writes = {"items.create", "items.update", "items.publish", "items.remove", "chats.send", "deals.update"}
+        found = set()
+        for method in tree.body[0].body:
+            if not isinstance(method, ast.AsyncFunctionDef):
+                continue
+            for call in ast.walk(method):
+                if not isinstance(call, ast.Call) or ast.unparse(call.func) != "self._api_call":
+                    continue
+                name = ast.unparse(call.args[0]).removeprefix("self._account.")
+                if name == "method" and method.name in aliases:
+                    name = method.name
+                if name in writes | aliases:
+                    found.add(name)
+                    options = {kw.arg: kw.value for kw in call.keywords}
+                    self.assertIs(ast.literal_eval(options["retry_on_rate_limit"]), False, method.name)
+        self.assertEqual(found, writes | aliases)

@@ -181,9 +181,9 @@ class BuyerOpsMixin:
             participants = self._miniapp_chat_participants(user_ids, buyer_labels)
             items.append({"id": chat_id[:128], "user_ids": user_ids[:8], "participants": participants,
                           "deal_ids": deal_ids[:8],
-                          "unread": max(0, min(int(row.get("unread") or 0), 100000))})
+                          "unread": None if row.get("unread") is None else max(0, min(int(row["unread"]), 100000))})
         unread = await client.count_unread_chats()
-        return {"items": items, "unread_chats": max(0, int(unread)),
+        return {"items": items, "unread_chats": unread if unread >= 0 else None,
                 "has_next": bool(page.get("has_next")), "end_cursor": page.get("end_cursor")}
     async def miniapp_chat_detail(self, telegram_id: int, chat_id: str) -> dict:
         chat_id = str(chat_id or "").strip()
@@ -208,7 +208,8 @@ class BuyerOpsMixin:
                                       "sender_id": str(row.get("sender_id") or "")[:128]})
         return {"id": chat_id, "user_ids": user_ids, "participants": participants,
                 "deal_ids": [str(value)[:128] for value in chat.get("deal_ids") or []][:8],
-                "messages": safe_messages, "messages_available": bool(messages)}
+                "messages": safe_messages, "messages_available": chat.get("messages_available", bool(messages)),
+                "texting_allowed": chat.get("texting_allowed")}
     async def miniapp_chat_mark_read(self, telegram_id: int, chat_id: str) -> dict:
         chat_id = str(chat_id or "").strip()
         if not chat_id or len(chat_id) > 128 or any(ch.isspace() for ch in chat_id):
@@ -262,6 +263,8 @@ class BuyerOpsMixin:
         chat = await client.get_chat(chat_id)
         if str(chat.get("id") or "") != chat_id:
             raise ValueError("Чат не найден в активном аккаунте.")
+        if chat.get("texting_allowed") is False:
+            raise PermissionError("Playerok запретил отправку сообщений в этот чат.")
         claimed = await asyncio.to_thread(ctx.scope.claim_event, "miniapp_chat_image", request_id)
         if not claimed:
             return {"status": "duplicate", "message": "Этот запрос уже отправлялся. Проверьте чат перед повтором."}
@@ -290,6 +293,8 @@ class BuyerOpsMixin:
         chat = await client.get_chat(chat_id)
         if str(chat.get("id") or "") != chat_id:
             raise ValueError("Чат не найден в активном аккаунте.")
+        if chat.get("texting_allowed") is False:
+            raise PermissionError("Playerok запретил отправку сообщений в этот чат.")
         claimed = await asyncio.to_thread(ctx.scope.claim_event, "miniapp_chat_send", request_id)
         if not claimed:
             return {"status": "duplicate", "message": "Этот запрос уже отправлялся. Проверьте чат перед повтором."}
@@ -332,6 +337,8 @@ class BuyerOpsMixin:
             chat = await client.get_chat(chat_id)
             if str(chat.get("id") or "") != chat_id:
                 return Reply("⚠️ Чат не найден в подключённом аккаунте. Сообщение не отправлено.")
+            if chat.get("texting_allowed") is False:
+                return Reply("⚠️ Playerok запретил отправку сообщений в этот чат.")
             await client.send_message(chat_id, text)
             await asyncio.to_thread(ctx.scope.log, "buyer_reply", "ok", f"chat={chat_id}")
             return Reply("✅ Сообщение покупателю отправлено.")

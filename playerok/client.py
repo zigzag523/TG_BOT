@@ -126,6 +126,13 @@ def _value(obj: Any, key: str, default: Any = None) -> Any:
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
 
 
+def _unread_count(obj: Any, field: str, attr: str) -> int | None:
+    # SDK defaults omitted counters to zero, even on a short viewer.
+    raw = _value(obj, "raw")
+    count = raw.get(field) if isinstance(raw, dict) else _value(obj, attr)
+    return count if type(count) is int and count >= 0 else None
+
+
 _BALANCE_ALIASES: dict[str, tuple[str, ...]] = {
     "value": ("value", "total", "total_balance", "totalBalance"),
     "available": ("available", "spendable", "spendable_balance", "spendableBalance"),
@@ -2073,7 +2080,8 @@ class PlayerokClient:
                 "user_ids": [str(getattr(user, "id", "") or "") for user in
                              (getattr(chat, "participants", None) or getattr(chat, "users", None) or [])],
                 "deal_ids": [str(getattr(deal, "id", deal) or "") for deal in deals],
-                "messages": messages,
+                "messages": messages, "messages_available": isinstance(raw_messages, (list, tuple)),
+                "texting_allowed": _value(chat, "is_texting_allowed"),
             }
         except ClientError:
             raise
@@ -2101,21 +2109,21 @@ class PlayerokClient:
                           "user_ids": [str(getattr(u, "id", "") or "") for u in
                                        (getattr(chat, "participants", None) or getattr(chat, "users", None) or [])],
                           "deal_ids": [str(getattr(d, "id", d) or "") for d in deals],
-                          "unread": int(getattr(chat, "unread_messages_counter", 0) or 0)})
+                          "unread": _unread_count(chat, "unreadMessagesCounter", "unread_messages_counter")})
         end = getattr(page, "end_cursor", None)
         return {"items": items, "has_next": bool(getattr(page, "has_next_page", False)), "end_cursor": end and str(end)}
 
     async def count_unread_chats(self) -> int:
-        """Число чатов с непрочитанными сообщениями (User.unread_chats_counter из get_me)."""
+        """Число непрочитанных чатов или -1, если получен сокращённый viewer."""
         try:
             me = await self._api_call(self._account.get_me)
         except Exception as error:   # noqa: BLE001
             raise _translate(error) from None
-        return max(0, int(getattr(me, "unread_chats_counter", 0) or 0))
+        count = _unread_count(me, "unreadChatsCounter", "unread_chats_counter")
+        return count if count is not None else -1
 
     async def mark_chat_read(self, chat_id: str) -> bool:
-        """chats.mark_read (SDK 0.2). Идемпотентно; результат проверяется по unread_messages_counter ответа.
-        Если SDK не вернул счётчик, запрос считается принятым (True), но не подтверждённым нулём."""
+        """Засчитываем только подтверждённый ноль для запрошенного чата."""
         try:
             chats_api = getattr(self._account, "chats", None)
             method = getattr(chats_api, "mark_read", None)
@@ -2126,8 +2134,8 @@ class PlayerokClient:
             raise
         except Exception as error:   # noqa: BLE001
             raise _translate(error) from None
-        left = getattr(chat, "unread_messages_counter", None)
-        return left is None or int(left) == 0
+        left = _unread_count(chat, "unreadMessagesCounter", "unread_messages_counter")
+        return _value(chat, "id", chat_id) == chat_id and left == 0
 
     async def mark_all_chats_read(self, limit: int = 50) -> dict:
         """Отмечает прочитанными до `limit` чатов с unread > 0. Остановка при 429/потере доступа.
@@ -2135,29 +2143,35 @@ class PlayerokClient:
         limit = max(1, min(int(limit), 200))
         marked = failed = 0
         cursor: str | None = None
-        stopped = False
-        while marked + failed < limit and not stopped:
+        cursors = set()
+        attempted = set()
+        while marked + failed < limit:
             page = await self.list_chats(cursor, first=20)
             for chat in page["items"]:
-                if not chat.get("unread"):
+                if not chat.get("unread") or not chat.get("id") or chat["id"] in attempted:
                     continue
                 if marked + failed >= limit:
                     break
+                attempted.add(chat["id"])
                 try:
                     if await self.mark_chat_read(chat["id"]):
                         marked += 1
                     else:
                         failed += 1
                 except (ClientRateLimited, ClientAuthError, ClientForbidden):
-                    stopped = True
-                    break
+                    raise
                 except ClientError:
                     failed += 1
             if not page["has_next"] or not page["end_cursor"]:
                 break
             cursor = page["end_cursor"]
+            if cursor in cursors:
+                raise ClientTransientError("Playerok повторил страницу чатов.")
+            cursors.add(cursor)
         try:
             left = await self.count_unread_chats()
+        except (ClientRateLimited, ClientAuthError, ClientForbidden):
+            raise
         except ClientError:
             left = -1
         return {"marked": marked, "failed": failed, "unread_left": left}
@@ -2792,7 +2806,9 @@ class PlayerokClient:
         from PlayerokAPI.transport import Upload
         try:
             png = image_bytes.startswith(b"\x89PNG")
-            image = Upload(image_bytes, "image.png" if png else "image.jpg", "image/png" if png else "image/jpeg")
+            webp = image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP"
+            ext, mime = ("webp", "image/webp") if webp else ("png", "image/png") if png else ("jpg", "image/jpeg")
+            image = Upload(image_bytes, f"image.{ext}", mime)
             await self._api_call(self._account.chats.send, str(chat_id), text=str(text or "").strip() or None,
                                  images=[image], retry_on_rate_limit=False)
         except Exception as error:  # noqa: BLE001 — отправка могла пройти, повторять нельзя

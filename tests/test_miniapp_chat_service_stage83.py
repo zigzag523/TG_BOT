@@ -71,5 +71,22 @@ class TestMiniAppChatSendStage83(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scope.logs[-1][1], "unknown")
 
 
+    async def test_texting_disabled_before_claim_or_upload(self):
+        from unittest.mock import AsyncMock
+        client = _Client()
+        client.get_chat = AsyncMock(return_value={"id": "chat-1", "texting_allowed": False})
+        client.send_message_with_image = AsyncMock()
+        service, scope = self.service(client)
+        with self.assertRaises(PermissionError):
+            await service.miniapp_chat_send(1001, "chat-1", "Hello", "request-id-00001")
+        with self.assertRaises(PermissionError):
+            await service.miniapp_chat_send_image(1001, "chat-1", b"RIFF0000WEBP", "image/webp", "", "request-id-00002")
+        reply = await service.buyer_send_message(1001, "chat-1", "Hello")
+        self.assertIn("запретил", reply.text)
+        self.assertFalse(scope.claimed)
+        self.assertEqual(client.send_calls, 0)
+        client.send_message_with_image.assert_not_awaited()
+
+
 if __name__ == "__main__":
     unittest.main()

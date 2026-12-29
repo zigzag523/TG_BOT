@@ -3085,7 +3085,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self.repo.log(ctx.user_id, "mark_all_read", "ok" if ok else "fail",
                       f"marked={result['marked']} failed={result['failed']} left={left}")
         tail = "" if ok else f"\n⚠️ Не удалось: {result['failed']}; осталось непрочитанных чатов: {left if left >= 0 else 'неизвестно'}. Повторите позже."
-        return Reply(f"📨 Прочитано чатов: {result['marked']} из {before}.{tail}")
+        total = f" из {before}" if before >= 0 else ""
+        return Reply(f"📨 Прочитано чатов: {result['marked']}{total}.{tail}")
 
     # --- утренний дайджест ---
 

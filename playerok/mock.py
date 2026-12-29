@@ -346,8 +346,10 @@ class MockPlayerokClient(PlayerokReadPort):
                 "has_next": next_offset < len(rows), "end_cursor": str(next_offset) if next_offset < len(rows) else None,
                 "total": len(rows)}
 
-    async def get_public_item_summary(self, item_id: str) -> dict[str, Any]:
+    async def get_public_item_summary(self, item_id: str, *, require_competitor: bool = False) -> dict[str, Any]:
         self._check()
+        if require_competitor:
+            raise ValueError("invalid_competitor")  # demo inventory is own-only
         item = await self.get_item(item_id)
         return {**item, "views_counter": item.get("views_counter", 0), "deals_counter": item.get("deals_counter", 0)}
 
@@ -448,7 +450,7 @@ class MockPlayerokClient(PlayerokReadPort):
         if not self.store.publish_item(self.user_id, item_id):
             raise ValueError("Демо-товар не найден.")
 
-    async def confirm_deal(self, deal_id: str) -> dict[str, Any]:
+    async def confirm_deal(self, deal_id: str, *, manual: bool = False) -> dict[str, Any]:
         self._check()
         deal = self.store.confirm_deal(self.user_id, deal_id)
         if deal is None:
