@@ -153,6 +153,32 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
                 await self.client.list_my_deals()
             send.assert_not_called()
 
+    async def test_public_competitor_requires_other_owner_and_exact_slug(self):
+        slug = "abcdef123456-offer"
+        row = {"id": "item", "slug": slug, "name": "Product", "price": 100,
+               "status": "APPROVED", "user": {"id": "other"}, "description": "PRIVATE"}
+        calls = []
+
+        async def send(request, **kwargs):
+            self.assertEqual(str(request.url), "https://public-api.playerok.com/v2/graphql")
+            body = json.loads(request.content)
+            calls.append(body["operationName"])
+            if calls[-1] == "Item":
+                self.assertEqual(body["variables"]["slug"], slug)
+            return httpx.Response(200, request=request, json={"data": {"viewer": {"id": "seller"}, "item": row}})
+
+        with patch.object(self.sdk.http.client, "send", send):
+            summary = await self.client.get_public_item_summary(slug, require_competitor=True)
+            self.assertNotIn("PRIVATE", repr(summary))
+            self.assertNotIn("other", repr(summary))
+            for change in ({"user": {"id": "seller"}}, {"user": None}, {"status": "SOLD"}, {"slug": "wrong"}):
+                before = row.copy()
+                row.update(change)
+                with self.assertRaises(ValueError):
+                    await self.client.get_public_item_summary(slug, require_competitor=True)
+                row.update(before)
+        self.assertEqual(set(calls), {"viewer", "Item"})
+
     async def test_seller_pages_and_short_profile_use_only_returned_fields(self):
         calls = []
 

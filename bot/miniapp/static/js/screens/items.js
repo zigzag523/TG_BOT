@@ -252,7 +252,8 @@ export function paintItems() {
   const canEditPrice = state.bootstrap.dashboard.features.includes("edit_items");
   const canBulk = state.bootstrap.dashboard.features.includes("bulk_manage");
   const canPromote = state.bootstrap.dashboard.features.includes("edit_items");
-  const canSelect = canBulk || canPromote;
+  const canCost = state.bootstrap.dashboard.features.includes("profit");
+  const canSelect = canBulk || canPromote || canCost;
   const cards = items.map((item) => `
     <article class="product-card">
       ${canSelect ? `<label class="item-select"><input type="checkbox" data-select-item="${esc(item.id)}" ${state.selectedItemIds.has(item.id) ? "checked" : ""} ${!state.selectedItemIds.has(item.id) && state.selectedItemIds.size >= 50 ? "disabled" : ""}> Выбрать для массового действия</label>` : ""}
@@ -274,6 +275,13 @@ export function paintItems() {
     </article>`).join("");
   container.innerHTML = `
     <div class="section-head" style="margin-top:0"><div class="section-title">Каталог <span class="section-note">${state.items.length} загружено${totalText}</span></div><button id="refresh-items" class="btn btn-quiet">Обновить</button></div>
+    ${canCost ? `<section class="panel bulk-toolbar"><div class="section-title">Себестоимость нескольких товаров</div>
+      <p>Выбрано: ${number(state.selectedItemIds.size)}. До 20 карточек за раз. Укажите общую сумму за единицу или загрузите отдельные суммы по ID.</p>
+      <input class="field" id="cost-common" inputmode="decimal" placeholder="Себестоимость каждого выбранного товара, ₽">
+      <button class="btn btn-quiet" id="cost-selection">Проверить выбранные</button>
+      <p class="muted">Файл UTF-8 без заголовка. Каждая строка — ID товара и сумма через точку с запятой или табуляцию. Файл используется вместо выбора.</p>
+      <input type="file" id="cost-file" accept=".csv,.tsv,.txt"><button class="btn btn-quiet" id="cost-import">Проверить файл</button>
+      <div id="cost-result"></div></section>` : ""}
     ${canBulk ? `<section class="panel bulk-toolbar"><div class="section-title">🧰 Массовое управление</div><div class="muted">Можно выбрать до 50 своих карточек за один пакет. Переключайте страницы — выбранные товары остаются отмеченными. Сначала бот покажет, что именно изменится; запись начнётся только после подтверждения, каждый товар перепроверяется.</div><div class="muted" style="margin-top:7px">Выбрано: <strong>${state.selectedItemIds.size} / 50</strong></div><div class="bulk-form"><select id="bulk-field" class="field select-field"><option value="price">Цена</option><option value="name">Название</option><option value="description">Описание</option></select><input id="bulk-value" class="field" type="text" maxlength="10000" placeholder="Новое значение"><button id="bulk-preview" class="btn" ${state.selectedItemIds.size === 0 ? "disabled" : ""}>Предпросмотр изменений</button></div><div id="bulk-preview-box" class="operation-result"></div></section>` : ""}
     ${canPromote ? `<section class="panel bulk-toolbar"><div class="section-title">🚀 Массовое продвижение карточек</div><p class="muted">Выберите до 50 активных карточек выше. Бот найдёт общий тариф, покажет стоимость по каждой карточке и общую сумму. До отдельного подтверждения списаний нет. Это разовый запуск; автоматическое повторное платное продвижение не включается.</p><div class="muted">Выбрано: <strong>${state.selectedItemIds.size} / 50</strong></div><button id="bulk-promotion-preview" class="btn" ${state.selectedItemIds.size === 0 ? "disabled" : ""}>Проверить тарифы и сумму</button><div id="bulk-promotion-box" class="operation-result"></div></section>` : ""}
     <datalist id="item-folder-suggestions">${state.itemFolders.map((folder) => `<option value="${esc(folder)}"></option>`).join("")}</datalist>
@@ -326,6 +334,8 @@ export function paintItems() {
     const field = card?.querySelector(`[data-item-cost="${CSS.escape(button.dataset.costSave)}"]`);
     if (!field) return;
     const raw = field.value.trim();
+    if (!field.checkValidity()) { toast("Проверьте сумму до копеек."); return; }
+    if (!raw && !window.confirm("Удалить себестоимость этой карточки?")) return;
     const cost = raw === "" ? null : Number(raw);
     if (cost !== null && (!Number.isFinite(cost) || cost < 0)) { toast("Введите себестоимость в рублях — неотрицательное число."); return; }
     button.disabled = true;
@@ -337,6 +347,8 @@ export function paintItems() {
     } catch (error) { toast(error.message); }
     finally { button.disabled = false; }
   }));
+  document.getElementById("cost-selection")?.addEventListener("click", () => previewCosts(false));
+  document.getElementById("cost-import")?.addEventListener("click", () => previewCosts(true));
   const bulkPreview = document.getElementById("bulk-preview");
   if (bulkPreview) bulkPreview.addEventListener("click", createBulkPreview);
   const bulkPromotionPreview = document.getElementById("bulk-promotion-preview");
@@ -527,4 +539,42 @@ export async function loadItems() {
     }
     paintItems();
   } catch (error) { showError(container, error.message); }
+}
+
+export async function previewCosts(fromFile) {
+  const box = document.getElementById("cost-result");
+  box.textContent = "Проверяем товары и себестоимость…";
+  try {
+    let items;
+    if (fromFile) {
+      const file = document.getElementById("cost-file").files?.[0];
+      if (!file || file.size > 16384) throw new Error("Выберите файл до 16 КБ.");
+      items = (await file.text()).trim().split(/\r?\n/).map(line => {
+        const fields = line.split(/[;\t]/);
+        if (fields.length !== 2) throw new Error("Ожидается ID и сумма в каждой строке.");
+        return { id: fields[0].trim(), cost_price: fields[1].trim() };
+      });
+    } else {
+      const amount = document.getElementById("cost-common").value.trim();
+      items = Array.from(state.selectedItemIds, id => ({ id, cost_price: amount }));
+    }
+    if (!items.length || items.length > 20) throw new Error("Укажите от 1 до 20 товаров.");
+    const data = await api("/api/items/costs/preview", { method: "POST", body: { items }, timeoutMs: 60000 });
+    box.innerHTML = data.items.map(row => `<p>${esc(row.name)} · ID ${esc(row.id)}<br>
+      ${row.old_cost == null ? "Не задана" : money(row.old_cost)} → ${money(row.cost_price)}</p>`).join("") +
+      `<button id="cost-apply" class="btn">Сохранить себестоимость · ${number(data.items.length)}</button>`;
+    document.getElementById("cost-apply").addEventListener("click", async () => {
+      box.textContent = "Сохраняем…";
+      try {
+        const result = await api("/api/items/costs/confirm", { method: "POST", body: { confirmation_token: data.confirmation_token } });
+        for (const row of data.items) {
+          const item = state.items.find(item => item.id === row.id);
+          if (item) item.cost_price = row.cost_price;
+        }
+        state.selectedItemIds.clear();
+        paintItems();
+        toast(`Себестоимость сохранена для ${number(result.saved)} товаров.`);
+      } catch (error) { box.textContent = error.message; }
+    });
+  } catch (error) { box.textContent = error.message; }
 }

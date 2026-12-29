@@ -136,7 +136,8 @@ class ItemOpsMixin:
         items = []
         profit_ctx = self._optional_feature_context(telegram_id, Feature.PROFIT)
         cost_defaults = (await asyncio.to_thread(profit_ctx.scope.catalog_item_cost_defaults)
-                         if profit_ctx is not None else {})
+                         if profit_ctx is not None and profit_ctx.user_id == ctx.user_id
+                         and profit_ctx.scope.connection_id == _connection_id else {})
         for item in raw_items:
             item_id = str(item.get("id") or "")
             if not item_id:
@@ -174,6 +175,46 @@ class ItemOpsMixin:
             "status": status,
             "search_scope": "page",
         }
+    @staticmethod
+    def _rub_cost(value) -> float:
+        text = str(value).strip().replace(",", ".")
+        if not re.fullmatch(r"[0-9]{1,12}(?:[.][0-9]{1,2})?", text):
+            raise ValueError("invalid_cost")
+        return float(Decimal(text))
+
+    async def miniapp_cost_preview(self, telegram_id: int, items) -> dict:
+        if not isinstance(items, list) or not 1 <= len(items) <= 20:
+            raise ValueError("invalid_cost_batch")
+        costs = {}
+        for row in items:
+            if not isinstance(row, dict) or set(row) != {"id", "cost_price"}:
+                raise ValueError("invalid_cost_batch")
+            key = row["id"]
+            if not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", key) or key in costs:
+                raise ValueError("invalid_cost_batch")
+            costs[key] = self._rub_cost(row["cost_price"])
+        ctx, connection, client = await self._api(telegram_id, Feature.PROFIT)
+        if connection != ctx.scope.connection_id:
+            raise ValueError("stale_preview")
+        rows = []
+        for key, cost in costs.items():
+            item = await client.get_item(key)
+            if item.get("id") != key:
+                raise ValueError("invalid_cost_batch")
+            before = await asyncio.to_thread(ctx.scope.catalog_item_cost, key)
+            rows.append({"id": key, "name": str(item.get("name") or "")[:140], "cost_price": cost,
+                         "old_cost": before["cost_price_rub"] if before else None, "before": before})
+        token = self._local_preview(ctx, "cost", rows)
+        return {"confirmation_token": token, "items": [
+            {k: v for k, v in row.items() if k != "before"} for row in rows]}
+
+    async def miniapp_cost_confirm(self, telegram_id: int, token) -> dict:
+        ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.PROFIT)
+        rows = self._local_preview(ctx, "cost", token=token)
+        await asyncio.to_thread(ctx.scope.apply_cost_preview, rows)
+        await asyncio.to_thread(self._apply_costs, ctx)
+        return {"saved": len(rows)}
+
     async def miniapp_item_cost_set(self, telegram_id: int, item_id: str, cost_price) -> dict:
         """Себестоимость собственной карточки в текущем аккаунте; None очищает значение."""
         ctx, _connection_id, client = await self._api(telegram_id, Feature.PROFIT)
@@ -181,17 +222,14 @@ class ItemOpsMixin:
         if not item_key or len(item_key) > 128 or any(ch.isspace() for ch in item_key):
             raise ValueError("Некорректный ID карточки.")
         # Получение через read-port гарантирует, что карточка принадлежит активному аккаунту.
-        await client.get_item(item_key)
+        item = await client.get_item(item_key)
+        if item.get("id") != item_key or _connection_id != ctx.scope.connection_id:
+            raise ValueError("invalid_cost_batch")
         if cost_price is None or cost_price == "":
             changed = await asyncio.to_thread(ctx.scope.clear_catalog_item_cost_default, item_key)
             message = "Себестоимость удалена." if changed else "Для этой карточки себестоимость не была задана."
         else:
-            try:
-                amount = float(Decimal(str(cost_price).replace(",", ".")))
-            except (InvalidOperation, ValueError, TypeError):
-                raise ValueError("Себестоимость должна быть числом в рублях.") from None
-            if not math.isfinite(amount) or not 0 <= amount < 1e12:
-                raise ValueError("Себестоимость должна быть от 0 до 1 000 000 000 000 ₽.")
+            amount = self._rub_cost(cost_price)
             await asyncio.to_thread(ctx.scope.set_catalog_item_cost_default, item_key, amount, amount, "RUB")
             message = "Себестоимость сохранена для этой карточки и будет учитываться в расчёте прибыли."
         await asyncio.to_thread(self._apply_costs, ctx)

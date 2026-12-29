@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import logging
 import math
+import re
 from datetime import datetime, timedelta, timezone
 
 from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
@@ -202,6 +203,60 @@ class CompetitorOpsMixin:
             "note": ("Поиск выполнен по собственным карточкам выбранного аккаунта. "
                      "ID повторно проверяется Playerok при сохранении связи."),
         }
+    async def _single_link_cards(self, client, own_id: str, ref: str) -> dict:
+        own = await client.get_item(own_id)
+        rival = await client.get_public_item_summary(ref, require_competitor=True)
+        rival_id = str(rival.get("id") or "")
+        if (own.get("id") != own_id or not rival_id or rival_id == own_id
+                or rival.get("status") != "APPROVED"):
+            raise ValueError("invalid_competitor")
+        if is_quantity_item(own) or is_quantity_item(rival):
+            raise ValueError(QUANTITY_ITEM_NOTICE)
+
+        def card(item):
+            return {"id": item["id"], "name": str(item.get("name") or "")[:140],
+                    "price": _exact_positive_price(item.get("price"))}
+
+        return {"own": card(own), "competitor": card(rival)}
+
+    async def miniapp_link_preview(self, telegram_id: int, own_id, value) -> dict:
+        if (not isinstance(own_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", own_id)
+                or not isinstance(value, str) or len(value) > 500):
+            raise ValueError("invalid_link")
+        value = value.strip()
+        uuid = r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}"
+        product = r"[a-f0-9]{12}(?:-[a-z0-9_-]+)?"
+        link = rf"(?:https://)?(?:www[.])?playerok[.]com/products?/({uuid}|{product})/?"
+        match = re.fullmatch(link, value, re.I | re.ASCII)
+        if match:
+            value = match.group(1)
+        if not re.fullmatch(rf"{uuid}|{product}", value, re.I | re.ASCII):
+            raise ValueError("invalid_link")
+        ref = extract_playerok_item_ref(value)
+        ctx, connection, client = await self._api(telegram_id, Feature.COMPETITOR_PRICES)
+        if ctx.scope.connection_id != connection:
+            raise ValueError("stale_preview")
+        cards = await self._single_link_cards(client, own_id, ref)
+        token = self._local_preview(ctx, "link", cards)
+        return {**cards, "confirmation_token": token}
+
+    async def miniapp_link_confirm(self, telegram_id: int, token) -> dict:
+        ctx, connection, client = await self._api(telegram_id, Feature.COMPETITOR_PRICES)
+        cards = self._local_preview(ctx, "link", token=token)
+        own, rival = cards["own"], cards["competitor"]
+        fresh = await self._single_link_cards(client, own["id"], rival["id"])
+        active = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.COMPETITOR_PRICES)
+        if (fresh != cards or active.user_id != ctx.user_id or active.scope.connection_id != connection
+                or ctx.scope.connection_id != connection):
+            raise ValueError("stale_preview")
+        watch = await asyncio.to_thread(
+            ctx.scope.competitor_watch_add, rival["id"], rival["name"], rival["price"],
+            own_item_id=own["id"], floor=own["price"],
+        )
+        if watch is None:
+            raise ValueError("duplicate_link")
+        return {"saved": True, "watch_id": watch, "auto_apply": False}
+
     async def miniapp_competitor_add(self, telegram_id: int, url: str, threshold_percent: float = 5.0) -> dict:
         if not isinstance(url, str) or not url.strip() or len(url.strip()) > 500:
             raise ValueError("invalid_competitor_url")

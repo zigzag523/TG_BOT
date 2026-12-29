@@ -11,6 +11,14 @@ export function renderCompetitors() {
     return;
   }
   view.innerHTML = `${pageHeader("МОНИТОРИНГ РЫНКА", "Конкуренты", "Свяжите публичную карточку конкурента со своим товаром. Получайте рекомендации по цене с защитой минимальной прибыли.")}
+    <section class="panel"><div class="section-title">Связать один товар</div>
+      <div class="field-row"><input class="field" data-own-search="single" maxlength="100" placeholder="Название моего товара">
+        <button class="btn btn-quiet" data-search-own-item="single">Найти</button></div>
+      <div class="muted" data-own-search-result="single"></div>
+      <select class="field" data-own-item="single"><option value="">Выберите свой товар</option></select>
+      <input id="link-ref" class="field" maxlength="500" placeholder="ID или ссылка на товар конкурента">
+      <button class="btn" id="link-preview">Проверить пару</button><div id="link-result"></div>
+    </section>
     <section class="panel"><div class="section-title">➕ Добавить публичную карточку</div><p class="muted">Укажите ссылку Playerok. Система проверит только публичную карточку и сохранит её текущую цену.</p>
       <input id="competitor-url" class="field" maxlength="500" placeholder="https://playerok.com/products/..." aria-label="Ссылка конкурента">
       <div class="field-row" style="margin-top:9px"><label class="field-label" for="competitor-threshold">Порог уведомления, %</label><input id="competitor-threshold" class="field" type="number" min="1" max="50" value="5"></div>
@@ -18,6 +26,8 @@ export function renderCompetitors() {
     <div class="section-head"><div class="section-title">Наблюдения и правила</div><button id="competitor-refresh" class="btn btn-quiet">Обновить</button></div>
     <div id="competitor-watch-list"><section class="panel loading-card"><div class="loader"></div><div class="loading-title">Загружаем публичные цены</div></section></div>
     <section class="panel section-spaced"><div class="section-title">💡 Рекомендации цены</div><p class="muted">Только рекомендации. Применение требует отдельного нажатия и проходит через защищённую очередь изменения цены.</p><div id="competitor-recommendations"><div class="loader"></div></div></section>`;
+  document.querySelector('[data-search-own-item="single"]').addEventListener("click", () => searchCompetitorOwnItems("single"));
+  document.getElementById("link-preview").addEventListener("click", previewSingleLink);
   document.getElementById("competitor-add").addEventListener("click", addCompetitorWatch);
   document.getElementById("competitor-refresh").addEventListener("click", loadCompetitors);
   loadCompetitors();
@@ -185,4 +195,30 @@ export function renderCompetitorRecommendations(box, data) {
     try { const result = await api(`/api/competitors/${button.dataset.applyCompetitor}/apply`, { method: "POST", body: {} }); toast(result.message || "Рекомендация обработана."); await loadCompetitors(); }
     catch (error) { toast(error.message); button.disabled = false; }
   }));
+}
+
+export async function previewSingleLink() {
+  const box = document.getElementById("link-result");
+  const own = document.querySelector('[data-own-item="single"]').value;
+  const competitor = document.getElementById("link-ref").value.trim();
+  if (!own || !competitor) { box.textContent = "Выберите свой товар и укажите конкурента."; return; }
+  box.textContent = "Проверяем обе карточки…";
+  try {
+    const data = await api("/api/competitors/link/preview", {
+      method: "POST", body: { own_item_id: own, competitor }
+    });
+    const card = item => `${esc(item.name)} · ID ${esc(item.id)} · ${money(item.price)}`;
+    box.innerHTML = `<p>Мой товар: ${card(data.own)}</p><p>Конкурент: ${card(data.competitor)}</p>
+      <p class="muted">Только рекомендации по цене конкурента. Минимум — текущая цена своего товара.
+      Автоснижение выключено. Цена на Playerok не изменится.</p>
+      <button class="btn" id="link-confirm">Связать эти товары</button>`;
+    document.getElementById("link-confirm").addEventListener("click", async () => {
+      box.textContent = "Сохраняем…";
+      try {
+        await api("/api/competitors/link/confirm", { method: "POST", body: { confirmation_token: data.confirmation_token } });
+        box.textContent = "Связь сохранена. Автоснижение выключено.";
+        await loadCompetitors();
+      } catch (error) { box.textContent = error.message; }
+    });
+  } catch (error) { box.textContent = error.message; }
 }

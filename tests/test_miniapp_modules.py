@@ -292,6 +292,52 @@ class ModuleLoadTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
             self.assertIn("mini app modules: OK", result.stdout)
 
+    def test_local_changes_require_explicit_confirmation(self):
+        script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
+const items = await import(`${base}/js/screens/items.js`);
+const competitors = await import(`${base}/js/screens/competitors.js`);
+const node = id => document.getElementById(id);
+const calls = [];
+const own = {id: "own", name: "<own>", price: 10};
+const competitor = {id: "123456abcdef", name: "Other", price: 9};
+const replies = {
+  "/api/items/costs/preview": {items: [{...own, old_cost: null, cost_price: 0}], confirmation_token: "cost"},
+  "/api/items/costs/confirm": {saved: 1},
+  "/api/competitors/link/preview": {own, competitor, confirmation_token: "pair"},
+  "/api/competitors/link/confirm": {saved: true},
+};
+globalThis.fetch = async (path, opts) => {
+  if (opts.method === "POST") calls.push([path, JSON.parse(opts.body)]);
+  return {ok: true, json: async () => replies[path] || {items: []}};
+};
+for (const id of ["cost-apply", "link-confirm"]) {
+  node(id).addEventListener = (event, callback) => { node(id).press = callback; };
+}
+core.state.selectedItemIds.add("own");
+node("cost-common").value = "0";
+await items.previewCosts(false);
+if (calls.length !== 1 || calls[0][1].items[0].cost_price !== "0" ||
+    !node("cost-result").innerHTML.includes("Не задана")) throw Error("selection");
+node("cost-file").files = [{size: 15, text: async () => "own;0\nsecond\t3,45"}];
+await items.previewCosts(true);
+if (calls.length !== 2 || calls[1][1].items[1].cost_price !== "3,45") throw Error("import");
+await node("cost-apply").press();
+if (calls[2][1].confirmation_token !== "cost") throw Error("cost confirmation");
+document.querySelector = () => ({value: own.id});
+node("link-ref").value = competitor.id;
+await competitors.previewSingleLink();
+const html = node("link-result").innerHTML;
+if (calls.length !== 4 || !html.includes("&lt;own&gt;") || !html.includes(competitor.id)) throw Error("pair");
+await node("link-confirm").press();
+if (calls.length !== 5 || calls[4][1].confirmation_token !== "pair") throw Error("link confirmation");
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "local-changes.mjs"
+            script.write_text(script_body, encoding="utf-8")
+            result = subprocess.run(["node", str(script), str(STATIC)], capture_output=True,
+                                    text=True, timeout=15, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
     def test_populated_screens(self):
         script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
 const responses = {

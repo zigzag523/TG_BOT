@@ -223,6 +223,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self._miniapp_card_pending: dict[str, dict] = {}  # краткоживущие предпросмотры описаний; после рестарта fail-closed
         self._login: dict[int, _Login] = {}   # telegram_id -> состояние входа (только в памяти)
         self._bulk_pending: dict[str, dict] = {}  # подтверждения массовых правок; только в памяти, fail-closed после перезапуска
+        self._local_previews: dict[tuple, tuple] = {}
         self._miniapp_bulk_promotion_pending: dict[str, dict] = {}  # платное массовое продвижение: одноразовый preview, TTL 5 минут
         # Полезная нагрузка подтверждений хранится зашифрованно в SecretStore;
         # в памяти остаётся только краткоживущий lock от двойного callback.
@@ -2106,6 +2107,24 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         return Reply(f"{note}🕒 Часовой пояс отчётов и дайджеста: {current}\nДругой пояс: /timezone Europe/Berlin", menu)
 
     # --- товары и перевыставление EXPIRED: вызовы PlayerokAPI подтверждены в good37 ---
+    def _local_preview(self, ctx, action, payload=None, *, token=None):
+        """One pending local change per actor, shop and action. Consume once."""
+        key = (ctx.telegram_id, ctx.user_id, ctx.scope.connection_id, action)
+        now = time.monotonic()
+        if ctx.scope.connection_id is None:
+            raise ValueError("missing_connection")
+        if payload is None:
+            pending = self._local_previews.get(key)
+            if not pending or pending[0] <= now or not isinstance(token, str) or token != pending[1]:
+                raise ValueError("stale_preview")
+            return self._local_previews.pop(key)[2]
+        self._local_previews = {k: v for k, v in self._local_previews.items() if v[0] > now}
+        if len(self._local_previews) >= 200 and key not in self._local_previews:
+            raise ValueError("preview_capacity")
+        token = secrets.token_hex(16)
+        self._local_previews[key] = (now + 300, token, payload)
+        return token
+
     async def _api(self, telegram_id: int, feature: Feature):
         self._ctx(telegram_id)
         ctx = self.perms.authorize(telegram_id, feature)                 # тариф проверяется на каждый запрос

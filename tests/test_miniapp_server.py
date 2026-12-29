@@ -922,6 +922,24 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(self.service.calls[-1], ("seller_intelligence", 777))
 
+    async def test_link_and_cost_preview_require_signed_actor_and_origin(self):
+        from unittest.mock import AsyncMock
+
+        signed = {"Authorization": "tma " + signed_init_data(777)}
+        for path, name, body in (("items/costs", "cost", {"items": []}),
+                                 ("competitors/link", "link", {"own_item_id": "own", "competitor": "ref"})):
+            for action in ("preview", "confirm"):
+                method = AsyncMock(return_value={"ok": True})
+                setattr(self.service, f"miniapp_{name}_{action}", method)
+                data = body if action == "preview" else {"confirmation_token": "token"}
+                url = f"/api/{path}/{action}"
+                denied = await self.client.post(url, headers=signed, json=data)
+                self.assertEqual(denied.status, 403)
+                method.assert_not_awaited()
+                headers = {**signed, "Origin": str(self.client.make_url("/").origin())}
+                self.assertEqual((await self.client.post(url, headers=headers, json=data)).status, 200)
+                self.assertEqual(method.await_args.args[0], 777)
+
     async def test_bulk_edit_preview_requires_origin_and_confirmation_is_idempotent_job(self):
         signed = {"Authorization": "tma " + signed_init_data()}
         origin = str(self.client.make_url("/").origin())

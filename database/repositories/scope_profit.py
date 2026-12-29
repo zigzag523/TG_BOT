@@ -64,13 +64,34 @@ class ScopeProfitMixin:
         if rate is not None and not (0 < rate < 1e9):
             raise ValueError("Некорректный курс пересчёта.")
         with self._db.tx() as c:
-            c.execute(
-                "INSERT INTO playerok_item_cost_defaults(user_id,connection_id,item_id,cost_price_rub,source_amount,source_currency,fx_rate,updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(user_id,connection_id,item_id) DO UPDATE SET "
-                "cost_price_rub=excluded.cost_price_rub,source_amount=excluded.source_amount,"
-                "source_currency=excluded.source_currency,fx_rate=excluded.fx_rate,updated_at=excluded.updated_at",
-                (self.user_id, self.connection_id, item, values[0], values[1], currency, rate, self._now()),
-            )
+            self._write_item_cost(c, item, values[0], values[1], currency, rate)
+
+    def _write_item_cost(self, c, item, rub, amount, currency, rate):
+        c.execute(
+            "INSERT INTO playerok_item_cost_defaults(user_id,connection_id,item_id,cost_price_rub,source_amount,source_currency,fx_rate,updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(user_id,connection_id,item_id) DO UPDATE SET "
+            "cost_price_rub=excluded.cost_price_rub,source_amount=excluded.source_amount,"
+            "source_currency=excluded.source_currency,fx_rate=excluded.fx_rate,updated_at=excluded.updated_at",
+            (self.user_id, self.connection_id, item, rub, amount, currency, rate, self._now()),
+        )
+
+    def apply_cost_preview(self, rows: list[dict]) -> None:
+        """Compare and write all approved values under one SQLite write lock."""
+        if not self.connection_id or not 1 <= len(rows) <= 20:
+            raise ValueError("invalid_cost_batch")
+        with self._db.tx() as c:
+            for row in rows:
+                key = (self.user_id, self.connection_id, row["id"])
+                current = c.execute(
+                    "SELECT item_id,cost_price_rub,source_amount,source_currency,fx_rate,updated_at "
+                    "FROM playerok_item_cost_defaults WHERE user_id=? AND connection_id=? AND item_id=?", key,
+                ).fetchone()
+                if (dict(current) if current else None) != row["before"]:
+                    raise ValueError("stale_cost")
+                value = row["cost_price"]
+                if not 0 <= value < 1e12:
+                    raise ValueError("invalid_cost")
+                self._write_item_cost(c, row["id"], value, value, "RUB", None)
 
     def catalog_item_cost_defaults(self) -> dict[str, float]:
         if self.connection_id is None:

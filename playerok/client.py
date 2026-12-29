@@ -1415,7 +1415,7 @@ class PlayerokClient:
                   "approval_date", "description", "quantity", "views_counter", "deals_counter")
         return {key: d[key] for key in fields if key in d}
 
-    async def get_public_item_summary(self, item_id: str) -> dict[str, Any]:
+    async def get_public_item_summary(self, item_id: str, *, require_competitor: bool = False) -> dict[str, Any]:
         """Минимальные публичные поля товара конкурента; приватные данные и поля выдачи не читаются."""
         try:
             raw = await self._api_call(self._account.items.get, **_lookup(item_id))
@@ -1424,6 +1424,15 @@ class PlayerokClient:
             raise _translate(error) from None
         if data is None or not data.get("id"):
             raise ClientItemNotFound("Товар не найден.")
+        if require_competitor:
+            viewer = await self._my_id()
+            seller = _identifier(_value(raw, "user"))
+            lookup = _lookup(item_id)
+            actual = _value(raw, "slug") if "slug" in lookup else data["id"]
+            if (not viewer or not seller or viewer == seller or _value(raw, "is_mine")
+                    or actual != item_id or data.get("status") != "APPROVED"
+                    or _value(raw, "deleted_at")):
+                raise ValueError("invalid_competitor")
         fields = ("id", "name", "price", "status", "created_at", "approval_date",
                   "views_counter", "deals_counter", "quantity")
         return {key: data[key] for key in fields if key in data}

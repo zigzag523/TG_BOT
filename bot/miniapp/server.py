@@ -407,6 +407,17 @@ def create_app(config: Config, service) -> web.Application:
                 status=409,
             )
         except (ValueError, TypeError, QuantityItemError) as error:
+            messages = {
+                "invalid_link": "Выберите свой товар и укажите ID или ссылку https://playerok.com/products/…",
+                "invalid_competitor": "Нужна активная публичная карточка другого продавца.",
+                "stale_preview": "Данные изменились или время истекло. Повторите проверку.",
+                "duplicate_link": "Карточка уже связана. Существующее правило сохранено.",
+                "invalid_cost": "Введите сумму от 0 до 999 999 999 999,99 ₽ с точностью до копеек.",
+                "invalid_cost_batch": "Укажите от 1 до 20 своих товаров с уникальными ID.",
+                "stale_cost": "Себестоимость изменилась. Ничего не записано. Проверьте заново.",
+            }
+            if str(error) in messages:
+                return web.json_response({"error": "invalid_request", "message": messages[str(error)]}, status=400)
             if str(error) == QUANTITY_ITEM_NOTICE:
                 return web.json_response({"error": "invalid_request", "message": QUANTITY_ITEM_NOTICE}, status=400)
             if request.path == "/api/listings/template-ticket":
@@ -535,6 +546,22 @@ def create_app(config: Config, service) -> web.Application:
     async def item_organization(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(await service.miniapp_item_organization(current.telegram_id))
+
+    async def local_change(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        actor = identity(request).telegram_id
+        body = await json_body(request)
+        link = request.path.startswith("/api/competitors/")
+        if request.path.endswith("/confirm") and set(body) == {"confirmation_token"}:
+            confirm = service.miniapp_link_confirm if link else service.miniapp_cost_confirm
+            return web.json_response(await confirm(actor, body["confirmation_token"]))
+        if request.path.endswith("/preview"):
+            if link and set(body) == {"own_item_id", "competitor"}:
+                return web.json_response(await service.miniapp_link_preview(
+                    actor, body["own_item_id"], body["competitor"]))
+            if not link and set(body) == {"items"}:
+                return web.json_response(await service.miniapp_cost_preview(actor, body["items"]))
+        raise ValueError("invalid_request")
 
     async def item_cost_save(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -2082,6 +2109,9 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/items", items)
     app.router.add_get("/api/items/organization", item_organization)
     app.router.add_patch("/api/items/{item_id}/organization", item_organization_save)
+    for action in ("preview", "confirm"):
+        app.router.add_post(f"/api/items/costs/{action}", local_change)
+        app.router.add_post(f"/api/competitors/link/{action}", local_change)
     app.router.add_patch("/api/items/{item_id}/cost", item_cost_save)
     app.router.add_get("/api/analytics", analytics)
     app.router.add_post("/api/analytics/jobs", analytics_start)

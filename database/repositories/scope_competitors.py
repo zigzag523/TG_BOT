@@ -10,22 +10,42 @@ import sqlite3
 class ScopeCompetitorsMixin:
     """Мониторинг конкурентов и правила переоценки."""
 
-    def competitor_watch_add(self, item_id: str, label: str, price: float, threshold_percent: float = 5.0) -> int | None:
+    def competitor_watch_add(self, item_id: str, label: str, price: float, threshold_percent: float = 5.0,
+                             *, own_item_id: str | None = None, floor: int | None = None) -> int | None:
         now = self._now()
         try:
             with self._db.tx() as c:
-                cur = c.execute(
-                    "INSERT INTO competitor_price_watches(user_id,connection_id,item_id,label,threshold_percent,baseline_price,last_price,last_alert_price,last_checked_at,created_at,updated_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (self.user_id, self.connection_id, str(item_id), str(label or "")[:140], float(threshold_percent), float(price),
-                     float(price), float(price), now, now, now),
-                )
-                watch_id = int(cur.lastrowid)
-                c.execute(
-                    "INSERT INTO competitor_price_history(watch_id,user_id,connection_id,price,recorded_at) "
-                    "VALUES (?,?,?,?,?)",
-                    (watch_id, self.user_id, self.connection_id, float(price), now),
-                )
+                existing = None
+                if own_item_id is not None:
+                    if not self.connection_id or not own_item_id or own_item_id == item_id or not floor:
+                        raise ValueError("invalid_link")
+                    existing = c.execute(
+                        "SELECT id FROM competitor_price_watches WHERE user_id=? AND connection_id=? AND item_id=?",
+                        (self.user_id, self.connection_id, item_id),
+                    ).fetchone()
+                if existing:
+                    watch_id = existing["id"]
+                else:
+                    cur = c.execute(
+                        "INSERT INTO competitor_price_watches(user_id,connection_id,item_id,label,threshold_percent,baseline_price,last_price,last_alert_price,last_checked_at,created_at,updated_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (self.user_id, self.connection_id, str(item_id), str(label or "")[:140], float(threshold_percent), float(price),
+                         float(price), float(price), now, now, now),
+                    )
+                    watch_id = int(cur.lastrowid)
+                    c.execute(
+                        "INSERT INTO competitor_price_history(watch_id,user_id,connection_id,price,recorded_at) "
+                        "VALUES (?,?,?,?,?)",
+                        (watch_id, self.user_id, self.connection_id, float(price), now),
+                    )
+                if own_item_id is not None:
+                    # UNIQUE(watch_id): never overwrite an existing pricing rule.
+                    c.execute(
+                        "INSERT INTO competitor_price_rules(user_id,connection_id,watch_id,own_item_id,"
+                        "strategy,adjustment,min_price,auto_apply,created_at,updated_at) "
+                        "VALUES (?,?,?,?,'match',0,?,0,?,?)",
+                        (self.user_id, self.connection_id, watch_id, own_item_id, floor, now, now),
+                    )
                 return watch_id
         except sqlite3.IntegrityError:
             return None
