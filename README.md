@@ -29,6 +29,9 @@ python main.py                          # первый запуск создас
 | Документ | Содержание |
 |---|---|
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | слои, порты Playerok, доступ к данным, принятые ограничения |
+| [`docs/UI_STYLE.md`](docs/UI_STYLE.md) | дизайн-система: язык, тексты, палитра, анимации, доступность, названия разделов |
+| [`docs/GLOSSARY.md`](docs/GLOSSARY.md) | канонические термины интерфейса и предметной области |
+| [`docs/adr/0001-ui-baseline.md`](docs/adr/0001-ui-baseline.md) | ADR-0001: базовая линия UI, границы изменений и процесс |
 | [`docs/SETUP.md`](docs/SETUP.md) | установка, `.env`, все переменные окружения, запуск |
 | [`docs/SECRETS.md`](docs/SECRETS.md) | SecretStore, ключи шифрования, ротация, что нельзя коммитить |
 | [`docs/DATABASE.md`](docs/DATABASE.md) | SQLite, миграции, `UserScope`, фоновые задания |
