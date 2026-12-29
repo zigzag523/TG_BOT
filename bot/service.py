@@ -1909,8 +1909,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             await self._end_login(telegram_id)
             ctx.scope.log("otp_send", "fail", f"{type(error).__name__}:{getattr(error, 'code', '')}")
             reason = _otp_reason(error)
-            log.warning("Playerok connect_input stage=otp_send_failed exception=%s reason=%s",
-                        type(error).__name__, reason)
+            log.warning("Playerok connect_input stage=otp_send_failed exception=%s reason=%s detail=%s traceback=%s",
+                        type(error).__name__, reason, _safe_error_detail(error), _safe_traceback(error))
             return Reply(f"⚠️ Не удалось запросить код у Playerok: {reason}. Проверьте email и повторите /connect позже.",
                          delete_source=True)
         ctx.scope.log("otp_send", "ok")
