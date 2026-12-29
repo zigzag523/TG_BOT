@@ -39,7 +39,6 @@ from core.subscriptions import LicenseService
 from core.users import UserService
 from database.engine import Database
 from database.repository import Repository, iso
-from playerok.auth import PlayerokOtpAuth
 from playerok.client import ApiGate, PlayerokClientFactory
 from modules.auto_delivery import AutoDelivery
 from modules.auto_replies import AutoReplies
@@ -198,7 +197,7 @@ async def main() -> None:
                                 customer_delivery=customer_delivery, auto_confirm=auto_confirm,
                                 item_sync=ItemSync(), plugin_manager=plugin_manager,
                                 event_workflows=event_workflows)
-    service = BotService(repo, perms, users, licenses, manager, config, mock=mock, auth=PlayerokOtpAuth(),
+    service = BotService(repo, perms, users, licenses, manager, config, mock=mock,
                          listeners=listeners, delivery=delivery, relist=relist,
                          auto_replies=auto_replies, customer_delivery=customer_delivery,
                          auto_confirm=auto_confirm, automation=automation,

@@ -292,6 +292,142 @@ class ModuleLoadTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
             self.assertIn("mini app modules: OK", result.stdout)
 
+    def test_termux_controls_and_immediate_snapshot(self):
+        script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
+const node = id => document.getElementById(id);
+const calls = [];
+const ops = await import(`${base}/js/screens/operations.js`);
+const analytics = await import(`${base}/js/screens/analytics.js`);
+const items = await import(`${base}/js/screens/items.js`);
+const dashboard = core.state.bootstrap.dashboard;
+dashboard.features = ["relist_expired", "excel_import_listing"];
+dashboard.analytics_snapshot = {views: 812, deals: null, items: 4, collected_at: "2026-12-01T00:00:00Z"};
+const options = ["EU", "Asia"].map(id => ({id, field:"region", label:id, group:"Регион", type:"SELECTOR"}));
+globalThis.fetch = async (path, opts) => {
+  if (opts.method === "POST") calls.push([path, JSON.parse(opts.body)]);
+  const data = path.includes("/options?") ? {items:options} : path.includes("/obtaining?") ?
+    {items:[{id:"method",name:"Method"}]} : path.includes("/relist/preview") ?
+    {requested_limit:3, limit:1, found:1, items:[]} : {items:[]};
+  return {ok:true, json:async () => data};
+};
+for (const id of ["listing-category","listing-obtaining","listing-template","relist-limit"]) {
+  node(id).addEventListener = (event, fn) => {node(id)[event] = fn;};
+}
+ops.renderOperations();
+node("relist-box").isConnected = true;
+node("relist-limit").reportValidity = () => true;
+node("relist-limit").value = "3";
+await ops.loadRelistPreview();
+if (calls[0][1].limit !== 3 || dashboard.relist_limit !== 3) throw Error("limit");
+node("relist-limit").input();
+if (core.state.relistPreview) throw Error("stale confirmation");
+items.renderItems();
+node("listing-game").value = "game";
+node("listing-upload-mode").value = "create";
+node("listing-category").value = "cat";
+const region = {value:"", addEventListener(event, fn) {this.change = fn;}};
+node("listing-option-fields").querySelectorAll = query => query.includes("select") ? [region] : [];
+await node("listing-category").change();
+if (!node("listing-option-fields").innerHTML.includes("Asia")) throw Error("options");
+node("listing-obtaining").value = "method";
+await node("listing-obtaining").change();
+if (!node("listing-template").disabled) throw Error("missing region");
+region.value = "EU";
+region.change();
+if (node("listing-template").disabled) throw Error("blocked export");
+await node("listing-template").click();
+if (!calls.some(([url,b]) => url.endsWith("template-ticket") && b.option_ids[0] === "EU")) throw Error("ticket");
+analytics.renderAnalytics();
+if (!core.view.innerHTML.includes("812") || !core.view.innerHTML.includes("Локальный снимок")) throw Error("preview");
+process.exit(0);
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "termux.mjs"
+            script.write_text(script_body, encoding="utf-8")
+            result = subprocess.run(["node", str(script), str(STATIC)], capture_output=True,
+                                    text=True, timeout=15, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_local_changes_require_explicit_confirmation(self):
+        script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
+const items = await import(`${base}/js/screens/items.js`);
+const competitors = await import(`${base}/js/screens/competitors.js`);
+const node = id => document.getElementById(id);
+const calls = [];
+const own = {id: "own", name: "<own>", price: 10};
+const competitor = {id: "123456abcdef", name: "Other", price: 9};
+const replies = {
+  "/api/items/costs/preview": {items: [{...own, old_cost: null, cost_price: 0}], confirmation_token: "cost"},
+  "/api/items/costs/confirm": {saved: 1},
+  "/api/competitors/link/preview": {own, competitor, confirmation_token: "pair"},
+  "/api/competitors/link/confirm": {saved: true},
+};
+globalThis.fetch = async (path, opts) => {
+  if (opts.method === "POST") calls.push([path, JSON.parse(opts.body)]);
+  return {ok: true, json: async () => replies[path] || {items: []}};
+};
+for (const id of ["cost-apply", "link-confirm"]) {
+  node(id).addEventListener = (event, callback) => { node(id).press = callback; };
+}
+core.state.selectedItemIds.add("own");
+node("cost-common").value = "0";
+await items.previewCosts(false);
+if (calls.length !== 1 || calls[0][1].items[0].cost_price !== "0" ||
+    !node("cost-result").innerHTML.includes("Не задана")) throw Error("selection");
+node("cost-file").files = [{size: 15, text: async () => "own;0\nsecond\t3,45"}];
+await items.previewCosts(true);
+if (calls.length !== 2 || calls[1][1].items[1].cost_price !== "3,45") throw Error("import");
+await node("cost-apply").press();
+if (calls[2][1].confirmation_token !== "cost") throw Error("cost confirmation");
+document.querySelector = () => ({value: own.id});
+node("link-ref").value = competitor.id;
+await competitors.previewSingleLink();
+const html = node("link-result").innerHTML;
+if (calls.length !== 4 || !html.includes("&lt;own&gt;") || !html.includes(competitor.id)) throw Error("pair");
+await node("link-confirm").press();
+if (calls.length !== 5 || calls[4][1].confirmation_token !== "pair") throw Error("link confirmation");
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "local-changes.mjs"
+            script.write_text(script_body, encoding="utf-8")
+            result = subprocess.run(["node", str(script), str(STATIC)], capture_output=True,
+                                    text=True, timeout=15, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_populated_screens(self):
+        script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
+const responses = {
+  "/api/seller/reviews": { items: [{ id: "r", text: "Отлично", rating: 5 }] },
+  "/api/seller/transactions": { items: [{ id: "t", direction: "IN", operation: "SELL", status: "CONFIRMED", value: "3" }] },
+  "/api/seller/account": { account: { username: "Shop", phone_linked: true } },
+  "/api/buyers": { items: [{ buyer_id: "buyer-42", tags: ["vip"] }], total: 1 },
+  "/api/delivery": { templates: [{ item_id: "old", label: "Товар old" }] },
+  "/api/analytics/jobs": { job_id: "a" },
+  "/api/jobs/a": { status: "succeeded", result: { all_time: {}, items_count: 2,
+    conversion_sample: { count: 1, percent: 0.25 }, top_items: [{ name: "A", conversion_percent: 0.25 }] } },
+};
+globalThis.fetch = async path => ({ok: true, json: async () => responses[path.split("?")[0]] || {}});
+for (const [screen, fn, id, words] of [
+  ["account", "loadSellerAccount", "seller-account-state", ["Shop", "номер скрыт", "Неизвестно"]],
+  ["wallet", "loadSellerTransactions", "seller-transactions-content", ["Продажа"]],
+  ["wallet", "loadSellerReviews", "seller-reviews-content", ["Отлично"]],
+  ["crm", "loadBuyerCRM", "crm-content", ["buyer-42"]],
+  ["delivery", "loadDelivery", "delivery-templates", ["Товар old"]],
+  ["analytics", "loadAnalytics", "analytics-results", ["Конверсия 0,25%", "по 1 из 2", "FAILED"]],
+]) {
+  await (await import(`${base}/js/screens/${screen}.js`))[fn]();
+  const html = document.getElementById(id).innerHTML;
+  if (!words.every(word => html.includes(word))) throw Error(id + ": " + html.slice(0, 300));
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "populated.mjs"
+            script.write_text(script_body, encoding="utf-8")
+            result = subprocess.run(["node", str(script), str(STATIC)], capture_output=True,
+                                    text=True, timeout=15, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js required")
     def test_every_screen_renders_on_a_dom_stub(self):
         """Сценарий P2-10: каждый экран отрисовывается на заглушке DOM без ссылочных ошибок."""
         with tempfile.TemporaryDirectory() as directory:

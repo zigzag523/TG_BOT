@@ -42,12 +42,32 @@ class ScopeReviewsMixin:
                 if cursor.rowcount == 0:
                     c.execute(
                         "UPDATE seller_reviews SET deal_id=COALESCE(?,deal_id),item_name=COALESCE(?,item_name),"
-                        "rating=COALESCE(?,rating),review_text=?,status=?,buyer_username=COALESCE(?,buyer_username),"
+                        "rating=?,review_text=?,status=?,buyer_username=COALESCE(?,buyer_username),"
                         "created_at=COALESCE(?,created_at),updated_at=COALESCE(?,updated_at),synced_at=? "
                         "WHERE user_id=? AND connection_id=? AND review_id=?",
                         (*values[3:11], now, self.user_id, self.connection_id, review_id),
                     )
         return inserted
+
+    def item_review_summary(self, item_id: str) -> dict:
+        """Only approved seller reviews matched to outgoing history in this shop."""
+        result = {"available": False, "reviews_count": None, "rating": None,
+                  "ratings_count": None, "source": "local_history", "partial": True}
+        if self.connection_id is None or not item_id:
+            return result
+        with self._db.tx(write=False) as c:
+            row = c.execute(
+                "SELECT COUNT(*) AS n, COUNT(r.rating) AS rated, AVG(r.rating) AS average "
+                "FROM seller_reviews r WHERE r.user_id=? AND r.connection_id=? "
+                "AND r.status='APPROVED' AND r.deal_id<>'' AND EXISTS ("
+                "SELECT 1 FROM deals d WHERE d.user_id=r.user_id AND d.connection_id=r.connection_id "
+                "AND d.playerok_deal_id=r.deal_id AND d.item_id=?)",
+                (self.user_id, self.connection_id, item_id),
+            ).fetchone()
+        if row["n"]:
+            result.update(available=True, reviews_count=row["n"], ratings_count=row["rated"],
+                          rating=round(row["average"], 2) if row["rated"] else None)
+        return result
 
     def list_seller_reviews(self, limit: int = 20, offset: int = 0) -> list[dict]:
         bounded = max(1, min(int(limit), 100))

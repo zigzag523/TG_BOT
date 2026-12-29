@@ -15,7 +15,8 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from config import Config
-from core.connections import ClientAuthError, ClientForbidden, ConnectionNotFound
+from core.listing_safety import QUANTITY_ITEM_NOTICE, QuantityItemError
+from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited, ConnectionNotFound
 from core.identifiers import is_uuid
 from core.permissions import AccessDenied
 from modules.plugin_manager import PluginError
@@ -353,6 +354,11 @@ def create_app(config: Config, service) -> web.Application:
             if error.retry_after is not None:
                 body["retry_after"] = error.retry_after
             return web.json_response(body, status=status)
+        except ClientRateLimited:
+            return web.json_response(
+                {"error": "playerok_rate_limited", "message": "Playerok ограничил частоту запросов. Повторите позже."},
+                status=429,
+            )
         except ClientForbidden as error:
             # A Playerok 403 is not an internal 502. Log only the safe source code,
             # never request bodies, credentials, or upstream exception text.
@@ -390,12 +396,30 @@ def create_app(config: Config, service) -> web.Application:
                  "message": "Playerok запретил эту операцию для подключённого аккаунта. Это ограничение API Playerok; повторная активация подписки бота не поможет."},
                 status=403,
             )
-        except (ConnectionNotFound, ClientAuthError):
+        except ClientAuthError:
+            return web.json_response(
+                {"error": "playerok_key_rejected", "message": "Playerok отклонил API-ключ. Замените его через /connect."},
+                status=401,
+            )
+        except ConnectionNotFound:
             return web.json_response(
                 {"error": "playerok_connection_required", "message": "Подключите или переподключите аккаунт Playerok в Telegram-боте."},
                 status=409,
             )
-        except (ValueError, TypeError) as error:
+        except (ValueError, TypeError, QuantityItemError) as error:
+            messages = {
+                "invalid_link": "Выберите свой товар и укажите ID или ссылку https://playerok.com/products/…",
+                "invalid_competitor": "Нужна активная публичная карточка другого продавца.",
+                "stale_preview": "Данные изменились или время истекло. Повторите проверку.",
+                "duplicate_link": "Карточка уже связана. Существующее правило сохранено.",
+                "invalid_cost": "Введите сумму от 0 до 999 999 999 999,99 ₽ с точностью до копеек.",
+                "invalid_cost_batch": "Укажите от 1 до 20 своих товаров с уникальными ID.",
+                "stale_cost": "Себестоимость изменилась. Ничего не записано. Проверьте заново.",
+            }
+            if str(error) in messages:
+                return web.json_response({"error": "invalid_request", "message": messages[str(error)]}, status=400)
+            if str(error) == QUANTITY_ITEM_NOTICE:
+                return web.json_response({"error": "invalid_request", "message": QUANTITY_ITEM_NOTICE}, status=400)
             if request.path == "/api/listings/template-ticket":
                 detail = str(error).strip()
                 safe_messages = {
@@ -479,17 +503,32 @@ def create_app(config: Config, service) -> web.Application:
         if origin.rstrip("/") != expected.rstrip("/"):
             raise web.HTTPForbidden(reason="Cross-origin request rejected")
 
+    balance_tasks = {}
+
+    async def refresh_home_balance(refresh, telegram_id):
+        try:
+            await asyncio.wait_for(refresh(telegram_id), timeout=5.0)
+        except Exception as error:  # noqa: BLE001 — keep the last verified snapshot
+            log.warning("Mini App balance refresh: %s", type(error).__name__)
+
+    async def close_balances(_app):
+        pending = list(balance_tasks.values())
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    app.on_cleanup.append(close_balances)
+
     async def bootstrap(request: web.Request) -> web.Response:
         current = identity(request)
-        refresh_balance = getattr(service, "miniapp_refresh_dashboard_balance", None)
-        if callable(refresh_balance):
-            try:
-                # A slow wallet endpoint must not hold the whole home screen hostage.
-                # On timeout the dashboard still renders the last verified snapshot.
-                await asyncio.wait_for(refresh_balance(current.telegram_id), timeout=5.0)
-            except asyncio.TimeoutError:
-                log.warning("Mini App dashboard balance refresh timed out")
         dashboard = await asyncio.to_thread(service.miniapp_dashboard, current.telegram_id)
+        refresh = getattr(service, "miniapp_refresh_dashboard_balance", None)
+        active = next((row["id"] for row in dashboard.get("connections", []) if row.get("active")), None)
+        key = (current.telegram_id, active)
+        if callable(refresh) and key not in balance_tasks:
+            task = asyncio.create_task(refresh_home_balance(refresh, current.telegram_id))
+            balance_tasks[key] = task
+            task.add_done_callback(lambda _: balance_tasks.pop(key, None))
         return web.json_response({
             "user": {
                 "first_name": current.first_name,
@@ -522,6 +561,22 @@ def create_app(config: Config, service) -> web.Application:
     async def item_organization(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(await service.miniapp_item_organization(current.telegram_id))
+
+    async def local_change(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        actor = identity(request).telegram_id
+        body = await json_body(request)
+        link = request.path.startswith("/api/competitors/")
+        if request.path.endswith("/confirm") and set(body) == {"confirmation_token"}:
+            confirm = service.miniapp_link_confirm if link else service.miniapp_cost_confirm
+            return web.json_response(await confirm(actor, body["confirmation_token"]))
+        if request.path.endswith("/preview"):
+            if link and set(body) == {"own_item_id", "competitor"}:
+                return web.json_response(await service.miniapp_link_preview(
+                    actor, body["own_item_id"], body["competitor"]))
+            if not link and set(body) == {"items"}:
+                return web.json_response(await service.miniapp_cost_preview(actor, body["items"]))
+        raise ValueError("invalid_request")
 
     async def item_cost_save(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -920,6 +975,17 @@ def create_app(config: Config, service) -> web.Application:
             idempotency_key=request_id,
         ), status=202)
 
+    async def account_key(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        target = body.get("connection_id")
+        if (set(body) != {"api_key", "connection_id"} or not isinstance(body["api_key"], str)
+                or (target is not None and (type(target) is not int or target <= 0))):
+            raise ValueError("invalid_key_payload")
+        reply = await service.submit_playerok_key(current.telegram_id, body["api_key"], target)
+        return web.json_response({"ok": reply.text.startswith("✅"), "message": reply.text})
+
     async def account_switch(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
@@ -1292,7 +1358,11 @@ def create_app(config: Config, service) -> web.Application:
     async def relist_preview(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
-        return web.json_response(await service.miniapp_relist_preview(current.telegram_id))
+        body = await json_body(request)
+        if set(body) - {"limit"} or ("limit" in body and
+                                     (type(body["limit"]) is not int or not 1 <= body["limit"] <= 20)):
+            raise ValueError("Лимит EXPIRED должен быть целым числом от 1 до 20.")
+        return web.json_response(await service.miniapp_relist_preview(current.telegram_id, **body))
 
     async def relist_start(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -2058,6 +2128,9 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/items", items)
     app.router.add_get("/api/items/organization", item_organization)
     app.router.add_patch("/api/items/{item_id}/organization", item_organization_save)
+    for action in ("preview", "confirm"):
+        app.router.add_post(f"/api/items/costs/{action}", local_change)
+        app.router.add_post(f"/api/competitors/link/{action}", local_change)
     app.router.add_patch("/api/items/{item_id}/cost", item_cost_save)
     app.router.add_get("/api/analytics", analytics)
     app.router.add_post("/api/analytics/jobs", analytics_start)
@@ -2103,6 +2176,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/items/promotion/bulk/confirm", bulk_promotion_confirm)
     app.router.add_post("/api/bulk/preview", bulk_preview)
     app.router.add_post("/api/bulk/confirm", bulk_confirm)
+    app.router.add_post("/api/accounts/key", account_key)
     app.router.add_post("/api/accounts/active", account_switch)
     app.router.add_get("/api/team", team_state)
     app.router.add_post("/api/team", team_add)

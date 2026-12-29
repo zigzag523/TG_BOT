@@ -99,18 +99,14 @@ class TestConnections(Base, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ctx_a.scope.get_connection(self.ca.id).playerok_account_id, "acc-tokA")
         self.assertEqual(self.ctx_b.scope.get_connection(self.cb.id).playerok_account_id, "acc-tokB")
 
-    async def test_refreshed_session_is_encrypted_and_reference_rotates_atomically(self):
-        self.factory.attach_session_callback = True
+    async def test_verified_reference_rotates_atomically(self):
         client = await self.mgr.connect(self.ctx_a, self.ca.id)
-        old_ref = self.ref_a
-        await client.persist_session('{"token":"rotated-token"}')
-
+        await self.mgr.verify_and_save(self.ctx_a, client.creds, self.ca.id)
         updated = self.ctx_a.scope.get_connection(self.ca.id)
-        self.assertNotEqual(updated.credentials_ref, old_ref)
-        self.assertEqual(self.secrets.get(updated.credentials_ref, self.ctx_a.user_id),
-                         '{"token":"rotated-token"}')
+        self.assertNotEqual(updated.credentials_ref, self.ref_a)
+        self.assertEqual(self.secrets.get(updated.credentials_ref, self.ctx_a.user_id), client.creds)
         with self.assertRaises(SecretNotFound):
-            self.secrets.get(old_ref, self.ctx_a.user_id)
+            self.secrets.get(self.ref_a, self.ctx_a.user_id)
 
     async def test_refreshed_session_reference_cannot_be_changed_cross_user(self):
         new_ref = self.secrets.put(self.ctx_a.user_id, "rotated-token")

@@ -6,6 +6,21 @@ from tests.base import A, B, Base
 
 
 class TestBuyerCRMStage83(Base):
+    def test_failed_sdk_order_is_dated_separately_from_refunds(self):
+        from PlayerokAPI.types import Deal
+        from playerok.client import _deal_dict
+        from playerok.listener import ingest_deal
+
+        scope = self.scope(A)
+        row = {"id": "failed", "status": "FAILED", "direction": "OUT",
+               "user": {"id": "buyer-7"}, "updatedAt": "2026-04-02T02:00:00Z"}
+        deal = _deal_dict(Deal.from_dict(row))
+        self.assertEqual(ingest_deal(scope, deal, historical=True), "new")
+        self.assertEqual(scope.period_summary("cancel_at", "2026-04-01", "2026-04-03")[0], 1)
+        self.assertEqual(scope.category_summary("refund")[0], 0)
+        self.assertEqual(scope.buyer_crm_list()[0]["buyer_id"], "buyer-7")
+        self.assertIsNone(_deal_dict(Deal.from_dict(dict(row, updatedAt=None))).get("cancel_at"))
+
     def test_buyer_id_is_attached_on_first_ingest_and_later_enrichment(self):
         scope = self.scope(A)
         self.assertEqual(scope.record_deal("deal-1", "PAID", "Товар", 100, item_id="item-1"), "new")

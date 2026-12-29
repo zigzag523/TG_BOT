@@ -16,6 +16,7 @@ from datetime import timedelta
 from typing import Awaitable, Callable
 
 from config import Config
+from core.deal_safety import QUANTITY_REVIEW, requires_manual_delivery
 from core.connections import (ClientAuthError, ClientError, ClientForbidden, ClientNotSent,
                                ClientRateLimited, ClientTransientError)
 from core.permissions import UserContext
@@ -74,10 +75,13 @@ class AutoDelivery:
         item_id, deal_id = str(deal.get("item_id") or ""), str(deal.get("id") or "")
         if not deal_id or item_id not in items:
             return "not_subscription_item"
+        if requires_manual_delivery(deal):
+            return "needs_review"
         existing = self.repo.get_delivery(deal_id)
         if existing:                                                       # повтор события: нового кода нет
             if existing["status"] in ("pending", "failed"):
-                await self.send(ctx, client, existing["id"])
+                if await self.send(ctx, client, existing["id"]) == "needs_review":
+                    return "needs_review"
                 return "retry"
             if existing["status"] == "unknown":
                 self._log(ctx, "unknown", deal_id, "duplicate_event_blocked")
@@ -99,8 +103,8 @@ class AutoDelivery:
             status = str(existing.get("status") or "")
             if status == "sent":
                 return "already_sent"
-            if status == "unknown" and not confirm_unknown:
-                return "needs_review"
+            if existing.get("error") == QUANTITY_REVIEW:
+                return QUANTITY_REVIEW
             if status not in ("failed", "abandoned", "pending", "unknown"):
                 return "not_retryable"
             # Любой ручной повтор проверяет актуальную сделку и неизменность получателя.
@@ -108,6 +112,10 @@ class AutoDelivery:
                 fresh = await asyncio.wait_for(client.get_deal(deal_id), SEND_TIMEOUT)
             except (ClientError, asyncio.TimeoutError):
                 return "check_failed"
+            if requires_manual_delivery(fresh):
+                return QUANTITY_REVIEW
+            if status == "unknown" and not confirm_unknown:
+                return "needs_review"
             if fresh.get("direction") != "OUT" or fresh.get("status") not in PAID:
                 return "not_paid"
             if str(fresh.get("item_id") or "") != str(existing.get("item_id") or ""):
@@ -122,7 +130,7 @@ class AutoDelivery:
             if status in ("failed", "abandoned", "unknown"):
                 if not self.repo.reset_delivery(existing["id"], allow_unknown=confirm_unknown):
                     return "not_retryable"
-            return await self.send(ctx, client, existing["id"])
+            return await self._send(ctx, client, existing["id"], verified=True)
         return await self._issue(ctx, client, deal_id, None)
 
     async def _issue(self, ctx: UserContext, client, deal_id: str, event_item_id: str | None) -> str:
@@ -132,6 +140,8 @@ class AutoDelivery:
         except (ClientError, asyncio.TimeoutError):
             await self._tell(f"⚠️ Не удалось проверить сделку {deal_id}. Код НЕ выдан. Повторить: /deliver {deal_id}")
             return "check_failed"
+        if requires_manual_delivery(fresh):
+            return QUANTITY_REVIEW if event_item_id is None else "needs_review"
         item_id = str(fresh.get("item_id") or "")
         if fresh.get("direction") != "OUT" or fresh.get("status") not in PAID:
             return "not_paid"                                              # неоплачена / отменена / возврат
@@ -169,7 +179,7 @@ class AutoDelivery:
         if not created:                                                    # гонка: параллельное событие успело раньше
             await self._drop_secret(ctx, ref)
             return "duplicate"
-        await self.send(ctx, client, delivery_id)
+        await self._send(ctx, client, delivery_id, verified=True)
         return "issued"
 
     async def _drop_secret(self, ctx: UserContext, ref: str | None) -> None:
@@ -180,9 +190,22 @@ class AutoDelivery:
                 pass
 
     async def send(self, ctx: UserContext, client, delivery_id: int) -> str:
+        return await self._send(ctx, client, delivery_id, verified=False)
+
+    async def _send(self, ctx: UserContext, client, delivery_id: int, *, verified: bool) -> str:
         row = self.repo.claim_delivery_for_send(delivery_id, MAX_ATTEMPTS)
         if row is None:
             return "busy"
+        if not verified:
+            try:
+                fresh = await asyncio.wait_for(client.get_deal(row["deal_id"]), SEND_TIMEOUT)
+            except (ClientError, asyncio.TimeoutError):
+                self.repo.finish_delivery(row["id"], "failed", "check_failed",
+                                          iso(self.repo.clock() + timedelta(minutes=5)))
+                return "check_failed"
+            if requires_manual_delivery(fresh):
+                self.repo.finish_delivery(row["id"], "unknown", QUANTITY_REVIEW)
+                return "needs_review"
         attempts, outcome, error = row["attempts"], "failed", ""
         try:
             code = await asyncio.to_thread(self.secrets.get, row["code_ref"], ctx.user_id)

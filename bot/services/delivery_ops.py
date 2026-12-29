@@ -11,6 +11,7 @@ import logging
 import re
 
 from bot.replies import DENIED_OWNER, GENERIC_ERROR, Reply
+from core.deal_safety import QUANTITY_NOTICE, QUANTITY_REVIEW
 from core.permissions import AccessDenied, Feature
 from database.models import Plan
 from modules.customer_delivery import NAME_PREFIX, CustomerDeliveryError
@@ -18,20 +19,20 @@ from modules.customer_delivery import NAME_PREFIX, CustomerDeliveryError
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
 
 
+NAME_LOOKUP_SECONDS = 3
+
+
 class DeliveryOpsMixin:
     async def miniapp_delivery_state(self, telegram_id: int) -> dict:
         """Метаданные шаблонов и проблемных выдач; содержимое секретов не читается и не возвращается."""
         ctx = self.perms.authorize(telegram_id, Feature.AUTO_DELIVERY)
-        if self.customer_delivery is None:
+        if self.customer_delivery is None or ctx.scope.connection_id is None:
             return {"available": False, "templates": [], "attention": []}
         rows = await self.customer_delivery.list_items(ctx)
         stock_rows = await asyncio.to_thread(ctx.scope.customer_delivery_stock_summary)
         stock_by_template = {str(row["item_id"]): row for row in stock_rows}
-        stock_ids_by_template = {}
-        for stock_row in stock_rows:
-            stock_ids_by_template[str(stock_row["item_id"])] = await asyncio.to_thread(
-                ctx.scope.customer_delivery_stock_available_ids, str(stock_row["item_id"]), 50
-            )
+        stock_ids_by_template = (await asyncio.to_thread(ctx.scope.delivery_stock_preview)
+                                 if any(row.get("available") for row in stock_rows) else {})
         specific_item_ids = [str(row.get("item_id") or "") for row in rows
                              if row.get("item_id") and row.get("item_id") != "*"
                              and not str(row.get("item_id") or "").startswith(NAME_PREFIX)]
@@ -48,41 +49,23 @@ class DeliveryOpsMixin:
         cache_rows: list[dict] = []
         if missing_names and callable(api_reader):
             try:
-                _api_ctx, _api_connection_id, client = await api_reader(telegram_id, Feature.AUTO_DELIVERY)
-                semaphore = asyncio.Semaphore(3)
-
-                async def resolve_name(item_id: str) -> tuple[str, dict | None]:
-                    async with semaphore:
-                        try:
+                async with asyncio.timeout(NAME_LOOKUP_SECONDS):
+                    _, connection_id, client = await api_reader(telegram_id, Feature.AUTO_DELIVERY)
+                    if connection_id == ctx.scope.connection_id:
+                        for item_id in missing_names[:4]:
                             item = await client.get_item(item_id)
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as error:  # noqa: BLE001 — одна старая/удалённая карточка не скрывает остальные шаблоны
-                            log.debug("Delivery template name lookup failed item=%s error=%s",
-                                      item_id[:32], type(error).__name__)
-                            return item_id, None
-                    if not isinstance(item, dict) or str(item.get("id") or "") != item_id:
-                        return item_id, None
-                    name = str(item.get("name") or "").strip()[:180]
-                    if not name:
-                        return item_id, None
-                    return item_id, {
-                        "id": item_id, "name": name, "price": item.get("price"),
-                        "status": item.get("status"), "created_at": item.get("created_at"),
-                        "approval_date": item.get("approval_date"),
-                    }
-
-                resolved = await asyncio.gather(*(resolve_name(item_id) for item_id in missing_names[:100]))
-                for item_id, cache_row in resolved:
-                    if cache_row is not None:
-                        cached_names[item_id] = str(cache_row["name"])
-                        cache_rows.append(cache_row)
-            except asyncio.CancelledError:
-                raise
+                            if not isinstance(item, dict) or str(item.get("id") or "") != item_id:
+                                continue
+                            name = str(item.get("name") or "").strip()[:180]
+                            if name:
+                                cached_names[item_id] = name
+                                cache_rows.append({key: item.get(key) for key in (
+                                    "id", "name", "price", "status", "created_at", "approval_date"
+                                )})
+                if cache_rows:
+                    await asyncio.to_thread(ctx.scope.items_cache_upsert, cache_rows)
             except Exception as error:  # noqa: BLE001 — локальные шаблоны доступны даже без Playerok
                 log.debug("Delivery template names unavailable: %s", type(error).__name__)
-        if cache_rows:
-            await asyncio.to_thread(ctx.scope.items_cache_upsert, cache_rows)
         templates = []
         for row in rows:
             item_id = str(row.get("item_id") or "")[:128]
@@ -278,6 +261,7 @@ class DeliveryOpsMixin:
         names = {"sent": "✅ Код отправлен.", "issued": "✅ Код выдан и отправлен.", "already_sent": "Код по этой сделке уже отправлен.",
                  "not_paid": "Сделка не оплачена или отменена — код не выдан.", "not_subscription_item": "Это не товар-подписка из списка.",
                  "check_failed": "Не удалось проверить сделку — код не выдан.", "no_chat": "Неизвестен чат сделки.",
+                 QUANTITY_REVIEW: QUANTITY_NOTICE,
                  "needs_review": "⚠️ Результат прошлой отправки неизвестен. Сначала проверьте чат покупателя. Если код не получен, повторите: /deliver ID CONFIRM",
                  "chat_mismatch": "Чат сделки изменился. Повторная отправка заблокирована.",
                  "buyer_mismatch": "Покупатель сделки изменился. Повторная отправка заблокирована.",

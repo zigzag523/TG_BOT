@@ -19,8 +19,8 @@ def install_fake_library(token_override=None):
         instances = []
         behavior = {}
 
-        def __init__(self, token=None, headers=None, retries=3, rate_limit=None):
-            self.token = token_override or token
+        def __init__(self, api_key=None, headers=None, retries=3, rate_limit=None):
+            self.api_key = token_override or api_key
             self.headers = headers
             self.retries = retries
             self.rate_limit = rate_limit
@@ -72,19 +72,14 @@ def install_fake_library(token_override=None):
                     raise RuntimeError("missing deal")
                 return self.deals.current
             self.deals.get = get_deal
-            async def get_message_templates(type, count=24, after_cursor=None):
-                self.template_type = type
-                return types.SimpleNamespace(
-                    message_templates=[types.SimpleNamespace(id="problem-1", title="Не могу выполнить заказ",
-                                                              text="Опишите проблему", sequence=1,
-                                                              group="active", created_at="2026-12-11T10:00:00Z")],
-                    page_info=types.SimpleNamespace(has_next_page=False, end_cursor=None),
-                )
-            async def report_deal_problem(deal_id, description, problem_type_id):
+            async def problem_types(*, finished):
+                self.template_type = finished
+                return [types.SimpleNamespace(id="problem-1", title="Помощь", text="Описание")]
+            async def report_deal_problem(deal_id, problem_type_id, description):
                 self.reported_problem = (deal_id, description, problem_type_id)
                 return self.deals.current
-            self.get_message_templates = get_message_templates
-            self.report_deal_problem = report_deal_problem
+            self.deals.problem_types = problem_types
+            self.deals.report_problem = report_deal_problem
             async def send_message(chat_id, text):
                 self.sent_message = (chat_id, text)
             async def mark_read(chat_id):
@@ -240,7 +235,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([field["id"] for field in fields], ["field-1"])
         self.assertEqual(calls["fields"], ("cat-1", "obt-1", 24))
 
-    async def test_catalog_uses_playerokapi_030_games_namespace_end_to_end(self):
+    async def test_catalog_uses_playerokapi_061_games_namespace_end_to_end(self):
         import contextlib
         from types import SimpleNamespace
         from playerok.client import PlayerokClient
@@ -268,97 +263,6 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await client.get_catalog_obtaining_types("cat"))[0]["id"], "obt")
         self.assertEqual((await client.get_catalog_data_fields("cat", "obt"))[0]["id"], "field")
         self.assertEqual(calls, [("search", "PUBG", 24, None)])
-
-    async def test_obtaining_types_403_retries_as_seller_ui_persisted_get(self):
-        import contextlib
-        import json
-        from types import SimpleNamespace
-        from core.connections import ClientForbidden
-        from playerok.client import PlayerokClient
-
-        calls = []
-
-        async def obtaining_types(category_id):
-            raise ClientForbidden("SDK POST denied")
-
-        async def request(method, url, *, params, headers):
-            calls.append((method, url, params, headers))
-            body = {
-                "data": {
-                    "gameCategoryObtainingTypes": {
-                        "edges": [{"node": {"id": "obt-real-1", "name": "ID игрока",
-                                              "description": "Передача по ID"}}],
-                        "pageInfo": {"endCursor": None, "hasNextPage": False},
-                    }
-                }
-            }
-            # Match the real httpx.AsyncClient.request() contract.
-            return SimpleNamespace(status_code=200, raise_for_status=lambda: None,
-                                   json=lambda: body)
-
-        account = SimpleNamespace(
-            games=SimpleNamespace(obtaining_types=obtaining_types),
-            http=SimpleNamespace(request=request),
-        )
-        result = await PlayerokClient(account, contextlib.AsyncExitStack()).get_catalog_obtaining_types("cat-uc")
-
-        self.assertEqual(result, [{"id": "obt-real-1", "name": "ID игрока",
-                                   "description": "Передача по ID"}])
-        self.assertEqual(len(calls), 1)
-        method, url, params, headers = calls[0]
-        self.assertEqual((method, url), ("GET", "https://playerok.com/graphql"))
-        self.assertEqual(params["operationName"], "gameCategoryObtainingTypes")
-        self.assertEqual(json.loads(params["variables"]), {
-            "pagination": {"first": 16}, "filter": {"gameCategoryId": "cat-uc"}
-        })
-        persisted = json.loads(params["extensions"])["persistedQuery"]
-        self.assertEqual(persisted["version"], 1)
-        self.assertEqual(persisted["sha256Hash"],
-                         "94fbe1956ea1fc83c1645494b955456fa4f6d29df2d9d90482b1aef0cb27c46a")
-        self.assertEqual(headers["Referer"], "https://playerok.com/sell")
-        self.assertEqual(headers["x-gql-path"], "/sell")
-
-    async def test_obtaining_types_empty_sdk_result_uses_persisted_get_and_deduplicates_pages(self):
-        import contextlib
-        import json
-        from types import SimpleNamespace
-        from playerok.client import PlayerokClient
-
-        calls = []
-
-        async def obtaining_types(category_id):
-            return []
-
-        async def request(method, url, *, params, headers):
-            variables = json.loads(params["variables"])
-            after = variables["pagination"].get("after")
-            calls.append((method, url, variables, headers))
-            if after is None:
-                edges = [{"node": {"id": "obt-1", "name": "Автовыдача"}}]
-                page_info = {"endCursor": "obt-cursor-2", "hasNextPage": True}
-            else:
-                edges = [
-                    {"node": {"id": "obt-2", "name": "Вручную"}},
-                    {"node": {"id": "obt-1", "name": "Дубликат"}},
-                ]
-                page_info = {"endCursor": None, "hasNextPage": False}
-            body = {"data": {"gameCategoryObtainingTypes": {"edges": edges, "pageInfo": page_info}}}
-            return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: body)
-
-        account = SimpleNamespace(
-            games=SimpleNamespace(obtaining_types=obtaining_types),
-            http=SimpleNamespace(request=request),
-        )
-        result = await PlayerokClient(
-            account, contextlib.AsyncExitStack(), min_request_interval=0,
-        ).get_catalog_obtaining_types("cat-live")
-
-        self.assertEqual(result, [
-            {"id": "obt-1", "name": "Автовыдача", "description": ""},
-            {"id": "obt-2", "name": "Вручную", "description": ""},
-        ])
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1][2]["pagination"], {"first": 16, "after": "obt-cursor-2"})
 
     async def test_obtaining_empty_persisted_result_recovers_only_from_real_seller_card(self):
         import contextlib
@@ -426,7 +330,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["id"] for row in result], ["own-obt-1"])
         self.assertEqual(calls, [("my_items", "cat-own", 24), ("get_item", "own-item-1")])
 
-    async def test_obtaining_types_403_uses_playerokapi_030_items_search_for_own_cards(self):
+    async def test_obtaining_types_403_uses_playerokapi_061_items_search_for_own_cards(self):
         import contextlib
         from types import SimpleNamespace
         from core.connections import ClientForbidden
@@ -706,17 +610,16 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["games"][0]["id"], "game-pubg")
         self.assertEqual(calls, ["PUBG", None])
 
-    async def test_item_testimonial_stat_is_normalized(self):
+    async def test_removed_testimonial_stat_is_never_called(self):
         import contextlib
         from types import SimpleNamespace
         from playerok.client import PlayerokClient
         async def testimonial_stat(item_id):
-            self.assertEqual(item_id, "item-1")
-            return (9, 4.75)
+            self.fail("Removed SDK method must not run")
         client = PlayerokClient(SimpleNamespace(items=SimpleNamespace(testimonial_stat=testimonial_stat)),
                                 contextlib.AsyncExitStack(), min_request_interval=0)
         self.assertEqual(await client.get_item_testimonial_stats("item-1"),
-                         {"reviews_count": 9, "rating": 4.75})
+                         {"available": False, "reviews_count": None, "rating": None})
 
     async def test_wallet_transaction_enums_use_names_not_numeric_values(self):
         import contextlib
@@ -775,7 +678,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page["items"][0]["value"], "0")
         self.assertEqual(page["items"][0]["fee"], "0")
 
-    async def test_reviews_and_transactions_use_playerokapi_030_namespaces(self):
+    async def test_reviews_and_transactions_use_playerokapi_061_namespaces(self):
         import contextlib
         from types import SimpleNamespace
         from playerok.client import PlayerokClient
@@ -806,85 +709,15 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [("reviews", {"userId": "seller-1"}, 24, None),
                                  ("transactions", {"userId": "seller-1"}, 24, None)])
 
-    async def test_transactions_forbidden_falls_back_to_seller_ui_persisted_get(self):
-        import contextlib
-        import json
-        from types import SimpleNamespace
-        from core.connections import ClientForbidden
+    async def test_wallet_permission_never_replays_web_query(self):
+        from unittest.mock import AsyncMock
         from playerok.client import PlayerokClient
-
-        calls = []
-        cursor = '{"i":"previous-transaction"}'
-
-        async def get_me():
-            return SimpleNamespace(id="seller-1")
-
-        async def transaction_search(filter=None, first=20, after=None):
-            calls.append(("sdk", filter, first, after))
-            raise ClientForbidden("SDK POST denied")
-
-        async def request(method, url, *, params, headers):
-            calls.append(("web", method, url, params, headers))
-            return {
-                "data": {
-                    "transactions": {
-                        "edges": [{
-                            "node": {
-                                "id": "tx-persisted",
-                                "operation": "DEPOSIT",
-                                "direction": "IN",
-                                "providerId": "BANK_CARD_RU",
-                                "status": "PENDING",
-                                "statusDescription": "Waiting",
-                                "value": "125.50",
-                                "fee": "2.5",
-                                "createdAt": "2026-12-19T12:00:00Z",
-                                "completedAt": None,
-                                "isSuspicious": False,
-                            }
-                        }],
-                        "pageInfo": {"endCursor": "next-cursor", "hasNextPage": True},
-                        "totalCount": 11,
-                    }
-                }
-            }
-
-        account = SimpleNamespace(
-            get_me=get_me,
-            transactions=SimpleNamespace(search=transaction_search),
-            http=SimpleNamespace(request=request),
-        )
-        client = PlayerokClient(account, contextlib.AsyncExitStack(), min_request_interval=0)
-        page = await client.list_transactions(cursor=cursor, first=24)
-
-        self.assertEqual(calls[0], ("sdk", {"userId": "seller-1"}, 24, cursor))
-        web_call = calls[1]
-        self.assertEqual(web_call[0:3], ("web", "GET", "https://playerok.com/graphql"))
-        params, headers = web_call[3], web_call[4]
-        self.assertEqual(params["operationName"], "transactions")
-        variables = json.loads(params["variables"])
-        self.assertEqual(variables, {
-            "pagination": {"first": 24, "after": cursor},
-            "filter": {"userId": "seller-1"},
-            "hasSupportAccess": False,
-        })
-        persisted = json.loads(params["extensions"])["persistedQuery"]
-        self.assertEqual(persisted["version"], 1)
-        self.assertEqual(
-            persisted["sha256Hash"],
-            "bc345a7798c34e41ef1cf557d1b953afc16f28885a71b13c2d98e2313d156963",
-        )
-        self.assertEqual(headers["Referer"], "https://playerok.com/wallet/add")
-        self.assertEqual(headers["x-gql-op"], "transactions")
-        self.assertEqual(headers["x-gql-path"], "/wallet/add")
-        self.assertTrue(page["has_next"])
-        self.assertEqual(page["end_cursor"], "next-cursor")
-        self.assertEqual(page["total"], 11)
-        self.assertEqual(page["items"][0]["id"], "tx-persisted")
-        self.assertEqual(page["items"][0]["provider"], "BANK_CARD_RU")
-        self.assertEqual(page["items"][0]["status_description"], "Waiting")
-        self.assertEqual(page["items"][0]["value"], "125.50")
-        self.assertEqual(page["items"][0]["fee"], "2.5")
+        from core.connections import ClientForbidden
+        account = types.SimpleNamespace(id="seller", transactions=types.SimpleNamespace(
+            search=AsyncMock(side_effect=ClientForbidden())), http=types.SimpleNamespace(request=AsyncMock()))
+        with self.assertRaises(ClientForbidden):
+            await PlayerokClient(account, None).list_transactions()
+        account.http.request.assert_not_called()
 
     async def test_balance_falls_back_to_profile_when_dedicated_endpoint_omits_frozen(self):
         import contextlib
@@ -1032,24 +865,6 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["buyer_name"], "Buyer Name")
         self.assertEqual(result["buyer_username"], "buyer_nick")
 
-    async def test_session_envelope_restores_access_refresh_cookies(self):
-        import json
-        lib = install_fake_library()
-        from playerok.client import PlayerokClientFactory
-        credential = json.dumps({
-            "__playerok_session_v1__": 1,
-            "token": "access-session-token",
-            "cookies": [
-                {"name": "access", "value": "access-session-token", "domain": ".playerok.com", "path": "/"},
-                {"name": "refresh", "value": "refresh-session-token", "domain": ".playerok.com", "path": "/"},
-            ],
-        })
-        await PlayerokClientFactory().create(credential)
-        jar = list(lib.Account.instances[-1].http.client.cookies.jar)
-        restored = {cookie.name: cookie.value for cookie in jar}
-        self.assertEqual(restored["access"], "access-session-token")
-        self.assertEqual(restored["refresh"], "refresh-session-token")
-
     async def test_account_snapshot_maps_sdk_testimonial_counter_and_omitted_phone_flag(self):
         import contextlib
         from types import SimpleNamespace
@@ -1074,7 +889,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["reviews_count"], 84)
         self.assertTrue(snapshot["has_confirmed_phone_number"])
 
-    async def test_account_snapshot_uses_active_phone_identity_as_confirmation_evidence(self):
+    async def test_phone_identity_is_not_proof_of_verification(self):
         import contextlib
         from types import SimpleNamespace
         from playerok.client import PlayerokClient
@@ -1090,7 +905,8 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         client = PlayerokClient(SimpleNamespace(get_me=get_me), contextlib.AsyncExitStack(), min_request_interval=0)
 
         snapshot = await client.get_account_snapshot()
-        self.assertTrue(snapshot["has_confirmed_phone_number"])
+        self.assertTrue(snapshot["phone_linked"])
+        self.assertNotIn("has_confirmed_phone_number", snapshot)
 
     async def test_account_snapshot_preserves_explicit_false_and_treats_null_phone_flag_as_unknown(self):
         import contextlib
@@ -1196,13 +1012,13 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         async def get_transactions(**kwargs): return page_transactions
         async def send_message(*args, **kwargs): sent.append((args, kwargs))
         async def get_balance(): return SimpleNamespace(available=900, value=900, frozen=0, withdrawable=900)
-        async def buy_priority(item_id, status_id):
+        async def buy_priority(item_id, *, priority_statuses, transaction_provider_id):
             item.priority = "PREMIUM"
             return item
-        account.get_balance, account.increase_item_priority_status = get_balance, buy_priority
+        account.get_balance, item_api.promote = get_balance, buy_priority
         account.get, account.get_me = get_account, get_me
         account.get_my_reviews, account.get_transactions = get_reviews, get_transactions
-        account.send_message = send_message
+        account.chats = SimpleNamespace(send=send_message)
         account.items = item_api
         client = PlayerokClient(account, contextlib.AsyncExitStack(), min_request_interval=0)
 
@@ -1210,7 +1026,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["username"], "shop-owner")
         self.assertEqual(snapshot["reviews_count"], 12)
         self.assertEqual(snapshot["rating"], 4.9)
-        self.assertTrue(snapshot["has_confirmed_phone_number"])
+        self.assertFalse(snapshot["has_confirmed_phone_number"])
         self.assertNotIn("email", snapshot)
         reviews = await client.list_my_reviews()
         self.assertEqual(reviews["items"][0]["item_name"], "Product")
@@ -1225,9 +1041,9 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(purchased["priority"], "PREMIUM")
         await client.send_message_with_image("chat-1", b"\x89PNG\r\n\x1a\nimg", "proof")
         self.assertEqual(sent[0][0], ("chat-1",))
-        self.assertEqual(sent[0][1]["images"], [b"\x89PNG\r\n\x1a\nimg"])
+        self.assertEqual(sent[0][1]["images"][0].content, b"\x89PNG\r\n\x1a\nimg")
 
-    async def test_public_user_profile_uses_playerok_030_viewer_contract(self):
+    async def test_public_user_profile_uses_playerok_061_viewer_contract(self):
         import contextlib
         from types import SimpleNamespace
         from playerok.client import PlayerokClient
@@ -1246,7 +1062,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
     async def test_deal_problem_templates_and_report_use_only_current_seller_deal(self):
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         templates = await client.list_deal_problem_templates("deal-1")
         self.assertEqual(templates["template_group"], "active")
         self.assertEqual(templates["items"][0]["id"], "problem-1")
@@ -1263,7 +1079,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
     async def test_factory_disables_nested_sdk_retries(self):
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory(read_retry_attempts=3).create("tok")
+        client = await PlayerokClientFactory(read_retry_attempts=3).create("plk_test")
         account = lib.Account.instances[-1]
         self.assertEqual(account.retries, 0)
         self.assertIsNone(account.rate_limit)
@@ -1298,50 +1114,14 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, 3)
         self.assertEqual(sleeps, [1.0, 2.0])
 
-    async def test_read_401_refreshes_and_persists_rotated_session(self):
-        import json
-        lib = install_fake_library()
-        from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory(read_retry_attempts=1).create("tok")
-        account = client._account
-        calls = {"read": 0, "refresh": 0}
-
-        class SessionUnauthorized(lib.UnauthorizedError):
-            status_code = 401
-
-        async def refresh():
-            calls["refresh"] += 1
-            account.token = "refreshed-token"
-            from http.cookiejar import Cookie
-            jar = account.http.client.cookies.jar
-            for name, value in (("access", "new-access"), ("refresh", "new-refresh")):
-                jar.set_cookie(Cookie(
-                    version=0, name=name, value=value, port=None, port_specified=False,
-                    domain=".playerok.com", domain_specified=True, domain_initial_dot=True,
-                    path="/", path_specified=True, secure=True, expires=None, discard=True,
-                    comment=None, comment_url=None, rest={}, rfc2109=False,
-                ))
-            return types.SimpleNamespace(access_expires_at="2030-01-01T00:00:00Z")
-
-        account.auth_service = types.SimpleNamespace(refresh=refresh)
-        original_get_me = account.get_me
-        async def get_me():
-            calls["read"] += 1
-            if calls["read"] == 1:
-                raise SessionUnauthorized("expired")
-            return await original_get_me()
-        account.get_me = get_me
-        persisted = []
-        async def persist(value):
-            persisted.append(json.loads(value))
-        client.set_session_persist_callback(persist)
-
-        result = await client._api_call(account.get_me)
-        self.assertEqual(result.id, "acc-42")
-        self.assertEqual(calls, {"read": 2, "refresh": 1})
-        self.assertEqual(persisted[0]["token"], "refreshed-token")
-        self.assertEqual({row["name"]: row["value"] for row in persisted[0]["cookies"]},
-                         {"access": "new-access", "refresh": "new-refresh"})
+    async def test_401_requires_new_key_without_retry(self):
+        from unittest.mock import AsyncMock
+        from playerok.client import PlayerokClient
+        from core.connections import ClientAuthError
+        read = AsyncMock(side_effect=type("UnauthorizedError", (Exception,), {})())
+        with self.assertRaises(ClientAuthError):
+            await PlayerokClient(object(), None, read_retry_attempts=3)._api_call(read)
+        read.assert_awaited_once()
 
     async def test_rate_limit_retry_after_is_not_forced_to_one_minute(self):
         import datetime
@@ -1392,7 +1172,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
     async def test_get_chat_normalizes_optional_message_history(self):
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         chat = await client.get_chat("chat-1")
         self.assertEqual(chat["id"], "chat-1")
         self.assertEqual(chat["user_ids"], ["buyer-1"])
@@ -1408,9 +1188,9 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
     async def test_happy_path(self):
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         self.assertEqual(await client.whoami(), "acc-42")
-        self.assertEqual(lib.Account.instances[0].headers, {"Apollo-Require-Preflight": "true"})
+        self.assertEqual(lib.Account.instances[0].api_key, "plk_test")
         self.assertEqual(lib.Account.instances[0].retries, 0)
         self.assertIsNone(lib.Account.instances[0].rate_limit)
         await client.close()
@@ -1420,7 +1200,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         from core.connections import ClientAuthError, ClientRateLimited, ClientTransientError
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         for raised, expected in ((lib.UnauthorizedError("токен tok"), ClientAuthError),
                                  (lib.RateLimitError(), ClientRateLimited),
                                  (RuntimeError("tok внутри"), ClientTransientError)):
@@ -1437,20 +1217,20 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         lib.Account.behavior = {"enter": lib.UnauthorizedError()}
         from playerok.client import PlayerokClientFactory
         with self.assertRaises(ClientAuthError):
-            await PlayerokClientFactory().create("tok")
+            await PlayerokClientFactory().create("plk_test")
 
     async def test_singleton_with_foreign_token_is_rejected(self):
         from core.connections import ClientError
         lib = install_fake_library(token_override="TOKEN-OF-ANOTHER-USER")
         from playerok.client import PlayerokClientFactory
         with self.assertRaises(ClientError):
-            await PlayerokClientFactory().create("tok")
+            await PlayerokClientFactory().create("plk_test")
         self.assertTrue(lib.Account.instances[0].closed)        # чужой клиент закрыт, не используется
 
     async def test_edit_owned_item_uses_items_update(self):
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         result = await client.edit_item("item-1", {"price": 5.0})
         self.assertEqual(result["price"], 5.0)
         self.assertEqual(result["id"], "item-1")
@@ -1459,15 +1239,15 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         from core.connections import ClientValidationError
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         with self.assertRaises(ClientValidationError):
             await client.edit_item("item-1", {"price": 25.0})
         self.assertEqual(lib.Account.instances[0].items.current.price, 10)
 
-    async def test_create_remove_item_and_confirm_deal_use_playerokapi_030_methods(self):
+    async def test_create_remove_item_and_confirm_deal_use_playerokapi_061_methods(self):
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         created = await client.create_item({
             "game_category_id": "cat-1", "obtaining_type_id": "obt-1", "name": "New draft",
             "price": 100, "description": "Description",
@@ -1494,7 +1274,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
     async def test_publish_uses_documented_update_for_keep_in_sale(self):
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         account = lib.Account.instances[0]
         updates = []
         publishes = []
@@ -1518,7 +1298,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
     async def test_remove_item_waits_for_delayed_status_without_repeating_mutation(self):
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         account = lib.Account.instances[0]
         account.items.current.id = "item-delayed"
         account.items.current.status = "APPROVED"
@@ -1552,7 +1332,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         from core.connections import ClientValidationError
         install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         with self.assertRaises(ClientValidationError):
             await client.create_item({
                 "game_category_id": "cat-1", "obtaining_type_id": "obt-1", "name": "New",
@@ -1597,7 +1377,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
             captured.update(query=query, variables=variables, operation_name=operation_name)
             return {"items": {
                 "edges": [{"node": {
-                    # PlayerokAPI 0.3.0 uses MyItemProfile as the list typename.
+                    # PlayerokAPI 0.6.1 uses MyItemProfile as the list typename.
                     "__typename": "MyItemProfile", "id": "item-7", "name": "Test",
                     "price": 100, "rawPrice": 100, "status": "APPROVED",
                     "user": {"id": "seller-7"}, "viewsCounter": 1234,
@@ -1697,7 +1477,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
     async def test_get_item_returns_owned_item_and_description(self):
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         lib.Account.instances[0].items.current.description = "Owned description"
         result = await client.get_item("item-1")
         self.assertEqual(result["description"], "Owned description")
@@ -1706,7 +1486,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         lib = install_fake_library()
         from core.connections import ClientTransientError
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         lib.Account.instances[0].items.current.user.id = "another-account"
         with self.assertRaises(ClientTransientError):
             await client.get_item("item-1")
@@ -1714,7 +1494,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
     async def test_item_structure_falls_back_to_graphql_after_items_get_500(self):
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         account = client._account
 
         class ServerError(Exception):
@@ -1747,7 +1527,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
     async def test_item_structure_uses_account_get_item_fallback(self):
         install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         account = client._account
 
         class ServerError(Exception):
@@ -1774,7 +1554,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
     async def test_recreate_snapshot_uses_account_get_item_after_items_get_500(self):
         install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         account = client._account
 
         class ServerError(Exception):
@@ -1818,7 +1598,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         install_fake_library()
         from playerok.client import PlayerokClientFactory
 
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         item = client._account.items.current
         item.description = "Description"
         item.category = types.SimpleNamespace(id="category-1")
@@ -1846,7 +1626,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         install_fake_library()
         from playerok.client import PlayerokClientFactory
 
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         item = client._account.items.current
         item.description = "Description"
         item.category = types.SimpleNamespace(id="category-1")
@@ -1877,7 +1657,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         install_fake_library()
         from playerok.client import PlayerokClientFactory
 
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         item = client._account.items.current
         item.description = "Description"
         item.category = types.SimpleNamespace(id="category-1")
@@ -1900,7 +1680,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         install_fake_library()
         from playerok.client import PlayerokClientFactory
 
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         item = client._account.items.current
         item.user.id = "another-account"
         item.name, item.description = "Чужое название", "Чужое описание"
@@ -1922,7 +1702,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         from core.connections import ClientItemNotFound, ClientItemNotOwned
         from playerok.client import PlayerokClientFactory
 
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         account = client._account
         account.items.current.user.id = "another-account"
         with self.assertRaises(ClientItemNotOwned):
@@ -1939,7 +1719,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         lib = install_fake_library()
         from core.connections import ClientTransientError
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         account = lib.Account.instances[0]
         account.items.current.user.id = "another-account"
         called = False
@@ -1956,7 +1736,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         install_fake_library()
         from core.connections import ClientTransientError
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         with self.assertRaises(ClientTransientError):
             await client.edit_item("item-1", {"status": "APPROVED"})
 
@@ -2031,7 +1811,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         from core.connections import ClientTransientError
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("tok")
+        client = await PlayerokClientFactory().create("plk_test")
         client._account.get_me = _no_id
         with self.assertRaises(ClientTransientError):
             await client.whoami()

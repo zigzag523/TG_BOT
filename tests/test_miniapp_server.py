@@ -722,6 +722,20 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("seller_transactions", 777, "wallet-page"), self.service.calls)
         self.assertIn(("promotion_options", 777, "owned-item"), self.service.calls)
 
+    async def test_seller_errors_are_distinct_and_sanitized(self):
+        from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited
+
+        for kind, status in ((ClientAuthError, 401), (ClientForbidden, 403), (ClientRateLimited, 429)):
+            async def fail(*args, **kwargs):
+                raise kind("PRIVATE")
+
+            for name in ("reviews", "transactions", "account"):
+                setattr(self.service, "miniapp_seller_" + name, fail)
+                response = await self.client.get("/api/seller/" + name,
+                    headers={"Authorization": f"tma {signed_init_data(777)}"})
+                self.assertEqual(response.status, status)
+                self.assertNotIn("PRIVATE", await response.text())
+
     async def test_wallet_history_forbidden_is_reported_as_playerok_endpoint_limit(self):
         from core.connections import ClientForbidden
 
@@ -908,6 +922,24 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
             "Authorization": "tma " + signed_init_data()})
         self.assertEqual(response.status, 200)
         self.assertEqual(self.service.calls[-1], ("seller_intelligence", 777))
+
+    async def test_link_and_cost_preview_require_signed_actor_and_origin(self):
+        from unittest.mock import AsyncMock
+
+        signed = {"Authorization": "tma " + signed_init_data(777)}
+        for path, name, body in (("items/costs", "cost", {"items": []}),
+                                 ("competitors/link", "link", {"own_item_id": "own", "competitor": "ref"})):
+            for action in ("preview", "confirm"):
+                method = AsyncMock(return_value={"ok": True})
+                setattr(self.service, f"miniapp_{name}_{action}", method)
+                data = body if action == "preview" else {"confirmation_token": "token"}
+                url = f"/api/{path}/{action}"
+                denied = await self.client.post(url, headers=signed, json=data)
+                self.assertEqual(denied.status, 403)
+                method.assert_not_awaited()
+                headers = {**signed, "Origin": str(self.client.make_url("/").origin())}
+                self.assertEqual((await self.client.post(url, headers=headers, json=data)).status, 200)
+                self.assertEqual(method.await_args.args[0], 777)
 
     async def test_bulk_edit_preview_requires_origin_and_confirmation_is_idempotent_job(self):
         signed = {"Authorization": "tma " + signed_init_data()}

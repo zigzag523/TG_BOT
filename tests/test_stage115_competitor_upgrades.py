@@ -38,6 +38,37 @@ class TestStage115TeamAndReviewStorage(Base):
             self.perms.authorize(771002, Feature.SALES_STATS)
         self.assertEqual(removed.exception.code, "unknown_user")
 
+    def test_scoped_card_reviews_and_snapshot_isolation(self):
+        from bot.service import BotService
+
+        self.give(A, Plan.ULTRA)
+        self.scope(A).update_settings({"seller_transactions_cache": {"items": ["unowned"]}})
+        first = self.connect_test_account(A, "first")
+        second = self.connect_test_account(A, "second")
+        scope = self.scope(A).bind(first)
+        other = scope.bind(second)
+        for key in ("seller_reviews_cache", "seller_transactions_cache"):
+            self.assertNotIn(key, scope.get_settings())
+            scope.update_settings({key: {"items": ["first"]}})
+            self.assertNotIn(key, other.get_settings())
+        scope.record_deal("d", "CONFIRMED", "Same", 100, item_id="item")
+        scope.record_deal("e", "CONFIRMED", "Same", 100, item_id="other")
+        other.record_deal("d", "CONFIRMED", "Same", 100, item_id="item")
+        row = {"id": "r", "rating": 5, "deal_id": "d", "status": "APPROVED", "text": "PRIVATE"}
+        other.upsert_seller_reviews([dict(row, rating=1)])
+        scope.upsert_seller_reviews([row, row, dict(row, id="bad", status="REJECTED", rating=2),
+                                     dict(row, id="e", deal_id="e", rating=1)])
+        service = object.__new__(BotService)
+        service.perms = self.perms
+        summary = asyncio.run(service.miniapp_item_testimonial_stats(A, "item"))
+        self.assertEqual((summary["reviews_count"], summary["rating"]), (1, 5))
+        self.assertTrue(summary["partial"])
+        self.assertNotIn("PRIVATE", repr(summary))
+        scope.upsert_seller_reviews([dict(row, status="REMOVED")])
+        self.assertIsNone(scope.item_review_summary("item")["reviews_count"])
+        self.assertIsNone(scope.bind(None).item_review_summary("item")["rating"])
+        self.assertEqual(other.item_review_summary("item")["rating"], 1)
+
     def test_reviews_are_persistent_deduplicated_and_connection_scoped(self):
         self.give(A, Plan.ULTRA)
         first_connection = self.connect_test_account(A, "stage115-review-a")

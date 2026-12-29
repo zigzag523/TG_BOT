@@ -56,6 +56,91 @@ class TestMiniAppCompetitorIntelligenceStage82(Base):
         self.watch_id = self.scope.competitor_watch_add("aaaaaaaaaaaa-competitor", "Конкурент", 90, 5)
         self.scope.competitor_price_rule_save(self.watch_id, "own-item", "undercut", 2, 70, None)
 
+    def test_single_link_preview_by_url_and_id_never_edits_or_replaces_rule(self):
+        from unittest.mock import AsyncMock
+
+        self.service._local_previews = {}
+        rival = "12345678-1234-1234-1234-123456789abc"
+        data = {"id": rival, "price": 80, "name": "Другой", "status": "APPROVED"}
+        self.client.get_public_item_summary = AsyncMock(return_value=data)
+        preview = self.service.miniapp_link_preview
+        confirm = self.service.miniapp_link_confirm
+        for value in ("https://playerok.com.evil/products/aaaaaaaaaaaa-x", "https://user@playerok.com/products/aaaaaaaaaaaa-x",
+                      "https://playerok.com/users/aaaaaaaaaaaa-x", "https://playerok.com/products/aaaaaaaaaaaa-x/extra",
+                      "https://playerok.com/products/aaaaaaaaaaaa-%2F", "wrong", "file:///products/aaaaaaaaaaaa-x"):
+            with self.assertRaises(ValueError):
+                asyncio.run(preview(A, "own-item", value))
+        self.client.get_public_item_summary.assert_not_awaited()
+        with self.assertRaises(ValueError):
+            asyncio.run(preview(A, "foreign", rival))
+        pair = asyncio.run(preview(A, "own-item", "https://playerok.com/products/aaaaaaaaaaaa-x"))
+        self.assertEqual(pair["competitor"]["id"], rival)
+        self.assertEqual(len(self.scope.competitor_watches()), 1)
+        with self.assertRaises(ValueError):
+            asyncio.run(confirm(B, pair["confirmation_token"]))
+        saved = asyncio.run(confirm(A, pair["confirmation_token"]))
+        rule = self.scope.competitor_price_rule_get(saved["watch_id"])
+        self.assertEqual(rule["own_item_id"], "own-item")
+        self.assertFalse(rule["auto_apply"])
+        with self.assertRaises(ValueError):
+            asyncio.run(confirm(A, pair["confirmation_token"]))
+        pair = asyncio.run(preview(A, "own-item", rival))
+        with self.assertRaisesRegex(ValueError, "duplicate_link"):
+            asyncio.run(confirm(A, pair["confirmation_token"]))
+        self.assertEqual(rule, self.scope.competitor_price_rule_get(saved["watch_id"]))
+        data["quantity"] = {}
+        with self.assertRaises(ValueError):
+            asyncio.run(preview(A, "own-item", rival))
+        self.assertFalse(self.client.edits)
+
+    def test_cost_preview_atomic_and_scoped_with_zero_and_missing(self):
+        from unittest.mock import AsyncMock
+
+        self.service._local_previews = {}
+        single = self.service.miniapp_item_cost_set
+        preview = self.service.miniapp_cost_preview
+        confirm = self.service.miniapp_cost_confirm
+        asyncio.run(single(A, "own-item", "0"))
+        self.assertEqual(self.scope.catalog_item_cost_defaults(), {"own-item": 0})
+        rows = [{"id": "own-item", "cost_price": "3,45"}, {"id": "second", "cost_price": "0"}]
+        with self.assertRaises(ValueError):
+            asyncio.run(preview(A, rows))
+        for bad in ("1.001", "1e3", "-1", "", None, True, "NaN"):
+            with self.assertRaises(ValueError):
+                asyncio.run(preview(A, [{"id": "own-item", "cost_price": bad}]))
+        with self.assertRaises(ValueError):
+            asyncio.run(preview(A, rows[:1] * 2))
+        self.client.get_item = AsyncMock(side_effect=lambda key: {"id": key, "name": "Same"})
+        batch = asyncio.run(preview(A, rows))
+        self.assertEqual([r["old_cost"] for r in batch["items"]], [0, None])
+        with self.assertRaises(ValueError):
+            asyncio.run(confirm(B, batch["confirmation_token"]))
+        asyncio.run(single(A, "second", "8"))
+        with self.assertRaisesRegex(ValueError, "stale_cost"):
+            asyncio.run(confirm(A, batch["confirmation_token"]))
+        self.assertEqual(self.scope.catalog_item_cost_defaults(), {"own-item": 0, "second": 8})
+        batch = asyncio.run(preview(A, rows))
+        asyncio.run(confirm(A, batch["confirmation_token"]))
+        self.assertEqual(self.scope.catalog_item_cost_defaults(), {"own-item": 3.45, "second": 0})
+        self.assertEqual(self.scope.bind(self.connection_b).catalog_item_cost_defaults(), {})
+        asyncio.run(single(A, "second", None))
+        self.assertIsNone(self.scope.catalog_item_cost("second"))
+        self.assertFalse(self.client.edits)
+
+    def test_quantity_invalidates_cached_competitor_or_own_price(self):
+        from unittest.mock import AsyncMock, patch
+
+        for method in ("get_public_item_summary", "get_item"):
+            result = {"quantity": {}, "price": 80, "status": "ACTIVE"}
+            with patch.object(self.client, method, AsyncMock(return_value=result)):
+                row = asyncio.run(self.service.miniapp_competitor_recommendations(A))["items"][0]
+                self.assertEqual(row["status"], "unavailable")
+                self.assertIn("Playerok", row["message"])
+                with self.assertRaisesRegex(ValueError, "Playerok"):
+                    asyncio.run(self.service.miniapp_competitor_apply(A, self.watch_id))
+        self.assertEqual(self.client.edits, [])
+        self.assertEqual(self.scope.price_list(10), [])
+
     def test_recommendation_uses_fresh_own_price_and_cached_competitor_price(self):
         result = asyncio.run(self.service.miniapp_competitor_recommendations(A))
         item = result["items"][0]

@@ -17,6 +17,7 @@ from decimal import Decimal, InvalidOperation
 
 from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
 from bot.replies import GENERIC_ERROR, Reply
+from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item
 from core.connections import (ClientForbidden, ClientItemNotFound, ClientRateLimited,
                               ClientTransientError, ClientValidationError, ConnectionNotFound)
 from core.permissions import AccessDenied, Feature
@@ -108,9 +109,13 @@ class ListingDialogMixin:
             if connection_id != int(state.data.get("connection_id", 0)):
                 return Reply("Активное подключение изменилось. Откройте выбор товаров заново.")
             item_id = str(items[position].get("id") or "")
+            if is_quantity_item(items[position]):
+                return Reply(QUANTITY_ITEM_NOTICE)
             if not item_id:
                 return Reply("Playerok не вернул ID карточки. Выберите другую.")
             snapshot = await client.get_recreate_snapshot(item_id)  # повторная проверка владения внутри адаптера
+            if is_quantity_item(snapshot):
+                return Reply(QUANTITY_ITEM_NOTICE)
             blockers = [str(x) for x in (snapshot.get("blockers") or [])
                         if str(x) not in {"нет даты approvalDate", "у товара нет доступных фотографий"}]
             if blockers:
@@ -314,6 +319,8 @@ class ListingDialogMixin:
                 return Reply("Не удалось восстановить выбранный товар или количество.")
             interval = state.data.get("interval")
             key = "tg_" + secrets.token_hex(8)
+            if is_quantity_item(snapshot):
+                return Reply(QUANTITY_ITEM_NOTICE)
             base_name = str(snapshot.get("name") or "Копия")[:115].rstrip()
             rule = {
                 "enabled": True, "key": key,
@@ -466,6 +473,8 @@ class ListingDialogMixin:
                     return self._dialog_reply(str(error))
                 stage = "load_copy_snapshot"
                 snapshot = await client.get_recreate_snapshot(item_id)
+                if is_quantity_item(snapshot):
+                    return Reply(QUANTITY_ITEM_NOTICE)
                 item_id = str(snapshot.get("id") or item_id)
                 blockers = [str(item) for item in (snapshot.get("blockers") or [])
                             if str(item) != "нет даты approvalDate"]
@@ -761,6 +770,8 @@ class ListingDialogMixin:
             if payload.get("step") != expected_step:
                 return Reply("Сначала завершите заполнение и проверьте предпросмотр.")
             clone_snapshot = payload.get("clone_snapshot") if payload.get("mode") == "copy" else None
+            if is_quantity_item(clone_snapshot):
+                return Reply(QUANTITY_ITEM_NOTICE)
             fingerprint_payload = payload
             if isinstance(clone_snapshot, dict):
                 fingerprint_payload = {
@@ -856,7 +867,9 @@ class ListingDialogMixin:
                     cost_warning = "\n⚠️ Карточка создана, но себестоимость не сохранилась. Укажите её в разделе прибыли."
                     log.error("catalog_item_cost_save: %s", type(cost_error).__name__)
             publish_result = ""
-            if publish:
+            if publish and is_quantity_item(created):
+                publish_result = QUANTITY_ITEM_NOTICE
+            elif publish:
                 try:
                     free_id = await client.free_priority_status(item_id, payload.get("price") or (clone_snapshot or {}).get("price"))
                     if not free_id:

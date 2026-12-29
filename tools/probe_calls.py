@@ -1,20 +1,17 @@
 """Живая проверка запросов Playerok с вашей машины: какие вызовы дают 403 и почему.
 Запуск: python -m tools.probe_calls
-Токен вводится скрыто (getpass), нигде не сохраняется и не печатается. Результат можно присылать целиком."""
+API-ключ вводится скрыто (getpass), нигде не сохраняется и не печатается. Результат можно присылать целиком."""
 from __future__ import annotations
 
 import asyncio
 import getpass
 import re
 
-HEADERS_OURS = {"Apollo-Require-Preflight": "true"}
 
 
 def _short(error: BaseException) -> str:
-    text = " ".join(str(error).split())
-    text = re.sub(r"[A-Za-z0-9_\-\.]{40,}", "[скрыто]", text)           # длинные токены/хеши
     status = getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
-    return f"{type(error).__module__}.{type(error).__name__} status={status} :: {text[:260]}"
+    return f"{type(error).__module__}.{type(error).__name__} status={status}"
 
 
 async def _try(label: str, call) -> object | None:
@@ -39,10 +36,11 @@ def _item_info(item) -> str:
             f"    способ получения: id={g(ob, 'id')} name={g(ob, 'name')!r}")
 
 
-async def run(token: str, headers: dict | None, title: str) -> None:
+async def run(key: str) -> None:
     from PlayerokAPI import Account
-    print(f"\n=== {title} ===")
-    async with Account(token=token, headers=headers) as acc:
+    from playerok.auth import api_key_from_secret
+    async with Account(api_key=api_key_from_secret(key), retries=0, rate_limit=None) as acc:
+        acc.http.client.follow_redirects = False
         me = await _try("get_me", acc.get_me)
         my_id = str(getattr(me, "id", "") or "")
         await _try("get_balance", acc.get_balance)
@@ -92,12 +90,11 @@ async def main() -> None:
     except ImportError:
         print("PlayerokAPI не установлена")
         return
-    token = getpass.getpass("Токен Playerok (ввод скрыт): ").strip()
+    token = getpass.getpass("API-ключ Playerok (ввод скрыт): ").strip()
     if not token:
         return
-    await run(token, dict(HEADERS_OURS), "С заголовками бота (как сейчас)")
-    await run(token, None, "Заголовки SDK по умолчанию")
-    print("\nГотово. Токен нигде не сохранён.")
+    await run(token)
+    print("\nГотово. API-ключ нигде не сохранён.")
 
 
 if __name__ == "__main__":

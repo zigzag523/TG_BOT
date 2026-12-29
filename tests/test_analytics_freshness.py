@@ -78,6 +78,20 @@ class BaseAnalytics(Base, unittest.IsolatedAsyncioTestCase):
 
 
 class AnalyticsCacheFreshnessTests(BaseAnalytics):
+    async def test_partial_conversion_uses_only_matching_pairs(self):
+        self.client.items = [{"id": "a"}, {"id": "b", "views_counter": 600},
+                             {"id": "c", "deals_counter": 99}]
+
+        async def detail(key):
+            return {"id": "a", "views_counter": 400, "deals_counter": 1}
+
+        self.client.get_item = detail
+        result = await self.svc.miniapp_analytics(A)
+        self.assertIsNone(result["conversion_percent"])
+        self.assertEqual(result["conversion_sample"], {"count": 1, "percent": 0.25})
+        self.assertEqual(result["top_items"][1]["conversion_percent"], 0.25)
+        self.assertIsNone(result["top_items"][0]["conversion_percent"])
+
     async def test_stale_snapshot_is_not_presented_as_fresh(self):
         self.seed_catalog(synced_ago=timedelta(hours=2), metrics_ago=timedelta(hours=2))
         result = await self.svc.miniapp_analytics(A)

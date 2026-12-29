@@ -251,6 +251,10 @@ class RecoveryFlowTests(Base):
 
         class Client:
             messages = []
+
+            async def get_deal(self, deal_id):
+                return {"id": deal_id, "status": "PAID", "direction": "OUT", "quantity": None}
+
             async def send_message(self, chat_id, text):
                 self.messages.append((chat_id, text))
 
@@ -282,6 +286,10 @@ class RecoveryFlowTests(Base):
 
         class Client:
             sends = 0
+
+            async def get_deal(self, deal_id):
+                return {"id": deal_id, "status": "PAID", "direction": "OUT", "quantity": None}
+
             async def send_message(self, chat_id, text):
                 self.sends += 1
                 raise RuntimeError("connection reset after request")

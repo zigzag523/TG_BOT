@@ -14,7 +14,7 @@ from playerok.listener import ListenerManager
 
 from tests.base import A, B
 from tests.test_bot_service import ServiceBase
-from tests.test_connect_flow import CODE, EMAIL, TOKEN, FakeAuth
+from tests.test_connect_flow import KEY as TOKEN
 
 
 def deal(i, status, direction="OUT", price=100.0, name="Товар"):
@@ -120,6 +120,24 @@ class ListenerBase(ServiceBase, unittest.IsolatedAsyncioTestCase):
 
 
 class TestListener(ListenerBase):
+    async def test_quantity_recorded_and_notified_without_automation(self):
+        from unittest.mock import AsyncMock
+
+        self.give(A, Plan.ULTRA, 30)
+        self.lm.notifier = AsyncMock()
+        self.lm.customer_delivery = AsyncMock()
+        self.lm.auto_replies = AsyncMock()
+        self.lm.auto_confirm = AutoConfirm()
+        await self.lm.auto_confirm.set_enabled(self.perms.authorize(A, Feature.AUTO_CONFIRM), True)
+        paid = dict(deal("bulk", "PAID"), quantity={"quantity": 2}, item_id="i", chat_id="chat")
+        self.factory.runs["tokA"] = [[paid]]
+        await self.lm.start(self.ctx[A], self.cid[A])
+        self.assertTrue(await until(lambda: self.lm.notifier.on_deal.await_count > 0))
+        self.assertEqual(self.ctx[A].scope.get_deal_by_playerok_id("bulk").status, "PAID")
+        self.lm.customer_delivery.handle.assert_not_awaited()
+        self.lm.auto_replies.handle_paid.assert_not_awaited()
+        self.assertEqual(self.factory.clients["tokA"].deals["bulk"]["status"], "PAID")
+
     async def test_real_delivery_triggers_paid_reply_then_sent_and_auto_confirm(self):
         self.give(A, Plan.ULTRA, 30)
         ctx = self.perms.authorize(A, Feature.AUTO_CONFIRM)
@@ -393,11 +411,10 @@ class TestListener(ListenerBase):
     async def test_connect_flow_starts_listener_and_disconnect_stops_it(self):
         self.give(5001, Plan.START)
         self.factory.runs[TOKEN] = [[deal("n1", "PAID", price=40), deal("n1", "CONFIRMED", price=40)]]
-        svc = BotService(self.repo, self.perms, self.users, self.lic, self.mgr, self.config, auth=FakeAuth(),
+        svc = BotService(self.repo, self.perms, self.users, self.lic, self.mgr, self.config,
                          listeners=self.lm)
         svc.connect_begin(5001)
-        await svc.connect_input(5001, EMAIL)
-        self.assertIn("✅", (await svc.connect_input(5001, CODE)).text)
+        self.assertIn("✅", (await svc.connect_input(5001, TOKEN)).text)
         uid = self.repo.find_user_by_telegram_id(5001).id
         scope = self.repo.scope(uid)
         self.assertTrue(await until(lambda: (scope.get_deal_by_playerok_id("n1") is not None

@@ -3,15 +3,8 @@
 Причина: две кнопки в ответах сервиса формировали неполный callback_data MenuCb: отсутствовало пустое поле arg.
 Теперь используются полные callback-строки m:conn:connect: и m:acc:list:. Старые кнопки m:conn:connect и m:acc:list также поддерживаются.
 
-После полной замены папки проекта проверьте версию командой /connect_status: stage55-account-callback-fix.
 Не удаляйте свой .env, assistant.db и secret_store при обновлении — перенесите их из старого каталога в новую установку, если распаковываете проект в чистую папку.
 
-
-Исправление OTP (stage56):
-- PlayerokAPI зафиксирован на 0.3.0. Версия 0.2.0 использует старый
-  acc.auth -> /rest-api/public/auth/send-otp, который в актуальной схеме
-  Playerok отвечает HTTP 500.
-- OTP отправляется через acc.auth_service -> sapi.playerok.com/auth/v1/auth/send-otp.
-- Не устанавливайте зависимости из старого requirements.txt и проверьте
-  `python -m pip show PlayerokAPI`: Version должна быть 0.3.0.
-- Версия приложения: `stage56-playerok-auth-service-030` (`/connect_status`).
+PlayerokAPI 0.6.1 использует API-ключи. В Mini App → Аккаунт выберите
+«Заменить ключ» у нужного подключения и введите ключ из профиля Playerok.
+Не отключайте аккаунт перед заменой. Подробнее — docs/SETUP.md.

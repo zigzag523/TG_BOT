@@ -12,7 +12,13 @@ export function renderWallet() {
   }
   view.innerHTML = `${pageHeader("Финансы магазина", "Кошелёк", "Все движения средств в одном месте: поступления, списания, комиссии и статус каждой операции.")}
     <section class="wallet-intro panel"><div class="wallet-intro-icon" aria-hidden="true">₽</div><div><strong>История операций Playerok</strong><p>Это режим просмотра. Панель не отправляет платежи, не выводит деньги и не меняет баланс.</p></div></section>
-    <section class="panel wallet-panel"><div class="section-head wallet-heading"><div><div class="section-title">Движение средств</div><div class="section-note">История загружается напрямую из подключённого аккаунта</div></div><button id="seller-transactions-refresh" class="btn btn-quiet">Обновить</button></div><div id="seller-transactions-content" aria-live="polite"><div class="loading-inline"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div></div><div class="muted">Подключаемся к истории кошелька Playerok…</div></div></div></section>`;
+    <section class="panel wallet-panel"><div class="section-head wallet-heading"><div><div class="section-title">Движение средств</div><div class="section-note">История загружается напрямую из подключённого аккаунта</div></div><button id="seller-transactions-refresh" class="btn btn-quiet">Обновить</button></div><div id="seller-transactions-content" aria-live="polite"><div class="loading-inline"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="muted">Подключаемся к истории кошелька Playerok…</div></div></div></section>`;
+  state.sellerTransactionsLoading = false;
+  state.sellerTransactions = [];
+  state.sellerTransactionsCursor = null;
+  state.sellerTransactionsHasNext = false;
+  state.sellerTransactionsLoaded = false;
+  state.sellerTransactionsStale = false;
   state.sellerTransactionsFilter = "all";
   const refresh = document.getElementById("seller-transactions-refresh");
   refresh.addEventListener("click", () => loadSellerTransactions(false));
@@ -57,6 +63,7 @@ export function walletStatusLabel(status) {
 export function walletSummary(rows) {
   const summary = { inflow: 0, outflow: 0, fees: 0, invalid: 0 };
   rows.forEach((transaction) => {
+    if (transaction.status !== "CONFIRMED") return;
     const amount = walletAmount(transaction.value);
     const fee = walletAmount(transaction.fee);
     const direction = walletDirection(transaction);
@@ -99,7 +106,7 @@ export function renderWalletTransactions() {
     ? `<div class="wallet-warning">${esc(state.sellerTransactionsWarning || "Playerok временно недоступен. Показана последняя сохранённая история.")}</div>` : "";
   const emptyHtml = loading ? `<div class="loading-inline"><div class="loader"></div><div class="muted">Загружаем историю операций…</div></div>`
     : `<div class="empty-state"><div class="empty-icon">↔</div><strong>${state.sellerTransactionsError ? "История пока недоступна" : "Операций пока нет"}</strong><div>${state.sellerTransactionsErrorCode === "playerok_wallet_history_forbidden" ? "Playerok запрещает чтение полного журнала операций для этого аккаунта. Доступный и замороженный баланс запрашиваются отдельно и не заменяют историю." : state.sellerTransactionsError ? "Проверьте подключение Playerok и повторите загрузку." : "Когда в кошельке появятся пополнения, продажи или списания, они отобразятся здесь."}</div></div>`;
-  box.innerHTML = `${warningHtml}${errorHtml}${rows.length ? `<div class="kpi-grid wallet-summary-grid">${metric("Поступило · загружено", money(summary.inflow), "kpi-green")}${metric("Списано · загружено", money(summary.outflow), "kpi-violet")}${metric("Комиссии · загружено", money(summary.fees), "kpi-cyan")}</div><div class="wallet-list-toolbar"><span>${countText}</span><div class="wallet-filters" role="group" aria-label="Фильтр операций"><button type="button" data-wallet-filter="all" aria-pressed="${state.sellerTransactionsFilter === "all"}">Все</button><button type="button" data-wallet-filter="in" aria-pressed="${state.sellerTransactionsFilter === "in"}">Поступления</button><button type="button" data-wallet-filter="out" aria-pressed="${state.sellerTransactionsFilter === "out"}">Списания</button></div></div>${transactionRows || `<div class="empty-state wallet-filter-empty">В этой категории пока нет загруженных операций.</div>`}` : emptyHtml}${summary.invalid ? `<div class="muted wallet-note">Не удалось распознать сумму или комиссию в ${number(summary.invalid)} полях. Такие значения не включены в итоги.</div>` : ""}${state.sellerTransactionsHasNext ? `<div class="wallet-more-row"><button type="button" id="seller-transactions-more" class="btn" ${state.sellerTransactionsLoading ? "disabled" : ""}>${state.sellerTransactionsLoading ? "Загружаем…" : "Показать ещё операции"}</button></div>` : ""}<div class="muted wallet-note">Данные только для просмотра. Платёжные реквизиты и конфиденциальные данные не отображаются.</div>`;
+  box.innerHTML = `${warningHtml}${errorHtml}${rows.length ? `<div class="kpi-grid wallet-summary-grid">${metric("Поступило · загружено", money(summary.inflow), "kpi-green")}${metric("Списано · загружено", money(summary.outflow), "kpi-violet")}${metric("Комиссии · загружено", money(summary.fees), "kpi-cyan")}</div><div class="wallet-list-toolbar"><span>${countText}</span><div class="wallet-filters" role="group" aria-label="Фильтр операций"><button type="button" data-wallet-filter="all" aria-pressed="${state.sellerTransactionsFilter === "all"}">Все</button><button type="button" data-wallet-filter="in" aria-pressed="${state.sellerTransactionsFilter === "in"}">Поступления</button><button type="button" data-wallet-filter="out" aria-pressed="${state.sellerTransactionsFilter === "out"}">Списания</button></div></div>${transactionRows || `<div class="empty-state wallet-filter-empty">В этой категории пока нет загруженных операций.</div>`}` : emptyHtml}${summary.invalid ? `<div class="muted wallet-note">Не удалось распознать сумму или комиссию в ${number(summary.invalid)} полях. Такие значения не включены в итоги.</div>` : ""}${state.sellerTransactionsHasNext ? `<div class="wallet-more-row"><button type="button" id="seller-transactions-more" class="btn" ${state.sellerTransactionsLoading ? "disabled" : ""}>${state.sellerTransactionsLoading ? "Загружаем…" : "Показать ещё операции"}</button></div>` : ""}<div class="muted wallet-note">В итогах только подтверждённые операции из загруженных страниц. Данные только для просмотра. Платёжные реквизиты и конфиденциальные данные не отображаются.</div>`;
   box.querySelectorAll("[data-wallet-filter]").forEach((button) => button.addEventListener("click", () => {
     state.sellerTransactionsFilter = button.dataset.walletFilter || "all";
     renderWalletTransactions();
@@ -123,6 +130,7 @@ export async function loadSellerTransactions(append) {
   renderWalletTransactions();
   try {
     const data = await api(`/api/seller/transactions${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+    if (box !== document.getElementById("seller-transactions-content")) return;
     const incoming = Array.isArray(data.items) ? data.items : [];
     const combined = append ? state.sellerTransactions.concat(incoming) : incoming;
     const seen = new Set();
@@ -143,11 +151,20 @@ export async function loadSellerTransactions(append) {
     state.sellerTransactionsErrorCode = "";
     state.sellerTransactionsLoaded = true;
   } catch (error) {
+    if (box !== document.getElementById("seller-transactions-content")) return;
+    if (error.status === 401 || error.status === 403) {
+      state.sellerTransactions = [];
+      state.sellerTransactionsHasNext = false;
+      state.sellerTransactionsFailedAppend = false;
+      state.sellerTransactionsStale = false;
+    }
     state.sellerTransactionsError = error.message || "Не удалось загрузить историю кошелька.";
     state.sellerTransactionsErrorCode = error.code || "";
   } finally {
-    state.sellerTransactionsLoading = false;
-    renderWalletTransactions();
+    if (box === document.getElementById("seller-transactions-content")) {
+      state.sellerTransactionsLoading = false;
+      renderWalletTransactions();
+    }
   }
 }
 
@@ -180,14 +197,16 @@ export async function loadSellerReviews(append) {
   try {
     const cursor = append ? state.sellerReviewsCursor : null;
     const data = await api(`/api/seller/reviews${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
-    state.sellerReviews = append ? state.sellerReviews.concat(data.items || []) : (data.items || []);
-    state.sellerReviewsCursor = data.end_cursor; state.sellerReviewsHasNext = Boolean(data.has_next);
-    const rows = state.sellerReviews.map((review) => `<article class="chat-message"><div class="metric-row"><strong>${"★".repeat(Math.max(0, Math.min(5, Number(review.rating) || 0)))}${"☆".repeat(5 - Math.max(0, Math.min(5, Number(review.rating) || 0)))}</strong><span class="muted">${esc(date(review.created_at))}</span></div><div>${esc(review.text || "Отзыв без текста")}</div><div class="muted">${esc(review.item_name || "Товар не указан")} · ${esc(review.buyer_username || "Покупатель")}</div></article>`).join("");
-    box.innerHTML = `${data.stale ? `<div class="muted">${esc(data.warning || "Показаны сохранённые отзывы; обновление API временно недоступно.")}</div>` : ""}${data.sync_status?.synced_at ? `<div class="muted">Последняя локальная синхронизация: ${esc(timestamp(data.sync_status.synced_at))}</div>` : ""}<div class="kpi-grid">${metric("Отзывов в API", number(data.total ?? state.sellerReviews.length))}${metric("Средняя оценка страницы", data.average_rating_page == null ? "—" : `${data.average_rating_page} / 5`)}</div>${data.invalid_rating_count ? `<div class="muted">В ${number(data.invalid_rating_count)} отзывах рейтинг не распознан; они не включены в среднюю оценку.</div>` : ""}${rows || `<div class="empty-state">Отзывы пока не вернулись из Playerok.</div>`}${state.sellerReviewsHasNext ? `<button id="seller-reviews-more" class="btn btn-quiet">Загрузить ещё</button>` : ""}`;
+    if (box !== document.getElementById("seller-reviews-content")) return;
+    const unique = new Map((append ? state.sellerReviews : []).map(row => [row.id, row]));
+    for (const row of data.items || []) if (row.id) unique.set(row.id, row);
+    state.sellerReviews = Array.from(unique.values());
+    state.sellerReviewsCursor = data.end_cursor; state.sellerReviewsHasNext = Boolean(data.has_next && data.end_cursor && data.end_cursor !== cursor);
+    const rows = state.sellerReviews.map((review) => `<article class="chat-message"><div class="metric-row"><strong>${review.rating == null ? "Без оценки" : esc(String(review.rating)) + " / 5 ★"}</strong><span class="muted">${esc(date(review.created_at))}</span></div><div>${esc(review.text || "Отзыв без текста")}</div><div class="muted">${esc(review.item_name || "Товар не указан")} · ${esc(review.buyer_username || "Покупатель")}</div></article>`).join("");
+    box.innerHTML = `${data.stale ? `<div class="muted">${esc(data.warning || "Показаны сохранённые отзывы; обновление API временно недоступно.")}</div>` : ""}${data.sync_status?.synced_at ? `<div class="muted">Последняя локальная синхронизация: ${esc(timestamp(data.sync_status.synced_at))}</div>` : ""}<div class="kpi-grid">${metric("Загружено опубликованных", number(state.sellerReviews.length))}${metric("Средняя оценка страницы", data.average_rating_page == null ? "—" : `${data.average_rating_page} / 5`)}</div>${data.invalid_rating_count ? `<div class="muted">В ${number(data.invalid_rating_count)} отзывах рейтинг не распознан; они не включены в среднюю оценку.</div>` : ""}${rows || `<div class="empty-state">Отзывы пока не вернулись из Playerok.</div>`}${state.sellerReviewsHasNext ? `<button id="seller-reviews-more" class="btn btn-quiet">Загрузить ещё</button>` : ""}`;
     document.getElementById("seller-reviews-more")?.addEventListener("click", () => loadSellerReviews(true));
    } catch (error) {
-    const transient = isTransientHttpError(error);
-    box.innerHTML = `<div class="error-panel">${esc(error.message)}${transient ? " Временная ошибка Mini App или API Playerok; безопасное чтение уже повторялось автоматически. Повторите позже." : ""}</div><button id="seller-reviews-retry" class="btn btn-quiet">Повторить загрузку отзывов</button>`;
+    box.innerHTML = `<div class="error-panel">${esc(error.message)}${isTransientHttpError(error) ? " Повторите запрос позже." : ""}</div><button id="seller-reviews-retry" class="btn btn-quiet">Повторить загрузку отзывов</button>`;
     document.getElementById("seller-reviews-retry")?.addEventListener("click", () => loadSellerReviews(false));
   }
 }

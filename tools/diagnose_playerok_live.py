@@ -20,7 +20,6 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
-HEADERS = {"Apollo-Require-Preflight": "true"}
 PAUSE_SECONDS = 1.4
 
 _METRIC_RE = re.compile(
@@ -196,34 +195,6 @@ def _record_id(obj: Any) -> str | None:
     return str(value) if value else None
 
 
-def _restore_cookies(account: Any, cookie_rows: list[dict[str, Any]]) -> None:
-    """Восстанавливает только access/refresh так же, как PlayerokClientFactory."""
-    from http.cookiejar import Cookie
-
-    http_client = getattr(getattr(account, "http", None), "client", None)
-    jar = getattr(getattr(http_client, "cookies", None), "jar", None)
-    if jar is None:
-        return
-    for row in cookie_rows:
-        name, value = row.get("name"), row.get("value")
-        domain, path = row.get("domain"), row.get("path")
-        if name not in {"access", "refresh"} or not isinstance(value, str) or not value:
-            continue
-        if not isinstance(domain, str) or not (domain == "playerok.com" or domain.endswith(".playerok.com")):
-            continue
-        if not isinstance(path, str) or not path.startswith("/"):
-            path = "/"
-        expires = row.get("expires")
-        expires = expires if isinstance(expires, int) else None
-        jar.set_cookie(Cookie(
-            version=0, name=name, value=value, port=None, port_specified=False,
-            domain=domain, domain_specified=True, domain_initial_dot=domain.startswith("."),
-            path=path, path_specified=True, secure=bool(row.get("secure")),
-            expires=expires, discard=expires is None, comment=None, comment_url=None,
-            rest={}, rfc2109=False,
-        ))
-
-
 async def run(credentials: str) -> None:
     try:
         from PlayerokAPI import Account
@@ -231,20 +202,8 @@ async def run(credentials: str) -> None:
         print("PlayerokAPI не установлен. Выполните: pip install -r requirements.txt")
         return
 
-    token = credentials
-    cookie_rows: list[dict[str, Any]] = []
-    try:
-        payload = __import__("json").loads(credentials)
-    except (TypeError, ValueError):
-        payload = None
-    if isinstance(payload, dict) and payload.get("__playerok_session_v1__") == 1:
-        token = payload.get("token")
-        raw = payload.get("cookies")
-        if isinstance(raw, list):
-            cookie_rows = [row for row in raw if isinstance(row, dict)]
-        if not isinstance(token, str) or not token.strip():
-            print("Сохранённая сессия имеет неверный формат.")
-            return
+    from playerok.auth import api_key_from_secret
+    key = api_key_from_secret(credentials)
 
     try:
         sdk_version = version("PlayerokAPI")
@@ -253,8 +212,8 @@ async def run(credentials: str) -> None:
     print(f"Python: {sys.version.split()[0]} | PlayerokAPI: {sdk_version}")
     print("Режим: только чтение; максимум 3 записи на страницу; задержка между вызовами.")
 
-    async with Account(token=token, headers=dict(HEADERS), retries=0, rate_limit=None) as account:
-        _restore_cookies(account, cookie_rows)
+    async with Account(api_key=key, retries=0, rate_limit=None) as account:
+        account.http.client.follow_redirects = False
         probe = Probe()
 
         print("\n=== 1. Доступ и доступные SDK-методы ===")
@@ -543,13 +502,13 @@ async def main() -> int:
         return 1
     print("Выберите источник сессии:")
     print("  1 — взять уже подключённый аккаунт из зашифрованного хранилища бота (рекомендуется)")
-    print("  2 — вручную ввести token/JSON-сессию (ввод будет скрыт)")
+    print("  2 — вручную ввести API-ключ (ввод будет скрыт)")
     choice = input("Выбор [1]: ").strip() or "1"
     try:
         if choice == "1":
             credentials = _load_connected_credentials()
         elif choice == "2":
-            credentials = getpass.getpass("Секрет сессии Playerok (ввод скрыт): ").strip()
+            credentials = getpass.getpass("API-ключ Playerok (ввод скрыт): ").strip()
         else:
             print("Неизвестный вариант.")
             return 1

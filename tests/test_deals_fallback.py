@@ -169,13 +169,16 @@ class DealsFallbackTests(unittest.TestCase):
                               "pageInfo": {"hasNextPage": False, "endCursor": None},
                               "totalCount": 1}}
 
-        account = NS(deals=NS(), graphql=NS(execute=execute))
+        async def get_me():
+            return NS(id="seller")
+
+        account = NS(deals=NS(), graphql=NS(execute=execute), get_me=get_me)
         page = asyncio.run(PlayerokClient(account, contextlib.AsyncExitStack()).list_my_deals(first=20))
         self.assertEqual(len(page["items"]), 1)
         self.assertEqual(page["items"][0]["refund_at"], "2026-12-03T09:10:11Z")
         self.assertEqual(page["items"][0]["chat_id"], "chat-3")
         self.assertIn("updatedAt", calls[0][0])
-        self.assertEqual(calls[0][1]["filter"], {"direction": "OUT"})
+        self.assertEqual(calls[0][1]["filter"], {"direction": "OUT", "userId": "seller"})
         self.assertTrue(calls[0][3])
 
     def test_refund_timestamp_is_extracted_from_deal_event_log(self):

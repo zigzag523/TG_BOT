@@ -5,10 +5,16 @@
 import { api, date, esc, metric, money, number, pageHeader, showError, state, statusName, timestamp, view } from "../core.js";
 import { downloadFinanceCsv } from "./operations.js";
 
+const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
+const failedNote = "Неудачные сделки (FAILED) учитываются отдельно от возвратов. Их стоимость не входит в выручку. Если даты завершения нет, для истории используется дата обновления сделки.";
+
 export function renderAnalytics() {
+  const snapshot = state.bootstrap.dashboard.analytics_snapshot;
+  const preview = snapshot ? `<section class="panel"><div class="section-note">Локальный снимок от ${esc(timestamp(snapshot.collected_at))}. Данные могут быть устаревшими.</div>
+    <div class="kpi-grid">${metric("Карточек в снимке", number(snapshot.items))}${metric("Просмотры", number(snapshot.views))}${metric("Сделки", number(snapshot.deals))}</div></section>` : "";
   view.innerHTML = `
-    ${pageHeader("Показатели и данные", "Аналитика", "Показатели карточек формируются из текущего ответа Playerok. Финансовые данные берутся только из локальной истории сделок.")}
-    <div id="analytics-results"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Анализируем магазин</div><div class="muted">Получаем счётчики и сравниваем с предыдущим замером</div></section></div>`;
+    ${pageHeader("Показатели и данные", "Аналитика", "Показатели карточек берутся из снимка каталога или ответа Playerok. Финансовые данные берутся только из локальной истории сделок.")}
+    <div id="analytics-preview">${preview}</div><div id="analytics-results"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Анализируем магазин</div><div class="muted">Получаем счётчики и сравниваем с предыдущим замером</div></section></div>`;
   loadAnalytics();
 }
 
@@ -16,6 +22,7 @@ export async function waitForAnalyticsJob(jobId, container) {
   const startedAt = Date.now();
   while (Date.now() - startedAt < 45 * 60 * 1000) {
     await new Promise((resolve) => window.setTimeout(resolve, 1800));
+    if (container && container.isConnected === false) return null;
     const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`, { timeoutMs: 10000 });
     if (job.status === "running") {
       if (container && container.isConnected) {
@@ -36,6 +43,8 @@ export async function loadAnalytics() {
   try {
     const started = await api("/api/analytics/jobs", { method: "POST", body: {}, timeoutMs: 10000 });
     const data = await waitForAnalyticsJob(started.job_id, container);
+    if (!data || container.isConnected === false) return;
+    document.getElementById("analytics-preview")?.replaceChildren?.();
     state.analytics = data;
     const cacheAge = Number.isFinite(Number(data.catalog_cache_age_seconds)) ? Number(data.catalog_cache_age_seconds) : null;
     const freshness = data.catalog_source === "snapshot_cache"
@@ -46,7 +55,7 @@ export async function loadAnalytics() {
       const age = item.age_days == null ? "Возраст неизвестен" : `На площадке ${number(item.age_days)} дн.`;
       const dateLabel = item.published_at ? `Опубликована: ${date(item.published_at)}` : item.created_at ? `Создана: ${date(item.created_at)}` : "Дата карточки не указана";
       const viewsLabel = item.views == null ? "—" : number(item.views);
-      const conversion = item.conversion_percent == null ? "Конверсия —" : `Конверсия ${number(item.conversion_percent)}%`;
+      const conversion = item.conversion_percent == null ? "Конверсия —" : `Конверсия ${conversionFormat.format(item.conversion_percent)}%`;
       const dealsLabel = item.deals == null ? "сделки —" : `${number(item.deals)} ${item.deals_source === "local_history" ? "локально найденных продаж" : "сделок"}`;
       return `<div class="metric-row"><div class="analytics-item-copy"><div class="metric-name">${String(index + 1).padStart(2, "0")} · ${esc(item.name)}</div><div class="muted">${esc(statusName(item.status))} · ${dealsLabel} · ${conversion} · ${esc(age)} · ${esc(dateLabel)} ${item.views_delta == null ? "" : `· просмотры ${item.views_delta >= 0 ? "+" : ""}${number(item.views_delta)}`}</div></div><div class="metric-value">${viewsLabel} <span class="muted">просм.</span></div></div>`;
     }).join("");
@@ -61,9 +70,13 @@ export async function loadAnalytics() {
       <div class="kpi-grid">${metric("Карточек", number(data.items_count))}${metric("Просмотры", data.views_total == null ? "Нет данных" : number(data.views_total), "kpi-cyan")}${metric("Сделки по карточкам", data.deals_total == null ? (Number(data.local_deals_total) > 0 ? `${number(data.local_deals_total)}*` : "Нет данных") : number(data.deals_total), "kpi-violet")}${metric("Истёкшие карточки", number(data.expired_count), "kpi-green")}</div>
       <div class="muted">Счётчики Playerok: просмотры ${number(data.views_known_count || 0)} из ${number(data.items_count || 0)} карточек, сделки ${number(data.deals_known_count || 0)}. Общая сумма показывается только при наличии данных по всем карточкам. Дополнительно локальная история содержит ${number(data.local_deals_total || 0)} подтверждённых продаж по ${number(data.local_deals_items_count || 0)} карточкам; они отмечены отдельно и не подменяют счётчик Playerok.${freshness}</div>
       <div class="section-head"><div class="section-title">Продажи и возвраты за всё время</div><div class="section-note">С момента первой синхронизации с ботом</div></div>
-      <section class="panel">${data.all_time ? `<div class="kpi-grid">${metric("Подтверждено", number(data.all_time.sales_count))}${metric("Выручка", money(data.all_time.revenue), "kpi-cyan")}${metric("Возвраты", `${number(data.all_time.refund_count)} · ${money(data.all_time.refund_amount)}`, "kpi-violet")}${metric("Отмены", `${number(data.all_time.cancellation_count)} · ${money(data.all_time.cancellation_amount)}`, "kpi-green")}</div><div class="metric-row"><span class="metric-name">Без цены · продажи / возвраты / отмены</span><strong>${number(data.all_time.missing_price)} / ${number(data.all_time.refund_missing_price)} / ${number(data.all_time.cancellation_missing_price)}</strong></div><div class="metric-row"><span class="metric-name">Оплачено, ожидает завершения</span><strong>${number(data.all_time.active_count)} · ${money(data.all_time.active_amount)}</strong></div>${data.all_time.net_profit == null ? "" : `<div class="metric-row"><span class="metric-name">Чистая прибыль за всё время</span><strong>${money(data.all_time.net_profit)}</strong></div>`}<div class="muted">${number(data.all_time.missing_price)} продаж без цены · ${number(data.all_time.missing_cost || 0)} продаж без себестоимости. Возвратов без даты: ${number(data.all_time.refund_unknown_date_count || 0)}; отмен без даты: ${number(data.all_time.cancellation_unknown_date_count || 0)}. Они учитываются в общем количестве, но не распределяются по периодам. Если цена отсутствовала в сохранённой сделке, она указана в счётчике «без цены» и не входит в денежную сумму. Это локальная история синхронизированных сделок, а не полный отчёт Playerok за период до подключения бота.</div>` : `<div class="empty-state">Финансовая сводка недоступна или скрыта в настройках статистики.</div>`}</section>
+      <section class="panel">${data.all_time ? `<div class="kpi-grid">${metric("Подтверждено", number(data.all_time.sales_count))}${metric("Выручка", money(data.all_time.revenue), "kpi-cyan")}${metric("Возвраты", `${number(data.all_time.refund_count)} · ${money(data.all_time.refund_amount)}`, "kpi-violet")}${metric("Неудачные сделки", `${number(data.all_time.cancellation_count)} · ${money(data.all_time.cancellation_amount)}`, "kpi-green")}</div><div class="metric-row"><span class="metric-name">Без цены · продажи / возвраты / неудачные сделки</span><strong>${number(data.all_time.missing_price)} / ${number(data.all_time.refund_missing_price)} / ${number(data.all_time.cancellation_missing_price)}</strong></div><div class="metric-row"><span class="metric-name">Оплачено, ожидает завершения</span><strong>${number(data.all_time.active_count)} · ${money(data.all_time.active_amount)}</strong></div>${data.all_time.net_profit == null ? "" : `<div class="metric-row"><span class="metric-name">Чистая прибыль за всё время</span><strong>${money(data.all_time.net_profit)}</strong></div>`}<div class="muted">${failedNote} ${number(data.all_time.missing_price)} продаж без цены · ${number(data.all_time.missing_cost || 0)} продаж без себестоимости. Возвратов без даты: ${number(data.all_time.refund_unknown_date_count || 0)}; неудачных сделок без даты: ${number(data.all_time.cancellation_unknown_date_count || 0)}. Они учитываются в общем количестве, но не распределяются по периодам. Если цена отсутствовала в сохранённой сделке, она указана в счётчике «без цены» и не входит в денежную сумму. Это локальная история синхронизированных сделок, а не полный отчёт Playerok за период до подключения бота.</div>` : `<div class="empty-state">Финансовая сводка недоступна или скрыта в настройках статистики.</div>`}</section>
       <div class="section-head"><div class="section-title">Конверсия карточек</div><div class="section-note">Сделки / просмотры</div></div>
-      <section class="panel"><div class="kpi-value">${data.conversion_percent == null ? "Нет данных" : `${number(data.conversion_percent)}%`}</div><div class="muted">${data.high_views_no_deals_count == null ? "Нельзя определить: Playerok не вернул оба счётчика просмотров и сделок." : `У ${number(data.high_views_no_deals_count)} карточек не менее 30 просмотров и пока нет сделок (учтены только карточки с обоими счётчиками).`}</div></section>
+      <section class="panel"><div class="kpi-value">${data.conversion_percent != null
+        ? `${conversionFormat.format(data.conversion_percent)}%`
+        : data.conversion_sample
+          ? `${conversionFormat.format(data.conversion_sample.percent)}% <span class="muted">по ${number(data.conversion_sample.count)} из ${number(data.items_count)} карточек с обоими счётчиками</span>`
+          : "Нет данных для расчёта"}</div><div class="muted">${data.high_views_no_deals_count == null ? "Нельзя определить: Playerok не вернул оба счётчика просмотров и сделок." : `У ${number(data.high_views_no_deals_count)} карточек не менее 30 просмотров и пока нет сделок (учтены только карточки с обоими счётчиками).`}</div></section>
       <div class="section-head"><div class="section-title">Рекомендации и прогноз</div><div class="section-note">Локальная аналитика</div></div>
       <section class="panel"><div id="seller-intelligence"><div class="loader"></div><div class="muted">Анализируем синхронизированные данные</div></div></section>
       <div class="section-head"><div class="section-title">Активность карточек</div><div class="section-note">Просмотры · топ ${chartItems.length}</div></div>
@@ -138,8 +151,9 @@ export async function loadFinancials(days) {
         ${metric("В ожидании", money(sales.waiting_total), "kpi-green")}
       </div>
       <div class="metric-row"><div class="metric-name">Возвраты</div><div class="metric-value">${number(data.refunds?.count)} · ${money(data.refunds?.amount)}</div></div>
-      <div class="metric-row"><div class="metric-name">Отмены</div><div class="metric-value">${number(data.cancellations?.count)} · ${money(data.cancellations?.amount)}</div></div>
-      ${(data.refunds?.unknown_date_count || data.cancellations?.unknown_date_count) ? `<div class="muted">В истории есть события без даты Playerok: возвратов ${number(data.refunds?.unknown_date_count)} · отмен ${number(data.cancellations?.unknown_date_count)}. Они включены в общие итоги, но не могут быть отнесены к выбранному периоду.</div>` : ""}
+      <div class="metric-row"><div class="metric-name">Неудачные сделки</div><div class="metric-value">${number(data.cancellations?.count)} · ${money(data.cancellations?.amount)}</div></div>
+      <div class="muted">${failedNote}</div>
+      ${(data.refunds?.unknown_date_count || data.cancellations?.unknown_date_count) ? `<div class="muted">В истории есть события без даты Playerok: возвратов ${number(data.refunds?.unknown_date_count)} · неудачных сделок ${number(data.cancellations?.unknown_date_count)}. Они включены в общие итоги, но не могут быть отнесены к выбранному периоду.</div>` : ""}
       ${sales.missing_price_count ? `<div class="muted">Продаж без цены: ${number(sales.missing_price_count)}</div>` : ""}
     ` : `<div class="muted">Статистика сделок недоступна.</div>`;
     const profitHtml = profit ? `

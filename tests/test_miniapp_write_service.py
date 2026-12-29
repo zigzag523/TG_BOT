@@ -52,18 +52,14 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["change_id"], 51)
         self.assertEqual(result["status"], "queued")
 
-    async def test_item_testimonial_stats_require_own_item_and_return_rating(self):
+    async def test_item_testimonial_stats_use_authorized_local_history(self):
         service = object.__new__(BotService)
-        class Client:
-            async def get_item(self, item_id):
-                return {"id": item_id, "is_mine": True}
-            async def get_item_testimonial_stats(self, item_id):
-                return {"reviews_count": 7, "rating": 4.8}
-        async def api(_telegram_id, _feature): return object(), 1, Client()
-        service._api = api
+        scope = SimpleNamespace(item_review_summary=lambda item_id: {
+            "available": False, "reviews_count": None, "rating": None})
+        service.perms = SimpleNamespace(authorize=lambda *_: SimpleNamespace(scope=scope))
         result = await service.miniapp_item_testimonial_stats(777, "item-1")
-        self.assertEqual(result["reviews_count"], 7)
-        self.assertEqual(result["rating"], 4.8)
+        self.assertIsNone(result["reviews_count"])
+        self.assertFalse(result["available"])
 
     async def test_reviews_ignore_malformed_ratings_without_breaking_the_page(self):
         service = object.__new__(BotService)
@@ -381,8 +377,8 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
         ctx = SimpleNamespace(team_role=None, scope=SimpleNamespace(get_settings=lambda: {}, update_settings=lambda *_: None))
         class Client:
             async def list_transactions(self, cursor=None, first=20):
-                return {"items": [{"direction": "IN", "value": "100", "fee": "2"},
-                                  {"direction": "OUT", "value": "NaN", "fee": "Infinity"}],
+                return {"items": [{"status": "CONFIRMED", "direction": "IN", "value": "100", "fee": "2"},
+                                  {"status": "CONFIRMED", "direction": "OUT", "value": "NaN", "fee": "Infinity"}],
                         "has_next": False, "total": 2}
         async def api(_telegram_id, _feature): return ctx, 8, Client()
         service._api = api
@@ -403,10 +399,12 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
             async def list_transactions(self, cursor=None, first=24):
                 return {
                     "items": [
-                        {"id": "in", "direction": "IN", "value": "10", "fee": None},
-                        {"id": "out", "direction": "OUT", "value": "-20", "fee": "-1"},
+                        {"id": "in", "status": "CONFIRMED", "direction": "IN", "value": "10", "fee": None},
+                        {"id": "failed", "status": "FAILED", "direction": "OUT", "value": "75", "fee": "9"},
+                        {"id": "pending", "status": "PENDING", "direction": "IN", "value": "91"},
+                        {"id": "out", "status": "CONFIRMED", "direction": "OUT", "value": "-20", "fee": "-1"},
                     ],
-                    "has_next": True, "end_cursor": None, "total": 2,
+                    "has_next": True, "end_cursor": None, "total": 4,
                 }
 
         async def api(_telegram_id, _feature): return ctx, 8, Client()

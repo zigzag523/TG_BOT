@@ -28,6 +28,55 @@ class TestMiniAppStockPoolStage82(Base):
         self.service.perms = self.perms
         self.service.customer_delivery = self.customer_delivery
 
+    def test_verified_reconnect_moves_template_stock_and_profile_only_for_same_shop(self):
+        scope = self.ctx.scope
+        asyncio.run(self.customer_delivery.add_stock(self.ctx, "*", ["PRIVATE-CODE"]))
+        scope.record_deal("done", "CONFIRMED", "Товар", 100, buyer_id="buyer-42")
+        scope.buyer_profile_save("buyer-42", "vip", [], "shop note")
+        scope.disable_connection_and_take_credentials_ref(self.connection_id)
+        self.assertFalse(asyncio.run(self.service.miniapp_delivery_state(A))["available"])
+        other = self.connect_test_account(A, "different-shop")
+        self.assertEqual(asyncio.run(self.service.miniapp_delivery_state(A))["templates"], [])
+        self.assertEqual(scope.bind(other).buyer_crm_list(), [])
+        scope.disable_connection_and_take_credentials_ref(other)
+        restored = self.connect_test_account(A, "stage82-miniapp-stock")
+        state = asyncio.run(self.service.miniapp_delivery_state(A))
+        self.assertEqual(state["templates"][0]["pool"]["available"], 1)
+        self.assertNotIn("PRIVATE-CODE", repr(state))
+        self.assertEqual(scope.bind(restored).buyer_crm_list()[0]["note"], "shop note")
+        self.assertEqual(scope.customer_delivery_stock_summary(), [])
+
+    def test_slow_playerok_does_not_hide_local_templates_or_buyers(self):
+        from unittest.mock import patch
+
+        self.service.repo = self.repo
+        self.ctx.scope.record_deal("done", "CONFIRMED", "Товар", 100, buyer_id="buyer-42")
+        self.ctx.scope.record_deal("legacy", "CONFIRMED", "Товар", 200)
+        self.ctx.scope.set_customer_delivery_item("old", self.secrets.put(self.ctx.user_id, "private-data"))
+        calls = []
+
+        class Client:
+            async def get_item(self, key):
+                calls.append(key)
+                await asyncio.sleep(60)
+
+            get_deal = get_item
+
+        async def api(*args):
+            return self.ctx, self.connection_id, Client()
+
+        self.service._api = api
+        with (patch("bot.services.delivery_ops.NAME_LOOKUP_SECONDS", 0.1),
+              patch("bot.services.buyer_ops.CRM_LOOKUP_SECONDS", 0.1)):
+            delivery = asyncio.run(asyncio.wait_for(self.service.miniapp_delivery_state(A), 2))
+            buyers = asyncio.run(asyncio.wait_for(self.service.miniapp_buyers(A), 2))
+        self.assertEqual(calls, ["old", "legacy"])
+        self.assertEqual({item["item_id"] for item in delivery["templates"]}, {"*", "old"})
+        self.assertNotIn("private-data", repr(delivery))
+        self.assertEqual(buyers["items"][0]["buyer_id"], "buyer-42")
+        self.assertEqual(buyers["coverage"]["without_buyer"], 1)
+        self.assertFalse(self.ctx.scope.get_settings().get("buyer_crm_sync_at"))
+
     def test_miniapp_stock_state_exposes_only_safe_inventory_metadata(self):
         asyncio.run(self.customer_delivery.add_stock(self.ctx, "*", ["UNIQUE-CODE-1", "UNIQUE-CODE-2"]))
         result = asyncio.run(self.service.miniapp_delivery_state(A))

@@ -10,11 +10,13 @@ import asyncio
 import inspect
 import logging
 import math
+import re
 from datetime import datetime, timedelta, timezone
 
 from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
 from bot.replies import GENERIC_ERROR, Reply
 from bot.safe_value import exact_positive_price as _exact_positive_price
+from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item
 from core.connections import ClientAuthError, ClientTransientError
 from core.permissions import AccessDenied, Feature, UserContext
 from database.repository import iso
@@ -37,11 +39,11 @@ class CompetitorOpsMixin:
         name_reader = getattr(ctx.scope, "items_cache_names", None)
         linked_item_names = (await asyncio.to_thread(name_reader, linked_item_ids)
                              if callable(name_reader) else {})
+        history = await asyncio.to_thread(ctx.scope.competitor_recent_points, [row["id"] for row in watches])
         items = []
         for watch in watches:
             watch_id = int(watch["id"])
             rule = rules.get(watch_id)
-            history = await asyncio.to_thread(ctx.scope.competitor_watch_history, watch_id, 12)
             items.append({
                 "id": watch_id, "item_id": str(watch["item_id"])[:128],
                 "label": str(watch.get("label") or "")[:140],
@@ -49,8 +51,7 @@ class CompetitorOpsMixin:
                 "baseline_price": watch.get("baseline_price"), "last_price": watch.get("last_price"),
                 "last_alert_price": watch.get("last_alert_price"),
                 "last_checked_at": watch.get("last_checked_at"), "enabled": bool(watch.get("enabled")),
-                "history": [{"price": point["price"], "recorded_at": point["recorded_at"]}
-                            for point in (history or {}).get("points", [])[-12:]],
+                "history": history.get(watch_id, []),
                 "rule": ({"own_item_id": str(rule["own_item_id"]),
                           "own_item_name": linked_item_names.get(str(rule["own_item_id"]), ""),
                           "strategy": rule["strategy"], "adjustment": int(rule["adjustment"]),
@@ -201,6 +202,60 @@ class CompetitorOpsMixin:
             "note": ("Поиск выполнен по собственным карточкам выбранного аккаунта. "
                      "ID повторно проверяется Playerok при сохранении связи."),
         }
+    async def _single_link_cards(self, client, own_id: str, ref: str) -> dict:
+        own = await client.get_item(own_id)
+        rival = await client.get_public_item_summary(ref, require_competitor=True)
+        rival_id = str(rival.get("id") or "")
+        if (own.get("id") != own_id or not rival_id or rival_id == own_id
+                or rival.get("status") != "APPROVED"):
+            raise ValueError("invalid_competitor")
+        if is_quantity_item(own) or is_quantity_item(rival):
+            raise ValueError(QUANTITY_ITEM_NOTICE)
+
+        def card(item):
+            return {"id": item["id"], "name": str(item.get("name") or "")[:140],
+                    "price": _exact_positive_price(item.get("price"))}
+
+        return {"own": card(own), "competitor": card(rival)}
+
+    async def miniapp_link_preview(self, telegram_id: int, own_id, value) -> dict:
+        if (not isinstance(own_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", own_id)
+                or not isinstance(value, str) or len(value) > 500):
+            raise ValueError("invalid_link")
+        value = value.strip()
+        uuid = r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}"
+        product = r"[a-f0-9]{12}(?:-[a-z0-9_-]+)?"
+        link = rf"(?:https://)?(?:www[.])?playerok[.]com/products?/({uuid}|{product})/?"
+        match = re.fullmatch(link, value, re.I | re.ASCII)
+        if match:
+            value = match.group(1)
+        if not re.fullmatch(rf"{uuid}|{product}", value, re.I | re.ASCII):
+            raise ValueError("invalid_link")
+        ref = extract_playerok_item_ref(value)
+        ctx, connection, client = await self._api(telegram_id, Feature.COMPETITOR_PRICES)
+        if ctx.scope.connection_id != connection:
+            raise ValueError("stale_preview")
+        cards = await self._single_link_cards(client, own_id, ref)
+        token = self._local_preview(ctx, "link", cards)
+        return {**cards, "confirmation_token": token}
+
+    async def miniapp_link_confirm(self, telegram_id: int, token) -> dict:
+        ctx, connection, client = await self._api(telegram_id, Feature.COMPETITOR_PRICES)
+        cards = self._local_preview(ctx, "link", token=token)
+        own, rival = cards["own"], cards["competitor"]
+        fresh = await self._single_link_cards(client, own["id"], rival["id"])
+        active = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.COMPETITOR_PRICES)
+        if (fresh != cards or active.user_id != ctx.user_id or active.scope.connection_id != connection
+                or ctx.scope.connection_id != connection):
+            raise ValueError("stale_preview")
+        watch = await asyncio.to_thread(
+            ctx.scope.competitor_watch_add, rival["id"], rival["name"], rival["price"],
+            own_item_id=own["id"], floor=own["price"],
+        )
+        if watch is None:
+            raise ValueError("duplicate_link")
+        return {"saved": True, "watch_id": watch, "auto_apply": False}
+
     async def miniapp_competitor_add(self, telegram_id: int, url: str, threshold_percent: float = 5.0) -> dict:
         if not isinstance(url, str) or not url.strip() or len(url.strip()) > 500:
             raise ValueError("invalid_competitor_url")
@@ -212,6 +267,8 @@ class CompetitorOpsMixin:
         except ExcelInputError:
             raise ValueError("Укажите публичную ссылку или ID карточки Playerok.") from None
         summary = await client.get_public_item_summary(item_id)
+        if is_quantity_item(summary):
+            raise ValueError(QUANTITY_ITEM_NOTICE)
         try:
             price = float(summary.get("price"))
             if not math.isfinite(price) or price <= 0:
@@ -260,6 +317,8 @@ class CompetitorOpsMixin:
         if not own_item_id or len(own_item_id) > 128:
             raise ValueError("Укажите ID своего товара.")
         own_item = await client.get_item(own_item_id)  # owner-check against active Playerok account
+        if is_quantity_item(own_item):
+            raise ValueError(QUANTITY_ITEM_NOTICE)
         try:
             _exact_positive_price(own_item.get("price"))
         except ValueError:
@@ -333,8 +392,11 @@ class CompetitorOpsMixin:
         watch_id, competitor_id = int(watch["id"]), str(watch["item_id"])
         competitor_price = watch.get("last_price")
         checked_at = watch.get("last_checked_at")
+        # Legacy watch rows store a number without its pricing model.
+        summary = await client.get_public_item_summary(competitor_id)
+        if is_quantity_item(summary):
+            raise ValueError(QUANTITY_ITEM_NOTICE)
         if refresh_competitor:
-            summary = await client.get_public_item_summary(competitor_id)
             competitor_price = summary.get("price")
             checked_at = self.repo.now_iso()
             try:
@@ -349,6 +411,8 @@ class CompetitorOpsMixin:
         except ValueError:
             raise ValueError("У конкурента пока нет корректной целой цены.") from None
         own = await client.get_item(str(rule["own_item_id"]))
+        if is_quantity_item(own):
+            raise ValueError(QUANTITY_ITEM_NOTICE)
         try:
             current_price = _exact_positive_price(own.get("price"))
         except ValueError:
@@ -386,7 +450,8 @@ class CompetitorOpsMixin:
                 recommendations.append(await self._miniapp_competitor_recommendation(ctx, client, watch, rule))
             except Exception as error:  # noqa: BLE001 - per-rule failure must not hide other suggestions
                 recommendations.append({"watch_id": int(rule["watch_id"]), "status": "unavailable",
-                                        "message": ("Недостаточно данных для расчёта: " + type(error).__name__)})
+                                        "message": (QUANTITY_ITEM_NOTICE if str(error) == QUANTITY_ITEM_NOTICE else
+                                                    "Недостаточно данных для расчёта: " + type(error).__name__)})
         return {"items": recommendations, "count": len(recommendations),
                 "note": "Рекомендации в этом блоке применяются вручную; отдельно включённые правила авторепрайсинга работают по порогу изменения цены конкурента."}
     async def miniapp_competitor_apply(self, telegram_id: int, watch_id: int) -> dict:
@@ -512,6 +577,8 @@ class CompetitorOpsMixin:
             except ExcelInputError as error:
                 return self._dialog_reply(str(error))
             summary = await client.get_public_item_summary(item_id)
+            if is_quantity_item(summary):
+                return Reply(QUANTITY_ITEM_NOTICE)
             item_id = str(summary.get("id") or item_id)
             try:
                 price = float(summary.get("price"))
@@ -638,6 +705,8 @@ class CompetitorOpsMixin:
         if not own_item_id:
             return {"status": "skipped_no_item"}
         own = await client.get_item(own_item_id)
+        if is_quantity_item(own):
+            return {"status": "skipped_quantity", "message": QUANTITY_ITEM_NOTICE}
         if str(own.get("status") or "").upper() not in {"APPROVED", "ACTIVE"}:
             return {"status": "skipped_inactive"}
         current_price = _exact_positive_price(own.get("price"))
@@ -730,6 +799,8 @@ class CompetitorOpsMixin:
                         continue
                     try:
                         summary = await client.get_public_item_summary(str(watch["item_id"]))
+                        if is_quantity_item(summary):
+                            continue
                         current = float(summary.get("price"))
                         if current <= 0:
                             continue

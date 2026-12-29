@@ -45,17 +45,19 @@ class ScopeConnectionsMixin:
             return [_conn(r) for r in rows]
 
     def replace_connection_credentials_ref(
-        self, connection_id: int, expected_ref: str, new_ref: str
+        self, connection_id: int, expected_ref: str | None, new_ref: str, *, verified_id: str | None = None
     ) -> bool:
         """Атомарно обновляет ссылку на зашифрованную сессию только своего подключения."""
-        if not expected_ref or not new_ref or expected_ref == new_ref:
+        if not new_ref or expected_ref == new_ref or (not expected_ref and not verified_id):
             return False
         with self._db.tx() as c:
             return c.execute(
-                "UPDATE playerok_connections SET encrypted_credentials_reference = ?, updated_at = ? "
-                "WHERE user_id = ? AND id = ? AND encrypted_credentials_reference = ? "
+                "UPDATE playerok_connections SET encrypted_credentials_reference = ?, updated_at = ?, "
+                "connection_status = CASE WHEN ? IS NULL THEN connection_status ELSE 'active' END "
+                "WHERE user_id = ? AND id = ? AND encrypted_credentials_reference IS ? "
+                "AND (? IS NULL OR playerok_account_id = ?) "
                 "AND connection_status <> 'disabled'",
-                (new_ref, self._now(), self.user_id, int(connection_id), expected_ref),
+                (new_ref, self._now(), verified_id, self.user_id, int(connection_id), expected_ref, verified_id, verified_id),
             ).rowcount == 1
 
     def disable_connection_and_take_credentials_ref(self, connection_id: int) -> str | None:
@@ -110,12 +112,39 @@ class ScopeConnectionsMixin:
                         for old_id in old_ids:
                             params = (connection_id, self.user_id, old_id)
                             c.execute("UPDATE deals SET connection_id=? WHERE user_id=? AND connection_id=?", params)
+                            c.execute(
+                                "UPDATE seller_reviews AS r SET connection_id=? WHERE user_id=? AND connection_id=? "
+                                "AND NOT EXISTS (SELECT 1 FROM seller_reviews dest WHERE dest.user_id=r.user_id "
+                                "AND dest.connection_id=? AND dest.review_id=r.review_id)",
+                                (*params, connection_id),
+                            )
                             c.execute("UPDATE items_cache SET connection_id=? WHERE user_id=? AND connection_id=?", params)
                             c.execute("UPDATE excel_import_rows SET connection_id=? WHERE user_id=? AND connection_id=?", params)
                             c.execute("UPDATE relist_operations SET connection_id=? WHERE user_id=? AND connection_id=?", params)
                             c.execute("UPDATE recreate_operations SET connection_id=? WHERE user_id=? AND connection_id=?", params)
                             c.execute("UPDATE listing_drafts SET connection_id=? WHERE user_id=? AND connection_id=?", params)
                             c.execute("UPDATE item_metric_snapshots SET connection_id=? WHERE user_id=? AND connection_id=?", params)
+                            # Только вместе с переносимым шаблоном. Чужой или уже
+                            # настроенный склад назначения не пополняем старыми кодами.
+                            c.execute(
+                                "UPDATE customer_delivery_stock_items AS stock SET connection_id=? "
+                                "WHERE stock.user_id=? AND stock.connection_id=? "
+                                "AND EXISTS (SELECT 1 FROM customer_delivery_items t "
+                                "WHERE t.user_id=stock.user_id AND t.connection_id=stock.connection_id "
+                                "AND t.item_id=stock.template_item_id) "
+                                "AND NOT EXISTS (SELECT 1 FROM customer_delivery_items dest "
+                                "WHERE dest.user_id=stock.user_id AND dest.connection_id=? "
+                                "AND dest.item_id=stock.template_item_id)",
+                                (*params, connection_id),
+                            )
+                            c.execute(
+                                "UPDATE buyer_profiles AS profile SET connection_id=? "
+                                "WHERE profile.user_id=? AND profile.connection_id=? "
+                                "AND NOT EXISTS (SELECT 1 FROM buyer_profiles dest "
+                                "WHERE dest.user_id=profile.user_id AND dest.connection_id=? "
+                                "AND dest.buyer_id=profile.buyer_id)",
+                                (*params, connection_id),
+                            )
                             # При совпадении товара сохраняем шаблон/настройку нового подключения.
                             c.execute(
                                 "UPDATE customer_delivery_items SET connection_id=? WHERE user_id=? AND connection_id=? "

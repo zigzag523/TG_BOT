@@ -4,28 +4,49 @@
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 
 
 class ScopeCompetitorsMixin:
     """Мониторинг конкурентов и правила переоценки."""
 
-    def competitor_watch_add(self, item_id: str, label: str, price: float, threshold_percent: float = 5.0) -> int | None:
+    def competitor_watch_add(self, item_id: str, label: str, price: float, threshold_percent: float = 5.0,
+                             *, own_item_id: str | None = None, floor: int | None = None) -> int | None:
         now = self._now()
         try:
             with self._db.tx() as c:
-                cur = c.execute(
-                    "INSERT INTO competitor_price_watches(user_id,connection_id,item_id,label,threshold_percent,baseline_price,last_price,last_alert_price,last_checked_at,created_at,updated_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (self.user_id, self.connection_id, str(item_id), str(label or "")[:140], float(threshold_percent), float(price),
-                     float(price), float(price), now, now, now),
-                )
-                watch_id = int(cur.lastrowid)
-                c.execute(
-                    "INSERT INTO competitor_price_history(watch_id,user_id,connection_id,price,recorded_at) "
-                    "VALUES (?,?,?,?,?)",
-                    (watch_id, self.user_id, self.connection_id, float(price), now),
-                )
+                existing = None
+                if own_item_id is not None:
+                    if not self.connection_id or not own_item_id or own_item_id == item_id or not floor:
+                        raise ValueError("invalid_link")
+                    existing = c.execute(
+                        "SELECT id FROM competitor_price_watches WHERE user_id=? AND connection_id=? AND item_id=?",
+                        (self.user_id, self.connection_id, item_id),
+                    ).fetchone()
+                if existing:
+                    watch_id = existing["id"]
+                else:
+                    cur = c.execute(
+                        "INSERT INTO competitor_price_watches(user_id,connection_id,item_id,label,threshold_percent,baseline_price,last_price,last_alert_price,last_checked_at,created_at,updated_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (self.user_id, self.connection_id, str(item_id), str(label or "")[:140], float(threshold_percent), float(price),
+                         float(price), float(price), now, now, now),
+                    )
+                    watch_id = int(cur.lastrowid)
+                    c.execute(
+                        "INSERT INTO competitor_price_history(watch_id,user_id,connection_id,price,recorded_at) "
+                        "VALUES (?,?,?,?,?)",
+                        (watch_id, self.user_id, self.connection_id, float(price), now),
+                    )
+                if own_item_id is not None:
+                    # UNIQUE(watch_id): never overwrite an existing pricing rule.
+                    c.execute(
+                        "INSERT INTO competitor_price_rules(user_id,connection_id,watch_id,own_item_id,"
+                        "strategy,adjustment,min_price,auto_apply,created_at,updated_at) "
+                        "VALUES (?,?,?,?,'match',0,?,0,?,?)",
+                        (self.user_id, self.connection_id, watch_id, own_item_id, floor, now, now),
+                    )
                 return watch_id
         except sqlite3.IntegrityError:
             return None
@@ -79,6 +100,25 @@ class ScopeCompetitorsMixin:
                 (int(watch_id), self.user_id, *self._cxp, max(1, min(int(limit), 120))),
             )]
             return {"watch": dict(watch), "points": list(reversed(rows))}
+
+    def competitor_recent_points(self, watch_ids: list[int]) -> dict[int, list[dict]]:
+        """Latest 12 points per visible watch in chronological order."""
+        grouped: dict[int, list[dict]] = {}
+        if not watch_ids or self.connection_id is None:
+            return grouped
+        ids = tuple(int(value) for value in watch_ids[:60])
+        with self._db.tx(write=False) as c:
+            for row in c.execute(
+                "SELECT watch_id,price,recorded_at FROM ("
+                "SELECT watch_id,price,recorded_at,id,"
+                "ROW_NUMBER() OVER (PARTITION BY watch_id ORDER BY id DESC) AS position "
+                "FROM competitor_price_history WHERE user_id=? AND connection_id=? "
+                "AND watch_id IN (SELECT value FROM json_each(?))) WHERE position<=12 ORDER BY id",
+                (self.user_id, self.connection_id, json.dumps(ids)),
+            ):
+                grouped.setdefault(row["watch_id"], []).append(
+                    {"price": row["price"], "recorded_at": row["recorded_at"]})
+        return grouped
 
     def competitor_watches(self, limit: int = 50) -> list[dict]:
         with self._db.tx(write=False) as c:

@@ -34,6 +34,31 @@ class TestKOSellOfflineAutomationStage89(Base):
             "playerok_deal_id": "offline-deal", "chat_id": "chat-77", "buyer_id": "buyer-private-1",
         }
 
+    def test_quantity_blocks_offline_recovery_and_rental(self):
+        class Playerok:
+            async def get_deal(self, deal_id):
+                return {"id": deal_id, "direction": "OUT", "status": "PAID", "quantity": 0}
+
+        self.plugins._kosell = lambda ctx: self.fail("provider must not be contacted")
+        client = Playerok()
+        for method in (self.plugins.kosell_auto_fulfill, self.plugins.kosell_offline_auto_fulfill):
+            result = asyncio.run(method(self.ctx, client, dict(self.deal, quantity={})))
+            self.assertEqual(result["status"], "needs_review")
+        self.assertEqual(asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, client, self.deal))["status"],
+                         "needs_review")
+        key = (self.ctx.user_id, self.connection_id, "offline-deal")
+        self.assertIsNone(self.repo.get_kosell_offline_fulfillment(*key))
+        mapping = self.repo.get_kosell_offline_mapping(self.ctx.user_id, self.connection_id, "offline-listing")
+        self.repo.begin_kosell_offline_fulfillment(*key, "offline-listing", "chat-77", "buyer", mapping, "op")
+        before = self.repo.get_kosell_offline_fulfillment(*key)
+        result = asyncio.run(self.plugins.kosell_offline_resume_fulfillment(self.ctx, client, "offline-deal"))
+        self.assertEqual(result["status"], "needs_review")
+        self.assertEqual(self.repo.get_kosell_offline_fulfillment(*key), before)
+        self.repo.save_kosell_mapping(self.ctx.user_id, self.connection_id, "offline-listing", 123, 24, "RUB")
+        result = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, client, self.deal))
+        self.assertEqual(result["status"], "needs_review")
+        self.assertIsNone(self.repo.get_kosell_fulfillment(*key))
+
     def test_offline_issue_is_customer_scoped_delivered_once_and_secrets_not_persisted(self):
         class Provider:
             issue_calls = 0
@@ -50,6 +75,9 @@ class TestKOSellOfflineAutomationStage89(Base):
                 return {"account": {"login": "private-login", "password": "private-password"}}
 
         class Playerok:
+            async def get_deal(self, deal_id):
+                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+
             sent = []
 
             async def send_message(self, chat_id, message):
@@ -94,6 +122,9 @@ class TestKOSellOfflineAutomationStage89(Base):
                 return {"data": {"credentials": {"username": "login-2", "password": "pass-2"}}}
 
         class Playerok:
+            async def get_deal(self, deal_id):
+                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+
             sent = []
 
             async def send_message(self, chat_id, message):
@@ -122,6 +153,9 @@ class TestKOSellOfflineAutomationStage89(Base):
                 return {"login": "login-3", "password": "pass-3"}
 
         class Playerok:
+            async def get_deal(self, deal_id):
+                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+
             calls = 0
 
             async def send_message(self, chat_id, message):
@@ -150,6 +184,9 @@ class TestKOSellOfflineAutomationStage89(Base):
                 return {"data": {"issue_id": 904, "account": {"email": "fallback-login", "password": "fallback-pass"}}}
 
         class Playerok:
+            async def get_deal(self, deal_id):
+                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+
             sent = []
 
             async def send_message(self, chat_id, message):
@@ -178,6 +215,9 @@ class TestKOSellOfflineAutomationStage89(Base):
                 return {"account": {"login": "login-5", "password": "pass-5"}}
 
         class Playerok:
+            async def get_deal(self, deal_id):
+                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+
             sent = []
 
             async def send_message(self, chat_id, message):

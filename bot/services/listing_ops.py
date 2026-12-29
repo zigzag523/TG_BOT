@@ -16,6 +16,7 @@ import time
 
 from bot.dialog_state import DialogState as _Dialog
 from bot.replies import CANCEL_BUTTONS as _CANCEL, Reply
+from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item
 from core.connections import ConnectionNotFound
 from core.permissions import Feature, UserContext
 from core.secret_store import SecretStoreError
@@ -185,6 +186,7 @@ class ListingOpsMixin:
                 if (all(option.get(key) is not None for key in required)
                         and str(option.get("type") or "").upper() in {"SELECTOR", "SWITCH"}):
                     normalized = {key: option.get(key) for key in required}
+                    normalized["id"] = str(option["id"]).strip()
                     normalized["multiple"] = bool(option.get("multiple"))
                     limit = option.get("value_range_limit")
                     if isinstance(limit, dict):
@@ -295,6 +297,8 @@ class ListingOpsMixin:
             for row in items:
                 old_id = str(row.get("old_item_id") or "").strip()
                 existing = await client.get_item(old_id)
+                if is_quantity_item(existing):
+                    raise ValueError(QUANTITY_ITEM_NOTICE)
                 if str((existing or {}).get("id") or "") != old_id:
                     raise ValueError("Одна из старых карточек не найдена в активном аккаунте.")
         token = secrets.token_hex(8)

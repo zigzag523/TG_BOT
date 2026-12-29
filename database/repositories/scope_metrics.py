@@ -44,6 +44,22 @@ class ScopeMetricsMixin:
                 "WHERE user_id=? AND (? IS NULL OR connection_id=?) ORDER BY collected_at DESC LIMIT ?",
                 (self.user_id, *self._cxp, int(limit))) ]
 
+    def latest_metric_totals(self) -> dict | None:
+        """Small local preview of a single batch, never a sum across batches."""
+        if self.connection_id is None:
+            return None
+        with self._db.tx(write=False) as c:
+            row = c.execute(
+                "SELECT MAX(collected_at) AS collected_at, COUNT(*) AS items,"
+                " CASE WHEN COUNT(views)=COUNT(*) THEN SUM(views) END AS views,"
+                " CASE WHEN COUNT(deals)=COUNT(*) THEN SUM(deals) END AS deals"
+                " FROM item_metric_snapshots WHERE user_id=? AND connection_id=?"
+                " AND collected_at=(SELECT MAX(collected_at) FROM item_metric_snapshots"
+                " WHERE user_id=? AND connection_id=?)",
+                (self.user_id, self.connection_id) * 2,
+            ).fetchone()
+        return dict(row) if row["items"] else None
+
     def latest_item_metric_snapshot(self) -> dict:
         """Возвращает только последнюю полную партию снимков с общей меткой времени."""
         with self._db.tx(write=False) as c:

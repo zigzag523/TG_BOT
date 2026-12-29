@@ -77,6 +77,26 @@ class ScopeCustomerDeliveryMixin:
                 ("available", "reserved", "sent", "unknown", "abandoned")}}
                 for key, values in sorted(grouped.items())]
 
+    def delivery_stock_preview(self) -> dict[str, list[dict]]:
+        """Newest 50 available IDs per template, using the scoped stock index."""
+        grouped: dict[str, list[dict]] = {}
+        if self.connection_id is None:
+            return grouped
+        with self._db.tx(write=False) as c:
+            # Drive the lookup from templates, so the limit applies before
+            # reading timestamps, even for a very large or mostly used pool.
+            for row in c.execute(
+                "SELECT t.item_id,s.id,s.created_at FROM customer_delivery_items t "
+                "CROSS JOIN customer_delivery_stock_items s "
+                "WHERE t.user_id=? AND t.connection_id=? AND s.id IN ("
+                "SELECT id FROM customer_delivery_stock_items "
+                "WHERE user_id=t.user_id AND connection_id=t.connection_id "
+                "AND template_item_id=t.item_id AND status='available' ORDER BY id DESC LIMIT 50) "
+                "ORDER BY s.id DESC", (self.user_id, self.connection_id),
+            ):
+                grouped.setdefault(row["item_id"], []).append({"id": row["id"], "created_at": row["created_at"]})
+        return grouped
+
     def customer_delivery_stock_available_ids(self, item_id: str, limit: int = 100) -> list[dict]:
         """IDs and timestamps for unused inventory only; never returns encrypted refs or payloads."""
         bounded = max(1, min(int(limit), 200))

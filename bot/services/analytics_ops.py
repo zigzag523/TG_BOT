@@ -12,7 +12,7 @@ from decimal import Decimal, InvalidOperation
 
 from bot.replies import DENIED_OWNER, Reply
 from bot.safe_value import safe_metric_int as _safe_metric_int
-from core.connections import ClientAuthError, ClientForbidden
+from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited
 from core.permissions import AccessDenied, Feature
 from database.repository import iso
 from modules.statistics import build_report
@@ -26,63 +26,95 @@ class AnalyticsOpsMixin:
         item_key = str(item_id or "").strip()
         if not item_key or len(item_key) > 128:
             raise ValueError("invalid_item_id")
-        _ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
-        item = await client.get_item(item_key)
-        if item.get("is_mine") is not True:
-            owner_id = str(item.get("owner_id") or "")
-            own_id = str(await client.whoami())
-            if not owner_id or owner_id != own_id:
-                raise AccessDenied("item_not_owned", "Статистика доступна только для ваших карточек.")
-        stats = await client.get_item_testimonial_stats(item_key)
-        return {"item_id": item_key, "reviews_count": stats.get("reviews_count"),
-                "rating": stats.get("rating"), "source": "Playerok"}
+        ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.ITEMS_LIST)
+        await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)
+        summary = await asyncio.to_thread(ctx.scope.item_review_summary, item_key)
+        return {"item_id": item_key, **summary}
+
+    def _dashboard_metrics(self, telegram_id, active):
+        try:
+            ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST, audit=False)
+            if ctx.scope.connection_id == active.id:
+                return ctx.scope.latest_metric_totals()
+        except Exception as error:  # noqa: BLE001 — a local preview is optional
+            log.debug("dashboard_metrics: %s", type(error).__name__)
+            return None
+
     async def miniapp_analytics(self, telegram_id: int) -> dict:
         """Live-метрики карточек и финансовая история активного аккаунта пользователя."""
         ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
-        now_utc = self.repo.clock().astimezone(timezone.utc)
-        items: list[dict] | None = None
-        catalog_source = "playerok"
-        catalog_cache_age_seconds: int | None = None
-        try:
-            settings = await asyncio.to_thread(ctx.scope.get_settings)
-            cached_catalog = await asyncio.to_thread(ctx.scope.items_cache_list)
-            metric_snapshot = await asyncio.to_thread(ctx.scope.latest_item_metric_snapshot)
+        # Never wait on Playerok for a fresh cache hit. For a miss, join
+        # this connection's in-flight sync once, then recheck the snapshot.
+        manager = getattr(self, "listeners", None)
+        current_pass = getattr(manager, "catalog_pass", None)
+        ready = current_pass(ctx.user_id, _connection_id) if callable(current_pass) else None
+        for attempt in range(2):
+            now_utc = self.repo.clock().astimezone(timezone.utc)
+            items: list[dict] | None = None
+            catalog_source = "playerok"
+            catalog_cache_age_seconds: int | None = None
+            try:
+                settings = await asyncio.to_thread(ctx.scope.get_settings)
+                cached_catalog = await asyncio.to_thread(ctx.scope.items_cache_list)
+                metric_snapshot = await asyncio.to_thread(ctx.scope.latest_item_metric_snapshot)
 
-            def parsed_utc(value: object) -> datetime | None:
-                if not isinstance(value, str) or not value:
-                    return None
-                try:
-                    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-                except (TypeError, ValueError, OverflowError):
-                    return None
-                return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
+                def parsed_utc(value: object) -> datetime | None:
+                    if not isinstance(value, str) or not value:
+                        return None
+                    try:
+                        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                    except (TypeError, ValueError, OverflowError):
+                        return None
+                    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
 
-            catalog_synced = parsed_utc(settings.get("own_items_catalog_synced_at"))
-            metrics_collected = parsed_utc(metric_snapshot.get("collected_at"))
-            catalog_age = (now_utc - catalog_synced).total_seconds() if catalog_synced else None
-            metrics_age = (now_utc - metrics_collected).total_seconds() if metrics_collected else None
-            cached_ids = {str(row.get("id") or "") for row in cached_catalog if row.get("id")}
-            snapshot_rows = metric_snapshot.get("items") if isinstance(metric_snapshot, dict) else []
-            snapshot_by_id = {
-                str(row.get("id") or ""): row for row in snapshot_rows
-                if isinstance(row, dict) and row.get("id")
-            } if isinstance(snapshot_rows, list) else {}
-            # Reuse only a full, matching catalog and a metric batch younger than 30 minutes.
-            # A partial cache or mismatched IDs always falls back to Playerok pagination.
-            cache_is_complete = bool(cached_catalog) and cached_ids == set(snapshot_by_id)
-            if (catalog_age is not None and 0 <= catalog_age <= 1800
-                    and metrics_age is not None and 0 <= metrics_age < 1800
-                    and cache_is_complete):
-                items = [{**row,
-                          "views_counter": snapshot_by_id[str(row["id"])].get("views_counter"),
-                          "deals_counter": snapshot_by_id[str(row["id"])].get("deals_counter")}
-                         for row in cached_catalog]
-                catalog_source = "snapshot_cache"
-                catalog_cache_age_seconds = max(0, int(metrics_age))
-        except Exception as error:  # noqa: BLE001 — повреждённый кэш не должен ломать аналитику
-            log.debug("miniapp_analytics_cache_read: %s", type(error).__name__)
+                catalog_synced = parsed_utc(settings.get("own_items_catalog_synced_at"))
+                metrics_collected = parsed_utc(metric_snapshot.get("collected_at"))
+                catalog_age = (now_utc - catalog_synced).total_seconds() if catalog_synced else None
+                metrics_age = (now_utc - metrics_collected).total_seconds() if metrics_collected else None
+                cached_ids = {str(row.get("id") or "") for row in cached_catalog if row.get("id")}
+                snapshot_rows = metric_snapshot.get("items") if isinstance(metric_snapshot, dict) else []
+                snapshot_by_id = {
+                    str(row.get("id") or ""): row for row in snapshot_rows
+                    if isinstance(row, dict) and row.get("id")
+                } if isinstance(snapshot_rows, list) else {}
+                # Reuse only a full, matching catalog and a metric batch younger than 30 minutes.
+                # A partial cache or mismatched IDs always falls back to Playerok pagination.
+                cache_is_complete = bool(cached_catalog) and cached_ids == set(snapshot_by_id)
+                if (catalog_age is not None and 0 <= catalog_age <= 1800
+                        and metrics_age is not None and 0 <= metrics_age < 1800
+                        and cache_is_complete):
+                    items = [{**row,
+                              "views_counter": snapshot_by_id[str(row["id"])].get("views_counter"),
+                              "deals_counter": snapshot_by_id[str(row["id"])].get("deals_counter")}
+                             for row in cached_catalog]
+                    catalog_source = "snapshot_cache"
+                    catalog_cache_age_seconds = max(0, int(metrics_age))
+            except Exception as error:  # noqa: BLE001 — повреждённый кэш не должен ломать аналитику
+                log.debug("miniapp_analytics_cache_read: %s", type(error).__name__)
+            if items is not None or attempt or ready is None:
+                break
+            await asyncio.wait_for(ready.wait(), timeout=30)
         if items is None:
             items = await self._fetch_all_items(client, None)
+        # SDK list profiles can omit counters. Use a bounded number of owned
+        # details, taking both values from one response, never from local sales.
+        detail = getattr(client, "get_item", None)
+        if callable(detail):
+            missing = [item for item in items if item.get("id") and any(
+                _safe_metric_int(item.get(key)) is None for key in ("views_counter", "deals_counter")
+            )]
+            try:
+                async with asyncio.timeout(12):
+                    for item in missing[:8]:
+                        fresh = await detail(str(item["id"]))
+                        if str(fresh.get("id")) != str(item["id"]):
+                            continue
+                        views = _safe_metric_int(fresh.get("views_counter"))
+                        deals = _safe_metric_int(fresh.get("deals_counter"))
+                        if views is not None and deals is not None:
+                            item.update(views_counter=views, deals_counter=deals)
+            except Exception as error:  # noqa: BLE001 — partial coverage is still useful
+                log.debug("analytics_item_details: %s", type(error).__name__)
         history = await asyncio.to_thread(ctx.scope.item_metric_history, 1000)
         local_sales_by_item = await asyncio.to_thread(ctx.scope.item_success_counts)
         if catalog_source == "snapshot_cache":
@@ -104,6 +136,11 @@ class AnalyticsOpsMixin:
         total_views = sum(value for value in view_values if value is not None) if views_known == len(items) and items else None
         total_deals = sum(value for value in deal_values if value is not None) if deals_known == len(items) and items else None
         expired_count = sum(str(item.get("status") or "").upper() == "EXPIRED" for item in items)
+        pairs = [(v, d) for v, d in zip(view_values, deal_values) if v is not None and d is not None]
+        paired_views = sum(v for v, _ in pairs)
+        sample = None
+        if paired_views and not metrics_complete:
+            sample = {"count": len(pairs), "percent": round(sum(d for _, d in pairs) * 100 / paired_views, 2)}
         no_deals = sum(views is not None and deals is not None and views >= 30 and deals == 0
                        for views, deals in zip(view_values, deal_values))
         top = sorted(items, key=lambda item: (
@@ -258,7 +295,8 @@ class AnalyticsOpsMixin:
             "deals_known_count": deals_known,
             "metrics_complete": metrics_complete,
             "expired_count": expired_count,
-            "high_views_no_deals_count": no_deals if views_known and deals_known else None,
+            "high_views_no_deals_count": no_deals if pairs else None,
+            "conversion_sample": sample,
             "conversion_percent": round(total_deals / total_views * 100, 2)
             if total_views is not None and total_views > 0 and total_deals is not None else None,
             "top_items": top_items,
@@ -428,10 +466,14 @@ class AnalyticsOpsMixin:
         balance_error = None
         try:
             balance = await client.get_balance()
-        except Exception as error:  # noqa: BLE001 — профиль остаётся полезен даже если endpoint баланса недоступен
-            balance_error = type(error).__name__
+        except (ClientAuthError, ClientRateLimited):
+            raise
+        except ClientForbidden:
+            balance_error = "forbidden"
+        except Exception:  # noqa: BLE001 — профиль остаётся полезен даже если endpoint баланса недоступен
+            balance_error = "unavailable"
         return {"connection_id": connection_id, "account": snapshot, "balance": balance,
-                "balance_available": balance is not None,
+                "balance_available": bool(balance), "balance_error": balance_error,
                 "note": "Показаны только данные собственного подключённого аккаунта."}
     def _analytics_now(self) -> datetime:
         """Текущее UTC-время из общего источника (репозиторий/часы), а не из окружения."""
@@ -477,7 +519,7 @@ class AnalyticsOpsMixin:
         ctx, _connection_id, client = await self._api(telegram_id, Feature.SALES_STATS)
         try:
             page = await client.list_transactions(cursor=cursor, first=24)
-        except (ClientAuthError, ClientForbidden):
+        except (ClientAuthError, ClientForbidden, ClientRateLimited):
             # 401/403 are definitive permission failures, not transient outages.
             # Never mask a wallet endpoint prohibition with an old cached snapshot.
             raise
@@ -520,6 +562,8 @@ class AnalyticsOpsMixin:
                     parsed[field] = None
                 else:
                     parsed[field] = amount
+            if row.get("status") != "CONFIRMED":
+                continue
             value, fee = parsed["value"], parsed["fee"]
             direction = str(row.get("direction") or "").strip().upper()
             if value is not None and direction in {"IN", "INCOMING"}:
@@ -529,7 +573,7 @@ class AnalyticsOpsMixin:
             if fee is not None:
                 fees += abs(fee)
         end_cursor = page_data.get("end_cursor")
-        result = {"items": items, "has_next": bool(page_data.get("has_next") and end_cursor),
+        result = {"items": items, "has_next": bool(page_data.get("has_next") and end_cursor and end_cursor != cursor),
                   "end_cursor": end_cursor, "total": page_data.get("total"),
                   "page_summary": {"inflow": str(inflow), "outflow": str(outflow), "fees": str(fees)},
                   "invalid_amount_count": invalid_amounts, "stale": False}
@@ -537,7 +581,10 @@ class AnalyticsOpsMixin:
             # Время снимка храним вместе с данными: без него нельзя честно сказать,
             # насколько устарел показанный кэш.
             payload = {**result, "cached_at": iso(self._analytics_now())}
-            await asyncio.to_thread(ctx.scope.update_settings, {"seller_transactions_cache": payload})
+            try:
+                await asyncio.to_thread(ctx.scope.update_settings, {"seller_transactions_cache": payload})
+            except ValueError:
+                log.debug("Wallet snapshot exceeds settings capacity")
         return result
     def _stats(self, telegram_id: int, kind: str) -> Reply:
         ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS)        # проверка на каждый запрос отчёта

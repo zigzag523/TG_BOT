@@ -236,6 +236,9 @@ class TestPluginManagerStage87(Base):
         self.plugins._kosell = lambda ctx: provider
         sent = []
         class Playerok:
+            async def get_deal(self, deal_id):
+                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+
             async def send_message(self, chat_id, text):
                 sent.append((chat_id, text))
         deal = {"direction": "OUT", "status": "PAID", "item_id": "listing-1", "playerok_deal_id": "deal-1",
@@ -294,6 +297,9 @@ class TestPluginManagerStage87(Base):
             async def credentials(self, *args): return {"login": "login", "password": "password"}
         self.plugins._kosell = lambda ctx: Provider()
         class Playerok:
+            async def get_deal(self, deal_id):
+                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+
             calls = 0
             async def send_message(self, chat_id, text):
                 self.calls += 1

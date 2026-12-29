@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone, tzinfo
 from decimal import Decimal, InvalidOperation
 from typing import Any, Awaitable, Callable
 
+from core.listing_safety import QUANTITY_ITEM_NOTICE, QuantityItemError, is_quantity_item
 from core.connections import (ClientAuthError, ClientForbidden, ClientNotSent, ClientRateLimited,
                               ClientTransientError, ClientValidationError)
 from core.permissions import Feature, UserContext
@@ -306,6 +307,8 @@ class ListingScheduleService:
             await self._tell(ctx, f"⛔ Правило «{key}» остановлено: {st['last_error']}", f"secret:{task.id}")
             return 0
         try:
+            if is_quantity_item(rule.get("source_snapshot")):
+                raise ExcelInputError(QUANTITY_ITEM_NOTICE)
             items = expand_rule(rule, run_no=run_no, now=run_at, tz=tz)
         except ExcelInputError as error:
             st.update(state="paused_error", last_error=str(error)[:200])
@@ -382,6 +385,10 @@ class ListingScheduleService:
                "rate_limited": False, "auth": False, "deleted": False}
         publish = bool(rule.get("publish"))
         notes: list[str] = []
+        source_snapshot = rule.get("source_snapshot")
+        if is_quantity_item(source_snapshot):
+            res.update(halt="paused_unknown", note=QUANTITY_ITEM_NOTICE)
+            return res
         before = await self._draft_ids(client) if items else None    # снимок черновиков для сверки после сбоя
         for index, item in enumerate(items, start=1):
             if task_id is not None:
@@ -403,7 +410,6 @@ class ListingScheduleService:
                 return res
             new_id = ""
             try:
-                source_snapshot = rule.get("source_snapshot")
                 try:
                     if isinstance(source_snapshot, dict):
                         # Full card snapshot is kept only in the encrypted rule body (SecretStore).
@@ -433,6 +439,9 @@ class ListingScheduleService:
                 await asyncio.to_thread(ctx.scope.update_excel_import_row, connection_id, row_hash,
                                         "created_unverified", new_item_id=new_id)
                 actual = await self._get_item_retry(client, new_id)
+                if is_quantity_item(actual):
+                    res.update(halt="paused_unknown", note=QUANTITY_ITEM_NOTICE)
+                    return res
                 try:
                     price_ok = Decimal(str(actual.get("price"))) == Decimal(str(payload["price"]))
                 except (InvalidOperation, TypeError, ValueError):
@@ -468,6 +477,9 @@ class ListingScheduleService:
                 await asyncio.to_thread(ctx.scope.release_event, "excel_import_row", f"{connection_id}:{row_hash}")
                 await asyncio.to_thread(ctx.scope.update_excel_import_row, connection_id, row_hash, "not_sent",
                                         error="ClientValidationError")
+                if isinstance(error, QuantityItemError):
+                    res.update(halt="paused_error", note=QUANTITY_ITEM_NOTICE)
+                    return res
                 res.update(halt="paused_error", note="Playerok отклонил поля карточки (категория, способ получения, опции или данные). "
                                                    "Исправьте правило и загрузите файл заново")
                 return res
@@ -520,7 +532,7 @@ class ListingScheduleService:
                 for _ in range(DRAFT_SCAN_PAGES):
                     page = await client.list_my_items("DRAFT", cursor, 24)
                     matches.update(str(i["id"]) for i in page.get("items", [])
-                                   if str(i["id"]) not in known and str(i["id"]) not in before
+                                   if not is_quantity_item(i) and str(i["id"]) not in known and str(i["id"]) not in before
                                    and str(i.get("name") or "").strip() == name and _same_price(i.get("price"), price))
                     if not page.get("has_next") or not page.get("end_cursor"):
                         break

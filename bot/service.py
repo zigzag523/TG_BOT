@@ -26,11 +26,11 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from config import Config
+from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
 from core.connections import (ClientAuthError, ClientForbidden, ClientItemNotFound, ClientItemNotOwned,
                               ClientNotSent, ClientRateLimited, ClientTransientError, ClientValidationError,
                               ConnectionManager, ConnectionNotFound)
 from core.secret_store import SecretStoreError
-from playerok.auth import AuthFlowError, OtpRejected, TwoFactorRequired
 from core.permissions import AccessDenied, FEATURE_MIN_PLAN, Feature, PermissionService, UserContext
 from core.subscriptions import ActivationLocked, LicenseService
 from core.users import UserService
@@ -74,11 +74,10 @@ from database.repository import (ConnectionConflictError, ConnectionLimitError, 
 from bot.dialog_state import DIALOG_TTL, DialogState
 from bot.formatting import fmt_money as _fmt_money, fmt_time as _fmt_time   # noqa: F401 — прежние имена
 from bot.version import BOT_VERSION   # noqa: F401 — прежнее имя, используется в /status
-from bot.login_flow import (CONNECT_MAX_FAILURES, CONNECT_WINDOW, LOGIN_TTL,  # noqa: F401 — прежние имена
-                            OTP_SEND_MAX, LoginState as _Login, schedule_close as _schedule_close)
+from bot.login_flow import LoginState as _Login
 from bot.safe_errors import (connect_error_reply as _connect_error_reply,  # noqa: F401 — прежние имена
                              log_connect_failure as _log_connect_failure,
-                             otp_reason as _otp_reason, safe_error_detail as _safe_error_detail,
+                             safe_error_detail as _safe_error_detail,
                              safe_traceback as _safe_traceback)
 from bot.safe_value import (exact_positive_price as _exact_positive_price,  # noqa: F401
                              safe_metric_int as _safe_metric_int)
@@ -108,7 +107,6 @@ FEEDBACK_SECRET_LABEL_RE = re.compile(
 )
 FEEDBACK_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 FEEDBACK_TELEGRAM_TOKEN_RE = re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{30,}\b")
-EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,189}\.[^@\s]{2,}$")
 
 
 def sanitize_feedback_message(value: str) -> str:
@@ -117,7 +115,6 @@ def sanitize_feedback_message(value: str) -> str:
     text = FEEDBACK_SECRET_LABEL_RE.sub(r"\1\2[скрыто]", text)
     text = FEEDBACK_BEARER_RE.sub("Bearer [скрыто]", text)
     return FEEDBACK_TELEGRAM_TOKEN_RE.sub("[токен скрыт]", text)
-CODE_RE = re.compile(r"^\d{4,8}$")
 
 FEATURE_LABELS: dict[Feature, str] = {
     Feature.ITEMS_LIST: "Список товаров",
@@ -185,7 +182,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                  CatalogOpsMixin, ListingOpsMixin, ListingDialogMixin, PluginOpsMixin,
                  DeliveryOpsMixin, NotificationOpsMixin, ItemOpsMixin, CompetitorOpsMixin):
     def __init__(self, repo: Repository, perms: PermissionService, users: UserService,
-                 licenses: LicenseService, connections: ConnectionManager, config: Config, mock=None, auth=None,
+                 licenses: LicenseService, connections: ConnectionManager, config: Config, mock=None,
                  listeners=None, delivery=None, relist=None, auto_replies=None, customer_delivery=None,
                  auto_confirm=None, automation=None, recreate=None, pricing=None,
                  recreate_schedule=None, digest=None, feedback_notify=None, notify_user=None,
@@ -195,7 +192,6 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         # Runtime public URL may be filled by a Cloudflare Quick Tunnel at startup.
         self.mini_app_url = config.mini_app_url
         self.mock = mock   # MockPlayerokService | None
-        self.auth = auth    # PlayerokOtpAuth | None
         self.listeners = listeners   # ListenerManager | None
         self.delivery = delivery     # AutoDelivery | None — выдача лицензий сервиса
         self.relist = relist         # RelistService | None
@@ -227,6 +223,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self._miniapp_card_pending: dict[str, dict] = {}  # краткоживущие предпросмотры описаний; после рестарта fail-closed
         self._login: dict[int, _Login] = {}   # telegram_id -> состояние входа (только в памяти)
         self._bulk_pending: dict[str, dict] = {}  # подтверждения массовых правок; только в памяти, fail-closed после перезапуска
+        self._local_previews: dict[tuple, tuple] = {}
         self._miniapp_bulk_promotion_pending: dict[str, dict] = {}  # платное массовое продвижение: одноразовый preview, TTL 5 минут
         # Полезная нагрузка подтверждений хранится зашифрованно в SecretStore;
         # в памяти остаётся только краткоживущий lock от двойного callback.
@@ -360,7 +357,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         }.get(task_type)
 
     async def miniapp_refresh_dashboard_balance(self, telegram_id: int) -> bool:
-        """Refresh the active account's real frozen balance before rendering the home screen."""
+        """Refresh the active account balance for the next dashboard snapshot."""
         try:
             ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
             active = self._active_conn(ctx)
@@ -460,6 +457,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                                      and ctx.scope.trial_eligible()),
             "features": sorted(feature.value for feature in Feature if self.perms.allows(ctx, feature)),
             "connections": [] if is_read_only_team_member else connection_rows,
+            "relist_limit": settings.get("relist_limit", 20),
+            "analytics_snapshot": self._dashboard_metrics(telegram_id, active)
+                                  if active and active.status == "active" else None,
             "active_connection_status": "not_available" if is_read_only_team_member else (active.status if active else "not_connected"),
             "sales": sales,
             "sales_sync_state": sales_sync_state,
@@ -755,6 +755,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                     cache_only = True
             if not stored:
                 raise ClientTransientError("Нет сохранённых отзывов для показа.")
+            page_size = len(stored)
+            stored = [row for row in stored if row.get("status", "APPROVED") == "APPROVED"]
             ratings: list[float] = []
             for row in stored:
                 try:
@@ -763,7 +765,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                         ratings.append(rating)
                 except (TypeError, ValueError):
                     pass
-            next_offset = offset + len(stored)
+            next_offset = offset + page_size
             total = (int(cached_total) if cache_only and cached_total is not None
                      else max(int(stored_total or 0), next_offset))
             more = (not cache_only) and next_offset < total
@@ -786,7 +788,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
 
         try:
             page = await client.list_my_reviews(cursor=cursor, first=24)
-        except ClientAuthError:
+        except (ClientAuthError, ClientForbidden, ClientRateLimited):
             raise
         except Exception:
             if cursor is None:
@@ -810,7 +812,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             if not isinstance(raw, dict):
                 continue
             row = dict(raw)
-            rating_raw = row.get("rating")
+            rating_raw = row.get("rating") if row.get("status", "APPROVED") == "APPROVED" else None
             if rating_raw is not None:
                 try:
                     rating_value = Decimal(str(rating_raw))
@@ -826,6 +828,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         review_writer = getattr(ctx.scope, "upsert_seller_reviews", None)
         if callable(review_writer):
             await asyncio.to_thread(review_writer, safe_items)
+        page_size = len(safe_items)
+        safe_items = [row for row in safe_items if row.get("status", "APPROVED") == "APPROVED"]
         count_reader = getattr(ctx.scope, "seller_review_count", None)
         stored_count = await asyncio.to_thread(count_reader) if callable(count_reader) else len(safe_items)
         raw_total = page_data.get("total")
@@ -836,12 +840,12 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         end_cursor = page_data.get("end_cursor")
         cursor_returned = isinstance(end_cursor, str) and bool(end_cursor) and len(end_cursor) <= 512
         cursor_is_usable = cursor_returned and end_cursor != cursor
-        if cursor_returned and end_cursor == cursor and len(safe_items) >= 24:
+        if cursor_returned and end_cursor == cursor and page_size >= 24:
             raise ClientTransientError("Playerok не продвинул курсор отзывов.")
         reported_more = bool(total_count is not None and stored_count < total_count and cursor_is_usable)
         # Full page + a new cursor is evidence of continuation even when an API
         # version omits totalCount and incorrectly clears hasNextPage.
-        full_page_with_cursor = len(safe_items) >= 24 and cursor_is_usable
+        full_page_with_cursor = page_size >= 24 and cursor_is_usable
         has_next = (bool(page_data.get("has_next") and cursor_is_usable)
                     or reported_more or full_page_with_cursor)
 
@@ -852,7 +856,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             # collected. Prefer it when the upstream first page stops early.
             if (isinstance(sync_state, dict) and sync_state.get("synced_at")
                     and sync_state.get("partial") is not True
-                    and int(stored_count or 0) > len(safe_items)
+                    and int(stored_count or 0) > page_size
                     and not has_next):
                 return await local_page(
                     0, "Playerok завершил пагинацию раньше полной истории. Показаны все сохранённые отзывы."
@@ -890,7 +894,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                   "average_rating_page": round(sum(ratings) / len(ratings), 2) if ratings else None,
                   "rating_count_page": len(ratings), "invalid_rating_count": invalid_ratings,
                   "stale": False, "sync_status": sync}
-        if cursor is None:
+        # SQLite already holds full review text. Duplicating it in settings
+        # can exceed the shared settings size limit on a single page.
+        if cursor is None and not callable(review_writer):
             await asyncio.to_thread(ctx.scope.update_settings, {"seller_reviews_cache": result})
         return result
 
@@ -1862,16 +1868,10 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                      f"Сделок: {d.deals_total}, подтверждено: {d.deals_completed}\nВыручка: {d.revenue:g} ₽\n"
                      f"Непрочитанных сообщений: {d.messages_unread}")
 
-    # --- подключение аккаунта: email -> код из письма -> токен получает бот ---
-
     def not_waiting_hint(self, telegram_id: int, text: str) -> Reply | None:
-        """Человек прислал email или код, а бот ввода не ждёт (перезапуск, истёк срок, не было /connect): подсказка вместо тишины."""
-        value = (text or "").strip()
-        if self.awaiting_input(telegram_id) or not (EMAIL_RE.fullmatch(value) or CODE_RE.fullmatch(value)):
-            return None
-        return Reply("Сейчас я не жду email или код. Чтобы подключить аккаунт Playerok, отправьте /connect "
-                     "(после перезапуска бота или через 10 минут ожидания нужно начать заново).")
-
+        if not self.awaiting_input(telegram_id) and text.strip().startswith("plk_"):
+            return Reply("Сначала откройте /connect или раздел Аккаунт в Mini App.")
+        return None
 
     def awaiting_input(self, telegram_id: int) -> bool:
         state = self._login.get(telegram_id)
@@ -1879,7 +1879,6 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             return False
         if self.repo.clock() >= state.expires:
             self._login.pop(telegram_id, None)
-            _schedule_close(state.session)
             return False
         return True
 
@@ -1889,76 +1888,6 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         await self._end_login(telegram_id)
         return Reply("Отменено.")
 
-
-    async def _step_email(self, ctx, state: _Login, telegram_id: int, text: str, since) -> Reply:
-        if len(text) > 254 or not EMAIL_RE.fullmatch(text):
-            ctx.scope.log("connect_submit", "fail", "bad_email")
-            return Reply("❌ Это не похоже на email. Отправьте email или /cancel.", delete_source=True)
-        log.info("Playerok connect_input stage=email_accepted user_id=%s: email принят", ctx.user_id)
-        if self.repo.count_recent(ctx.user_id, "otp_send", "ok", since) >= OTP_SEND_MAX:
-            await self._end_login(telegram_id)
-            return Reply("🔒 Слишком много запросов кода. Повторите позже.", delete_source=True)
-        session = None
-        log.info("Playerok connect_input stage=otp_send user_id=%s", ctx.user_id)
-        try:
-            session = self.auth.begin()
-            sent = await session.send(text)
-        except Exception as error:   # noqa: BLE001 — AuthFlowError и любые сбои: текст наружу не отдаём
-            if session is not None:
-                await session.close()
-            await self._end_login(telegram_id)
-            ctx.scope.log("otp_send", "fail", f"{type(error).__name__}:{getattr(error, 'code', '')}")
-            reason = _otp_reason(error)
-            log.warning("Playerok connect_input stage=otp_send_failed exception=%s reason=%s detail=%s traceback=%s",
-                        type(error).__name__, reason, _safe_error_detail(error), _safe_traceback(error))
-            return Reply(f"⚠️ Не удалось запросить код у Playerok: {reason}. Проверьте email и повторите /connect позже.",
-                         delete_source=True)
-        ctx.scope.log("otp_send", "ok")
-        log.info("connect user_id=%s: Playerok принял запрос кода (%s), жду код от пользователя", ctx.user_id, sent)
-        state.step, state.session, state.expires = "code", session, self.repo.clock() + LOGIN_TTL
-        head = ("📧 Код уже отправлялся ранее — используйте последнее письмо." if sent == "already_sent"
-                else "📧 Код отправлен на указанную почту.")
-        return Reply(head + " Отправьте его сюда (только цифры). Отмена: /cancel", delete_source=True)
-
-    async def _step_code(self, ctx, state: _Login, telegram_id: int, text: str) -> Reply:
-        if not CODE_RE.fullmatch(text):
-            ctx.scope.log("connect_submit", "fail", "bad_code_format")
-            return Reply("❌ Код — это 4–8 цифр. Отправьте код ещё раз или /cancel.", delete_source=True)
-        log.info("connect user_id=%s: код получен, проверяю у Playerok", ctx.user_id)
-        try:
-            token = await state.session.confirm(text)
-        except OtpRejected as error:
-            ctx.scope.log("connect_submit", "fail", f"otp_rejected:{error.code}")
-            return Reply("❌ Неверный или просроченный код. Отправьте код ещё раз или /cancel.", delete_source=True)
-        except TwoFactorRequired:
-            if getattr(state.session, "supports_two_factor", False):
-                state.step, state.expires = "twofactor", self.repo.clock() + LOGIN_TTL
-                return Reply("🔐 У аккаунта включена двухфакторная защита. Отправьте код из приложения-аутентификатора "
-                             "(только цифры). Отмена: /cancel", delete_source=True)
-            await self._end_login(telegram_id)
-            return Reply("❌ У аккаунта включена двухфакторная защита — такие аккаунты пока не поддерживаются.",
-                         delete_source=True)
-        except AuthFlowError:
-            await self._end_login(telegram_id)
-            ctx.scope.log("connect_submit", "fail", "auth_unavailable")
-            return Reply("⚠️ Playerok не ответил. Повторите /connect позже.", delete_source=True)
-        return await self._complete_login(ctx, state, telegram_id, token)
-
-    async def _step_twofactor(self, ctx, state: _Login, telegram_id: int, text: str) -> Reply:
-        if not CODE_RE.fullmatch(text):
-            ctx.scope.log("connect_submit", "fail", "bad_2fa_format")
-            return Reply("❌ Код — это 4–8 цифр. Отправьте код ещё раз или /cancel.", delete_source=True)
-        try:
-            token = await state.session.confirm_two_factor(text)
-        except OtpRejected as error:
-            ctx.scope.log("connect_submit", "fail", f"2fa_rejected:{error.code}")
-            return Reply("❌ Неверный код аутентификатора. Подождите следующий код и отправьте его или /cancel.",
-                         delete_source=True)
-        except AuthFlowError:
-            await self._end_login(telegram_id)
-            ctx.scope.log("connect_submit", "fail", "2fa_unavailable")
-            return Reply("⚠️ Не удалось подтвердить второй фактор. Повторите /connect позже.", delete_source=True)
-        return await self._complete_login(ctx, state, telegram_id, token)
 
 
     # --- панель владельца (доступ только по Telegram ID владельца; каждая команда проверяет это заново) ---
@@ -2181,6 +2110,24 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         return Reply(f"{note}🕒 Часовой пояс отчётов и дайджеста: {current}\nДругой пояс: /timezone Europe/Berlin", menu)
 
     # --- товары и перевыставление EXPIRED: вызовы PlayerokAPI подтверждены в good37 ---
+    def _local_preview(self, ctx, action, payload=None, *, token=None):
+        """One pending local change per actor, shop and action. Consume once."""
+        key = (ctx.telegram_id, ctx.user_id, ctx.scope.connection_id, action)
+        now = time.monotonic()
+        if ctx.scope.connection_id is None:
+            raise ValueError("missing_connection")
+        if payload is None:
+            pending = self._local_previews.get(key)
+            if not pending or pending[0] <= now or not isinstance(token, str) or token != pending[1]:
+                raise ValueError("stale_preview")
+            return self._local_previews.pop(key)[2]
+        self._local_previews = {k: v for k, v in self._local_previews.items() if v[0] > now}
+        if len(self._local_previews) >= 200 and key not in self._local_previews:
+            raise ValueError("preview_capacity")
+        token = secrets.token_hex(16)
+        self._local_previews[key] = (now + 300, token, payload)
+        return token
+
     async def _api(self, telegram_id: int, feature: Feature):
         self._ctx(telegram_id)
         ctx = self.perms.authorize(telegram_id, feature)                 # тариф проверяется на каждый запрос
@@ -2190,6 +2137,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         return ctx, active.id, await self.connections.get_client(ctx, active.id)
 
     async def _api_error(self, telegram_id: int, error: Exception) -> Reply:
+        if isinstance(error, QuantityItemError):
+            return Reply(QUANTITY_ITEM_NOTICE)
         if isinstance(error, AccessDenied):
             return Reply(f"🚫 {error}")
         if isinstance(error, ConnectionNotFound):
@@ -2438,6 +2387,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             selected = items[position]
             item_id = str(selected.get("id") or "")
             fresh = await client.get_item(item_id)  # owner-check адаптера на текущем аккаунте
+            if is_quantity_item(selected) or is_quantity_item(fresh):
+                return Reply(QUANTITY_ITEM_NOTICE)
             if str(fresh.get("status") or "").upper() != "APPROVED":
                 return Reply("Карточка уже не активна. Обновите список и выберите APPROVED.")
             if fresh.get("price") is None:
@@ -2500,6 +2451,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 self._dialog.pop(tid, None)
                 return Reply("Активный аккаунт изменился. Скидка не поставлена в очередь.")
             fresh = await client.get_item(str(state.data["item_id"]))
+            if is_quantity_item(fresh):
+                return Reply(QUANTITY_ITEM_NOTICE)
             if str(fresh.get("status") or "").upper() != "APPROVED":
                 self._dialog.pop(tid, None)
                 return Reply("Карточка больше не активна. Скидка не применена.")
@@ -2595,6 +2548,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             selected = items[position]
             item_id = str(selected.get("id") or "")
             fresh = await client.get_item(item_id)  # повторная проверка владельца и цены на текущем аккаунте
+            if is_quantity_item(selected) or is_quantity_item(fresh):
+                return Reply(QUANTITY_ITEM_NOTICE)
             if str(fresh.get("status") or "").upper() != "APPROVED":
                 return Reply("Товар уже не активен. Обновите список и выберите карточку со статусом APPROVED.")
             if fresh.get("price") is None:
@@ -3133,7 +3088,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self.repo.log(ctx.user_id, "mark_all_read", "ok" if ok else "fail",
                       f"marked={result['marked']} failed={result['failed']} left={left}")
         tail = "" if ok else f"\n⚠️ Не удалось: {result['failed']}; осталось непрочитанных чатов: {left if left >= 0 else 'неизвестно'}. Повторите позже."
-        return Reply(f"📨 Прочитано чатов: {result['marked']} из {before}.{tail}")
+        total = f" из {before}" if before >= 0 else ""
+        return Reply(f"📨 Прочитано чатов: {result['marked']}{total}.{tail}")
 
     # --- утренний дайджест ---
 

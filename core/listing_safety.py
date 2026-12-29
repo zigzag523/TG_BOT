@@ -1,0 +1,22 @@
+"""A quantity listing's price represents its minimum order, not a unit price."""
+from core.connections import ClientValidationError
+
+QUANTITY_ITEM_NOTICE = (
+    "Количественный товар: цена указана за минимальный заказ. "
+    "Меняйте цену, копируйте и перевыставляйте такие товары напрямую в Playerok."
+)
+
+
+class QuantityItemError(ClientValidationError):
+    def __init__(self):
+        super().__init__(QUANTITY_ITEM_NOTICE)
+
+
+def is_quantity_item(item: dict | None) -> bool:
+    # Zero and malformed markers still signal an unsupported pricing model.
+    return item is not None and item.get("quantity") is not None
+
+
+def require_standard_item(item: dict) -> None:
+    if is_quantity_item(item):
+        raise QuantityItemError()

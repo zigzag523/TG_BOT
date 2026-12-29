@@ -13,6 +13,7 @@ from datetime import timedelta
 from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from typing import Awaitable, Callable
 
+from core.listing_safety import QUANTITY_ITEM_NOTICE, QuantityItemError, is_quantity_item, require_standard_item
 from core.connections import ClientAuthError, ClientError, ClientRateLimited
 from core.permissions import Feature, UserContext
 from modules.profit import commission_rate
@@ -68,6 +69,8 @@ class PricingService:
         self._need(ctx, Feature.EDIT_ITEMS)
         new = to_price(price)
         item = await client.get_item(str(item_id))                    # owner-check
+        if is_quantity_item(item):
+            raise PricingInputError(QUANTITY_ITEM_NOTICE)
         if item.get("price") is None:
             raise PricingInputError("Не известна текущая цена товара.")
         old = to_price(item["price"])
@@ -148,6 +151,7 @@ class PricingService:
         item_id, old, new, cid = row["item_id"], row["old_price"], row["new_price"], row["id"]
         try:
             fresh = await client.get_item(item_id)
+            require_standard_item(fresh)
             if _same(fresh.get("price"), new):
                 await asyncio.to_thread(ctx.scope.price_finish, cid, "applied", "already")
                 return "applied"
@@ -156,8 +160,12 @@ class PricingService:
                 return "cancelled"
             await client.edit_item(item_id, {"price": new})
             after = await client.get_item(item_id)
+            require_standard_item(after)
             if not _same(after.get("price"), new):
                 return await self._retry_or_fail(ctx, row, "not_verified")
+        except QuantityItemError:
+            await asyncio.to_thread(ctx.scope.price_finish, cid, "cancelled", QUANTITY_ITEM_NOTICE)
+            return "cancelled"
         except ClientAuthError:
             await asyncio.to_thread(ctx.scope.price_finish, cid, "queued", "auth", self._backoff(row["attempts"]))
             return "stop"
@@ -213,6 +221,8 @@ class PricingService:
         if not MIN_INTERVAL_HOURS <= hours <= MAX_INTERVAL_HOURS:
             raise PricingInputError(f"Интервал: {MIN_INTERVAL_HOURS}–{MAX_INTERVAL_HOURS} ч.")
         item = await client.get_item(str(item_id))
+        if is_quantity_item(item):
+            raise PricingInputError(QUANTITY_ITEM_NOTICE)
         if min_profit is not None:
             min_profit = to_price(min_profit)
             settings_for_floor = await asyncio.to_thread(ctx.scope.get_settings)
@@ -275,6 +285,7 @@ class PricingService:
                     new_settings["last_result"] = "sold_recently"
                 else:
                     item = await client.get_item(item_id)
+                    require_standard_item(item)
                     if st.get("min_profit") is not None:
                         current_settings = await asyncio.to_thread(ctx.scope.get_settings)
                         # Если себестоимость/комиссия выросли, защитный порог растёт тоже.
@@ -291,6 +302,9 @@ class PricingService:
                         cid = await self.enqueue(ctx, client, item_id, nxt, "discount")
                         new_settings["last_result"] = f"queued:{cid}"
                         done += 1
+            except QuantityItemError:
+                new_settings["last_result"] = QUANTITY_ITEM_NOTICE
+                await asyncio.to_thread(ctx.scope.set_task_enabled, task.id, False)
             except ClientAuthError:
                 raise
             except Exception as error:   # noqa: BLE001 — ошибка одного правила не должна рвать остальные

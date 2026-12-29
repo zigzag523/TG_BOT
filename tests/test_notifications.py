@@ -107,34 +107,25 @@ class TestSaleNotifications(NotifyBase):
         self.assertIn("Продано: 1 на 100", self.report(A))
 
 
-class TestBuyerNotificationActions(NotifyBase):
-    async def test_sale_notification_has_reply_confirm_and_refund_actions(self):
-        captured = []
+class TestQuantityNotification(NotifyBase):
+    async def test_quantity_paid_warning_respects_preferences_and_dedup(self):
+        from unittest.mock import AsyncMock
 
-        async def send_actions(tid, text, actions):
-            captured.append((tid, text, actions))
-
-        notifier = EventNotifier(lambda tid, text: asyncio.sleep(0), send_actions=send_actions)
-        result = await notifier.on_deal(
-            self.ctx[A],
-            {"id": "deal-77", "status": "PAID", "direction": "OUT", "item_name": "Test",
-             "item_price": 150, "chat_id": "chat-77"},
-        )
-        self.assertEqual(result, "sent")
-        self.assertEqual(captured[0][0], A)
-        self.assertEqual({action for _label, action, _ref in captured[0][2]}, {"reply", "confirm", "refund"})
-        self.assertIn(("✉️ Ответить покупателю", "reply", "chat-77"), captured[0][2])
-
-    async def test_message_notification_has_reply_action(self):
-        captured = []
-
-        async def send_actions(tid, text, actions):
-            captured.append((tid, text, actions))
-
-        notifier = EventNotifier(lambda tid, text: asyncio.sleep(0), send_actions=send_actions)
-        result = await notifier.on_message(self.ctx[A], {"id": "msg-77", "chat_id": "chat-77", "text": "Здравствуйте"})
-        self.assertEqual(result, "sent")
-        self.assertEqual(captured[0][2], [("✉️ Ответить покупателю", "reply", "chat-77")])
+        send = AsyncMock()
+        notifier = EventNotifier(send)
+        ctx = self.ctx[A]
+        paid = dict(deal("bulk", "PAID"), quantity=False)
+        ctx.scope.update_settings({"notify_sales": False})
+        self.assertEqual(await notifier.on_deal(ctx, paid), "off")
+        send.assert_not_awaited()
+        ctx.scope.update_settings({"notify_sales": True, "notify_sales_silent": True})
+        self.assertEqual(await notifier.on_deal(ctx, paid), "sent")
+        self.assertEqual(await notifier.on_deal(ctx, paid), "duplicate")
+        send.assert_awaited_once()
+        self.assertTrue(send.await_args.kwargs["silent"])
+        self.assertIn("вручную в Playerok", send.await_args.args[1])
+        await notifier.on_deal(ctx, dict(paid, id="ordinary", quantity=None))
+        self.assertNotIn("вручную в Playerok", send.await_args.args[1])
 
 
 class TestBuyerNotificationActions(NotifyBase):

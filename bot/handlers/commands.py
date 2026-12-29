@@ -265,9 +265,9 @@ async def on_button(call: CallbackQuery, service: BotService) -> None:
 async def connect(message: Message, service: BotService) -> None:
     if message.from_user:
         await clear_prompts(message.from_user.id)
-        sent = await _send(message, await _run(service.connect_begin, message.from_user.id))
+        sent = await _send(message, await asyncio.to_thread(service.connect_begin, message.from_user.id, replace_active=message.text.split("@")[0].split()[0] == "/reauth"))
         if service.awaiting_input(message.from_user.id):
-            remember_prompt(message.from_user.id, sent)          # подсказка «введите email» уйдёт после ввода
+            remember_prompt(message.from_user.id, sent)          # подсказка «введите API-ключ» уйдёт после ввода
 
 
 @router.message(Command("cancel"))
@@ -318,6 +318,10 @@ async def plain_text(message: Message, service: BotService) -> None:
         return
     uid = message.from_user.id
     if not service.awaiting_input(uid):
+        if (message.text or "").strip().startswith("plk_"):
+            await _delete_quietly(message)
+            await answer_text(message, "Откройте Mini App → Аккаунт или начните с /connect.")
+            return
         if service.dialog_active(uid):
             persistent_panel = service.dialog_uses_menu_panel(uid)
             keep_input = service.dialog_keeps_input(uid, message.text or "")
@@ -390,7 +394,7 @@ async def plain_text(message: Message, service: BotService) -> None:
 
     user_text = message.text or ""
     log.info("Playerok connect input received user_id=%s chars=%s", uid, len(user_text))
-    deleted = await _delete_quietly(message)          # удаляем СРАЗУ: в сообщении email или код
+    deleted = await _delete_quietly(message)          # удаляем СРАЗУ: в сообщении API-ключ
     await clear_prompts(uid)
     wait = await answer_text(message, "⏳ Проверяю подключение Playerok…")
     try:
@@ -398,7 +402,7 @@ async def plain_text(message: Message, service: BotService) -> None:
             wait, "Проверяю подключение Playerok",
             lambda _progress: service.connect_input(uid, user_text),
         )
-    except Exception as error:   # noqa: BLE001 — детали исключения могут содержать email/OTP
+    except Exception as error:   # noqa: BLE001 — детали исключения могут содержать API-ключ
         import traceback
         frames = traceback.extract_tb(error.__traceback__)
         location = " <- ".join(
@@ -406,7 +410,7 @@ async def plain_text(message: Message, service: BotService) -> None:
         ) or "no-traceback"
         log.error("connect_input handler failed exception=%s traceback=%s", type(error).__name__, location)
         reply = Reply(f"{GENERIC_ERROR}\nКод диагностики: CONNECT_HANDLER_{type(error).__name__}", delete_source=True)
-    text = reply.text if deleted else reply.text + "\n\n⚠️ Не удалось удалить ваше сообщение (в нём почта или код) — удалите его вручную."
+    text = reply.text if deleted else reply.text + "\n\n⚠️ Не удалось удалить ваше сообщение (в нём API-ключ) — удалите его вручную."
     await _delete_quietly(wait)
     sent = await answer_text(message, text, reply_markup=reply_markup((), MAIN) if not service.awaiting_input(uid) else None)
     if service.awaiting_input(uid):

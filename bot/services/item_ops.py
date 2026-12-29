@@ -19,6 +19,7 @@ from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
 from bot.formatting import fmt_money as _fmt_money
 from bot.replies import GENERIC_ERROR, Reply
 from bot.safe_value import safe_metric_int as _safe_metric_int
+from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
 from core.connections import (ClientAuthError, ClientForbidden, ClientNotSent, ClientRateLimited,
                               ClientTransientError, ClientValidationError)
 from core.permissions import AccessDenied, Feature
@@ -43,12 +44,21 @@ BULK_DESC_HELP = ("📝 Массовое изменение описания (UL
 class ItemOpsMixin:
     """Список карточек, правка, массовые операции и перевыставление."""
 
-    async def miniapp_relist_preview(self, telegram_id: int) -> dict:
+    async def miniapp_relist_preview(self, telegram_id: int, *, limit: int | None = None) -> dict:
         if self.relist is None:
             raise ValueError("relist_unavailable")
         ctx, connection_id, client = await self._api(telegram_id, Feature.RELIST_EXPIRED)
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 20):
+            raise ValueError("Лимит EXPIRED должен быть целым числом от 1 до 20.")
+        if limit is None:
+            settings = await asyncio.to_thread(ctx.scope.get_settings) if hasattr(ctx, "scope") else {}
+            requested = settings.get("relist_limit", 20)
+        else:
+            requested = limit
         expired, truncated = await self.relist.find_expired(client)
-        limit = self.relist.effective_limit(ctx, 20)
+        if limit is not None:
+            await asyncio.to_thread(ctx.scope.update_settings, {"relist_limit": requested})
+        limit = self.relist.effective_limit(ctx, requested)
         chosen = expired[:limit]
         token = secrets.token_urlsafe(24)
         self._miniapp_relist_pending[int(telegram_id)] = {
@@ -58,11 +68,11 @@ class ItemOpsMixin:
         }
         return {
             "confirmation_token": token, "expires_in": 300, "found": len(expired),
-            "limit": limit, "truncated": bool(truncated),
+            "limit": limit, "requested_limit": requested, "truncated": bool(truncated),
             "items": [{"name": str(item.get("name") or item.get("id") or "Без названия")[:120],
                        "price": item.get("price")} for item in chosen],
             "message": ("Это массовое бесплатное повторное размещение только истёкших карточек. "
-                        "Будет обработано до 20 карточек за запуск (или меньше по тарифу). "
+                        f"Сохранённый лимит: {requested}. В этом запуске — до {limit}. "
                         "Для первой проверки нового аккаунта действует защитный лимит 1 карточка. "
                         "Активные товары и платное поднятие в эту операцию не входят. "
                         "Перевыставляется исходная карточка; статус каждой позиции проверяется до и после публикации."),
@@ -135,7 +145,8 @@ class ItemOpsMixin:
         items = []
         profit_ctx = self._optional_feature_context(telegram_id, Feature.PROFIT)
         cost_defaults = (await asyncio.to_thread(profit_ctx.scope.catalog_item_cost_defaults)
-                         if profit_ctx is not None else {})
+                         if profit_ctx is not None and profit_ctx.user_id == ctx.user_id
+                         and profit_ctx.scope.connection_id == _connection_id else {})
         for item in raw_items:
             item_id = str(item.get("id") or "")
             if not item_id:
@@ -152,6 +163,7 @@ class ItemOpsMixin:
                 "name": str(item.get("name") or "Без названия")[:180],
                 "status": str(item.get("status") or "UNKNOWN")[:40].upper(),
                 "price": price_value,
+                **({"quantity_listing": True} if is_quantity_item(item) else {}),
                 "views": _safe_metric_int(item.get("views_counter")),
                 "deals": _safe_metric_int(item.get("deals_counter")),
                 "cost_price": cost_defaults.get(item_id),
@@ -172,6 +184,46 @@ class ItemOpsMixin:
             "status": status,
             "search_scope": "page",
         }
+    @staticmethod
+    def _rub_cost(value) -> float:
+        text = str(value).strip().replace(",", ".")
+        if not re.fullmatch(r"[0-9]{1,12}(?:[.][0-9]{1,2})?", text):
+            raise ValueError("invalid_cost")
+        return float(Decimal(text))
+
+    async def miniapp_cost_preview(self, telegram_id: int, items) -> dict:
+        if not isinstance(items, list) or not 1 <= len(items) <= 20:
+            raise ValueError("invalid_cost_batch")
+        costs = {}
+        for row in items:
+            if not isinstance(row, dict) or set(row) != {"id", "cost_price"}:
+                raise ValueError("invalid_cost_batch")
+            key = row["id"]
+            if not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", key) or key in costs:
+                raise ValueError("invalid_cost_batch")
+            costs[key] = self._rub_cost(row["cost_price"])
+        ctx, connection, client = await self._api(telegram_id, Feature.PROFIT)
+        if connection != ctx.scope.connection_id:
+            raise ValueError("stale_preview")
+        rows = []
+        for key, cost in costs.items():
+            item = await client.get_item(key)
+            if item.get("id") != key:
+                raise ValueError("invalid_cost_batch")
+            before = await asyncio.to_thread(ctx.scope.catalog_item_cost, key)
+            rows.append({"id": key, "name": str(item.get("name") or "")[:140], "cost_price": cost,
+                         "old_cost": before["cost_price_rub"] if before else None, "before": before})
+        token = self._local_preview(ctx, "cost", rows)
+        return {"confirmation_token": token, "items": [
+            {k: v for k, v in row.items() if k != "before"} for row in rows]}
+
+    async def miniapp_cost_confirm(self, telegram_id: int, token) -> dict:
+        ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.PROFIT)
+        rows = self._local_preview(ctx, "cost", token=token)
+        await asyncio.to_thread(ctx.scope.apply_cost_preview, rows)
+        await asyncio.to_thread(self._apply_costs, ctx)
+        return {"saved": len(rows)}
+
     async def miniapp_item_cost_set(self, telegram_id: int, item_id: str, cost_price) -> dict:
         """Себестоимость собственной карточки в текущем аккаунте; None очищает значение."""
         ctx, _connection_id, client = await self._api(telegram_id, Feature.PROFIT)
@@ -179,17 +231,14 @@ class ItemOpsMixin:
         if not item_key or len(item_key) > 128 or any(ch.isspace() for ch in item_key):
             raise ValueError("Некорректный ID карточки.")
         # Получение через read-port гарантирует, что карточка принадлежит активному аккаунту.
-        await client.get_item(item_key)
+        item = await client.get_item(item_key)
+        if item.get("id") != item_key or _connection_id != ctx.scope.connection_id:
+            raise ValueError("invalid_cost_batch")
         if cost_price is None or cost_price == "":
             changed = await asyncio.to_thread(ctx.scope.clear_catalog_item_cost_default, item_key)
             message = "Себестоимость удалена." if changed else "Для этой карточки себестоимость не была задана."
         else:
-            try:
-                amount = float(Decimal(str(cost_price).replace(",", ".")))
-            except (InvalidOperation, ValueError, TypeError):
-                raise ValueError("Себестоимость должна быть числом в рублях.") from None
-            if not math.isfinite(amount) or not 0 <= amount < 1e12:
-                raise ValueError("Себестоимость должна быть от 0 до 1 000 000 000 000 ₽.")
+            amount = self._rub_cost(cost_price)
             await asyncio.to_thread(ctx.scope.set_catalog_item_cost_default, item_key, amount, amount, "RUB")
             message = "Себестоимость сохранена для этой карточки и будет учитываться в расчёте прибыли."
         await asyncio.to_thread(self._apply_costs, ctx)
@@ -468,6 +517,8 @@ class ItemOpsMixin:
             folder = str(organization.get("folder") or "")
             tags = ", ".join(organization.get("tags") or [])
             crm = (f"\n  📁 {folder}" if folder else "") + (f" · 🏷 {tags}" if tags else "")
+            if is_quantity_item(item):
+                price += " за минимальный заказ"
             lines.append(f"• {'⭐ ' if organization.get('favorite') else ''}{name} — {price} [{item.get('status') or 'UNKNOWN'}]"
                          f"\n  🆔 {item_id}\n  Создан: {created} UTC · Опубликован: {published} UTC{crm}")
             if item_id != "—" and len(item_id) <= 40:
@@ -515,6 +566,8 @@ class ItemOpsMixin:
             if progress:
                 await progress("🔐 Проверяю доступ к карточке и подключение…")
             _ctx, _cid, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
+            if field == "price" and is_quantity_item(await client.get_item(item_id)):
+                return Reply(QUANTITY_ITEM_NOTICE)
             if progress:
                 await progress("✏️ Отправляю изменение в Playerok…")
             updated = await client.edit_item(item_id, changes)
@@ -523,6 +576,8 @@ class ItemOpsMixin:
             label = {"name": "Название", "price": "Цена", "description": "Описание"}[field]
             shown = _fmt_money(float(updated.get("price"))) if field == "price" and updated.get("price") is not None else value
             return Reply(f"✅ Карточка обновлена.\nID: {item_id}\n{label}: {shown}\nСтатус: {updated.get('status') or 'неизвестен'}")
+        except QuantityItemError:
+            return Reply(QUANTITY_ITEM_NOTICE)
         except ClientValidationError:
             if field == "price":
                 return Reply("⚠️ Playerok отклонил новую цену. Проверьте допустимый диапазон для этой карточки: площадка может не разрешать цену выше установленной или требовать другой шаг цены. Карточка не изменена.")
@@ -561,6 +616,8 @@ class ItemOpsMixin:
             rows = []
             for item_id in ids:
                 item = await client.get_item(item_id)  # адаптер возвращает только карточку владельца
+                if field == "price" and is_quantity_item(item):
+                    return Reply(QUANTITY_ITEM_NOTICE)
                 current = item.get(field)
                 rows.append({"id": item_id, "before": current, "after": normalized,
                              "name": str(item.get("name") or item_id)[:48]})
@@ -672,6 +729,9 @@ class ItemOpsMixin:
         for row in pending["rows"]:
             try:
                 current = await client.get_item(row["id"])
+                if field == "price" and is_quantity_item(current):
+                    skipped.append((row["id"], QUANTITY_ITEM_NOTICE))
+                    continue
                 if current.get(field) != row["before"]:
                     skipped.append((row["id"], "значение изменилось после предпросмотра"))
                     continue
