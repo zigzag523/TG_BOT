@@ -709,6 +709,12 @@ def create_app(config: Config, service) -> web.Application:
         return web.json_response(await service.miniapp_buyers(
             current.telegram_id, limit=limit, offset=offset, sort=sort))
 
+    async def buyer_conversation(request: web.Request) -> web.Response:
+        current = identity(request)
+        cid = int(request.query.get("connection_id", ""))
+        return web.json_response(await service.miniapp_buyer_conversation(
+            current.telegram_id, request.match_info["buyer_id"], cid))
+
     async def buyer_profile(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
@@ -844,12 +850,18 @@ def create_app(config: Config, service) -> web.Application:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
+        recipient = {}
+        if set(body) == {"text", "request_id", "buyer_id", "connection_id", "confirm"}:
+            if (body.pop("confirm") is not True or type(body["connection_id"]) is not int
+                    or not isinstance(body["buyer_id"], str) or not body["buyer_id"]):
+                raise ValueError("invalid_recipient")
+            recipient = {key: body.pop(key) for key in ("buyer_id", "connection_id")}
         if set(body) != {"text", "request_id"} or not isinstance(body.get("text"), str) \
                 or not isinstance(body.get("request_id"), str):
             raise ValueError("invalid_chat_message")
         return web.json_response(await service.miniapp_chat_send(
             current.telegram_id, request.match_info.get("chat_id", ""),
-            body["text"], body["request_id"],
+            body["text"], body["request_id"], **recipient,
         ), status=202)
 
     async def chat_mark_read(request: web.Request) -> web.Response:
@@ -2153,6 +2165,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_patch("/api/auto-replies/{index}", auto_reply_rule_toggle)
     app.router.add_delete("/api/auto-replies/{index}", auto_reply_rule_remove)
     app.router.add_get("/api/buyers", buyers)
+    app.router.add_get("/api/buyers/{buyer_id}/conversation", buyer_conversation)
     app.router.add_patch("/api/buyers/{buyer_id}", buyer_profile)
     app.router.add_get("/api/seller/account", seller_account)
     app.router.add_get("/api/seller/reviews", seller_reviews)
