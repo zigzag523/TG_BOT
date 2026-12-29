@@ -3,7 +3,7 @@
  * Раньше весь код лежал в этом файле; теперь экраны — ES-модули в `js/` (P1-05).
  */
 import { renderAccount } from "./js/screens/account.js";
-import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js";
+import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=141";
 import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js";
 import { api, closeMoreMenu, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, toggleMoreMenu, updateWorkspaceChrome, view } from "./js/core.js";
 import { renderCrm } from "./js/screens/crm.js";

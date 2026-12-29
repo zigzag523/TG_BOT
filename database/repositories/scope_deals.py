@@ -438,12 +438,25 @@ class ScopeDealsMixin:
                 "SELECT COUNT(*) AS n, COALESCE(SUM(price),0) AS total, "
                 "COALESCE(SUM(price IS NULL),0) AS missing_price, "
                 "COALESCE(SUM(CASE WHEN category='refund' THEN refund_at IS NULL "
-                "WHEN category='cancelled' THEN cancel_at IS NULL ELSE 0 END),0) AS missing_time "
+                "WHEN category='cancelled' THEN cancel_at IS NULL "
+                "WHEN category='success' THEN success_at IS NULL ELSE 0 END),0) AS missing_time "
                 "FROM deals WHERE user_id=? AND (? IS NULL OR connection_id=?) AND category=?",
                 (self.user_id, *self._cxp, category),
             ).fetchone()
         return (int(row["n"] or 0), float(row["total"] or 0),
                 int(row["missing_price"] or 0), int(row["missing_time"] or 0))
+
+    def all_time_sales_summary(self) -> tuple[int, float, int, int]:
+        """Gross sales history, including confirmed sales with no known event time."""
+        with self._db.tx(write=False) as c:
+            row = c.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(price),0) AS total, "
+                "COUNT(*)-COUNT(price) AS missing_price, COUNT(*)-COUNT(success_at) AS missing_time "
+                "FROM deals WHERE user_id=? AND (? IS NULL OR connection_id=?) "
+                "AND (category='success' OR (category='refund' AND success_at IS NOT NULL))",
+                (self.user_id, *self._cxp),
+            ).fetchone()
+        return row["n"], float(row["total"]), row["missing_price"], row["missing_time"]
 
     def period_sold_items(self, start: str, end: str, limit: int) -> list[tuple[str, float | None, str]]:
         with self._db.tx(write=False) as c:

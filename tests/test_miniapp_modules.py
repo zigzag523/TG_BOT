@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import urlsplit
 
 STATIC = Path(__file__).resolve().parents[1] / "bot" / "miniapp" / "static"
 ENTRY = STATIC / "app.js"
@@ -247,7 +248,7 @@ class ModuleLayoutTests(unittest.TestCase):
         for path in MODULES:
             text = path.read_text(encoding="utf-8")
             for names, spec in IMPORT_RE.findall(text):
-                target = (path.parent / spec).resolve()
+                target = (path.parent / urlsplit(spec).path).resolve()
                 self.assertTrue(target.exists(), f"{path.name}: нет файла {spec}")
                 imported = {name.strip().split(" as ")[0] for name in names.split(",") if name.strip()}
                 missing = imported - exported[target]
