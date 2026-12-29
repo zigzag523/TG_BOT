@@ -421,7 +421,15 @@ class RecreateService:
             days_before_expiry = APPROVAL_LIFETIME_DAYS - age_days
             return "skipped", f"до окончания срока осталось больше {days_before_expiry} дн. по approvalDate"
         if snapshot.get("blockers"):
-            return "skipped", "копирование невозможно: " + ", ".join(snapshot["blockers"])
+            reason = "копирование невозможно: " + ", ".join(snapshot["blockers"])
+            if snapshot.get("masked"):
+                reason += (
+                    ". Если у вас есть исходные значения, откройте «Мои товары», выберите "
+                    "«Пересоздать товары из Excel» и заполните ID старой карточки и данные вручную. "
+                    "Проверьте предпросмотр и "
+                    "подтвердите замену, если она разрешена правилами Playerok о дубликатах."
+                )
+            return "skipped", reason
 
         # В БД только безопасные метаданные. Логин/пароль и dataFields остаются в памяти.
         backup = json.dumps({

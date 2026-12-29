@@ -1662,7 +1662,7 @@ class PlayerokClient:
         if not category_id: blockers.append("категория не прочитана")
         if not obtaining_id: blockers.append("способ передачи не прочитан")
         if not attributes_read: blockers.append("характеристики не прочитаны")
-        if is_masked: blockers.append("значения полей замаскированы")
+        if is_masked: blockers.append("Playerok скрыл данные для выдачи товара")
         if not fields_read: blockers.append("поля товара не прочитаны")
         if not photo_urls: blockers.append("у товара нет доступных фотографий")
         if not approval_date: blockers.append("нет даты approvalDate")

@@ -6,13 +6,17 @@ import hmac
 import json
 import unittest
 import time
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlencode
+from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
+from openpyxl import load_workbook
 
 from bot.miniapp.server import MiniAppJobManager, create_app
 from config import Config
+from modules.excel import build_import_template_workbook
 
 
 TOKEN = "123456789:unit-test-token-not-real"
@@ -418,8 +422,8 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
         self.assertIn("styles.css?v=146", body)
-        self.assertIn('type="module" src="/static/app.js?v=139"', body)
-        self.assertIn("app.js?v=139", body)
+        self.assertIn('type="module" src="/static/app.js?v=140"', body)
+        self.assertIn("app.js?v=140", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
 
@@ -628,37 +632,51 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         bad = await self.client.get("/api/finance?days=31", headers=headers)
         self.assertEqual(bad.status, 400)
 
-    async def test_listing_template_ticket_downloads_one_time_xlsx(self):
+    async def test_listing_template_ticket_supports_android_metadata_get_before_download(self):
         headers = {
             "Authorization": "tma " + signed_init_data(),
             "Origin": str(self.client.make_url("/").origin()),
         }
-        issued = await self.client.post("/api/listings/template-ticket", headers=headers,
-                                        json={"mode": "create", "game_id": "game-1",
-                                              "category_id": "category-1", "obtaining_id": "obtaining-1",
-                                              "option_ids": ["place-1"]})
+        selection = {"mode": "create", "game_id": "game-1", "category_id": "category-1",
+                     "obtaining_id": "obtaining-1", "option_ids": ["region-1"]}
+        unsigned = await self.client.post("/api/listings/template-ticket", json=selection)
+        self.assertEqual(unsigned.status, 401)
+        self.assertEqual(self.service.calls, [])
+
+        workbook_bytes = build_import_template_workbook(recreate=False)
+        with patch.object(self.service, "miniapp_listing_template", return_value=workbook_bytes) as template:
+            issued = await self.client.post("/api/listings/template-ticket", headers=headers, json=selection)
+            template.assert_awaited_once_with(777, "create", "game-1", "category-1", "obtaining-1", ["region-1"], {})
         self.assertEqual(issued.status, 200)
         payload = await issued.json()
         self.assertEqual(payload["filename"], "playerok_create_template.xlsx")
-        self.assertEqual(payload["expires_in"], 900)
-        self.assertEqual(self.service.calls[-1],
-                         ("listing_template", 777, "create", "game-1", "category-1", "obtaining-1", ["place-1"], {}))
+        self.assertRegex(payload["url"], r"^/download/listings/template/[A-Za-z0-9_-]{43}$")
+        self.assertGreater(payload["expires_in"], 0)
 
-        # Telegram/Android WebViews can issue HEAD before the actual download.
-        # The probe must not consume the one-time ticket.
-        probe = await self.client.head(payload["url"])
-        self.assertEqual(probe.status, 200)
-        self.assertEqual(probe.headers.get("Cache-Control"), "no-store, private")
-        downloaded = await self.client.get(payload["url"])
-        self.assertEqual(downloaded.status, 200)
-        self.assertEqual(await downloaded.read(), b"xlsx")
-        self.assertIn("attachment; filename=\"playerok_create_template.xlsx\"",
-                      downloaded.headers.get("Content-Disposition", ""))
-        self.assertEqual(downloaded.headers.get("Cache-Control"), "no-store, private")
-        self.assertEqual(downloaded.headers.get("Access-Control-Allow-Origin"), "https://web.telegram.org")
+        async with self.client.head(payload["url"]) as head:
+            self.assertEqual(head.status, 200)
+            self.assertEqual(int(head.headers["Content-Length"]), len(workbook_bytes))
+        # BotDownloads uses GET to inspect the size and MIME type, then issues a
+        # separate GET via Android DownloadManager after the seller confirms.
+        async with self.client.get(payload["url"], headers={"Accept-Encoding": "identity"}) as probe:
+            self.assertEqual(probe.status, 200)
+            self.assertEqual(int(probe.headers["Content-Length"]), len(workbook_bytes))
+            self.assertEqual(probe.content_type, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        async with self.client.get(payload["url"]) as downloaded:
+            self.assertEqual(downloaded.status, 200)
+            self.assertEqual(downloaded.headers["Content-Disposition"],
+                             'attachment; filename="playerok_create_template.xlsx"')
+            self.assertEqual(downloaded.headers["Cache-Control"], "no-store, private")
+            self.assertEqual(downloaded.headers["Referrer-Policy"], "no-referrer")
+            self.assertEqual(downloaded.headers["Access-Control-Allow-Origin"], "https://web.telegram.org")
+            workbook = load_workbook(BytesIO(await downloaded.read()))
+        self.assertIn("Импорт", workbook.sheetnames)
+        workbook.close()
 
-        replay = await self.client.get(payload["url"])
-        self.assertEqual(replay.status, 410)
+        with patch("bot.miniapp.server.time", wraps=time) as clock:
+            clock.monotonic.return_value = time.monotonic() + payload["expires_in"] + 1
+            expired = await self.client.get(payload["url"])
+        self.assertEqual(expired.status, 410)
 
     async def test_listing_template_ticket_rejects_cross_origin(self):
         headers = {"Authorization": "tma " + signed_init_data(), "Origin": "https://evil.example"}

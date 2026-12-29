@@ -273,8 +273,8 @@ def _build_job_store(service):
 def create_app(config: Config, service) -> web.Application:
     limiter = RateLimiter(max(10, config.rate_limit_requests), max(10.0, config.rate_limit_window_seconds))
     jobs = MiniAppJobManager(store=_build_job_store(service))
-    # One-shot authenticated template tickets allow WebView/Telegram to download
-    # the file through a normal URL without exposing initData in a query string.
+    # Short-lived workbook capabilities keep Telegram initData in the signed POST.
+    template_ticket_ttl = 120
     template_tickets: dict[str, tuple[float, bytes, str]] = {}
 
     @web.middleware
@@ -1231,24 +1231,20 @@ def create_app(config: Config, service) -> web.Application:
             current.telegram_id, mode, body["game_id"], body["category_id"], body["obtaining_id"],
             option_ids, data_fields,
         )
-        now = time.monotonic()
-        for key, ticket in list(template_tickets.items()):
-            if ticket[0] <= now:
-                template_tickets.pop(key, None)
         token = secrets.token_urlsafe(32)
         filename = "playerok_create_template.xlsx" if mode == "create" else "playerok_recreate_template.xlsx"
-        # Keep the download link alive long enough for Telegram Android's
-        # external download prompt and the in-page fallback link.
-        template_tickets[token] = (now + 900, content, filename)
+        template_tickets[token] = (time.monotonic() + template_ticket_ttl, content, filename)
+        asyncio.get_running_loop().call_later(template_ticket_ttl, template_tickets.pop, token, None)
         return web.json_response({"url": f"/download/listings/template/{token}", "filename": filename,
-                                  "expires_in": 900})
+                                  "expires_in": template_ticket_ttl})
 
     async def listing_template_download(request: web.Request) -> web.Response:
         token = request.match_info.get("token", "")
         ticket = template_tickets.get(token)
         if ticket is None or ticket[0] <= time.monotonic():
             template_tickets.pop(token, None)
-            raise web.HTTPGone(text="Ссылка на шаблон истекла. Сформируйте новую из Mini App.")
+            return web.Response(status=410, text="Ссылка на шаблон истекла. Подготовьте шаблон заново.",
+                                headers={"Cache-Control": "no-store, private"})
         _expires, content, filename = ticket
         headers = {
             "Content-Disposition": f'attachment; filename="{filename}"',
@@ -1259,13 +1255,12 @@ def create_app(config: Config, service) -> web.Application:
             "Access-Control-Allow-Origin": "https://web.telegram.org",
             "Vary": "Origin",
         }
-        # WebViews can probe download URLs with HEAD before issuing GET.
-        # A probe must never consume the one-time capability token.
+        # Telegram Android uses a GET to inspect the MIME type and size before
+        # DownloadManager makes a separate GET. Both require the same capability.
         if request.method == "HEAD":
             headers["Content-Length"] = str(len(content))
             return web.Response(status=200, headers=headers,
                                 content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        template_tickets.pop(token, None)
         return web.Response(body=content,
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers=headers)
