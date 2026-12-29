@@ -214,7 +214,7 @@ console.log("mini app screens render: OK");
 class ModuleLayoutTests(unittest.TestCase):
     def test_entry_point_is_small_and_uses_the_module_loader(self):
         html = (STATIC / "index.html").read_text(encoding="utf-8")
-        self.assertIn('type="module" src="/static/app.js?v=138"', html)
+        self.assertIn('type="module" src="/static/app.js?v=139"', html)
         lines = ENTRY.read_text(encoding="utf-8").splitlines()
         self.assertLess(len(lines), 120, "app.js — только точка входа: маршрутизация и обвязка")
 

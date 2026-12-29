@@ -12,17 +12,17 @@ export function renderOperations() {
   const canEdit = features.has("edit_items");
   const canListingRules = features.has("excel_import_listing");
   view.innerHTML = `
-    ${pageHeader("УПРАВЛЕНИЕ МАГАЗИНОМ", "Управление", "Единый центр состояния, диагностики и управления операциями магазина.")}
-    <section class="panel section-spaced"><div class="section-head"><div><div class="section-title">🛡 Control Center</div><div class="section-note">Очереди, фоновые задания, Seller Radar и журнал событий</div></div><button id="control-refresh" class="btn btn-quiet">Обновить</button></div><div id="control-center-state" class="operation-result"><div class="loader"></div><div class="muted">Собираем локальный снимок операций…</div></div></section>
-    ${canRelist ? `<section class="panel section-spaced"><div class="section-title">♻️ Массовое автоподнятие просроченных карточек (EXPIRED)</div><p class="muted">Автоподнятие здесь означает повторную публикацию только товаров со статусом EXPIRED, а не покупку платного продвижения. Можно выбрать до 20 карточек за запуск (для первого пробного запуска — 1); перед каждой операцией проверяется статус и доступность бесплатного тарифа. Для регулярного запуска создайте автоматизацию ниже.</p><button id="relist-preview" class="btn">Проверить EXPIRED</button><div id="relist-box" class="operation-result"></div></section>` : ""}
-    ${canRecreate ? `<section class="panel section-spaced"><div class="section-title">🔄 Пересоздание карточки</div><p class="muted">Копия и исходная карточка проверяются существующим сценарием подтверждения. Необратимая операция.</p><button id="recreate-preview" class="btn">Подготовить предпросмотр</button><div id="recreate-box" class="operation-result"></div></section>` : ""}
-    ${canAutomation ? `<section class="panel section-spaced"><div class="section-title">⚙️ Автоматизации</div><div class="muted">Управление задачами, которые уже поддерживаются планировщиком.</div><div id="automation-list" class="operation-result"><div class="loader"></div></div>
+    ${pageHeader("Операции магазина", "Автоматизации", "Состояние очередей, фоновых заданий и журнала операций. Здесь видно, что требуется от вас, и что бот сделает дальше.")}
+    <section class="panel section-spaced"><div class="section-head"><div><div class="section-title">Центр управления</div><div class="section-note">Очереди, фоновые задания, радар продавца и журнал событий</div></div><button id="control-refresh" class="btn btn-quiet">Обновить</button></div><div id="control-center-state" class="operation-result"><div class="loader"></div><div class="muted">Собираем локальный снимок операций…</div></div></section>
+    ${canRelist ? `<section class="panel section-spaced"><div class="section-title">Массовое автоподнятие просроченных карточек</div><p class="muted">Автоподнятие здесь означает повторную публикацию только товаров со статусом «истёк», а не покупку платного продвижения. Можно выбрать до 20 карточек за запуск (для первого пробного запуска — 1); перед каждой операцией проверяется статус и доступность бесплатного тарифа. Для регулярного запуска создайте автоматизацию ниже.</p><button id="relist-preview" class="btn">Проверить истёкшие</button><div id="relist-box" class="operation-result"></div></section>` : ""}
+    ${canRecreate ? `<section class="panel section-spaced"><div class="section-title">Пересоздание карточки</div><p class="muted">Копия и исходная карточка проверяются существующим сценарием подтверждения. Необратимая операция.</p><button id="recreate-preview" class="btn">Подготовить предпросмотр</button><div id="recreate-box" class="operation-result"></div></section>` : ""}
+    ${canAutomation ? `<section class="panel section-spaced"><div class="section-title">Автоматизации</div><div class="muted">Управление задачами, которые уже поддерживаются планировщиком.</div><div id="automation-list" class="operation-result"><div class="loader"></div></div>
       <div id="automation-create-area" class="automation-create"></div><div class="section-head"><div class="section-title">История сценариев</div><button id="workflow-history-refresh" class="btn btn-quiet">Обновить</button></div><div id="workflow-history" class="operation-result"><div class="loader"></div></div></section>` : `<section class="panel section-spaced"><div class="muted">Повторные автоматизации недоступны на текущем тарифе или выключены владельцем.</div></section>`}
-    ${canListingRules ? `<section class="panel section-spaced"><div class="section-title">🧩 Конструктор расписания создания товаров</div><p class="muted">Это не редактор существующей карточки. Здесь один раз задаёте шаблон имени, игру, категорию, цену и количество; бот затем создаёт новые карточки по расписанию. Выберите «Черновики», чтобы сначала проверить их вручную, или «Публиковать» — только если готовы размещать их автоматически. Для изменения уже сохранённого расписания используйте ту же метку правила.</p>
+    ${canListingRules ? `<section class="panel section-spaced"><div class="section-title">Конструктор расписания создания товаров</div><p class="muted">Это не редактор существующей карточки. Здесь один раз задаёте шаблон имени, игру, категорию, цену и количество; бот затем создаёт новые карточки по расписанию. Выберите «Черновики», чтобы сначала проверить их вручную, или «Публиковать» — только если готовы размещать их автоматически. Для изменения уже сохранённого расписания используйте ту же метку правила.</p>
       <div class="builder-flow"><span>1 · Расписание</span><span class="builder-arrow">→</span><span>2 · Создать товары</span><span class="builder-arrow">→</span><span>3 · Черновик / публикация</span></div>
       <div id="listing-rule-list" class="operation-result"><div class="loader"></div></div>
       <div id="listing-rule-builder" class="automation-create"></div></section>` : ""}
-    ${canEdit ? `<section class="panel section-spaced"><div class="section-title">💰 Смены цен · защита от конфликтов</div><p class="muted">Это список запросов на изменение цены, а не дополнительная комиссия. Бот выполняет их по очереди, перед записью заново читает цену на Playerok и отменяет устаревшее изменение, если цена уже была изменена вручную. Здесь видны ожидание, результат и ошибки.</p><div id="price-queue" class="operation-result"><div class="loader"></div></div></section>` : ""}`;
+    ${canEdit ? `<section class="panel section-spaced"><div class="section-title">Смены цен · защита от конфликтов</div><p class="muted">Это список запросов на изменение цены, а не дополнительная комиссия. Бот выполняет их по очереди, перед записью заново читает цену на Playerok и отменяет устаревшее изменение, если цена уже была изменена вручную. Здесь видны ожидание, результат и ошибки.</p><div id="price-queue" class="operation-result"><div class="loader"></div></div></section>` : ""}`;
 
   const controlRefresh = document.getElementById("control-refresh");
   if (controlRefresh) controlRefresh.addEventListener("click", loadControlCenter);
@@ -78,11 +78,11 @@ export function renderControlCenter(box, data) {
       <div class="incident-detail" id="incident-detail-${index}" hidden>${esc(item.description)}<div class="muted" style="margin-top:7px">Диагностика основана на локальной базе. Перед повтором публикации или выдачи сверьте результат на Playerok.</div></div>
     </div><div class="automation-actions"><button class="btn btn-quiet" data-incident-toggle="${index}">Подробнее</button></div></div>`).join("");
   const historyMarkup = history.slice(0, 15).map((row) => `
-    <div class="metric-row"><div><div class="metric-name">${esc(row.operation || "operation")}</div><div class="muted">${timestamp(row.created_at)}</div></div><div class="metric-value">${esc(resultText(row.result))}</div></div>`).join("");
+    <div class="metric-row"><div><div class="metric-name">${esc(row.operation || "Операция")}</div><div class="muted">${timestamp(row.created_at)}</div></div><div class="metric-value">${esc(resultText(row.result))}</div></div>`).join("");
   const failureBreakdown = Array.isArray(s.failure_breakdown) ? s.failure_breakdown : [];
-  const failureMarkup = failureBreakdown.map((row) => `<div class="metric-row"><span class="metric-name">${esc(row[0] || "operation")}</span><span class="metric-value">${number(row[1] || 0)}</span></div>`).join("");
+  const failureMarkup = failureBreakdown.map((row) => `<div class="metric-row"><span class="metric-name">${esc(row[0] || "Операция")}</span><span class="metric-value">${number(row[1] || 0)}</span></div>`).join("");
   const jobMarkup = jobs.slice(0, 8).map((job) => `
-    <div class="metric-row"><div><div class="metric-name">${esc(job.action || "operation")} · ${esc(String(job.job_id || "").slice(0, 8))}</div><div class="muted">${timestamp(Number(job.created_at) * 1000)}</div></div><div class="metric-value">${esc(job.status)}</div></div>`).join("");
+    <div class="metric-row"><div><div class="metric-name">${esc(job.action || "Операция")} · ${esc(String(job.job_id || "").slice(0, 8))}</div><div class="muted">${timestamp(Number(job.created_at) * 1000)}</div></div><div class="metric-value">${job.status === "running" ? "Выполняется" : job.status === "succeeded" ? "Выполнено" : job.status === "failed" ? "Ошибка" : "Не завершено"}</div></div>`).join("");
   box.innerHTML = `
     <div class="status-chip ${health === "Без известных проблем" ? "success" : "danger"}">${esc(health)}</div>
     ${warnings.length ? `<div class="muted" style="margin-top:8px">${warnings.map(esc).join(" ")}</div>` : ""}
@@ -96,17 +96,17 @@ export function renderControlCenter(box, data) {
     <div class="section-head"><div class="section-title">Состояние очередей</div><div class="section-note">${esc(s.connection_label || "Аккаунт не подключён")}</div></div>
     <div class="metric-row"><span class="metric-name">Задачи · на паузе / с ошибками</span><span class="metric-value">${number(s.paused_tasks || 0)} / ${number(s.task_errors || 0)}</span></div>
     <div class="metric-row"><span class="metric-name">Цены · ожидают / ошибки</span><span class="metric-value">${number(s.price_pending || 0)} / ${number(s.price_failed || 0)}</span></div>
-    <div class="metric-row"><span class="metric-name">EXPIRED · требуют проверки</span><span class="metric-value">${number(s.relist_attention || 0)}</span></div>
+    <div class="metric-row"><span class="metric-name">Истёкшие · требуют проверки</span><span class="metric-value">${number(s.relist_attention || 0)}</span></div>
     <div class="metric-row"><span class="metric-name">Пересоздание · требуют проверки</span><span class="metric-value">${number(s.recreate_attention || 0)}</span></div>
     <div class="metric-row"><span class="metric-name">Автовыдача · требуют проверки</span><span class="metric-value">${number(s.delivery_attention || 0)}</span></div>
     <div class="metric-row"><span class="metric-name">Публикация · неизвестный результат</span><span class="metric-value">${number(s.listing_attention || 0)}</span></div>
     <div class="metric-row"><span class="metric-name">Мониторинг конкурентов</span><span class="metric-value">${number(s.competitor_watches || 0)}</span></div>
-    <div class="metric-row"><span class="metric-name">Recovery · failed / unknown / interrupted</span><span class="metric-value">${number(s.recovery_failed || 0)} / ${number(s.recovery_unknown || 0)} / ${number(s.recovery_interrupted || 0)}</span></div>
-    <div class="section-head"><div class="section-title">📡 Seller Radar</div><div class="section-note">Активных проблем: ${number(activeIncidents.length)}</div></div>
+    <div class="metric-row"><span class="metric-name">Восстановление · сбой, неизвестный исход, прервано</span><span class="metric-value">${number(s.recovery_failed || 0)} / ${number(s.recovery_unknown || 0)} / ${number(s.recovery_interrupted || 0)}</span></div>
+    <div class="section-head"><div class="section-title">Радар продавца</div><div class="section-note">Активных проблем: ${number(activeIncidents.length)}</div></div>
     ${incidentMarkup || `<div class="empty-state">Активных инцидентов не обнаружено.</div>`}
-    <div class="section-head"><div class="section-title">⏳ Фоновые задания</div><div class="section-note">Активно: ${number(runningJobs.length)}</div></div>
+    <div class="section-head"><div class="section-title">Фоновые задания</div><div class="section-note">Активно: ${number(runningJobs.length)}</div></div>
     ${jobMarkup || `<div class="empty-state">Заданий Mini App в текущем процессе нет.</div>`}
-    <div class="section-head"><div class="section-title">📜 Последние события</div><div class="section-note">Без технических деталей и секретов</div></div>
+    <div class="section-head"><div class="section-title">Последние события</div><div class="section-note">Без технических деталей и секретов</div></div>
     ${historyMarkup || `<div class="empty-state">Событий пока нет.</div>`}
     <p class="muted">Обновлено: ${timestamp(data.generated_at)}. ${esc(data.note || "")} Счётчик неуспешных записей включает, например, отклонённые попытки входа и ошибки синхронизации каталогов; это не число активных поломок. Активные проблемы показаны отдельными очередями выше. Фоновые задания отображаются только пока работает текущий процесс; постоянный журнал операций хранится отдельно.</p>`;
   box.querySelectorAll("[data-incident-toggle]").forEach((button) => button.addEventListener("click", () => {
@@ -254,12 +254,12 @@ export function renderListingRuleBuilder(container) {
 export async function loadRelistPreview() {
   const box = document.getElementById("relist-box");
   if (!box) return;
-  box.innerHTML = `<div class="muted">Проверяем список EXPIRED…</div>`;
+  box.innerHTML = `<div class="muted">Проверяем истёкшие карточки…</div>`;
   try {
     const data = await api("/api/actions/relist/preview", { method: "POST", body: {} });
     state.relistPreview = data;
     const rows = (data.items || []).map((item) => `<div class="metric-row"><span class="metric-name">${esc(item.name)}</span><span class="metric-value">${money(item.price)}</span></div>`).join("");
-    box.innerHTML = `<div class="muted" style="margin:10px 0">Найдено EXPIRED: ${number(data.found)} · Лимит: ${number(data.limit)}${data.truncated ? " · список неполный" : ""}</div>${rows || `<div class="empty-state">Просроченных карточек нет.</div>`}<p class="muted">${esc(data.message)}</p>${data.found ? `<button id="relist-confirm" class="btn">Подтвердить перевыставление</button>` : ""}`;
+    box.innerHTML = `<div class="muted" style="margin:10px 0">Найдено истёкших: ${number(data.found)} · Лимит: ${number(data.limit)}${data.truncated ? " · список неполный" : ""}</div>${rows || `<div class="empty-state">Просроченных карточек нет.</div>`}<p class="muted">${esc(data.message)}</p>${data.found ? `<button id="relist-confirm" class="btn">Подтвердить перевыставление</button>` : ""}`;
     const confirm = document.getElementById("relist-confirm");
     if (confirm) confirm.addEventListener("click", runRelist);
   } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
@@ -313,7 +313,7 @@ export async function loadAutomations(features) {
   try {
     const data = await api("/api/automations");
     const rows = (data.items || []).map((task) => {
-      const typeName = ({ relist_expired: "Автоподнятие EXPIRED (повторная публикация)", recreate_auto: "Авто-пересоздание", auto_discount: "Автоскидка", event_workflow: "Сценарий по событию" })[task.type] || task.type;
+      const typeName = ({ relist_expired: "Автоподнятие истёкших (повторная публикация)", recreate_auto: "Авто-пересоздание", auto_discount: "Автоскидка", event_workflow: "Сценарий по событию" })[task.type] || task.type;
       const triggerName = ({ deal_paid: "Оплата", deal_confirmed: "Подтверждение", deal_refund: "Возврат", deal_failed: "Неуспешная сделка" })[task.trigger] || task.trigger;
       const stepsPreview = task.type === "event_workflow" ? `<details class="workflow-preview"><summary>Цепочка действий</summary>${(task.actions || []).map((step, index) => `<div class="workflow-preview-step"><span>${index + 1}. ${Number(step.delay_minutes) > 0 ? `через ${number(step.delay_minutes)} мин` : "сразу"}</span><span>${esc(step.message || "Уведомление владельцу")}</span></div>`).join("") || `<div class="muted">Старый сценарий: одно уведомление сразу.</div>`}</details>` : "";
       const details = task.type === "auto_discount"
@@ -384,10 +384,10 @@ export async function loadAutomations(features) {
           const recreate = type === "recreate_auto";
           extra.innerHTML = recreate
             ? `<input id="automation-limit" class="field" type="number" min="1" max="30" value="1" aria-label="Количество за запуск"><input id="automation-per-day" class="field" type="number" min="1" max="200" value="3" aria-label="Количество за сутки">`
-            : `<label class="field-label">Количество EXPIRED карточек за запуск<input id="automation-limit" class="field" type="number" min="1" max="20" value="20" aria-label="Количество EXPIRED карточек за запуск"></label>`;
+            : `<label class="field-label">Количество истёкших карточек за запуск<input id="automation-limit" class="field" type="number" min="1" max="20" value="20" aria-label="Количество истёкших карточек за запуск"></label>`;
           hint.textContent = recreate
             ? "Авто-пересоздание доступно только после успешного ручного пересоздания и проверки результата."
-            : "Регулярная повторная публикация только EXPIRED карточек: до 20 за запуск. Первый пробный автоматический запуск защищён лимитом в 1 карточку; платное продвижение активных товаров здесь не покупается.";
+            : "Регулярная повторная публикация только истёкших карточек: до 20 за запуск. Первый пробный автоматический запуск защищён лимитом в 1 карточку; платное продвижение активных товаров здесь не покупается.";
         }
       };
       typeSelect.addEventListener("change", updateExtra);

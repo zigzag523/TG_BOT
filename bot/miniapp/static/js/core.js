@@ -32,9 +32,9 @@ if (tg) {
   try {
     tg.ready();
     tg.expand();
-    tg.setHeaderColor("#080b14");
-    tg.setBackgroundColor("#080b14");
-    if (typeof tg.setBottomBarColor === "function") tg.setBottomBarColor("#080b14");
+    tg.setHeaderColor("#0b1220");
+    tg.setBackgroundColor("#0b1220");
+    if (typeof tg.setBottomBarColor === "function") tg.setBottomBarColor("#0b1220");
   } catch (_) { /* Older Telegram clients may not expose every cosmetic method. */ }
 }
 
@@ -81,7 +81,7 @@ export const statusName = (value) => ({ APPROVED: "Активен", DRAFT: "Че
 
 export const connectionStatus = (value) => ({ active: "Подключён", pending: "Ожидает проверки", auth_failed: "Нужно переподключить", error: "Ошибка подключения", disabled: "Отключён" })[value] || "Неизвестно";
 
-export const featureName = (value) => ({ items_list: "Каталог товаров", relist_expired: "Автоподнятие EXPIRED (повторная публикация)", sales_stats: "Статистика продаж", new_sales: "Уведомления о продажах", new_messages: "Уведомления о сообщениях", autoreply: "Автоответы", excel_export: "Экспорт Excel", excel_import_listing: "Выставление из Excel", edit_items: "Редактирование товаров", reconcile: "Сверка товаров", profit: "Учёт прибыли", auto_confirm: "Автоподтверждение", bulk_manage: "Массовое управление", automation_repeat: "Повторные автоматизации", auto_delivery: "Автовыдача", recreate_items: "Пересоздание карточек", competitor_prices: "Мониторинг конкурентов", operations_health: "Состояние операций", plugins: "Внешние плагины" })[value] || value;
+export const featureName = (value) => ({ items_list: "Каталог товаров", relist_expired: "Автоподнятие истёкших карточек (повторная публикация)", sales_stats: "Статистика продаж", new_sales: "Уведомления о продажах", new_messages: "Уведомления о сообщениях", autoreply: "Автоответы", excel_export: "Экспорт Excel", excel_import_listing: "Выставление из Excel", edit_items: "Редактирование товаров", reconcile: "Сверка товаров", profit: "Учёт прибыли", auto_confirm: "Автоподтверждение", bulk_manage: "Массовое управление", automation_repeat: "Повторные автоматизации", auto_delivery: "Автовыдача", recreate_items: "Пересоздание карточек", competitor_prices: "Мониторинг конкурентов", operations_health: "Состояние операций", plugins: "Внешние плагины" })[value] || value;
 
 export const isTransientHttpError = (error) => [502, 503, 504].includes(Number(error && error.status))
   || /HTTP\s*(502|503|504)|upstream_error/i.test(String(error && error.message || ""));
@@ -155,7 +155,7 @@ export async function downloadListingTemplate(mode, optionIds = [], dataFields =
     const url = `${window.location.origin}${ticket.url}`;
     const fileName = ticket.filename || (mode === "recreate" ? "playerok_recreate_template.xlsx" : "playerok_create_template.xlsx");
     const resultBox = document.getElementById("listing-upload-result");
-    if (resultBox) resultBox.innerHTML = `<div class="success-panel">Шаблон подготовлен. Нажмите ссылку ниже — файл будет скачан в формате Excel.</div><a class="btn" href="${esc(url)}" download="${esc(fileName)}" rel="noopener">⬇ Скачать Excel-шаблон</a><div class="muted">Ссылка действует 15 минут и используется один раз. После скачивания заполните лист «Импорт» и выберите файл в этом разделе. Сам файл после скачивания не ограничен по сроку.</div>`;
+    if (resultBox) resultBox.innerHTML = `<div class="success-panel">Шаблон подготовлен. Нажмите ссылку ниже — файл будет скачан в формате Excel.</div><a class="btn" href="${esc(url)}" download="${esc(fileName)}" rel="noopener">Скачать Excel-шаблон</a><div class="muted">Ссылка действует 15 минут и используется один раз. После скачивания заполните лист «Импорт» и выберите файл в этом разделе. Сам файл после скачивания не ограничен по сроку.</div>`;
     toast("Шаблон готов. Нажмите появившуюся ссылку «Скачать Excel-шаблон».");
   } catch (error) { toast(error.message || "Не удалось подготовить шаблон."); }
   finally { if (button) button.disabled = false; }
@@ -173,7 +173,7 @@ export async function uploadListingWorkbook() {
     const form = new FormData(); form.append("mode", mode); form.append("file", file, file.name);
     const result = await apiUpload("/api/listings/upload", form);
     const rows = (result.preview || []).map((row) => `<div class="metric-row"><span>${esc(row.name || `Строка ${row.row}`)} ${row.old_item_id ? `· старый ID ${esc(row.old_item_id)}` : ""}</span><strong>${row.price == null ? "Цена из файла" : money(row.price)}</strong></div>`).join("");
-    box.innerHTML = `<div class="success-panel">${esc(result.message)}<br>Позиций: ${number(result.count)}</div>${rows}<div class="action-row"><button id="listing-upload-confirm" class="btn">Подтвердить операцию</button><button id="listing-upload-cancel" class="btn btn-quiet">Отмена</button></div><div class="muted">Токен одноразовый, payload хранится зашифрованно и истечёт через 15 минут.</div>`;
+    box.innerHTML = `<div class="success-panel">${esc(result.message)}<br>Позиций: ${number(result.count)}</div>${rows}<div class="action-row"><button id="listing-upload-confirm" class="btn">Подтвердить операцию</button><button id="listing-upload-cancel" class="btn btn-quiet">Отмена</button></div><div class="muted">Токен одноразовый: данные хранятся в зашифрованном виде и действуют 15 минут.</div>`;
     document.getElementById("listing-upload-confirm").addEventListener("click", async () => {
       const confirmButton = document.getElementById("listing-upload-confirm"); confirmButton.disabled = true;
       try {
@@ -191,10 +191,13 @@ export async function uploadListingWorkbook() {
   finally { button.disabled = false; }
 }
 
+let toastTimer = 0;
+
 export function toast(text) {
   toastEl.textContent = text;
   toastEl.classList.add("show");
-  window.setTimeout(() => toastEl.classList.remove("show"), 2400);
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => toastEl.classList.remove("show"), 2600);
 }
 
 export function closeMoreMenu() {
@@ -250,7 +253,7 @@ export function toggleMoreMenu(force) {
 }
 
 export function pageHeader(kicker, title, description) {
-  return `<header class="page-header"><div class="eyebrow">${esc(kicker)}</div><h1 class="page-heading">${esc(title)}</h1><p class="page-description">${esc(description)}</p></header>`;
+  return `<header class="page-header"><p class="eyebrow">${esc(kicker)}</p><h1 class="page-heading">${esc(title)}</h1><p class="page-description">${esc(description)}</p></header>`;
 }
 
 export function updateWorkspaceChrome() {
@@ -282,17 +285,17 @@ export function updateWorkspaceChrome() {
 }
 
 export function metric(label, value, modifier = "") {
-  return `<article class="kpi ${modifier}"><div class="kpi-icon">✦</div><div class="kpi-value">${esc(value)}</div><div class="kpi-label">${esc(label)}</div></article>`;
+  return `<article class="kpi ${modifier}"><div class="kpi-icon" aria-hidden="true">✦</div><div class="kpi-value">${esc(value)}</div><div class="kpi-label">${esc(label)}</div></article>`;
 }
 
 export function connectionRows(connections, interactive = false) {
-  if (!connections || !connections.length) return `<div class="empty-state"><div class="empty-icon">⌁</div>Аккаунт Playerok ещё не подключён.<br>Подключите его через Telegram-бота.</div>`;
+  if (!connections || !connections.length) return `<div class="empty-state"><div class="empty-icon" aria-hidden="true">⌁</div><strong>Аккаунт Playerok ещё не подключён</strong><br>Подключите его через Telegram-бота — каталог и сделки появятся здесь.</div>`;
   return connections.map((connection) => `
     <div class="connection-row">
       <div><div class="connection-name">${esc(connection.label)} ${connection.active ? "· активный" : ""}</div><div class="connection-state">${esc(connectionStatus(connection.status))}</div></div>
       ${interactive && !connection.active && connection.status !== "disabled"
         ? `<button class="btn btn-quiet" data-connection-switch="${Number(connection.id)}">Сделать активным</button>`
-        : `<span class="status-chip ${connection.status === "active" ? "success" : connection.status === "auth_failed" || connection.status === "error" ? "danger" : ""}">${connection.active ? "АКТИВЕН" : connection.status === "active" ? "ПОДКЛЮЧЁН" : "ПРОВЕРИТЬ"}</span>`}
+        : `<span class="status-chip ${connection.status === "active" ? "success" : connection.status === "auth_failed" || connection.status === "error" ? "danger" : ""}">${connection.active ? "Активен" : connection.status === "active" ? "Подключён" : "Проверить"}</span>`}
     </div>`).join("");
 }
 
@@ -371,7 +374,7 @@ export function registerRetry(viewName, handler) { retryHandlers.set(viewName, h
 export function showError(container, message) {
   if (container) {
     container.setAttribute("aria-busy", "false");
-    container.innerHTML = `<div class="error-panel" role="alert">${esc(message)}<div style="margin-top:9px"><button class="btn btn-quiet" id="retry" type="button">Повторить</button></div></div>`;
+    container.innerHTML = `<div class="error-panel" role="alert">${esc(message)}<div class="error-actions"><button class="btn btn-quiet" id="retry" type="button">Повторить</button></div></div>`;
   }
   const retry = document.getElementById("retry");
   if (retry) retry.addEventListener("click", () => {

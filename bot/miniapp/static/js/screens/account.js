@@ -8,9 +8,9 @@ export function renderAccount() {
   const data = state.bootstrap.dashboard;
   const user = state.bootstrap.user;
   view.innerHTML = `
-    ${pageHeader("ПРОФИЛЬ И НАСТРОЙКИ", "Аккаунт и доступ", "Профиль, тариф, подключение Playerok и набор доступных функций.")}
+    ${pageHeader("Профиль и подключения", "Аккаунт и настройки", "Профиль Telegram, тариф, подключение Playerok и набор доступных функций.")}
     <section class="panel">
-      <div class="eyebrow">TELEGRAM PROFILE</div><div class="hero-greeting">${esc([user.first_name, user.last_name].filter(Boolean).join(" ") || "Пользователь")}</div><div class="muted">${user.username ? `@${esc(user.username)}` : "Telegram-профиль подтверждён"}</div>
+      <div class="eyebrow">Профиль Telegram</div><div class="hero-greeting">${esc([user.first_name, user.last_name].filter(Boolean).join(" ") || "Пользователь")}</div><div class="muted">${user.username ? `@${esc(user.username)}` : "Telegram-профиль подтверждён"}</div>
       <div class="metric-row" style="margin-top:12px"><div class="metric-name">Тариф</div><div class="metric-value">${esc(data.plan || "Нет подписки")}</div></div>
       <div class="metric-row"><div class="metric-name">Подписка до</div><div class="metric-value">${date(data.subscription_expires_at)}</div></div>
       <div class="metric-row"><div class="metric-name">Часовой пояс</div><div class="metric-value">${esc(data.stats_timezone)}</div></div>
@@ -20,16 +20,16 @@ export function renderAccount() {
     <section class="panel">${connectionRows(data.connections, true)}</section>
     <p class="muted" style="margin:8px 3px">Смена активного аккаунта переключает каталог, сделки, шаблоны выдачи и автоматизации. Подключить или переподключить аккаунт можно в Telegram-боте.</p>
     <div class="section-head"><div class="section-title">Состояние аккаунта Playerok</div><button id="seller-account-refresh" class="btn btn-quiet">Обновить</button></div>
-    <section class="panel"><div id="seller-account-state"><div class="loader"></div><div class="muted">Загружаем профиль и состояние кошелька…</div></div></section>
+    <section class="panel"><div id="seller-account-state"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем профиль и состояние кошелька…</div></div></section>
     <div class="section-head"><div class="section-title">Доступные функции</div></div>
-    <section class="panel">${(data.features || []).map((feature) => `<span class="tag" style="margin:3px">${esc(featureName(feature))}</span>`).join("") || `<div class="muted">Пока нет активных функций.</div>`}</section>
+    <section class="panel">${(data.features || []).map((feature) => `<span class="tag tag-list">${esc(featureName(feature))}</span>`).join("") || `<div class="muted">Пока нет активных функций.</div>`}</section>
     <div class="muted" style="margin:12px 3px">Подключить, отключить или переподключить аккаунт и изменить тариф можно через Telegram-бота. Секреты подключения не доступны в Mini App.</div>
-    <div class="section-head"><div class="section-title">👥 Команда магазина</div><div class="section-note">Сотрудники и права</div></div>
-    <section class="panel"><div id="team-settings"><div class="loader"></div><div class="muted">Загружаем команду…</div></div></section>
-    <div class="section-head"><div class="section-title">🔔 Центр уведомлений</div><div class="section-note">Продажи · сообщения · инциденты · дайджест</div></div>
-    <section class="panel"><div id="notification-settings"><div class="loader"></div><div class="muted">Загружаем настройки уведомлений…</div></div></section>
-    <div class="section-head"><div class="section-title">🩺 Диагностика</div><div class="section-note">Без торговых изменений</div></div>
-    <section class="panel"><div id="account-diagnostics"><div class="loader"></div><div class="muted">Проверяем локальное состояние…</div></div></section>`;
+    <div class="section-head"><div class="section-title">Команда магазина</div><div class="section-note">Сотрудники и права</div></div>
+    <section class="panel"><div id="team-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем команду…</div></div></section>
+    <div class="section-head"><div class="section-title">Центр уведомлений</div><div class="section-note">Продажи · сообщения · инциденты · дайджест</div></div>
+    <section class="panel"><div id="notification-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем настройки уведомлений…</div></div></section>
+    <div class="section-head"><div class="section-title">Диагностика</div><div class="section-note">Без торговых изменений</div></div>
+    <section class="panel"><div id="account-diagnostics"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Проверяем локальное состояние…</div></div></section>`;
   bindConnectionSwitch();
   loadSellerAccount();
   document.getElementById("seller-account-refresh")?.addEventListener("click", loadSellerAccount);
@@ -94,7 +94,7 @@ export async function loadNotificationSettings() {
         <select class="field select-field" style="max-width:150px" data-notification-mode="${esc(key)}">
           ${Object.entries(modeNames).map(([value, title]) => `<option value="${value}" ${mode === value ? "selected" : ""}>${title}</option>`).join("")}
         </select></label>`).join("");
-    const radar = data.radar_available ? `<label class="metric-row"><span class="metric-name">Seller Radar: критические инциденты</span><input id="notify-radar" type="checkbox" ${data.radar_enabled ? "checked" : ""}></label>` : "";
+    const radar = data.radar_available ? `<label class="metric-row"><span class="metric-name">Радар продавца: критические инциденты</span><input id="notify-radar" type="checkbox" ${data.radar_enabled ? "checked" : ""}></label>` : "";
     const deadlines = data.deadlines_available ? `<label class="metric-row"><span class="metric-name">Напоминания о сроке выполнения заказа 24 часа</span><input id="notify-deadlines" type="checkbox" ${data.deadlines_enabled ? "checked" : ""}></label>` : "";
     const digest = data.digest_available ? `
       <label class="metric-row"><span class="metric-name">Ежедневный дайджест</span><input id="digest-enabled" type="checkbox" ${data.digest_enabled ? "checked" : ""}></label>
@@ -137,13 +137,13 @@ export async function loadAccountDiagnostics() {
   if (!box) return;
   try {
     const data = await api("/api/diagnostics");
-    const rows = (data.checks || []).map((item) => `<div class="metric-row"><div><div class="metric-name">${esc(item.title)}</div><div class="muted">${esc(item.message)}</div></div><span class="status-chip ${item.status === "ok" ? "success" : "danger"}">${item.status === "ok" ? "OK" : "ВНИМАНИЕ"}</span></div>`).join("");
+    const rows = (data.checks || []).map((item) => `<div class="metric-row"><div><div class="metric-name">${esc(item.title)}</div><div class="muted">${esc(item.message)}</div></div><span class="status-chip ${item.status === "ok" ? "success" : "danger"}">${item.status === "ok" ? "Норма" : "Внимание"}</span></div>`).join("");
     box.innerHTML = `${rows}<div class="button-row" style="display:flex;gap:8px;margin-top:12px"><button id="check-playerok" class="btn">Проверить Playerok</button><button id="refresh-diagnostics" class="btn btn-quiet">Обновить</button></div><div id="playerok-check-result" class="muted" style="margin-top:9px">${esc(data.note || "")}</div>`;
     document.getElementById("refresh-diagnostics").addEventListener("click", loadAccountDiagnostics);
     document.getElementById("check-playerok").addEventListener("click", async (event) => {
       const button = event.currentTarget; button.disabled = true;
       const resultBox = document.getElementById("playerok-check-result");
-      if (resultBox) resultBox.textContent = "Отправляем read-only проверочный запрос…";
+      if (resultBox) resultBox.textContent = "Отправляем пробный запрос только на чтение…";
       try {
         const result = await api("/api/diagnostics/connection", { method: "POST", body: {} });
         if (resultBox) resultBox.textContent = `${result.message} ${result.latency_ms != null ? `Время ответа: ${result.latency_ms} мс.` : ""}`;
