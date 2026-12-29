@@ -6,7 +6,12 @@ from unittest import mock
 
 import httpx
 
-from bot.miniapp.tunnel import CloudflareQuickTunnel, extract_quick_tunnel_url, wait_for_tunnel_ready
+from bot.miniapp.tunnel import (
+    DEFAULT_READINESS_TIMEOUT,
+    CloudflareQuickTunnel,
+    extract_quick_tunnel_url,
+    wait_for_tunnel_ready,
+)
 
 
 class TestCloudflareQuickTunnelParsing(unittest.TestCase):
@@ -49,6 +54,10 @@ class _FakeClient:
 
 
 class TestTunnelReadiness(unittest.IsolatedAsyncioTestCase):
+    def test_default_timeout_outlasts_negative_dns_cache(self):
+        # Cloudflare отвечает NXDOMAIN с TTL 60 с, пока запись Quick Tunnel не появилась.
+        self.assertGreater(DEFAULT_READINESS_TIMEOUT, 60.0)
+
     async def test_waits_until_public_url_answers(self):
         client = _FakeClient(["dns", "dns", 200])
         ready = await wait_for_tunnel_ready(

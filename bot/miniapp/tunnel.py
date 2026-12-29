@@ -12,7 +12,7 @@ import httpx
 log = logging.getLogger(__name__)
 _QUICK_TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
 
-DEFAULT_READINESS_TIMEOUT = 45.0
+DEFAULT_READINESS_TIMEOUT = 120.0
 DEFAULT_READINESS_INTERVAL = 1.5
 
 
@@ -109,6 +109,12 @@ class CloudflareQuickTunnel:
         """Give the new hostname time to resolve before Telegram offers the Mini App button."""
         if self.readiness_timeout <= 0:
             return True
+        # Cloudflare отдаёт NXDOMAIN с TTL 60 с, пока запись нового Quick Tunnel ещё не опубликована:
+        # первая же проверка может закешироваться на минуту, поэтому ждём дольше 60 с.
+        log.info(
+            "Cloudflare Quick Tunnel: waiting for public hostname to resolve (up to %.0fs): %s",
+            self.readiness_timeout, url.removeprefix("https://"),
+        )
         probe = self._ready_probe or wait_for_tunnel_ready
         try:
             ready = await probe(url, timeout=self.readiness_timeout, interval=self.readiness_interval)
