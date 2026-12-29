@@ -38,7 +38,7 @@ function navigate(name) {
 }
 async function bootstrap() {
   if (!initData) {
-    view.innerHTML = `${pageHeader("АВТОРИЗАЦИЯ", "Откройте панель в Telegram", "Рабочее пространство доступно только через Mini App вашего бота.")}<div class="error-panel">Не вводите Telegram ID вручную. Откройте чат Playerok Assistant и нажмите кнопку «Открыть панель».</div>`;
+    view.innerHTML = `${pageHeader("Вход в панель", "Откройте панель в Telegram", "Рабочее пространство доступно только через Mini App вашего бота.")}<div class="error-panel">Не вводите Telegram ID вручную. Откройте чат Playerok Assistant и нажмите кнопку «Открыть панель».</div>`;
     view.setAttribute("aria-busy", "false");
     return;
   }

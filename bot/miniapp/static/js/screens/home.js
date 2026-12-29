@@ -8,12 +8,12 @@ export function renderHome() {
   const data = state.bootstrap.dashboard;
   const user = state.bootstrap.user;
   const sales = data.sales;
-  const plan = data.plan || "БЕЗ ПОДПИСКИ";
+  const plan = data.plan || "Без подписки";
   const name = user.first_name || "продавец";
   view.innerHTML = `
-    ${pageHeader("ОБЗОР МАГАЗИНА", "Панель управления", "Ваш магазин Playerok — под контролем. Данные поступают из подключённого аккаунта.")}
+    ${pageHeader("Сводка магазина", "Обзор", "Ключевые показатели магазина Playerok, быстрые переходы и состояние подключения. Данные поступают из подключённого аккаунта.")}
     <section class="panel hero-panel">
-      <div class="hero-row"><div><div class="eyebrow">ВАШ МАГАЗИН</div><div class="hero-greeting">Привет, ${esc(name)}.</div><div class="hero-copy">Все основные инструменты продавца собраны в одном рабочем пространстве.</div></div><span class="plan-chip">${esc(plan)}</span></div>
+      <div class="hero-row"><div><div class="eyebrow">Магазин</div><div class="hero-greeting">Привет, ${esc(name)}.</div><div class="hero-copy">Все основные инструменты продавца собраны в одном рабочем пространстве.</div></div><span class="plan-chip">${esc(plan)}</span></div>
     </section>
     <div class="section-head"><div class="section-title">Показатели магазина</div><div class="section-note">За всё время · по данным синхронизации</div></div>
     <div class="kpi-grid">
@@ -22,8 +22,8 @@ export function renderHome() {
       ${metric("Ожидают подтверждения", sales ? number(sales.waiting_count) : (data.stats_visible ? "Недоступно" : "Отключено"), "kpi-violet")}
       ${metric("В заморозке", sales && sales.frozen_balance != null ? money(sales.frozen_balance) : (data.stats_visible ? "Недоступно" : "Отключено"), "kpi-green")}
     </div>
-    ${sales && data.sales_sync_state !== "done" ? `<div class="section-note" style="margin:9px 3px 0">История сделок ещё загружается. Накопительные показатели могут быть неполными.</div>` : ""}
-    ${sales?.balance_at ? `<div class="section-note" style="margin:6px 3px 0">Баланс обновлён: ${esc(timestamp(sales.balance_at))}. Если Playerok временно недоступен, показывается последний сохранённый снимок.</div>` : sales && sales.frozen_balance == null ? `<div class="section-note" style="margin:6px 3px 0">Снимок баланса ещё не получен. Сумма не подменяется расчётом по активным сделкам.</div>` : ""}
+    ${sales && data.sales_sync_state !== "done" ? `<div class="section-note note-spaced">История сделок ещё загружается. Накопительные показатели могут быть неполными.</div>` : ""}
+    ${sales?.balance_at ? `<div class="section-note note-spaced">Баланс обновлён: ${esc(timestamp(sales.balance_at))}. Если Playerok временно недоступен, показывается последний сохранённый снимок.</div>` : sales && sales.frozen_balance == null ? `<div class="section-note note-spaced">Снимок баланса ещё не получен. Сумма не подменяется расчётом по активным сделкам.</div>` : ""}
     <div class="home-grid">
       <div>
         <div class="section-head"><div class="section-title">Быстрый доступ</div><div class="section-note">Частые действия</div></div>

@@ -7,17 +7,17 @@ import { api, date, esc, metric, money, number, pageHeader, pollJob, state, time
 export function renderCompetitors() {
   const features = new Set(state.bootstrap.dashboard.features || []);
   if (!features.has("competitor_prices")) {
-    view.innerHTML = `${pageHeader("МОНИТОРИНГ РЫНКА", "Конкуренты", "Мониторинг публичных цен и безопасные рекомендации для ваших товаров.")}<section class="panel"><div class="empty-state">Мониторинг конкурентов доступен на ULTRA или должен быть включён владельцем.</div></section>`;
+    view.innerHTML = `${pageHeader("Мониторинг рынка", "Конкуренты", "Мониторинг публичных цен и безопасные рекомендации для ваших товаров.")}<section class="panel"><div class="empty-state">Мониторинг конкурентов доступен на ULTRA или должен быть включён владельцем.</div></section>`;
     return;
   }
-  view.innerHTML = `${pageHeader("МОНИТОРИНГ РЫНКА", "Конкуренты", "Свяжите публичную карточку конкурента со своим товаром. Получайте рекомендации по цене с защитой минимальной прибыли.")}
-    <section class="panel"><div class="section-title">➕ Добавить публичную карточку</div><p class="muted">Укажите ссылку Playerok. Система проверит только публичную карточку и сохранит её текущую цену.</p>
+  view.innerHTML = `${pageHeader("Мониторинг рынка", "Конкуренты", "Свяжите публичную карточку конкурента со своим товаром. Получайте рекомендации по цене с защитой минимальной прибыли.")}
+    <section class="panel"><div class="section-title">Добавить публичную карточку</div><p class="muted">Укажите ссылку Playerok. Система проверит только публичную карточку и сохранит её текущую цену.</p>
       <input id="competitor-url" class="field" maxlength="500" placeholder="https://playerok.com/products/..." aria-label="Ссылка конкурента">
       <div class="field-row" style="margin-top:9px"><label class="field-label" for="competitor-threshold">Порог уведомления, %</label><input id="competitor-threshold" class="field" type="number" min="1" max="50" value="5"></div>
       <button id="competitor-add" class="btn" style="width:100%;margin-top:9px">Добавить наблюдение</button></section>
     <div class="section-head"><div class="section-title">Наблюдения и правила</div><button id="competitor-refresh" class="btn btn-quiet">Обновить</button></div>
-    <div id="competitor-watch-list"><section class="panel loading-card"><div class="loader"></div><div class="loading-title">Загружаем публичные цены</div></section></div>
-    <section class="panel section-spaced"><div class="section-title">💡 Рекомендации цены</div><p class="muted">Только рекомендации. Применение требует отдельного нажатия и проходит через защищённую очередь изменения цены.</p><div id="competitor-recommendations"><div class="loader"></div></div></section>`;
+    <div id="competitor-watch-list"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем публичные цены</div></section></div>
+    <section class="panel section-spaced"><div class="section-title">Рекомендации цены</div><p class="muted">Только рекомендации. Применение требует отдельного нажатия и проходит через защищённую очередь изменения цены.</p><div id="competitor-recommendations"><div class="loader"></div></div></section>`;
   document.getElementById("competitor-add").addEventListener("click", addCompetitorWatch);
   document.getElementById("competitor-refresh").addEventListener("click", loadCompetitors);
   loadCompetitors();
@@ -36,7 +36,7 @@ export async function loadCompetitors() {
       const points = (item.history || []).map((point) => `<span class="tag">${money(point.price)} · ${esc(date(point.recorded_at))}</span>`).join(" ");
       const rule = item.rule;
       return `<article class="panel section-spaced">
-        <div class="delivery-template-head"><div><div class="delivery-template-title">${esc(item.label || item.item_id)}</div><div class="muted">${esc(item.item_id)} · ${item.enabled ? "Наблюдение включено" : "На паузе"}</div></div><span class="tag ${item.enabled ? "good" : "warn"}">${item.enabled ? "LIVE" : "PAUSED"}</span></div>
+        <div class="delivery-template-head"><div><div class="delivery-template-title">${esc(item.label || item.item_id)}</div><div class="muted">${esc(item.item_id)}</div></div><span class="tag ${item.enabled ? "good" : "warn"}">${item.enabled ? "Работает" : "На паузе"}</span></div>
         <div class="kpi-grid">${metric("Текущая цена", money(item.last_price))}${metric("Базовая цена", money(item.baseline_price))}</div>
         <div class="muted">Последняя проверка: ${esc(timestamp(item.last_checked_at))} · порог ${number(item.threshold_percent)}%</div>
         <div class="section-note" style="margin-top:10px">История изменений цены</div><div class="price-history-points">${points || "Истории изменений пока нет."}</div>

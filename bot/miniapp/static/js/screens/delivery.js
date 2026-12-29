@@ -6,20 +6,20 @@ import { api, date, esc, number, pageHeader, state, toast, view } from "../core.
 
 export function renderDelivery() {
   const features = new Set(state.bootstrap.dashboard.features || []);
-  view.innerHTML = `${pageHeader("ВЫПОЛНЕНИЕ ЗАКАЗОВ", "Автовыдача", "Зашифрованные шаблоны для цифровых товаров и контроль неуспешных отправок.")}
+  view.innerHTML = `${pageHeader("Выполнение заказов", "Автовыдача", "Зашифрованные шаблоны для цифровых товаров и контроль неуспешных отправок.")}
     ${features.has("auto_delivery") ? `
       <section class="panel">
         <div class="section-title">Новый шаблон выдачи</div>
-        <p class="muted">Укажите ID одного товара, * для общего шаблона на все товары или name:часть названия для правила на КАЖДУЮ карточку, в названии которой встречается эта часть. Например, name:аккаунт охватит все объявления со словом «аккаунт» (в том числе новые, если название совпадёт), а не одну карточку. Это широкое правило — проверьте список совпадений перед использованием. Чтобы настроить ровно один товар — используйте его ID. Содержимое хранится в SecretStore зашифрованно и не показывается после сохранения.</p>
+        <p class="muted">Укажите ID одного товара, * для общего шаблона на все товары или name:часть названия для правила на каждую карточку, в названии которой встречается эта часть. Например, name:аккаунт охватит все объявления со словом «аккаунт» (в том числе новые, если название совпадёт), а не одну карточку. Это широкое правило — проверьте список совпадений перед использованием. Чтобы настроить ровно один товар — используйте его ID. Содержимое хранится в защищённом хранилище секретов в зашифрованном виде и не показывается после сохранения.</p>
         <input id="delivery-item-id" class="field" maxlength="128" placeholder="ID товара, * или name:часть названия" aria-label="ID или правило товара">
         <textarea id="delivery-payload" class="field" rows="4" maxlength="8000" placeholder="Текст, инструкция, ссылка или данные для покупателя" aria-label="Содержимое шаблона" style="margin-top:9px"></textarea>
         <button id="delivery-save" class="btn" style="width:100%;margin-top:9px">Сохранить зашифрованный шаблон</button>
       </section>
       <div class="section-head"><div class="section-title">Шаблоны</div><button id="delivery-refresh" class="btn btn-quiet">Обновить</button></div>
-      <section class="panel"><div id="delivery-templates"><div class="loader"></div></div></section>
+      <section class="panel"><div id="delivery-templates"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>
       <section class="panel section-spaced">
-        <div class="section-title">📦 Одноразовый склад ключей</div>
-        <p class="muted">Добавьте по одной позиции на строку. Каждая позиция шифруется в SecretStore, атомарно резервируется за сделкой и выдаётся только один раз. Поддерживается общий шаблон * и отдельные товары.</p>
+        <div class="section-title">Одноразовый склад ключей</div>
+        <p class="muted">Добавьте по одной позиции на строку. Каждая позиция шифруется в защищённом хранилище, резервируется за сделкой целиком и выдаётся только один раз. Поддерживается общий шаблон * и отдельные товары.</p>
         <select id="delivery-pool-template" class="field select-field" aria-label="Шаблон склада"><option value="">Выберите существующий шаблон</option></select>
         <textarea id="delivery-stock-entries" class="field" rows="6" maxlength="2000000" placeholder="KEY-001
 KEY-002
@@ -27,8 +27,8 @@ KEY-002
         <button id="delivery-stock-import" class="btn" style="width:100%;margin-top:9px">Зашифровать и добавить позиции</button>
         <div id="delivery-stock-result" class="muted" style="margin-top:8px"></div>
       </section>
-      <div class="section-head"><div class="section-title">Требуют внимания</div><div class="section-note">failed / unknown / abandoned</div></div>
-      <section class="panel"><div id="delivery-attention"><div class="loader"></div></div></section>
+      <div class="section-head"><div class="section-title">Требуют внимания</div><div class="section-note">ошибка, неизвестный исход, отмена</div></div>
+      <section class="panel"><div id="delivery-attention"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>
     ` : `<section class="panel"><div class="empty-state">Автовыдача недоступна для текущей подписки или отключена владельцем.</div></section>`}`;
   if (!features.has("auto_delivery")) return;
   document.getElementById("delivery-save").addEventListener("click", saveDeliveryTemplate);
@@ -46,7 +46,7 @@ export async function loadDelivery() {
     const templates = data.templates || [];
     templatesBox.innerHTML = `<label class="metric-row"><span class="metric-name">Автопауза правила автовыдачи при нулевом остатке</span><input id="delivery-auto-pause" type="checkbox" ${data.auto_pause_on_empty ? "checked" : ""}></label><p class="muted">Останавливает только шаблон выдачи в боте. Карточка Playerok остаётся опубликованной.</p>` + (templates.length ? `<div class="delivery-list">${templates.map((item) => `
       <article class="delivery-template">
-        <div class="delivery-template-head"><div><div class="delivery-template-title">${esc(item.label)}</div><div class="muted">${esc(item.item_id)} · ${item.enabled ? "Включён" : "Выключен"}</div></div><span class="tag ${item.enabled ? "good" : "warn"}">${item.enabled ? "ON" : "OFF"}</span></div>
+        <div class="delivery-template-head"><div><div class="delivery-template-title">${esc(item.label)}</div><div class="muted">${esc(item.item_id)}</div></div><span class="tag ${item.enabled ? "good" : "warn"}">${item.enabled ? "Включён" : "Выключен"}</span></div>
         ${item.stock_mode === "pool" ? `<div class="metric-row"><span class="metric-name">Одноразовый склад</span><span class="metric-value">${number(item.pool?.available || 0)} доступно</span></div><div class="muted">Зарезервировано: ${number(item.pool?.reserved || 0)} · выдано: ${number(item.pool?.sent || 0)} · неизвестный исход: ${number(item.pool?.unknown || 0)} · заблокировано: ${number(item.pool?.abandoned || 0)}</div>${(item.available_stock || []).length ? `<div class="pool-stock-list">${item.available_stock.map((stock) => `<div class="metric-row"><span class="metric-name">Позиция #${number(stock.id)} · ${date(stock.created_at)}</span><button class="btn btn-quiet" data-stock-remove="${number(stock.id)}">Удалить</button></div>`).join("")}</div>` : `<div class="muted">Нет доступных позиций для удаления.</div>`}<button class="btn btn-danger" data-stock-clear="${esc(item.item_id)}" ${Number(item.pool?.available || 0) === 0 ? "disabled" : ""}>Очистить неиспользованный остаток</button>` : `<div class="delivery-stock-row"><input class="field" type="number" min="0" max="100000" step="1" data-delivery-stock="${esc(item.item_id)}" value="${item.stock_left == null ? "" : Number(item.stock_left)}" placeholder="Без лимита" aria-label="Лимит выдач"><button class="btn btn-quiet" data-stock-save="${esc(item.item_id)}">Лимит</button></div>`}
         <div class="delivery-template-actions"><button class="btn btn-quiet" data-delivery-toggle="${esc(item.item_id)}" data-enabled="${item.enabled ? "1" : "0"}">${item.enabled ? "Пауза" : "Включить"}</button><button class="btn btn-danger" data-delivery-remove="${esc(item.item_id)}">Удалить</button></div>
       </article>`).join("")}</div>` : `<div class="empty-state">Шаблонов пока нет. Добавьте общий шаблон или настройте выдачу для конкретного товара.</div>`);
@@ -98,9 +98,9 @@ export async function loadDelivery() {
     }));
     const attention = data.attention || [];
     attentionBox.innerHTML = attention.length ? attention.map((row) => `
-      <div class="metric-row"><div><div class="metric-name">Сделка ${esc(row.deal_id)}</div><div class="muted">Товар ${esc(row.item_id)} · ${date(row.updated_at)}</div></div><span class="tag ${row.status === "unknown" ? "bad" : "warn"}">${esc(row.status)}</span></div>`).join("") : `<div class="empty-state">Нет выдач, требующих внимания.</div>`;
+      <div class="metric-row"><div><div class="metric-name">Сделка ${esc(row.deal_id)}</div><div class="muted">Товар ${esc(row.item_id)} · ${date(row.updated_at)}</div></div><span class="tag ${row.status === "unknown" ? "bad" : "warn"}">${row.status === "unknown" ? "Исход неизвестен" : row.status === "failed" ? "Ошибка" : row.status === "abandoned" ? "Отменено" : esc(row.status)}</span></div>`).join("") : `<div class="empty-state">Нет выдач, требующих внимания.</div>`;
     if (attention.some((row) => row.status === "unknown")) {
-      attentionBox.insertAdjacentHTML("beforeend", `<p class="muted" style="margin-top:10px">Для статуса unknown сначала проверьте чат покупателя: сообщение могло уже уйти. Автоматический повтор заблокирован.</p>`);
+      attentionBox.insertAdjacentHTML("beforeend", `<p class="muted" style="margin-top:10px">Если исход выдачи неизвестен, сначала проверьте чат покупателя: сообщение могло уже уйти. Автоматический повтор заблокирован.</p>`);
     }
   } catch (error) {
     templatesBox.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`;
