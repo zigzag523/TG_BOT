@@ -37,6 +37,9 @@ class _FakeResponse:
     def __init__(self, status_code: int):
         self.status_code = status_code
 
+    def json(self):
+        return {"status": "ok", "service": "playerok-assistant-miniapp"}
+
 
 class _FakeClient:
     """Имитирует публичный URL: 'dns' — имя ещё не резолвится, число — HTTP-статус."""
@@ -65,6 +68,28 @@ class TestTunnelReadiness(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(ready)
         self.assertEqual(client.calls, 3)
+
+    async def test_rejects_http_error_and_unrelated_success(self):
+        responses = [
+            mock.Mock(status_code=403),
+            mock.Mock(status_code=200, **{"json.return_value": {"status": "ok"}}),
+            mock.Mock(status_code=200, **{"json.side_effect": ValueError("not JSON")}),
+            _FakeResponse(200),
+        ]
+        client = mock.Mock(get=mock.AsyncMock(side_effect=responses))
+        self.assertTrue(await wait_for_tunnel_ready(
+            "https://quiet-forest.trycloudflare.com", timeout=1, interval=0.01, client=client
+        ))
+        self.assertEqual(client.get.await_count, 4)
+        self.assertEqual(client.get.await_args.args[0], "https://quiet-forest.trycloudflare.com/healthz")
+
+    async def test_deadline_limits_a_stalled_probe(self):
+        async def blocked(*args, **kwargs):
+            await asyncio.Event().wait()
+        client = mock.Mock(get=blocked)
+        self.assertFalse(await asyncio.wait_for(wait_for_tunnel_ready(
+            "https://quiet-forest.trycloudflare.com", timeout=0.05, interval=5, client=client
+        ), timeout=0.5))
 
     async def test_gives_up_when_host_never_resolves(self):
         client = _FakeClient(["dns"])
@@ -114,6 +139,19 @@ class TestCloudflareQuickTunnelStart(unittest.IsolatedAsyncioTestCase):
         self.executable_patch = mock.patch("bot.miniapp.tunnel.shutil.which", return_value="/usr/bin/cloudflared")
         self.executable_patch.start()
         self.addCleanup(self.executable_patch.stop)
+
+    async def test_cancel_start_reaps_child(self):
+        self.process.stdout = asyncio.StreamReader()
+        tunnel = CloudflareQuickTunnel()
+        task = asyncio.create_task(tunnel.start("http://127.0.0.1:8090"))
+        while tunnel.process is None:
+            await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(self.process.returncode, 0)
+        self.assertIsNone(tunnel.process)
+        self.assertEqual(tunnel.url, "")
 
     async def test_start_returns_url_without_blocking_on_dns(self):
         async def probe(url, *, timeout, interval):
@@ -181,6 +219,86 @@ class TestCloudflareQuickTunnelStart(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await tunnel.wait_until_ready())
         finally:
             await tunnel.stop()
+
+
+class TestTunnelSupervisor(unittest.IsolatedAsyncioTestCase):
+    async def test_does_not_publish_unhealthy_url(self):
+        from bot.miniapp.tunnel import supervise_quick_tunnel
+        urls = []
+        tunnel = mock.Mock(
+            start=mock.AsyncMock(side_effect=[
+                "https://broken.trycloudflare.com", "https://healthy.trycloudflare.com"
+            ]),
+            wait_until_ready=mock.AsyncMock(side_effect=[False, True]),
+            wait_for_exit=mock.AsyncMock(side_effect=asyncio.Event().wait),
+            stop=mock.AsyncMock(),
+        )
+        ready = asyncio.Event()
+
+        async def announce(url):
+            ready.set()
+
+        task = asyncio.create_task(supervise_quick_tunnel(
+            tunnel, "http://127.0.0.1:8090", urls.append, announce,
+            retry_min=0.01, retry_max=0.02,
+        ))
+        try:
+            await asyncio.wait_for(ready.wait(), 0.5)
+            self.assertNotIn("https://broken.trycloudflare.com", urls)
+            self.assertEqual(urls[-1], "https://healthy.trycloudflare.com")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_retries_failed_start_and_restarts_exited_process(self):
+        from bot.miniapp.tunnel import supervise_quick_tunnel
+
+        first_exit = asyncio.Event()
+        second_exit = asyncio.Event()
+        urls = []
+        notified = asyncio.Event()
+
+        class Tunnel:
+            def __init__(self):
+                self.attempts = 0
+                self.stops = 0
+
+            async def start(self, origin):
+                self.attempts += 1
+                if self.attempts == 1:
+                    raise RuntimeError("simulated failed start")
+                return f"https://attempt-{self.attempts}.trycloudflare.com"
+
+            async def wait_until_ready(self):
+                return True
+
+            async def wait_for_exit(self):
+                await (first_exit if self.attempts == 2 else second_exit).wait()
+
+            async def stop(self):
+                self.stops += 1
+
+        async def announce(url):
+            notified.set()
+
+        tunnel = Tunnel()
+        task = asyncio.create_task(supervise_quick_tunnel(
+            tunnel, "http://127.0.0.1:8090", urls.append, announce,
+            retry_min=0.01, retry_max=0.02,
+        ))
+        try:
+            await asyncio.wait_for(notified.wait(), 0.5)
+            self.assertEqual(urls[-1], "https://attempt-2.trycloudflare.com")
+            notified.clear()
+            first_exit.set()
+            await asyncio.wait_for(notified.wait(), 0.5)
+            self.assertEqual(urls[-1], "https://attempt-3.trycloudflare.com")
+            self.assertIn("", urls)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(urls[-1], "")
+        self.assertEqual(tunnel.stops, 3)
 
 
 if __name__ == "__main__":

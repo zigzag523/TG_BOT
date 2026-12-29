@@ -62,7 +62,7 @@ from playerok.listener import ListenerManager
 from playerok.mock import MockPlayerokService
 from bot.service import BOT_VERSION, BotService
 from bot.miniapp.server import start_server as start_miniapp_server
-from bot.miniapp.tunnel import CloudflareQuickTunnel
+from bot.miniapp.tunnel import CloudflareQuickTunnel, supervise_quick_tunnel
 from core import logsafe
 from core.backup import make_backup
 from core.ratelimit import RateLimiter
@@ -512,20 +512,12 @@ async def main() -> None:
     cloudflare_tunnel = None
     miniapp_ready_task: asyncio.Task | None = None
 
-    async def announce_mini_app_ready(tunnel: CloudflareQuickTunnel, url: str) -> None:
-        """Кнопка Mini App доступна сразу; в фоне дожидаемся DNS и сообщаем владельцу, что адрес готов."""
-        service.mini_app_url = url
-        ready = await tunnel.wait_until_ready()
-        if not ready:
-            log.warning(
-                "Mini App: адрес %s ещё не резолвится после ожидания; если окно не открылось — нажмите «Обновить» позже",
-                url.removeprefix("https://"),
-            )
-            return
+    async def announce_mini_app_ready(_url: str) -> None:
+        """Сообщить владельцу, когда публичный адрес действительно доступен."""
         try:
             await bot.send_message(
                 config.owner_telegram_id,
-                "✅ Адрес Mini App уже доступен в DNS. Отправьте /start и нажмите «Открыть приложение». "
+                "✅ Мини-приложение доступно. Отправьте /start и нажмите «Открыть приложение». "
                 "Если окно было открыто раньше и показало ошибку загрузки — нажмите «Обновить».",
             )
         except Exception as error:  # noqa: BLE001 — уведомление не должно ронять бота
@@ -537,25 +529,15 @@ async def main() -> None:
             miniapp_runner = await start_miniapp_server(config, service, force=use_quick_tunnel)
             if use_quick_tunnel:
                 cloudflare_tunnel = CloudflareQuickTunnel()
-                try:
-                    tunnel_url = await cloudflare_tunnel.start(
-                        f"http://127.0.0.1:{config.mini_app_port}"
-                    )
-                except Exception as error:  # noqa: BLE001 — бот должен запуститься и без туннеля
-                    log.error("Mini App Cloudflare Tunnel не запущен: %s: %s", type(error).__name__, str(error)[:220])
-                    service.mini_app_url = ""
-                    await cloudflare_tunnel.stop()
-                    cloudflare_tunnel = None
-                    if miniapp_runner is not None:
-                        await miniapp_runner.cleanup()
-                        miniapp_runner = None
-                else:
-                    # Адрес Quick Tunnel появляется в DNS Cloudflare с задержкой (минуты).
-                    # Кнопку показываем сразу, а в фоне ждём готовности DNS и пишем владельцу.
-                    miniapp_ready_task = asyncio.create_task(
-                        announce_mini_app_ready(cloudflare_tunnel, tunnel_url),
-                        name="miniapp-ready-announce",
-                    )
+                miniapp_ready_task = asyncio.create_task(
+                    supervise_quick_tunnel(
+                        cloudflare_tunnel,
+                        f"http://127.0.0.1:{config.mini_app_port}",
+                        lambda url: setattr(service, "mini_app_url", url),
+                        announce_mini_app_ready,
+                    ),
+                    name="miniapp-tunnel-supervisor",
+                )
             else:
                 service.mini_app_url = config.mini_app_url
         else:
