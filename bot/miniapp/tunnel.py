@@ -12,8 +12,8 @@ import httpx
 log = logging.getLogger(__name__)
 _QUICK_TUNNEL_URL = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE)
 
-DEFAULT_READINESS_TIMEOUT = 120.0
-DEFAULT_READINESS_INTERVAL = 1.5
+DEFAULT_READINESS_TIMEOUT = 600.0
+DEFAULT_READINESS_INTERVAL = 5.0
 
 
 def extract_quick_tunnel_url(line: str) -> str | None:
@@ -96,7 +96,6 @@ class CloudflareQuickTunnel:
         try:
             self.url = await asyncio.wait_for(asyncio.shield(self._url_future), timeout=self.startup_timeout)
             log.info("Cloudflare Quick Tunnel established host=%s", self.url.removeprefix("https://"))
-            await self._wait_until_ready(self.url)
             return self.url
         except asyncio.TimeoutError as error:
             await self.stop()
@@ -105,19 +104,26 @@ class CloudflareQuickTunnel:
             await self.stop()
             raise
 
-    async def _wait_until_ready(self, url: str) -> bool:
-        """Give the new hostname time to resolve before Telegram offers the Mini App button."""
-        if self.readiness_timeout <= 0:
+    async def wait_until_ready(self, *, timeout: float | None = None) -> bool:
+        """Wait until the public hostname is published in DNS and answers over HTTPS.
+
+        Новый Quick Tunnel получает DNS-запись лишь через несколько минут (измерено ~3 мин;
+        до этого Cloudflare отвечает NXDOMAIN с TTL 60 с), поэтому вызывать это ожидание
+        нужно в фоне, не задерживая запуск Telegram-бота.
+        """
+        url = self.url
+        if not url:
+            return False
+        total = self.readiness_timeout if timeout is None else max(0.0, float(timeout))
+        if total <= 0:
             return True
-        # Cloudflare отдаёт NXDOMAIN с TTL 60 с, пока запись нового Quick Tunnel ещё не опубликована:
-        # первая же проверка может закешироваться на минуту, поэтому ждём дольше 60 с.
         log.info(
             "Cloudflare Quick Tunnel: waiting for public hostname to resolve (up to %.0fs): %s",
-            self.readiness_timeout, url.removeprefix("https://"),
+            total, url.removeprefix("https://"),
         )
         probe = self._ready_probe or wait_for_tunnel_ready
         try:
-            ready = await probe(url, timeout=self.readiness_timeout, interval=self.readiness_interval)
+            ready = await probe(url, timeout=total, interval=self.readiness_interval)
         except Exception as error:  # noqa: BLE001 — проверка доступности не должна ронять туннель
             log.warning("Cloudflare Quick Tunnel readiness probe failed: %s", type(error).__name__)
             return False

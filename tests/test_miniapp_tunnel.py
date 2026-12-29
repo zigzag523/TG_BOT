@@ -115,26 +115,11 @@ class TestCloudflareQuickTunnelStart(unittest.IsolatedAsyncioTestCase):
         self.executable_patch.start()
         self.addCleanup(self.executable_patch.stop)
 
-    async def test_start_probes_public_url_before_returning(self):
-        probed = []
-
+    async def test_start_returns_url_without_blocking_on_dns(self):
         async def probe(url, *, timeout, interval):
-            probed.append((url, timeout, interval))
-            return True
+            raise AssertionError("start must not wait for DNS readiness")
 
-        tunnel = CloudflareQuickTunnel(ready_probe=probe, readiness_timeout=3.0, readiness_interval=0.2)
-        url = await tunnel.start("http://127.0.0.1:8090")
-        try:
-            self.assertEqual(url, "https://quiet-forest-123.trycloudflare.com")
-            self.assertEqual(probed, [(url, 3.0, 0.2)])
-        finally:
-            await tunnel.stop()
-
-    async def test_start_still_returns_url_when_host_not_resolvable_yet(self):
-        async def probe(url, *, timeout, interval):
-            return False
-
-        tunnel = CloudflareQuickTunnel(ready_probe=probe, readiness_timeout=1.0)
+        tunnel = CloudflareQuickTunnel(ready_probe=probe)
         url = await tunnel.start("http://127.0.0.1:8090")
         try:
             self.assertEqual(url, "https://quiet-forest-123.trycloudflare.com")
@@ -142,25 +127,58 @@ class TestCloudflareQuickTunnelStart(unittest.IsolatedAsyncioTestCase):
         finally:
             await tunnel.stop()
 
+    async def test_wait_until_ready_probes_public_url_after_start(self):
+        probed = []
+
+        async def probe(url, *, timeout, interval):
+            probed.append((url, timeout, interval))
+            return True
+
+        tunnel = CloudflareQuickTunnel(ready_probe=probe, readiness_timeout=30.0, readiness_interval=0.2)
+        await tunnel.start("http://127.0.0.1:8090")
+        try:
+            self.assertTrue(await tunnel.wait_until_ready())
+            self.assertEqual(
+                probed,
+                [("https://quiet-forest-123.trycloudflare.com", 30.0, 0.2)],
+            )
+        finally:
+            await tunnel.stop()
+
+    async def test_wait_until_ready_returns_false_when_host_not_resolvable_yet(self):
+        async def probe(url, *, timeout, interval):
+            return False
+
+        tunnel = CloudflareQuickTunnel(ready_probe=probe, readiness_timeout=1.0)
+        await tunnel.start("http://127.0.0.1:8090")
+        try:
+            self.assertFalse(await tunnel.wait_until_ready())
+        finally:
+            await tunnel.stop()
+
+    async def test_wait_until_ready_returns_false_without_url(self):
+        tunnel = CloudflareQuickTunnel()
+        self.assertFalse(await tunnel.wait_until_ready())
+
     async def test_probe_is_skipped_when_readiness_timeout_disabled(self):
         async def probe(url, *, timeout, interval):
             raise AssertionError("probe must not be called")
 
         tunnel = CloudflareQuickTunnel(ready_probe=probe, readiness_timeout=0)
-        url = await tunnel.start("http://127.0.0.1:8090")
+        await tunnel.start("http://127.0.0.1:8090")
         try:
-            self.assertEqual(url, "https://quiet-forest-123.trycloudflare.com")
+            self.assertTrue(await tunnel.wait_until_ready())
         finally:
             await tunnel.stop()
 
-    async def test_probe_exception_does_not_fail_start(self):
+    async def test_probe_exception_does_not_fail_wait(self):
         async def probe(url, *, timeout, interval):
             raise RuntimeError("probe crashed")
 
         tunnel = CloudflareQuickTunnel(ready_probe=probe, readiness_timeout=1.0)
-        url = await tunnel.start("http://127.0.0.1:8090")
+        await tunnel.start("http://127.0.0.1:8090")
         try:
-            self.assertEqual(url, "https://quiet-forest-123.trycloudflare.com")
+            self.assertFalse(await tunnel.wait_until_ready())
         finally:
             await tunnel.stop()
 
