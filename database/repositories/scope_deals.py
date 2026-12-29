@@ -327,6 +327,18 @@ class ScopeDealsMixin:
             ).fetchone()
         return int(row["n"] or 0)
 
+    def buyer_recent_sales(self, buyer_id: str) -> list[dict]:
+        if self.connection_id is None:
+            return []
+        with self._db.tx(write=False) as c:
+            rows = c.execute(
+                "SELECT playerok_deal_id,item_name,status,COALESCE(paid_at,created_at) AS occurred_at "
+                "FROM deals WHERE user_id=? AND connection_id=? AND buyer_id=? "
+                "ORDER BY occurred_at DESC, playerok_deal_id DESC LIMIT 5",
+                (self.user_id, self.connection_id, buyer_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def buyer_crm_get(self, buyer_id: str) -> dict | None:
         buyer = normalize_buyer_id(buyer_id) or ""
         if not buyer:

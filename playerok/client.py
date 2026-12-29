@@ -2090,7 +2090,8 @@ class PlayerokClient:
                              (getattr(chat, "participants", None) or getattr(chat, "users", None) or [])],
                 "deal_ids": [str(getattr(deal, "id", deal) or "") for deal in deals],
                 "messages": messages, "messages_available": isinstance(raw_messages, (list, tuple)),
-                "texting_allowed": _value(chat, "is_texting_allowed"),
+                "texting_allowed": (_value(chat, "raw").get("isTextingAllowed")
+                                    if isinstance(_value(chat, "raw"), dict) else _value(chat, "is_texting_allowed")),
             }
         except ClientError:
             raise
