@@ -153,6 +153,76 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
                 await self.client.list_my_deals()
             send.assert_not_called()
 
+    async def test_seller_pages_and_short_profile_use_only_returned_fields(self):
+        calls = []
+
+        async def send(request, **kwargs):
+            body = json.loads(request.content)
+            op = body["operationName"]
+            calls.append(op)
+            self.assertNotIn("mutation", body["query"])
+            viewer = {"id": "seller", "username": "shop", "email": "PRIVATE",
+                      "identities": [{"provider": "PHONE", "remoteId": "PRIVATE", "displayName": "PRIVATE"}]}
+            if op == "viewer":
+                data = {"viewer": viewer}
+            elif op == "viewerBalance":
+                data = {"viewer": {"balance": {"available": 0, "frozen": 1}}}
+            else:
+                self.assertIn(op, ("Testimonials", "Transactions"))
+                variables = body["variables"]
+                self.assertEqual(variables["filter"], {"userId": "seller"})
+                self.assertEqual(variables["pagination"], {"first": 3 if op == "Testimonials" else 2, "after": "start"})
+                nodes = ([{"id": "r", "user": {"id": "seller"}, "rating": 5, "status": "APPROVED",
+                           "deal": {"id": "deal", "direction": "OUT", "status": "CONFIRMED"}},
+                          {"id": "removed", "text": "PRIVATE", "rating": 3, "status": "REMOVED"},
+                          {"id": "wrong", "user": {"id": "other"}, "status": "APPROVED", "text": "PRIVATE"}]
+                         if op == "Testimonials" else
+                         [{"id": "t", "value": 0, "operation": "SELL", "direction": "IN", "status": "CONFIRMED"},
+                          {"id": "missing", "fee": 0, "description": "PRIVATE"}])
+                data = {op.lower(): {"edges": [{"node": n} for n in nodes], "totalCount": 10,
+                                     "pageInfo": {"hasNextPage": True, "endCursor": "next"}}}
+            return httpx.Response(200, request=request, json={"data": data})
+
+        with patch.object(self.sdk.http.client, "send", send):
+            account = await self.client.get_account_snapshot()
+            self.assertEqual(account, {"id": "seller", "username": "shop", "phone_linked": True})
+            self.assertEqual((await self.client.get_balance())["available"], "0")
+            reviews = await self.client.list_my_reviews("start", first=3)
+            wallet = await self.client.list_transactions("start", first=2)
+        for page in (reviews, wallet):
+            self.assertTrue(page["has_next"])
+            self.assertEqual(page["end_cursor"], "next")
+            self.assertNotIn("PRIVATE", repr(page))
+        self.assertEqual(reviews["items"][0]["deal_id"], "deal")
+        self.assertEqual([r["id"] for r in reviews["items"]], ["r", "removed"])
+        self.assertEqual(wallet["items"][0]["value"], "0")
+        self.assertEqual(wallet["items"][1]["value"], "")
+        self.assertEqual(wallet["items"][1]["fee"], "0")
+        self.assertEqual(calls.count("Transactions"), 1)
+
+    async def test_seller_endpoint_permissions_are_not_replayed(self):
+        # Advance through the adapter's shared post-429 cooldown without real sleeps.
+        now = 0.0
+
+        async def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        self.client._monotonic = lambda: now
+        self.client._sleep = advance
+        for code, kind in ((401, ClientAuthError), (403, ClientForbidden), (429, ClientRateLimited)):
+            async def send(request, **kwargs):
+                if json.loads(request.content)["operationName"] == "viewer":
+                    return httpx.Response(200, request=request, json={"data": {"viewer": {"id": "seller"}}})
+                return httpx.Response(code, request=request, json={"message": KEY})
+
+            for read in (self.client.list_transactions, self.client.list_my_reviews, self.client.get_balance):
+                with patch.object(self.sdk.http.client, "send", side_effect=send) as http:
+                    with self.assertRaises(kind) as caught:
+                        await read()
+                    self.assertNotIn(KEY, str(caught.exception))
+                    self.assertEqual(http.await_count, 1 if read == self.client.get_balance else 2)
+
     async def test_statuses_do_not_replay_or_leak(self):
         for status, kind in [(401, ClientAuthError), (403, ClientForbidden),
                              (503, ClientTransientError), (429, ClientRateLimited)]:

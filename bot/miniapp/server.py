@@ -16,7 +16,7 @@ from aiohttp import web
 
 from config import Config
 from core.listing_safety import QUANTITY_ITEM_NOTICE, QuantityItemError
-from core.connections import ClientAuthError, ClientForbidden, ConnectionNotFound
+from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited, ConnectionNotFound
 from core.identifiers import is_uuid
 from core.permissions import AccessDenied
 from modules.plugin_manager import PluginError
@@ -354,6 +354,11 @@ def create_app(config: Config, service) -> web.Application:
             if error.retry_after is not None:
                 body["retry_after"] = error.retry_after
             return web.json_response(body, status=status)
+        except ClientRateLimited:
+            return web.json_response(
+                {"error": "playerok_rate_limited", "message": "Playerok ограничил частоту запросов. Повторите позже."},
+                status=429,
+            )
         except ClientForbidden as error:
             # A Playerok 403 is not an internal 502. Log only the safe source code,
             # never request bodies, credentials, or upstream exception text.
@@ -391,7 +396,12 @@ def create_app(config: Config, service) -> web.Application:
                  "message": "Playerok запретил эту операцию для подключённого аккаунта. Это ограничение API Playerok; повторная активация подписки бота не поможет."},
                 status=403,
             )
-        except (ConnectionNotFound, ClientAuthError):
+        except ClientAuthError:
+            return web.json_response(
+                {"error": "playerok_key_rejected", "message": "Playerok отклонил API-ключ. Замените его через /connect."},
+                status=401,
+            )
+        except ConnectionNotFound:
             return web.json_response(
                 {"error": "playerok_connection_required", "message": "Подключите или переподключите аккаунт Playerok в Telegram-боте."},
                 status=409,

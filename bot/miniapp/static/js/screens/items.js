@@ -344,15 +344,14 @@ export function paintItems() {
   container.querySelectorAll("[data-item-stats]").forEach((button) => button.addEventListener("click", async () => {
     const box = container.querySelector(`[data-item-stats-box="${CSS.escape(button.dataset.itemStats)}"]`);
     if (!box) return;
-    button.disabled = true; box.innerHTML = `<div class="muted">Загружаем отзывы и оценку товара из Playerok…</div>`;
+    button.disabled = true; box.innerHTML = `<div class="muted">Проверяем сохранённые отзывы по сделкам…</div>`;
     try {
       const stats = await api(`/api/items/${encodeURIComponent(button.dataset.itemStats)}/testimonial-stats`);
       if (stats.available === false) {
-        button.hidden = true;
-        box.textContent = "Playerok не предоставляет статистику отзывов по отдельному товару.";
+        box.textContent = "В синхронизированной истории нет опубликованных отзывов, связанных с этой карточкой. Данные Playerok могут быть неполными.";
         return;
       }
-      box.innerHTML = `<div class="kpi-grid">${metric("Отзывов по товару", stats.reviews_count == null ? "Нет данных" : number(stats.reviews_count))}${metric("Рейтинг товара", stats.rating == null ? "Нет оценок" : `${Number(stats.rating).toFixed(2)} / 5`)}</div>`;
+      box.innerHTML = `<div class="kpi-grid">${metric("Опубликованных отзывов", stats.reviews_count == null ? "Нет данных" : number(stats.reviews_count))}${metric("Средняя оценка", stats.rating == null ? "Нет оценок" : `${Number(stats.rating).toFixed(2)} / 5`)}</div><div class="muted">По синхронизированной истории сделок этой карточки. Оценок: ${number(stats.ratings_count)}. Данные могут быть неполными.</div>`;
     } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
     finally { button.disabled = false; }
   }));

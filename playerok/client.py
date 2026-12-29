@@ -2429,14 +2429,16 @@ class PlayerokClient:
             "has_enabled_notifications", "unread_chats_counter",
         )
         result: dict[str, Any] = {}
-        account_level_flags = {
-            "has_frozen_balance", "can_publish_items", "has_enabled_notifications", "unread_chats_counter",
-        }
+        # Short viewer responses supply only id/username. Read the retained
+        # payload first: SDK defaults would invent zero counts and false flags.
+        sources = (raw_payload if isinstance(raw_payload, dict) else raw,
+                   profile_payload if isinstance(profile_payload, dict) else profile)
         for name in fields:
-            value = (_value(raw, name, _value(raw_payload, name, None))
-                     if name in account_level_flags
-                     else _value(profile, name, _value(profile_payload, name,
-                          _value(raw, name, _value(raw_payload, name, None)))))
+            parts = name.split("_")
+            camel = parts[0] + "".join(part.title() for part in parts[1:])
+            value = first_value(sources, (camel, name))
+            if name.startswith(("is_", "has_", "can_")) and name != "is_blocked_for" and not isinstance(value, bool):
+                continue
             if value is None:
                 continue
             if name == "created_at":
@@ -2453,9 +2455,9 @@ class PlayerokClient:
             if value is not None:
                 result[name] = value
 
-        rating = first_value((profile, profile_payload, raw, raw_payload), ("rating",))
+        rating = first_value(sources, ("rating",))
         reviews_count = first_value(
-            (raw, raw_payload, profile, profile_payload),
+            sources,
             ("reviews_count", "testimonial_counter", "testimonialCounter"),
         )
         if rating is not None:
@@ -2476,23 +2478,15 @@ class PlayerokClient:
             explicit_flag(profile, "has_confirmed_phone_number", "hasConfirmedPhoneNumber"),
         )
         identities = _value(raw, "identities", ()) or ()
-        has_active_phone_identity = any(
-            str(getattr(_value(identity, "provider", None), "value",
-                        _value(identity, "provider", ""))).upper() == "PHONE"
-            and _value(identity, "deleted_at", None) is None
-            for identity in identities
-        )
-        # Account и profile могут давать конфликтующие флаги. Подтверждённый телефон —
-        # положительное свидетельство: явный True любого источника важнее явного False
-        # (SDK нормализует отсутствующее поле во внешней обёртке в False).
-        if True in phone_flags:
-            result["has_confirmed_phone_number"] = True
-        elif False in phone_flags:
-            result["has_confirmed_phone_number"] = False
-        elif has_active_phone_identity:
-            result["has_confirmed_phone_number"] = True
-        # An active PHONE identity is confirmation evidence. If both the flag and identity
-        # are absent, keep the value unknown rather than trusting the SDK's default False.
+        for flag in phone_flags:
+            if flag is not None:
+                result["has_confirmed_phone_number"] = flag
+                break
+        # Identity presence alone says nothing about verification. Never
+        # expose displayName, remoteId or an unmasked number.
+        if any(_enum(_value(identity, "provider")) == "PHONE"
+               and not _value(identity, "deleted_at") for identity in identities):
+            result["phone_linked"] = True
 
         result.pop("email", None)
         balance = _value(profile, "balance", None) or _value(raw, "balance", None)
@@ -2507,12 +2501,8 @@ class PlayerokClient:
         return result
 
     async def list_my_reviews(self, cursor: str | None = None, first: int = 24) -> dict[str, Any]:
-        """Все отзывы текущего продавца через документированный Account.get_my_reviews.
-
-        testimonials.search с ручным userId-фильтром в некоторых аккаунтах возвращал
-        неполную выборку. Поэтому основной источник — Account.get_my_reviews;
-        современный namespace оставлен резервным для различий версий SDK.
-        """
+        """0.6.1 uses testimonials.search filtered by the current viewer."""
+        seller_id = None
         safe_first = max(1, min(int(first), 24))
         legacy = getattr(self._account, "get_my_reviews", None)
         search = getattr(getattr(self._account, "testimonials", None), "search", None)
@@ -2547,7 +2537,16 @@ class PlayerokClient:
         for review in raw_rows if isinstance(raw_rows, (list, tuple)) else []:
             deal = _value(review, "deal", None)
             item = _value(deal, "item", None) or _value(review, "item", None)
-            creator = _value(review, "creator", None) or _value(review, "user", None)
+            recipient = _identifier(_value(review, "user"))
+            if seller_id and recipient and recipient != seller_id:
+                continue
+            creator = _value(review, "creator", None)
+            status = _enum(_value(review, "status", ""))
+            if status != "APPROVED" and (status or isinstance(_value(review, "raw"), dict)):
+                # Keep a tombstone so an older approved review stops counting.
+                rows.append({"id": str(_value(review, "id") or "")[:128],
+                             "status": status or "UNKNOWN", "rating": None, "text": ""})
+                continue
             created = _value(review, "created_at", None)
             updated = _value(review, "updated_at", None)
             rows.append({
@@ -2640,8 +2639,10 @@ class PlayerokClient:
             created = _value(transaction, "created_at", _value(transaction, "createdAt", None))
             completed = _value(transaction, "completed_at", _value(transaction, "completedAt", None))
             verified = _value(transaction, "verified_at", _value(transaction, "verifiedAt", None))
-            value_raw = _value(transaction, "value", None)
-            fee_raw = _value(transaction, "fee", None)
+            payload = _value(transaction, "raw")
+            amounts = payload if isinstance(payload, dict) else transaction
+            value_raw = _value(amounts, "value")
+            fee_raw = _value(amounts, "fee")
             rows.append({
                 "id": str(_value(transaction, "id", "") or "")[:128],
                 "operation": _enum(_value(transaction, "operation", "")),
@@ -2680,32 +2681,8 @@ class PlayerokClient:
                 "end_cursor": str(end_cursor) if end_cursor else None, "total": total}
 
     async def get_item_testimonial_stats(self, item_id: str) -> dict[str, Any]:
-        """Число отзывов и средняя оценка конкретной карточки из items.testimonial_stat."""
-        try:
-            method = getattr(self._account.items, "testimonial_stat", None)
-            if not callable(method):
-                return {"available": False, "reviews_count": None, "rating": None}
-            result = await self._api_call(method, str(item_id))
-            if isinstance(result, (list, tuple)) and len(result) >= 2:
-                count_raw, rating_raw = result[0], result[1]
-            else:
-                count_raw = _value(result, "count", _value(result, "total", None))
-                rating_raw = _value(result, "rating", _value(result, "average_rating", None))
-            try:
-                count = max(0, int(count_raw)) if count_raw is not None else None
-            except (TypeError, ValueError, OverflowError):
-                count = None
-            try:
-                rating = float(rating_raw) if rating_raw is not None else None
-                if rating is not None and (not math.isfinite(rating) or not 0 <= rating <= 5):
-                    rating = None
-            except (TypeError, ValueError, OverflowError):
-                rating = None
-            return {"reviews_count": count, "rating": rating}
-        except ClientError:
-            raise
-        except Exception as error:  # noqa: BLE001
-            raise _translate(error) from None
+        """0.6.1 has no marketplace item aggregate. Local matches belong to UserScope."""
+        return {"available": False, "reviews_count": None, "rating": None}
 
     async def get_promotion_options(self, item_id: str) -> dict[str, Any]:
         """Получает цены статусов продвижения для своей карточки; ничего не покупает."""
@@ -2853,6 +2830,8 @@ class PlayerokClient:
                     if profile_balance is not None:
                         for key, value in extract_balance(profile_balance).items():
                             result.setdefault(key, value)
+                except (ClientAuthError, ClientForbidden, ClientRateLimited):
+                    raise
                 except Exception as error:  # noqa: BLE001 — оставляем исходный ответ, если fallback недоступен
                     logging.getLogger(__name__).debug(
                         "Playerok profile balance fallback failed: %s", type(error).__name__

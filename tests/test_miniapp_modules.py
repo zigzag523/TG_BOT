@@ -295,6 +295,9 @@ class ModuleLoadTests(unittest.TestCase):
     def test_populated_screens(self):
         script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
 const responses = {
+  "/api/seller/reviews": { items: [{ id: "r", text: "Отлично", rating: 5 }] },
+  "/api/seller/transactions": { items: [{ id: "t", direction: "IN", operation: "SELL", status: "CONFIRMED", value: "3" }] },
+  "/api/seller/account": { account: { username: "Shop", phone_linked: true } },
   "/api/buyers": { items: [{ buyer_id: "buyer-42", tags: ["vip"] }], total: 1 },
   "/api/delivery": { templates: [{ item_id: "old", label: "Товар old" }] },
   "/api/analytics/jobs": { job_id: "a" },
@@ -303,6 +306,9 @@ const responses = {
 };
 globalThis.fetch = async path => ({ok: true, json: async () => responses[path.split("?")[0]] || {}});
 for (const [screen, fn, id, words] of [
+  ["account", "loadSellerAccount", "seller-account-state", ["Shop", "номер скрыт", "Неизвестно"]],
+  ["wallet", "loadSellerTransactions", "seller-transactions-content", ["Продажа"]],
+  ["wallet", "loadSellerReviews", "seller-reviews-content", ["Отлично"]],
   ["crm", "loadBuyerCRM", "crm-content", ["buyer-42"]],
   ["delivery", "loadDelivery", "delivery-templates", ["Товар old"]],
   ["analytics", "loadAnalytics", "analytics-results", ["Конверсия 0,25%", "по 1 из 2", "FAILED"]],

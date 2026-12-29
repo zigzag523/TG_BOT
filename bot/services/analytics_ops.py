@@ -12,7 +12,7 @@ from decimal import Decimal, InvalidOperation
 
 from bot.replies import DENIED_OWNER, Reply
 from bot.safe_value import safe_metric_int as _safe_metric_int
-from core.connections import ClientAuthError, ClientForbidden
+from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited
 from core.permissions import AccessDenied, Feature
 from database.repository import iso
 from modules.statistics import build_report
@@ -26,18 +26,11 @@ class AnalyticsOpsMixin:
         item_key = str(item_id or "").strip()
         if not item_key or len(item_key) > 128:
             raise ValueError("invalid_item_id")
-        _ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
-        item = await client.get_item(item_key)
-        if item.get("is_mine") is not True:
-            owner_id = str(item.get("owner_id") or "")
-            own_id = str(await client.whoami())
-            if not owner_id or owner_id != own_id:
-                raise AccessDenied("item_not_owned", "Статистика доступна только для ваших карточек.")
-        stats = await client.get_item_testimonial_stats(item_key)
-        if stats.get("available") is False:
-            return {"item_id": item_key, "available": False, "reviews_count": None, "rating": None}
-        return {"item_id": item_key, "reviews_count": stats.get("reviews_count"),
-                "rating": stats.get("rating"), "source": "Playerok"}
+        ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.ITEMS_LIST)
+        await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)
+        summary = await asyncio.to_thread(ctx.scope.item_review_summary, item_key)
+        return {"item_id": item_key, **summary}
+
     async def miniapp_analytics(self, telegram_id: int) -> dict:
         """Live-метрики карточек и финансовая история активного аккаунта пользователя."""
         ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
@@ -455,10 +448,14 @@ class AnalyticsOpsMixin:
         balance_error = None
         try:
             balance = await client.get_balance()
-        except Exception as error:  # noqa: BLE001 — профиль остаётся полезен даже если endpoint баланса недоступен
-            balance_error = type(error).__name__
+        except (ClientAuthError, ClientRateLimited):
+            raise
+        except ClientForbidden:
+            balance_error = "forbidden"
+        except Exception:  # noqa: BLE001 — профиль остаётся полезен даже если endpoint баланса недоступен
+            balance_error = "unavailable"
         return {"connection_id": connection_id, "account": snapshot, "balance": balance,
-                "balance_available": balance is not None,
+                "balance_available": bool(balance), "balance_error": balance_error,
                 "note": "Показаны только данные собственного подключённого аккаунта."}
     def _analytics_now(self) -> datetime:
         """Текущее UTC-время из общего источника (репозиторий/часы), а не из окружения."""
@@ -504,7 +501,7 @@ class AnalyticsOpsMixin:
         ctx, _connection_id, client = await self._api(telegram_id, Feature.SALES_STATS)
         try:
             page = await client.list_transactions(cursor=cursor, first=24)
-        except (ClientAuthError, ClientForbidden):
+        except (ClientAuthError, ClientForbidden, ClientRateLimited):
             # 401/403 are definitive permission failures, not transient outages.
             # Never mask a wallet endpoint prohibition with an old cached snapshot.
             raise
@@ -547,6 +544,8 @@ class AnalyticsOpsMixin:
                     parsed[field] = None
                 else:
                     parsed[field] = amount
+            if row.get("status") != "CONFIRMED":
+                continue
             value, fee = parsed["value"], parsed["fee"]
             direction = str(row.get("direction") or "").strip().upper()
             if value is not None and direction in {"IN", "INCOMING"}:
@@ -556,7 +555,7 @@ class AnalyticsOpsMixin:
             if fee is not None:
                 fees += abs(fee)
         end_cursor = page_data.get("end_cursor")
-        result = {"items": items, "has_next": bool(page_data.get("has_next") and end_cursor),
+        result = {"items": items, "has_next": bool(page_data.get("has_next") and end_cursor and end_cursor != cursor),
                   "end_cursor": end_cursor, "total": page_data.get("total"),
                   "page_summary": {"inflow": str(inflow), "outflow": str(outflow), "fees": str(fees)},
                   "invalid_amount_count": invalid_amounts, "stale": False}
@@ -564,7 +563,10 @@ class AnalyticsOpsMixin:
             # Время снимка храним вместе с данными: без него нельзя честно сказать,
             # насколько устарел показанный кэш.
             payload = {**result, "cached_at": iso(self._analytics_now())}
-            await asyncio.to_thread(ctx.scope.update_settings, {"seller_transactions_cache": payload})
+            try:
+                await asyncio.to_thread(ctx.scope.update_settings, {"seller_transactions_cache": payload})
+            except ValueError:
+                log.debug("Wallet snapshot exceeds settings capacity")
         return result
     def _stats(self, telegram_id: int, kind: str) -> Reply:
         ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS)        # проверка на каждый запрос отчёта

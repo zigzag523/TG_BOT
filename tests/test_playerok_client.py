@@ -610,17 +610,16 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["games"][0]["id"], "game-pubg")
         self.assertEqual(calls, ["PUBG", None])
 
-    async def test_item_testimonial_stat_is_normalized(self):
+    async def test_removed_testimonial_stat_is_never_called(self):
         import contextlib
         from types import SimpleNamespace
         from playerok.client import PlayerokClient
         async def testimonial_stat(item_id):
-            self.assertEqual(item_id, "item-1")
-            return (9, 4.75)
+            self.fail("Removed SDK method must not run")
         client = PlayerokClient(SimpleNamespace(items=SimpleNamespace(testimonial_stat=testimonial_stat)),
                                 contextlib.AsyncExitStack(), min_request_interval=0)
         self.assertEqual(await client.get_item_testimonial_stats("item-1"),
-                         {"reviews_count": 9, "rating": 4.75})
+                         {"available": False, "reviews_count": None, "rating": None})
 
     async def test_wallet_transaction_enums_use_names_not_numeric_values(self):
         import contextlib
@@ -890,7 +889,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["reviews_count"], 84)
         self.assertTrue(snapshot["has_confirmed_phone_number"])
 
-    async def test_account_snapshot_uses_active_phone_identity_as_confirmation_evidence(self):
+    async def test_phone_identity_is_not_proof_of_verification(self):
         import contextlib
         from types import SimpleNamespace
         from playerok.client import PlayerokClient
@@ -906,7 +905,8 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         client = PlayerokClient(SimpleNamespace(get_me=get_me), contextlib.AsyncExitStack(), min_request_interval=0)
 
         snapshot = await client.get_account_snapshot()
-        self.assertTrue(snapshot["has_confirmed_phone_number"])
+        self.assertTrue(snapshot["phone_linked"])
+        self.assertNotIn("has_confirmed_phone_number", snapshot)
 
     async def test_account_snapshot_preserves_explicit_false_and_treats_null_phone_flag_as_unknown(self):
         import contextlib
@@ -1026,7 +1026,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["username"], "shop-owner")
         self.assertEqual(snapshot["reviews_count"], 12)
         self.assertEqual(snapshot["rating"], 4.9)
-        self.assertTrue(snapshot["has_confirmed_phone_number"])
+        self.assertFalse(snapshot["has_confirmed_phone_number"])
         self.assertNotIn("email", snapshot)
         reviews = await client.list_my_reviews()
         self.assertEqual(reviews["items"][0]["item_name"], "Product")

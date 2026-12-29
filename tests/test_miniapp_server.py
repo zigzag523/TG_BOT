@@ -721,6 +721,20 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("seller_transactions", 777, "wallet-page"), self.service.calls)
         self.assertIn(("promotion_options", 777, "owned-item"), self.service.calls)
 
+    async def test_seller_errors_are_distinct_and_sanitized(self):
+        from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited
+
+        for kind, status in ((ClientAuthError, 401), (ClientForbidden, 403), (ClientRateLimited, 429)):
+            async def fail(*args, **kwargs):
+                raise kind("PRIVATE")
+
+            for name in ("reviews", "transactions", "account"):
+                setattr(self.service, "miniapp_seller_" + name, fail)
+                response = await self.client.get("/api/seller/" + name,
+                    headers={"Authorization": f"tma {signed_init_data(777)}"})
+                self.assertEqual(response.status, status)
+                self.assertNotIn("PRIVATE", await response.text())
+
     async def test_wallet_history_forbidden_is_reported_as_playerok_endpoint_limit(self):
         from core.connections import ClientForbidden
 

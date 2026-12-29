@@ -14,6 +14,11 @@ from .support import (
     MAX_SETTINGS_BYTES,
 )
 
+# Old user-wide snapshots have no trustworthy shop ID. Never migrate them
+# to the first connected shop via migrate_account_settings.
+_SCOPED_KEYS = ACCOUNT_KEYS + ("seller_transactions_cache", "seller_reviews_cache")
+
+
 class ScopeSettingsMixin:
     """Пробный период, настройки аккаунта, командный доступ."""
 
@@ -29,7 +34,7 @@ class ScopeSettingsMixin:
             data = json.loads(r["settings_json"]) if r else {}
         if self.connection_id is not None:      # баланс и ход загрузки истории — свои у каждого аккаунта
             bucket = (data.get("accounts") or {}).get(str(self.connection_id)) or {}
-            for key in ACCOUNT_KEYS:
+            for key in _SCOPED_KEYS:
                 data.pop(key, None)
                 if key in bucket:
                     data[key] = bucket[key]
@@ -44,7 +49,7 @@ class ScopeSettingsMixin:
             current = json.loads(r["settings_json"]) if r else {}
             for key, value in patch.items():
                 target = current
-                if key in ACCOUNT_KEYS and self.connection_id is not None:
+                if key in _SCOPED_KEYS and self.connection_id is not None:
                     target = current.setdefault("accounts", {}).setdefault(str(self.connection_id), {})
                 if value is None:
                     target.pop(key, None)

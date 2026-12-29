@@ -751,6 +751,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                     cache_only = True
             if not stored:
                 raise ClientTransientError("Нет сохранённых отзывов для показа.")
+            page_size = len(stored)
+            stored = [row for row in stored if row.get("status", "APPROVED") == "APPROVED"]
             ratings: list[float] = []
             for row in stored:
                 try:
@@ -759,7 +761,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                         ratings.append(rating)
                 except (TypeError, ValueError):
                     pass
-            next_offset = offset + len(stored)
+            next_offset = offset + page_size
             total = (int(cached_total) if cache_only and cached_total is not None
                      else max(int(stored_total or 0), next_offset))
             more = (not cache_only) and next_offset < total
@@ -782,7 +784,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
 
         try:
             page = await client.list_my_reviews(cursor=cursor, first=24)
-        except ClientAuthError:
+        except (ClientAuthError, ClientForbidden, ClientRateLimited):
             raise
         except Exception:
             if cursor is None:
@@ -806,7 +808,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             if not isinstance(raw, dict):
                 continue
             row = dict(raw)
-            rating_raw = row.get("rating")
+            rating_raw = row.get("rating") if row.get("status", "APPROVED") == "APPROVED" else None
             if rating_raw is not None:
                 try:
                     rating_value = Decimal(str(rating_raw))
@@ -822,6 +824,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         review_writer = getattr(ctx.scope, "upsert_seller_reviews", None)
         if callable(review_writer):
             await asyncio.to_thread(review_writer, safe_items)
+        page_size = len(safe_items)
+        safe_items = [row for row in safe_items if row.get("status", "APPROVED") == "APPROVED"]
         count_reader = getattr(ctx.scope, "seller_review_count", None)
         stored_count = await asyncio.to_thread(count_reader) if callable(count_reader) else len(safe_items)
         raw_total = page_data.get("total")
@@ -832,12 +836,12 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         end_cursor = page_data.get("end_cursor")
         cursor_returned = isinstance(end_cursor, str) and bool(end_cursor) and len(end_cursor) <= 512
         cursor_is_usable = cursor_returned and end_cursor != cursor
-        if cursor_returned and end_cursor == cursor and len(safe_items) >= 24:
+        if cursor_returned and end_cursor == cursor and page_size >= 24:
             raise ClientTransientError("Playerok не продвинул курсор отзывов.")
         reported_more = bool(total_count is not None and stored_count < total_count and cursor_is_usable)
         # Full page + a new cursor is evidence of continuation even when an API
         # version omits totalCount and incorrectly clears hasNextPage.
-        full_page_with_cursor = len(safe_items) >= 24 and cursor_is_usable
+        full_page_with_cursor = page_size >= 24 and cursor_is_usable
         has_next = (bool(page_data.get("has_next") and cursor_is_usable)
                     or reported_more or full_page_with_cursor)
 
@@ -848,7 +852,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             # collected. Prefer it when the upstream first page stops early.
             if (isinstance(sync_state, dict) and sync_state.get("synced_at")
                     and sync_state.get("partial") is not True
-                    and int(stored_count or 0) > len(safe_items)
+                    and int(stored_count or 0) > page_size
                     and not has_next):
                 return await local_page(
                     0, "Playerok завершил пагинацию раньше полной истории. Показаны все сохранённые отзывы."
@@ -886,7 +890,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                   "average_rating_page": round(sum(ratings) / len(ratings), 2) if ratings else None,
                   "rating_count_page": len(ratings), "invalid_rating_count": invalid_ratings,
                   "stale": False, "sync_status": sync}
-        if cursor is None:
+        # SQLite already holds full review text. Duplicating it in settings
+        # can exceed the shared settings size limit on a single page.
+        if cursor is None and not callable(review_writer):
             await asyncio.to_thread(ctx.scope.update_settings, {"seller_reviews_cache": result})
         return result
 

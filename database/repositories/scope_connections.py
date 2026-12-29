@@ -112,6 +112,12 @@ class ScopeConnectionsMixin:
                         for old_id in old_ids:
                             params = (connection_id, self.user_id, old_id)
                             c.execute("UPDATE deals SET connection_id=? WHERE user_id=? AND connection_id=?", params)
+                            c.execute(
+                                "UPDATE seller_reviews AS r SET connection_id=? WHERE user_id=? AND connection_id=? "
+                                "AND NOT EXISTS (SELECT 1 FROM seller_reviews dest WHERE dest.user_id=r.user_id "
+                                "AND dest.connection_id=? AND dest.review_id=r.review_id)",
+                                (*params, connection_id),
+                            )
                             c.execute("UPDATE items_cache SET connection_id=? WHERE user_id=? AND connection_id=?", params)
                             c.execute("UPDATE excel_import_rows SET connection_id=? WHERE user_id=? AND connection_id=?", params)
                             c.execute("UPDATE relist_operations SET connection_id=? WHERE user_id=? AND connection_id=?", params)
