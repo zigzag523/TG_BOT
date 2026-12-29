@@ -29,14 +29,14 @@ async def unknown_command(message: Message, service: BotService) -> None:
     near = difflib.get_close_matches(name, KNOWN, n=1, cutoff=0.7)
     text, markup = await main_screen(service, message.from_user.id)
     hint = f" Возможно, вы имели в виду /{near[0]}." if near else ""
-    await answer_text(message, f"❓ Не понял команду.{hint}\nВсё доступно через меню ниже.\n\n{text}", reply_markup=markup)
+    await answer_text(message, f"❓ Не понял команду.{hint}\nВсе разделы доступны в меню ниже.\n\n{text}", reply_markup=markup)
 
 
 @router.message()
 async def unknown_message(message: Message, service: BotService) -> None:
     if message.from_user:
         text, markup = await main_screen(service, message.from_user.id)
-        await answer_text(message, f"❓ Не понял сообщение. Вот меню.\n\n{text}", reply_markup=markup)
+        await answer_text(message, f"❓ Не понял сообщение. Откройте меню ниже.\n\n{text}", reply_markup=markup)
 
 
 @router.callback_query()

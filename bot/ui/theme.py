@@ -1,4 +1,4 @@
-"""Cyber Premium design tokens shared by Telegram screens.
+"""Design tokens shared by Telegram screens.
 
 Telegram does not allow bots to set arbitrary message backgrounds or inline-button
 colors. Hex tokens are therefore intended for Mini App/web surfaces, while the
@@ -6,11 +6,11 @@ Telegram UI uses the textual hierarchy and supported button styles.
 """
 from __future__ import annotations
 
-BRAND = "PLAYEROK ASSISTANT"
-EDITION = "CYBER PREMIUM"
-BRAND_LINE = "⚡ PLAYEROK ASSISTANT  /  CYBER PREMIUM"
-DIVIDER = "━━━━━━━━━━━━━━━━━━━━"
-SUBDIVIDER = "────────────────────"
+BRAND = "Playerok Assistant"
+EDITION = "Ассистент продавца"
+BRAND_LINE = "⚡ Playerok Assistant"
+DIVIDER = "· · · · · · · · · · · · · · · ·"
+SUBDIVIDER = "· · · · · · · · · ·"
 
 # Design tokens for a future Telegram Mini App (CSS-compatible hex values).
 COLORS: dict[str, str] = {
@@ -28,34 +28,35 @@ COLORS: dict[str, str] = {
 }
 
 SECTION_LABELS: dict[str, str] = {
-    "main": "CONTROL CENTER",
-    "shop": "STORE MANAGEMENT",
-    "items": "INVENTORY",
-    "listing": "LISTING WORKSPACE",
-    "price": "PRICE CONTROL",
-    "excel": "DATA WORKSPACE",
-    "relist": "EXPIRED MANAGEMENT",
-    "recreate": "LISTING REBUILD",
-    "competitors": "COMPETITOR MONITOR",
-    "analytics": "BUSINESS INTELLIGENCE",
-    "stats": "STATISTICS",
-    "profit": "FINANCIAL ANALYTICS",
-    "auto": "AUTOMATION CENTER",
-    "auto_replies": "SMART REPLIES",
-    "delivery": "DELIVERY CENTER",
-    "automation_tasks": "SCHEDULED AUTOMATION",
-    "settings": "SYSTEM SETTINGS",
-    "profile": "ACCOUNT PROFILE",
-    "accounts": "CONNECTED ACCOUNTS",
-    "notifications": "NOTIFICATION CENTER",
-    "timezone": "REGIONAL SETTINGS",
-    "digest": "DAILY DIGEST",
-    "subscription": "SUBSCRIPTION CENTER",
-    "conn": "ACCOUNT CONNECTION",
-    "admin": "OWNER CONSOLE",
-    "operations": "OPERATIONS HEALTH",
-    "feedback": "FEEDBACK CENTER",
-    "help": "KNOWLEDGE BASE",
+    "main": "Обзор",
+    "shop": "Магазин",
+    "items": "Мои товары",
+    "listing": "Выставление товаров",
+    "price": "Цены и скидки",
+    "excel": "Excel: товары и таблицы",
+    "relist": "Истёкшие",
+    "recreate": "Пересоздание",
+    "competitors": "Конкуренты",
+    "watch": "Наблюдения",
+    "analytics": "Аналитика",
+    "stats": "Статистика",
+    "profit": "Прибыль",
+    "auto": "Автоматизации",
+    "auto_replies": "Автоответы",
+    "delivery": "Автовыдача",
+    "automation_tasks": "Задачи по расписанию",
+    "settings": "Аккаунт и настройки",
+    "profile": "Профиль",
+    "accounts": "Аккаунты Playerok",
+    "notifications": "Уведомления",
+    "timezone": "Часовой пояс",
+    "digest": "Дайджест",
+    "subscription": "Подписка",
+    "conn": "Подключение",
+    "admin": "Админ",
+    "operations": "Состояние операций",
+    "feedback": "Обратная связь",
+    "help": "Помощь",
 }
 
 BUTTON_STYLES = {
