@@ -56,6 +56,8 @@ def ingest_deal(scope: UserScope, deal: dict, *, historical: bool = False) -> st
 ITEMS_SYNC_EVERY = 1800
 ONLINE_PING_EVERY = 120         # «Вечный онлайн»: лёгкий запрос get_me, пока включено и слушатель жив
 AUTO_CONFIRM_RECOVERY_EVERY = 60.0
+AUTO_CONFIRM_RECHECK_BASE = 120.0
+AUTO_CONFIRM_RECHECK_MAX = 900.0
 SELLER_REVIEW_SYNC_EVERY = 900.0
 SELLER_REVIEW_SYNC_PAGE_SIZE = 24
 SELLER_REVIEW_SYNC_MAX_PAGES = 8
@@ -81,6 +83,8 @@ class ListenerManager:
         self._tasks: dict[int, tuple[int, asyncio.Task, UserContext]] = {}   # connection_id -> (connection_id, задача, контекст)
         self._balance_at: dict[int, float] = {}                              # connection_id -> время последнего снимка
         self._chat_cache: dict[tuple[int, str], str] = {}     # (user_id, deal_id) -> chat_id, ограниченный размер
+        # (connection_id, deal_id) -> (next_check_at, attempts): не опрашивать зависшую сделку каждые 60 с.
+        self._auto_confirm_backoff: dict[tuple[int, str], tuple[float, int]] = {}
         self._sync_page_pause = max(0.0, float(sync_page_pause))
         self._history_sync_sem = asyncio.Semaphore(2)  # не более двух параллельных исторических обходов
 
@@ -450,6 +454,24 @@ class ListenerManager:
                 log.warning("Пинг онлайна user_id=%s: %s", ctx.user_id, type(error).__name__)
             await self._sleep(wait)
 
+    def _auto_confirm_allowed(self, connection_id: int, deal_id: str) -> bool:
+        entry = self._auto_confirm_backoff.get((connection_id, deal_id))
+        return entry is None or self._clock() >= entry[0]
+
+    def _auto_confirm_mark(self, connection_id: int, deal_id: str, *, retry: bool) -> None:
+        """Экспоненциальный backoff для сделки, которая остаётся открытой после проверки."""
+        key = (connection_id, str(deal_id))
+        if not retry or not deal_id:
+            self._auto_confirm_backoff.pop(key, None)
+            return
+        previous = self._auto_confirm_backoff.get(key)
+        attempts = (previous[1] + 1) if previous else 1
+        delay = min(AUTO_CONFIRM_RECHECK_MAX, AUTO_CONFIRM_RECHECK_BASE * (2 ** (attempts - 1)))
+        self._auto_confirm_backoff[key] = (self._clock() + delay, attempts)
+        if len(self._auto_confirm_backoff) > 2000:
+            oldest = min(self._auto_confirm_backoff, key=self._auto_confirm_backoff.get)
+            self._auto_confirm_backoff.pop(oldest, None)
+
     async def _auto_confirm_recovery_loop(self, ctx: UserContext, client, connection_id: int) -> None:
         """Периодически добирает SENT-сделки, если WebSocket-событие подтверждения потерялось."""
         while True:
@@ -460,48 +482,72 @@ class ListenerManager:
                 confirm_ctx = self.perms.authorize(
                     ctx.telegram_id, Feature.AUTO_CONFIRM, audit=False
                 ).for_connection(connection_id)
-                # Перед общим recovery сначала восстанавливаем признак KOSell-заказов:
-                # такой товар нельзя подтверждать, пока провайдер не вернул sent.
+                settings = await asyncio.to_thread(ctx.scope.get_settings)
+                settings = settings if isinstance(settings, dict) else {}
+                auto_confirm_enabled = settings.get("auto_confirm_enabled") is True
+                plugin_ctx = None
                 if self.plugin_manager is not None:
                     try:
-                        # Обнаружение сохранённой KOSell-привязки не должно зависеть от
-                        # текущего доступа к плагину: при отключённом тарифе всё равно нельзя
-                        # ошибочно подтвердить заказ как обычный товар.
+                        plugin_ctx = self.perms.authorize(
+                            ctx.telegram_id, Feature.PLUGINS, audit=False
+                        ).for_connection(connection_id)
+                        self.perms.authorize(ctx.telegram_id, Feature.AUTO_DELIVERY, audit=False)
+                    except Exception:
                         plugin_ctx = None
-                        try:
-                            plugin_ctx = self.perms.authorize(
-                                ctx.telegram_id, Feature.PLUGINS, audit=False
-                            ).for_connection(connection_id)
-                            self.perms.authorize(ctx.telegram_id, Feature.AUTO_DELIVERY, audit=False)
-                        except Exception:
-                            plugin_ctx = None
+                # Выключенное автоподтверждение без включённых плагинов не должно
+                # порождать ни одного запроса к Playerok.
+                if not auto_confirm_enabled and plugin_ctx is None:
+                    continue
+                if plugin_ctx is not None:
+                    try:
                         candidates = await asyncio.to_thread(ctx.scope.list_auto_confirm_candidates, 20)
                         for candidate in candidates:
                             deal_id = str(candidate.playerok_deal_id or "")
-                            if not deal_id:
+                            if not deal_id or not self._auto_confirm_allowed(connection_id, deal_id):
+                                continue
+                            # Дешёвая локальная проверка привязки: get_deal только для KOSell-сделок.
+                            probe = {"direction": "OUT", "item_id": getattr(candidate, "item_id", None),
+                                     "id": deal_id, "playerok_deal_id": deal_id}
+                            try:
+                                mapped = await self.plugin_manager.is_kosell_mapped(confirm_ctx, probe)
+                            except Exception:
+                                mapped = False
+                            if not mapped:
                                 continue
                             fresh_candidate = await client.get_deal(deal_id)
                             if requires_manual_delivery(fresh_candidate):
+                                self._auto_confirm_mark(connection_id, deal_id, retry=False)
                                 continue
                             if fresh_candidate.get("direction") != "OUT" or fresh_candidate.get("status") not in {"PAID", "SENT"}:
+                                self._auto_confirm_mark(connection_id, deal_id, retry=False)
                                 continue
                             if await self.plugin_manager.is_kosell_mapped(confirm_ctx, fresh_candidate):
                                 await asyncio.to_thread(ctx.scope.claim_event,
                                                         "auto_confirm_external_required", deal_id)
-                                if plugin_ctx is not None and fresh_candidate.get("status") == "PAID":
+                                if fresh_candidate.get("status") == "PAID":
                                     plugin_result = await self.plugin_manager.kosell_auto_fulfill(
                                         plugin_ctx, client, fresh_candidate
                                     )
                                     if plugin_result.get("status") in {"sent", "duplicate"}:
                                         await asyncio.to_thread(ctx.scope.claim_event,
                                                                 "auto_confirm_delivery_verified", deal_id)
+                            self._auto_confirm_mark(connection_id, deal_id, retry=True)
                     except asyncio.CancelledError:
                         raise
                     except Exception as plugin_error:  # noqa: BLE001 — plugin failure must not enable confirmation
                         log.warning("KOSell recovery user_id=%s: %s", ctx.user_id, type(plugin_error).__name__)
-                confirmed_ids = await self.auto_confirm.recover_pending(confirm_ctx, client, limit=20)
+                if not auto_confirm_enabled:
+                    continue
+                confirmed_ids = await self.auto_confirm.recover_pending(
+                    confirm_ctx, client, limit=20,
+                    should_check=lambda deal_id: self._auto_confirm_allowed(connection_id, deal_id),
+                    on_checked=lambda deal_id, outcome: self._auto_confirm_mark(
+                        connection_id, deal_id, retry=outcome not in {"confirmed", "stale", "needs_review", "skipped"}
+                    ),
+                )
                 synced = 0
                 for deal_id in confirmed_ids:
+                    self._auto_confirm_mark(connection_id, deal_id, retry=False)
                     try:
                         fresh = await client.get_deal(deal_id)
                         if fresh.get("direction") == "OUT" and fresh.get("status") == "CONFIRMED":
