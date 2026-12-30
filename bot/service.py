@@ -225,6 +225,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self._bulk_pending: dict[str, dict] = {}  # подтверждения массовых правок; только в памяти, fail-closed после перезапуска
         self._local_previews: dict[tuple, tuple] = {}
         self._miniapp_bulk_promotion_pending: dict[str, dict] = {}  # платное массовое продвижение: одноразовый preview, TTL 5 минут
+        self._miniapp_promotion_pending: dict[str, dict] = {}  # одиночное платное продвижение: одноразовый preview, TTL 5 минут
+        self._kosell_confirmation_pending: dict[str, dict] = {}  # платные действия KOSell: одноразовый preview, TTL 5 минут
         # Полезная нагрузка подтверждений хранится зашифрованно в SecretStore;
         # в памяти остаётся только краткоживущий lock от двойного callback.
         self._excel_running: set[str] = set()
@@ -957,18 +959,16 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             return {"status": status, "message": "Обращение отправлено в Playerok."}
         return {"status": "unknown", "message": "Playerok не подтвердил создание обращения. Проверьте сделку перед повтором."}
 
-    async def miniapp_promotion_purchase(
-        self, telegram_id: int, item_id: str, priority_status_id: str, request_id: str,
+    async def miniapp_promotion_preview(
+        self, telegram_id: int, item_id: str, priority_status_id: str,
     ) -> dict:
-        """Однократная покупка статуса продвижения с проверкой тарифа, цены и баланса."""
+        """One-shot server preview for a paid single-card promotion (no charge yet)."""
         item_id = str(item_id or "").strip()
         priority_status_id = str(priority_status_id or "").strip()
-        request_id = str(request_id or "").strip()
         if (not item_id or len(item_id) > 128 or any(ch.isspace() for ch in item_id)
                 or not priority_status_id or len(priority_status_id) > 128
-                or any(ch.isspace() for ch in priority_status_id)
-                or not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", request_id)):
-            raise ValueError("invalid_promotion_purchase")
+                or any(ch.isspace() for ch in priority_status_id)):
+            raise ValueError("invalid_promotion_preview")
         ctx, connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
         item = await client.get_item(item_id)
         if str(item.get("status") or "").upper() != "APPROVED":
@@ -983,9 +983,80 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             available = Decimal(str(balance.get("available") or "0"))
         except (InvalidOperation, TypeError, ValueError):
             raise ValueError("Не удалось проверить стоимость и доступный баланс.") from None
-        if option.get("is_free") or price <= 0:
+        if option.get("is_free") or not price.is_finite() or price <= 0 or price > Decimal("1000000000000"):
             raise ValueError("Этот статус бесплатный и не требует покупки.")
-        if available < price:
+        if not available.is_finite() or available < price:
+            raise ValueError("Недостаточно доступного баланса Playerok.")
+        now = time.monotonic()
+        for old_token, old in list(self._miniapp_promotion_pending.items()):
+            if old.get("expires", 0) <= now or old.get("telegram_id") == int(telegram_id):
+                self._miniapp_promotion_pending.pop(old_token, None)
+        token = secrets.token_hex(16)
+        self._miniapp_promotion_pending[token] = {
+            "telegram_id": int(telegram_id), "user_id": int(ctx.user_id),
+            "connection_id": int(connection_id), "item_id": item_id,
+            "priority_status_id": priority_status_id, "price": format(price, "f"),
+            "expires": now + 300,
+        }
+        while len(self._miniapp_promotion_pending) > 100:
+            self._miniapp_promotion_pending.pop(next(iter(self._miniapp_promotion_pending)))
+        return {
+            "ready": True,
+            "item_id": item_id,
+            "item_name": str(item.get("name") or item_id)[:140],
+            "priority_status_id": priority_status_id,
+            "name": str(option.get("name") or option.get("type") or "Продвижение")[:120],
+            "period_days": option.get("period_days"),
+            "price": format(price, "f"),
+            "available_balance": format(available, "f"),
+            "confirmation_token": token,
+            "expires_in": 300,
+            "message": "Проверьте сумму и срок. Средства спишутся только после подтверждения.",
+        }
+
+    async def miniapp_promotion_purchase(
+        self, telegram_id: int, item_id: str, confirmation_token: str, request_id: str,
+    ) -> dict:
+        """Однократная покупка статуса продвижения по серверному preview-токену."""
+        item_id = str(item_id or "").strip()
+        confirmation_token = str(confirmation_token or "").strip()
+        request_id = str(request_id or "").strip()
+        if (not item_id or len(item_id) > 128 or any(ch.isspace() for ch in item_id)
+                or not re.fullmatch(r"[a-f0-9]{32}", confirmation_token)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", request_id)):
+            raise ValueError("invalid_promotion_purchase")
+        pending = self._miniapp_promotion_pending.get(confirmation_token)
+        if not pending or pending.get("telegram_id") != int(telegram_id):
+            raise ValueError("promotion_preview_missing")
+        self._miniapp_promotion_pending.pop(confirmation_token, None)  # consume before first await
+        if time.monotonic() > float(pending.get("expires") or 0):
+            raise ValueError("promotion_preview_expired")
+        if str(pending.get("item_id")) != item_id:
+            raise ValueError("promotion_preview_mismatch")
+        priority_status_id = str(pending.get("priority_status_id") or "")
+        ctx, connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
+        if (int(ctx.user_id) != int(pending.get("user_id", -1))
+                or int(connection_id) != int(pending.get("connection_id", -1))):
+            raise ValueError("promotion_preview_stale")
+        item = await client.get_item(item_id)
+        if str(item.get("status") or "").upper() != "APPROVED":
+            raise ValueError("Продвигать можно только опубликованную карточку.")
+        page = await client.get_promotion_options(item_id)
+        option = next((row for row in page.get("options", []) if row.get("id") == priority_status_id), None)
+        if option is None:
+            raise ValueError("Тариф изменился. Обновите варианты продвижения.")
+        try:
+            price = Decimal(str(option.get("price") or "0"))
+            expected = Decimal(str(pending.get("price") or "-1"))
+            balance = await client.get_balance()
+            available = Decimal(str(balance.get("available") or "0"))
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError("Не удалось проверить стоимость и доступный баланс.") from None
+        if option.get("is_free") or not price.is_finite() or price <= 0:
+            raise ValueError("Этот статус бесплатный и не требует покупки.")
+        if price != expected:
+            raise ValueError("promotion_price_changed: цена изменилась после предпросмотра. Ничего не списано; создайте предпросмотр заново.")
+        if not available.is_finite() or available < price:
             raise ValueError("Недостаточно доступного баланса Playerok.")
         claimed = await asyncio.to_thread(ctx.scope.claim_event, "miniapp_promotion_purchase", request_id)
         if not claimed:
@@ -1095,6 +1166,41 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             raise AccessDenied("team_owner_only", "Управлять командой может только владелец магазина.")
         return {"members": ctx.scope.team_members_list()}
 
+    def team_pending_invites(self, telegram_id: int) -> list[dict]:
+        """Invitations addressed to this Telegram account (content is server-derived)."""
+        return self.repo.pending_team_invites(int(telegram_id))
+
+    def team_invite_respond(self, telegram_id: int, invite_token: str, accept: bool) -> Reply:
+        """Accept/decline only the current invitation token addressed to this Telegram ID."""
+        token = str(invite_token or "").strip()
+        if len(token) != 32 or any(ch not in "0123456789abcdef" for ch in token):
+            return Reply("🚫 Приглашение устарело или уже обработано. Откройте меню заново.")
+        try:
+            result = self.repo.respond_team_invite(int(telegram_id), token, bool(accept))
+        except (TypeError, ValueError) as error:
+            return Reply(f"🚫 {error}" if str(error) else "🚫 Некорректное приглашение.")
+        if result is None:
+            return Reply("🚫 Приглашение устарело: владелец или роль изменились, либо оно уже обработано. Откройте меню заново.")
+        if accept:
+            try:
+                self.repo.log(result["owner_user_id"], "team_invite_accept", "ok",
+                              f"member={int(telegram_id)};role={result['role']};version={result.get('invite_version')}")
+            except Exception as error:  # noqa: BLE001 — аудит не должен отменять согласие
+                log.warning("team_invite_accept_log: %s", type(error).__name__)
+            return Reply("✅ Приглашение принято. Откройте меню заново, чтобы войти в магазин команды.")
+        return Reply("Приглашение отклонено. Доступ не выдан.")
+
+    def miniapp_team_invites(self, telegram_id: int) -> dict:
+        """Pending invitations for the signed Mini App user (with one-time tokens)."""
+        self.users.register(int(telegram_id))
+        return {"invites": self.team_pending_invites(telegram_id)}
+
+    def miniapp_team_invite_respond(self, telegram_id: int, invite_token: str, accept: bool) -> dict:
+        reply = self.team_invite_respond(telegram_id, invite_token, accept)
+        if reply.text.startswith("🚫"):
+            raise ValueError(reply.text.lstrip("🚫 ").strip() or "invalid_invite")
+        return {"accepted": bool(accept), "message": reply.text}
+
     def miniapp_team_add(self, telegram_id: int, member_telegram_id: int, role: str) -> dict:
         ctx = self.perms.authorize_basic(telegram_id)
         if ctx.team_role is not None:
@@ -1104,8 +1210,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         member = ctx.scope.team_member_add(member_telegram_id, role)
         if member is None:
             raise ValueError("Этот Telegram ID уже привязан к другой команде или не удалось добавить сотрудника.")
-        ctx.scope.log("team_member_add", "ok", f"member={int(member_telegram_id)};role={role}")
-        return {"member": member, "message": "Сотрудник добавлен. Доступ появится после открытия Mini App из Telegram."}
+        ctx.scope.log("team_member_invite", "ok", f"member={int(member_telegram_id)};role={role}")
+        return {"member": member,
+                "message": "Приглашение отправлено. Сотрудник получит доступ только после подтверждения в своём Telegram-аккаунте."}
 
     def miniapp_team_remove(self, telegram_id: int, member_id: int) -> dict:
         ctx = self.perms.authorize_basic(telegram_id)
@@ -1158,7 +1265,17 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             text = "🤖 Добро пожаловать в Playerok Assistant!\nУ вас нет активной подписки. Активируйте код: /activate КОД"
         else:
             text = f"🤖 Playerok Assistant. Ваш тариф: {ctx.plan.value}."
-        return Reply(text, self._menu(ctx))
+        menu = list(self._menu(ctx))
+        invites = self.team_pending_invites(telegram_id) if not ctx.is_owner and ctx.team_role is None else []
+        if invites:
+            lines = ["", "✉️ Входящие приглашения в команду:"]
+            for invite in invites[:5]:
+                lines.append(f"• магазин TG {invite['owner_telegram_id']} · роль {invite['role']}")
+                menu.append((f"✅ Принять приглашение #{invite['id']}", f"m:team:accept:{invite['invite_token']}"))
+                menu.append((f"❌ Отклонить #{invite['id']}", f"m:team:decline:{invite['invite_token']}"))
+            lines.append("Доступ появится только после вашего согласия.")
+            text += "\n".join(lines)
+        return Reply(text, tuple(menu))
 
     def help_text(self) -> Reply:
         return Reply("📖 Команды:\n/start — меню\n/health — состояние операций\n/operation_log — журнал событий\n/activate КОД — активировать подписку\n"

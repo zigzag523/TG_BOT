@@ -182,8 +182,12 @@ class FakeService:
         self.calls.append(("deal_problem_report", telegram_id, deal_id, description, problem_type_id, request_id))
         return {"status": "submitted", "message": "submitted"}
 
-    async def miniapp_promotion_purchase(self, telegram_id: int, item_id: str, status_id: str, request_id: str):
-        self.calls.append(("promotion_purchase", telegram_id, item_id, status_id, request_id))
+    async def miniapp_promotion_preview(self, telegram_id: int, item_id: str, status_id: str):
+        self.calls.append(("promotion_preview", telegram_id, item_id, status_id))
+        return {"ready": True, "item_id": item_id, "price": "25", "confirmation_token": "f" * 32}
+
+    async def miniapp_promotion_purchase(self, telegram_id: int, item_id: str, token: str, request_id: str):
+        self.calls.append(("promotion_purchase", telegram_id, item_id, token, request_id))
         return {"status": "confirmed", "message": "Promotion confirmed."}
 
     async def miniapp_chat_send_image(self, telegram_id: int, chat_id: str, image_bytes: bytes,
@@ -809,7 +813,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
 
     async def test_promotion_purchase_requires_same_origin_and_uses_verified_identity(self):
         signed = {"Authorization": "tma " + signed_init_data(777)}
-        payload = {"priority_status_id": "premium-1", "request_id": "a" * 32}
+        payload = {"confirmation_token": "f" * 32, "request_id": "a" * 32}
         denied = await self.client.post("/api/items/item-1/promotion/purchase", headers=signed, json=payload)
         self.assertEqual(denied.status, 403)
         self.assertFalse(any(call[0] == "promotion_purchase" for call in self.service.calls))
@@ -820,11 +824,29 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         job = await accepted.json()
         self.assertTrue(job.get("job_id"))
         self.assertEqual(self.service.calls[-1],
-                         ("promotion_purchase", 777, "item-1", "premium-1", "a" * 32))
+                         ("promotion_purchase", 777, "item-1", "f" * 32, "a" * 32))
         injected = await self.client.post("/api/items/item-1/promotion/purchase",
                                           headers={**signed, "Origin": origin},
                                           json={**payload, "telegram_id": 999})
         self.assertEqual(injected.status, 400)
+        # Legacy direct-purchase payload (no server preview token) is rejected.
+        legacy = await self.client.post("/api/items/item-1/promotion/purchase",
+                                        headers={**signed, "Origin": origin},
+                                        json={"priority_status_id": "premium-1", "request_id": "a" * 32})
+        self.assertEqual(legacy.status, 400)
+
+    async def test_promotion_preview_requires_same_origin_and_verified_identity(self):
+        signed = {"Authorization": "tma " + signed_init_data(777)}
+        payload = {"priority_status_id": "premium-1"}
+        denied = await self.client.post("/api/items/item-1/promotion/preview", headers=signed, json=payload)
+        self.assertEqual(denied.status, 403)
+        origin = str(self.client.make_url("/").origin())
+        accepted = await self.client.post("/api/items/item-1/promotion/preview",
+                                          headers={**signed, "Origin": origin}, json=payload)
+        self.assertEqual(accepted.status, 200)
+        result = await accepted.json()
+        self.assertEqual(result["confirmation_token"], "f" * 32)
+        self.assertEqual(self.service.calls[-1], ("promotion_preview", 777, "item-1", "premium-1"))
 
     async def test_stage85_seller_tool_reads_use_verified_identity_and_period_allowlist(self):
         signed = {"Authorization": "tma " + signed_init_data()}

@@ -102,10 +102,17 @@ class PermissionService:
         return AccessDenied(code, message)
 
     def _resolve_identity(self, telegram_id: int) -> tuple[User, str | None]:
-        """Resolve team members server-side; never accepts an owner ID from the request."""
+        """Resolve team members server-side; never accepts an owner ID from the request.
+
+        Personal data always wins: an accepted team invitation must never shadow an
+        existing seller account, its subscription or its Playerok connections. Pending
+        or declined invitations are ignored (see migration 048 / team consent flow).
+        """
         personal = self.repo.find_user_by_telegram_id(telegram_id)
         if personal is not None and personal.status != "active":
             raise self._deny(personal, "access", "blocked", "Доступ заблокирован.")
+        if personal is not None and self.repo.user_has_personal_account(personal.id):
+            return personal, None
         if not self._is_owner(telegram_id):
             membership = self.repo.find_team_member_by_telegram_id(telegram_id)
             if membership is not None:
@@ -122,8 +129,15 @@ class PermissionService:
         return feature in {Feature.ITEMS_LIST, Feature.SALES_STATS, Feature.OPERATIONS_HEALTH}
 
     def team_role_for(self, telegram_id: int) -> str | None:
+        """Role lookup consistent with _resolve_identity's personal-account precedence."""
         if self._is_owner(telegram_id):
             return None
+        personal = self.repo.find_user_by_telegram_id(telegram_id)
+        if personal is not None:
+            if personal.status != "active":
+                return None
+            if self.repo.user_has_personal_account(personal.id):
+                return None
         membership = self.repo.find_team_member_by_telegram_id(telegram_id)
         return str(membership["role"]) if membership else None
 
