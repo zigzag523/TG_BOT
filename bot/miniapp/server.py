@@ -30,6 +30,8 @@ IDENTITY_KEY = web.AppKey("telegram_identity", object)
 JOBS_KEY = web.AppKey("jobs", object)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 JOB_TTL_SECONDS = 3600
+# Верхняя граница одного HTTP-запроса Mini App: долгие операции должны уходить в job.
+MINIAPP_REQUEST_TIMEOUT_SECONDS = 60.0
 # POST is used to enqueue this read-only report; it does not mutate Playerok listings/deals.
 READ_ONLY_POST_PATHS = frozenset({"/api/analytics/jobs"})
 
@@ -341,7 +343,16 @@ def create_app(config: Config, service) -> web.Application:
 
     async def _dispatch(request: web.Request, handler) -> web.StreamResponse:
         try:
-            return await handler(request)
+            try:
+                async with asyncio.timeout(MINIAPP_REQUEST_TIMEOUT_SECONDS):
+                    return await handler(request)
+            except TimeoutError:
+                log.warning("miniapp_request_timeout path=%s", request.path)
+                return web.json_response(
+                    {"error": "request_timeout",
+                     "message": "Операция заняла слишком много времени. Повторите позже."},
+                    status=504,
+                )
         except AccessDenied as error:
             return web.json_response({"error": "access_denied", "message": str(error)}, status=403)
         except PermissionError as error:
@@ -2309,7 +2320,7 @@ async def start_server(config: Config, service, *, force: bool = False) -> web.A
     """Start the private HTTP origin when a public URL or managed tunnel is configured."""
     if not config.mini_app_url and not force:
         return None
-    runner = web.AppRunner(create_app(config, service), access_log=None)
+    runner = web.AppRunner(create_app(config, service), access_log=None, handler_cancellation=True)
     await runner.setup()
     try:
         site = web.TCPSite(runner, host=config.mini_app_host, port=config.mini_app_port)
