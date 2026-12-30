@@ -24,6 +24,19 @@ _MIGRATION_NAME_RE = re.compile(r"^[0-9]{3}_[a-z0-9_]+$")
 class Database:
     def __init__(self, path: Path | str):
         self.path = str(path)
+        self._secured_paths: set[str] = set()
+
+    def _secure_permissions(self) -> None:
+        if self.path == ":memory:":
+            return
+        for filename in (self.path, self.path + "-wal", self.path + "-shm"):
+            if filename in self._secured_paths:
+                continue
+            try:
+                os.chmod(filename, 0o600)
+                self._secured_paths.add(filename)
+            except OSError:
+                pass
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
@@ -32,15 +45,12 @@ class Database:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 30000")
         conn.execute("PRAGMA journal_mode = WAL")
+        # WAL + NORMAL: коммиты не делают fsync на каждый запрос; при отключении
+        # питания может теряться последний коммит, но база не повреждается.
+        conn.execute("PRAGMA synchronous = NORMAL")
         # База содержит данные пользователей, финансовую историю и ссылки на секреты.
-        # SQLite создаёт файл с учётом системного umask, но на сервере он может быть слишком широким.
-        # Ужимаем права и на основном файле, и на WAL/SHM; на платформах без chmod это best effort.
-        if self.path != ":memory:":
-            for filename in (self.path, self.path + "-wal", self.path + "-shm"):
-                try:
-                    os.chmod(filename, 0o600)
-                except OSError:
-                    pass
+        # Права ужимаем один раз на файл за процесс (а не три syscall на каждую транзакцию).
+        self._secure_permissions()
         return conn
 
     @contextmanager

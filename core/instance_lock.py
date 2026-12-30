@@ -13,8 +13,13 @@ from pathlib import Path
 from typing import TextIO
 
 
-def _lock_path(filename: str = "instance.lock") -> Path:
-    """Возвращает стабильный путь в приватной файловой системе пользователя."""
+def _lock_path(filename: str = "instance.lock", project_root: Path | str | None = None) -> Path:
+    """Возвращает стабильный путь в приватной файловой системе пользователя.
+
+    Для экземпляра проекта имя включает хэш пути проекта: два независимых
+    каталога (например, основной бот и отдельный тестовый/staging) не блокируют
+    друг друга, а один и тот же каталог по-прежнему защищён от второго процесса.
+    """
     try:
         root = Path.home() / ".cache" / "playerok-assistant"
     except RuntimeError:  # pragma: no cover - unusual embedded Python environment
@@ -27,6 +32,12 @@ def _lock_path(filename: str = "instance.lock") -> Path:
         # от /storage/emulated/0, куда пользователь обычно распаковывает проект.
         root = Path(tempfile.gettempdir()) / f"playerok-assistant-{getattr(os, 'getuid', lambda: 0)()}"
         root.mkdir(parents=True, exist_ok=True)
+    if project_root is not None:
+        import hashlib
+
+        digest = hashlib.sha256(str(Path(project_root).resolve()).encode("utf-8")).hexdigest()[:12]
+        original = Path(filename)
+        filename = f"{original.stem}-{digest}{original.suffix}"
     return root / filename
 
 
@@ -41,7 +52,7 @@ def acquire_instance_lock(project_root: Path, *, filename: str = "instance.lock"
     except ImportError as error:  # pragma: no cover - deployment guard
         raise RuntimeError("Защита от второго экземпляра поддерживается на Linux/Android/Unix.") from error
 
-    lock_path = _lock_path(filename)
+    lock_path = _lock_path(filename, project_root)
     try:
         handle = lock_path.open("a+", encoding="utf-8")
     except OSError as error:

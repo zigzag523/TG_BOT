@@ -15,6 +15,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 project_root_text = str(PROJECT_ROOT)
 if project_root_text not in sys.path:
     sys.path.insert(0, project_root_text)
+# Относительные .env/БД/секреты/бэкапы всегда разрешаются от каталога проекта,
+# даже если ярлык/Pydroid/Termux сменил текущую директорию.
+try:
+    os.chdir(PROJECT_ROOT)
+except OSError:
+    pass
 
 # Даём понятную причину, если проект обновили не полностью.
 _REQUIRED_MODULES = (PROJECT_ROOT / "modules" / "excel.py",)
@@ -496,6 +502,29 @@ async def main() -> None:
     miniapp_runner = None
     cloudflare_tunnel = None
     miniapp_ready_task: asyncio.Task | None = None
+    tunnel_watch_task: asyncio.Task | None = None
+
+    async def watch_cloudflare_tunnel(tunnel: CloudflareQuickTunnel) -> None:
+        """Сбрасывает устаревший URL, если cloudflared завершился после старта."""
+        process = tunnel.process
+        if process is None:
+            return
+        try:
+            code = await process.wait()
+        except asyncio.CancelledError:
+            raise
+        if tunnel.process is not process:
+            return
+        service.mini_app_url = ""
+        log.error("Mini App Cloudflare Tunnel завершился (код %s); адрес Mini App сброшен", code)
+        try:
+            await bot.send_message(
+                config.owner_telegram_id,
+                "⚠️ Туннель Mini App остановился. Перезапустите бота и отправьте /start, "
+                "чтобы получить новый адрес приложения.",
+            )
+        except Exception as error:  # noqa: BLE001
+            log.warning("Mini App tunnel exit notify failed: %s", type(error).__name__)
 
     async def announce_mini_app_ready(tunnel: CloudflareQuickTunnel, url: str) -> None:
         """Кнопка Mini App доступна сразу; в фоне дожидаемся DNS и сообщаем владельцу, что адрес готов."""
@@ -519,8 +548,17 @@ async def main() -> None:
     try:
         use_quick_tunnel = config.mini_app_cloudflare and not config.mini_app_url
         if config.mini_app_url or config.mini_app_cloudflare:
-            miniapp_runner = await start_miniapp_server(config, service, force=use_quick_tunnel)
-            if use_quick_tunnel:
+            try:
+                miniapp_runner = await start_miniapp_server(config, service, force=use_quick_tunnel)
+            except OSError as error:
+                # Занятый порт Mini App не должен ронять Telegram-бота.
+                log.error("Mini App API не запущен (host=%s port=%s): %s",
+                          config.mini_app_host, config.mini_app_port, error)
+                miniapp_runner = None
+            if miniapp_runner is None:
+                log.warning("Mini App отключён из-за ошибки локального сервера; Telegram-бот продолжает работу")
+                use_quick_tunnel = False
+            elif use_quick_tunnel:
                 cloudflare_tunnel = CloudflareQuickTunnel()
                 try:
                     tunnel_url = await cloudflare_tunnel.start(
@@ -541,6 +579,9 @@ async def main() -> None:
                         announce_mini_app_ready(cloudflare_tunnel, tunnel_url),
                         name="miniapp-ready-announce",
                     )
+                    tunnel_watch_task = asyncio.create_task(
+                        watch_cloudflare_tunnel(cloudflare_tunnel), name="cloudflare-tunnel-watch",
+                    )
             else:
                 service.mini_app_url = config.mini_app_url
         else:
@@ -554,6 +595,9 @@ async def main() -> None:
             ),
         )
     finally:
+        if tunnel_watch_task is not None and not tunnel_watch_task.done():
+            tunnel_watch_task.cancel()
+            await asyncio.gather(tunnel_watch_task, return_exceptions=True)
         if startup_recovery_task is not None and not startup_recovery_task.done():
             startup_recovery_task.cancel()
             await asyncio.gather(startup_recovery_task, return_exceptions=True)
