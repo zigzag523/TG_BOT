@@ -2,9 +2,9 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, date, esc, metric, money, number, pageHeader, showError, state, statusName, timestamp, view } from "../core.js";
-import { enhancePeriodSelect } from "../studio.js?v=143";
-import { downloadFinanceCsv } from "./operations.js";
+import { api, beginRead, date, esc, metric, money, number, pageHeader, showError, state, statusName, timestamp, view } from "../core.js?v=144";
+import { enhancePeriodSelect } from "../studio.js?v=144";
+import { downloadFinanceCsv } from "./operations.js?v=144";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 const failedNote = "Неудачные сделки (FAILED) учитываются отдельно от возвратов. Их стоимость не входит в выручку. Если даты завершения нет, для истории используется дата обновления сделки.";
@@ -19,12 +19,13 @@ export function renderAnalytics() {
   loadAnalytics();
 }
 
-export async function waitForAnalyticsJob(jobId, container) {
+export async function waitForAnalyticsJob(jobId, container, current = () => container?.isConnected !== false) {
   const startedAt = Date.now();
   while (Date.now() - startedAt < 45 * 60 * 1000) {
     await new Promise((resolve) => window.setTimeout(resolve, 1800));
-    if (container && container.isConnected === false) return null;
+    if (!current()) return null;
     const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`, { timeoutMs: 10000 });
+    if (!current()) return null;
     if (job.status === "running") {
       if (container && container.isConnected) {
         const seconds = Math.floor((Date.now() - startedAt) / 1000);
@@ -41,10 +42,13 @@ export async function waitForAnalyticsJob(jobId, container) {
 
 export async function loadAnalytics() {
   const container = document.getElementById("analytics-results");
+  if (!container) return;
+  const current = beginRead(container);
   try {
     const started = await api("/api/analytics/jobs", { method: "POST", body: {}, timeoutMs: 10000 });
-    const data = await waitForAnalyticsJob(started.job_id, container);
-    if (!data || container.isConnected === false) return;
+    if (!current()) return;
+    const data = await waitForAnalyticsJob(started.job_id, container, current);
+    if (!data || !current()) return;
     document.getElementById("analytics-preview")?.replaceChildren?.();
     state.analytics = data;
     const cacheAge = Number.isFinite(Number(data.catalog_cache_age_seconds)) ? Number(data.catalog_cache_age_seconds) : null;
@@ -71,7 +75,7 @@ export async function loadAnalytics() {
     }).join("");
     container.innerHTML = `
       <div class="section-head"><div class="section-title">Продажи и возвраты за всё время</div><div class="section-note">${historyNote}</div></div>
-      <section class="panel studio-financial-hero">${data.all_time ? `<div class="kpi-grid">${metric("Выручка", money(data.all_time.revenue), "kpi-cyan")}${metric("Подтверждено", number(data.all_time.sales_count))}${metric("Возвраты", `${number(data.all_time.refund_count)} · ${money(data.all_time.refund_amount)}`, "kpi-violet")}${metric("Неудачные сделки", `${number(data.all_time.cancellation_count)} · ${money(data.all_time.cancellation_amount)}`, "kpi-green")}</div><div class="metric-row"><span class="metric-name">Без цены · продажи / возвраты / неудачные сделки</span><strong>${number(data.all_time.missing_price)} / ${number(data.all_time.refund_missing_price)} / ${number(data.all_time.cancellation_missing_price)}</strong></div><div class="metric-row"><span class="metric-name">Оплачено, ожидает завершения</span><strong>${number(data.all_time.active_count)} · ${money(data.all_time.active_amount)}</strong></div>${data.all_time.net_profit == null ? "" : `<div class="metric-row"><span class="metric-name">Чистая прибыль за всё время</span><strong>${money(data.all_time.net_profit)}</strong></div>`}<div class="muted">${failedNote} ${number(data.all_time.missing_price)} продаж без цены · ${number(data.all_time.missing_cost || 0)} продаж без себестоимости. Без даты: ${number(data.all_time.sales_unknown_date_count || 0)} продаж, ${number(data.all_time.refund_unknown_date_count || 0)} возвратов, ${number(data.all_time.cancellation_unknown_date_count || 0)} неудачных сделок. Они учитываются в общем количестве, но не распределяются по периодам. Если цена отсутствовала в сохранённой сделке, она указана в счётчике «без цены» и не входит в денежную сумму. Данные из сохранённой истории сделок.</div>` : `<div class="empty-state">Финансовая сводка недоступна или скрыта в настройках статистики.</div>`}</section>
+      <section class="panel studio-financial-hero">${data.all_time ? `<div class="kpi-grid">${metric("Выручка до возвратов", money(data.all_time.revenue), "kpi-cyan")}${metric("Подтверждено", number(data.all_time.sales_count))}${metric("Возвраты", `${number(data.all_time.refund_count)} · ${money(data.all_time.refund_amount)}`, "kpi-violet")}${metric("Неудачные сделки", `${number(data.all_time.cancellation_count)} · ${money(data.all_time.cancellation_amount)}`, "kpi-green")}</div><div class="metric-row"><span class="metric-name">Без цены · продажи / возвраты / неудачные сделки</span><strong>${number(data.all_time.missing_price)} / ${number(data.all_time.refund_missing_price)} / ${number(data.all_time.cancellation_missing_price)}</strong></div><div class="metric-row"><span class="metric-name">Оплачено, ожидает завершения</span><strong>${number(data.all_time.active_count)} · ${money(data.all_time.active_amount)}</strong></div>${data.all_time.net_profit == null ? "" : `<div class="metric-row"><span class="metric-name">Чистая прибыль за всё время</span><strong>${money(data.all_time.net_profit)}</strong></div>`}<div class="muted">${failedNote} ${number(data.all_time.missing_price)} продаж без цены · ${number(data.all_time.missing_cost || 0)} продаж без себестоимости. Без даты: ${number(data.all_time.sales_unknown_date_count || 0)} продаж, ${number(data.all_time.refund_unknown_date_count || 0)} возвратов, ${number(data.all_time.cancellation_unknown_date_count || 0)} неудачных сделок. Они учитываются в общем количестве, но не распределяются по периодам. Если цена отсутствовала в сохранённой сделке, она указана в счётчике «без цены» и не входит в денежную сумму. Данные из сохранённой истории сделок.</div>` : `<div class="empty-state">Финансовая сводка недоступна или скрыта в настройках статистики.</div>`}</section>
       <div class="section-head"><div class="section-title">Каталог</div></div>
       <div class="kpi-grid">${metric("Карточек", number(data.items_count))}${metric("Просмотры", data.views_total == null ? "Нет данных" : number(data.views_total), "kpi-cyan")}${metric("Сделки по карточкам", data.deals_total == null ? (Number(data.local_deals_total) > 0 ? `${number(data.local_deals_total)}*` : "Нет данных") : number(data.deals_total), "kpi-violet")}${metric("Истёкшие карточки", number(data.expired_count), "kpi-green")}</div>
       <div class="muted">Счётчики Playerok: просмотры ${number(data.views_known_count || 0)} из ${number(data.items_count || 0)} карточек, сделки ${number(data.deals_known_count || 0)}. Общая сумма показывается только при наличии данных по всем карточкам. Дополнительно локальная история содержит ${number(data.local_deals_total || 0)} подтверждённых продаж по ${number(data.local_deals_items_count || 0)} карточкам; они отмечены отдельно и не подменяют счётчик Playerok.${freshness}</div>
@@ -105,24 +109,28 @@ export async function loadAnalytics() {
     accountPeriod.addEventListener("change", (event) => loadAccountsAnalytics(Number(event.target.value)));
     enhancePeriodSelect(accountPeriod, "Период по подключениям");
     loadSellerIntelligence();
-  } catch (error) { showError(container, error.message); }
+  } catch (error) { if (current()) showError(container, error.message); }
 }
 
 export async function loadAccountsAnalytics(days) {
   const box = document.getElementById("accounts-analytics-content"); if (!box) return;
+  const current = beginRead(box);
   try {
     const data = await api(`/api/analytics/accounts?days=${days}`);
+    if (!current()) return;
     const total = data.aggregate || {};
     const rows = (data.accounts || []).map((row) => `<div class="metric-row"><div><strong>${esc(row.label)}</strong><div class="muted">${row.visible ? `${number(row.sales_count)} продаж · возвратов ${number(row.refund_count)}` : "Статистика скрыта настройкой аккаунта"}</div></div><div class="metric-value">${row.visible ? money(row.revenue) : "—"}</div></div>`).join("");
-    box.innerHTML = `<div class="kpi-grid">${metric("Продаж", number(total.sales_count))}${metric("Выручка", money(total.revenue), "kpi-cyan")}${metric("Возвраты", money(total.refund_amount), "kpi-violet")}${metric("Чистая прибыль", money(total.profit), "kpi-green")}</div>${rows || `<div class="empty-state">Нет подключённых аккаунтов с историей.</div>`}<div class="muted">${esc(data.note)}</div>`;
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+    box.innerHTML = `<div class="kpi-grid">${metric("Продаж", number(total.sales_count))}${metric("Выручка до возвратов", money(total.revenue), "kpi-cyan")}${metric("Возвраты", money(total.refund_amount), "kpi-violet")}${metric("Чистая прибыль", money(total.profit), "kpi-green")}</div>${rows || `<div class="empty-state">Нет подключённых аккаунтов с историей.</div>`}<div class="muted">${esc(data.note)}</div>`;
+  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function loadSellerIntelligence() {
   const box = document.getElementById("seller-intelligence");
   if (!box) return;
+  const current = beginRead(box);
   try {
     const data = await api("/api/seller-intelligence");
+    if (!current()) return;
     const forecast = data.forecast || {};
     const confidence = ({ high: "Высокая", medium: "Средняя", low: "Низкая" })[forecast.confidence] || "—";
     const forecastHtml = forecast.available
@@ -135,15 +143,17 @@ export async function loadSellerIntelligence() {
       ? `<div class="muted">Контрольная точка метрик: ${timestamp(metrics.metrics_collected_at)}${metricsAge == null ? "" : ` · ${metricsAge < 3600 ? `${Math.max(1, Math.round(metricsAge / 60))} мин назад` : `${Math.round(metricsAge / 3600)} ч назад`}`}${metrics.metrics_stale ? " · данных давно не обновляли, рекомендации могут быть неактуальны" : ""}.</div>`
       : `<div class="muted">Контрольная точка метрик ещё не собрана — рекомендации появятся после синхронизации каталога.</div>`;
     box.innerHTML = `${forecastHtml}<div class="section-title" style="margin-top:14px">Рекомендации продавцу</div>${cards || `<div class="empty-state">Пока нет рекомендаций.</div>`}${metricsNote}<div class="muted">Источник рекомендаций: локальные правила (${esc(data.engine || "rules")}). Внешняя генеративная модель не используется; каждую рекомендацию можно проверить по указанным метрикам.</div>`;
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function loadFinancials(days) {
   const container = document.getElementById("finance-content");
   if (!container) return;
+  const current = beginRead(container);
   container.innerHTML = `<div class="muted">Загружаем финансовые данные за ${number(days)} дней…</div>`;
   try {
     const data = await api(`/api/finance?days=${encodeURIComponent(days)}`);
+    if (!current()) return;
     const sales = data.sales;
     const profit = data.profit;
     if (!sales && !profit) {
@@ -154,7 +164,7 @@ export async function loadFinancials(days) {
       <div class="section-title">Сделки</div>
       <div class="kpi-grid" style="margin-top:10px">
         ${metric("Подтверждено", number(sales.confirmed_count))}
-        ${metric("Выручка", money(sales.revenue), "kpi-cyan")}
+        ${metric("Выручка до возвратов", money(sales.revenue), "kpi-cyan")}
         ${metric("Текущие ожидания", number(sales.waiting_count), "kpi-violet")}
         ${metric("В ожидании", money(sales.waiting_total), "kpi-green")}
       </div>
@@ -174,5 +184,5 @@ export async function loadFinancials(days) {
       ${profit.no_commission ? `<div class="muted">Не настроена комиссия для ${number(profit.no_commission)} сделок. Чистая прибыль по ним не рассчитана.</div>` : ""}
     ` : `<div class="muted" style="margin-top:12px">Расчёт прибыли доступен с функцией «Учёт прибыли».</div>`;
     container.innerHTML = `${salesHtml}${profitHtml}<div class="muted" style="margin-top:12px">Период: ${date(data.start_at)} — ${date(data.end_at)} · часовой пояс ${esc(data.timezone || "UTC")}<br>Возвраты показаны отдельно и автоматически не вычитаются из прибыли. Для чистой прибыли нужны себестоимость и комиссия товара/по умолчанию.</div>`;
-  } catch (error) { container.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; container.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }

@@ -289,6 +289,23 @@ class TestExcelWorkbook(unittest.TestCase):
             parse_creation_workbook(out.getvalue())
 
 
+    def test_named_template_rejects_unfilled_required_item_data_before_preview(self):
+        import openpyxl
+        from io import BytesIO
+
+        field = {"id": "region-id", "label": "Регион аккаунта", "type": "ITEM_DATA",
+                 "input_type": "INPUT", "copyable": False, "hidden": True, "required": True, "value": ""}
+        raw = build_import_template_workbook(prefill={"category_id":"cat", "obtaining_id":"obt",
+                                                       "data_fields":[field]})
+        workbook = openpyxl.load_workbook(BytesIO(raw))
+        sheet = workbook["Импорт"]
+        sheet["C2"] = "Товар"
+        sheet["D2"] = 100
+        out = BytesIO(); workbook.save(out)
+        with self.assertRaisesRegex(ExcelInputError, "Регион аккаунта"):
+            parse_creation_workbook(out.getvalue())
+
+
 class _FakeClient:
     def __init__(self, pages):
         self.pages, self.calls = list(pages), []
@@ -1297,3 +1314,31 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         reply = await self.svc.reconcile_upload(B, payload)
         self.assertIn("подключите аккаунт", reply.text)
         self.assertEqual(self.client.calls, [])
+
+
+    async def test_concurrent_excel_previews_preserve_both_tokens(self):
+        import asyncio
+        import threading
+        from unittest.mock import patch
+        from core.permissions import Feature
+        from database.models import Plan
+
+        self.give(A, Plan.PRO)
+        ctx = self.perms.authorize(A, Feature.EXCEL_IMPORT_LISTING)
+        barrier = threading.Barrier(2, timeout=4)
+        original = ctx.scope.get_settings
+
+        def simultaneous_snapshot():
+            snapshot = original()
+            barrier.wait()
+            return snapshot
+
+        with patch.object(ctx.scope, "get_settings", side_effect=simultaneous_snapshot):
+            await asyncio.gather(
+                self.svc._excel_store_pending(ctx, "token-one", {"mode": "create", "connection_id": 1, "items": []}),
+                self.svc._excel_store_pending(ctx, "token-two", {"mode": "create", "connection_id": 1, "items": []}),
+            )
+        refs = original()["excel_pending_confirmations"]
+        self.assertEqual(set(refs), {"token-one", "token-two"})
+        for token in refs:
+            self.assertIsNotNone(await self.svc._excel_read_pending(ctx, token))

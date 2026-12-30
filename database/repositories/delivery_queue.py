@@ -8,6 +8,7 @@ from ..models import Plan
 
 from .support import (
     DeliveryStockEmpty,
+    DeliveryTemplateChanged,
     redact,
 )
 
@@ -16,7 +17,7 @@ class RepositoryDeliveryMixin:
 
     def begin_customer_delivery(self, user_id: int, deal_id: str, item_id: str, chat_id: str,
                                 secret_ref: str, stock_key: str | None = None,
-                                connection_id: int | None = None) -> tuple[int, bool]:
+                                connection_id: int | None = None, *, require_current_template: bool = False) -> tuple[int, bool]:
         with self.db.tx() as c:
             row = c.execute(
                 "SELECT id FROM customer_deliveries WHERE user_id=? AND playerok_deal_id=? "
@@ -27,9 +28,11 @@ class RepositoryDeliveryMixin:
                 return int(row["id"]), False
             now = self.now_iso()
             delivery_key = str(stock_key or item_id)
-            stock = c.execute("SELECT stock_left,stock_mode FROM customer_delivery_items WHERE user_id=? AND item_id=? "
+            stock = c.execute("SELECT stock_left,stock_mode,enabled,secret_ref FROM customer_delivery_items WHERE user_id=? AND item_id=? "
                               "AND (? IS NULL OR connection_id=?)",
                               (user_id, delivery_key, connection_id, connection_id)).fetchone()
+            if require_current_template and (stock is None or not stock["enabled"] or stock["secret_ref"] != str(secret_ref)):
+                raise DeliveryTemplateChanged(delivery_key)
             selected_secret_ref = str(secret_ref)
             if stock is not None and stock["stock_mode"] == "pool":
                 pool_row = c.execute(

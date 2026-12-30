@@ -65,6 +65,27 @@ class ScopeSettingsMixin:
                 (self.user_id, text))
         return self.get_settings() if self.connection_id is not None else current
 
+    def mutate_excel_pending_refs(self, mutate):
+        """Atomically update only the user-wide Excel confirmation map.
+
+        The callback receives metadata (encrypted references, never payloads)
+        and returns an arbitrary result after modifying the map in place.
+        """
+        with self._db.tx() as c:
+            row = c.execute("SELECT settings_json FROM user_settings WHERE user_id=?", (self.user_id,)).fetchone()
+            current = json.loads(row["settings_json"]) if row else {}
+            existing = current.get("excel_pending_confirmations", {})
+            refs = dict(existing) if isinstance(existing, dict) else {}
+            result = mutate(refs)
+            current["excel_pending_confirmations"] = refs
+            text = json.dumps(current, ensure_ascii=False)
+            if len(text.encode("utf-8")) > MAX_SETTINGS_BYTES:
+                raise ValueError("Настройки слишком большие.")
+            c.execute("INSERT INTO user_settings(user_id,settings_json) VALUES(?,?) "
+                      "ON CONFLICT(user_id) DO UPDATE SET settings_json=excluded.settings_json",
+                      (self.user_id, text))
+            return result
+
     def team_members_list(self) -> list[dict]:
         with self._db.tx(write=False) as c:
             return [dict(row) for row in c.execute(

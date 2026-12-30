@@ -62,6 +62,15 @@ class AllTimeRevenueTests(BaseAnalytics):
         result = await self.analytics()
         self.assertEqual(result["all_time"]["revenue"], 32978)
         self.assertEqual(result["all_time"]["sales_count"], 3)
+        # The home dashboard and Analytics must use the same gross confirmed
+        # revenue definition, including a sale later refunded (refund shown separately).
+        self.svc._ctx = lambda _telegram_id: self.ctx
+        self.svc.config = self.config
+        self.scope_.update_settings({"sales_sync": {"state": "done"}, "sales_sync_cursor": "partial"})
+        dashboard = self.svc.miniapp_dashboard(A)
+        self.assertEqual(dashboard["sales"]["revenue"], result["all_time"]["revenue"])
+        self.assertEqual(dashboard["sales"]["confirmed_count"], result["all_time"]["sales_count"])
+        self.assertEqual(dashboard["sales_sync_state"], "partial")
         self.assertEqual(result["all_time"]["sales_unknown_date_count"], 1)
         self.assertEqual(result["all_time"]["refund_amount"], 600)
         self.assertEqual(result["sales"]["revenue"], 0)

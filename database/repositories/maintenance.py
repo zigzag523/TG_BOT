@@ -48,10 +48,17 @@ class RepositoryMaintenanceMixin:
             ).rowcount
 
     def prune_processed_events_batch(self, cutoff: str, limit: int = 5000) -> int:
+        """Prune routine event history, never durable trade/unknown-outcome guards."""
         bounded = max(1, min(int(limit), 20_000))
         with self.db.tx() as c:
             return c.execute(
                 "DELETE FROM processed_events WHERE id IN ("
-                " SELECT id FROM processed_events WHERE processed_at < ? ORDER BY processed_at,id LIMIT ?)",
+                " SELECT id FROM processed_events WHERE processed_at < ? AND event_type NOT IN ("
+                "'excel_import_row','buyer_confirm','buyer_refund','auto_confirm_unknown',"
+                "'auto_confirm_delivery_verified','auto_confirm_external_required',"
+                "'miniapp_promotion_purchase','miniapp_bulk_promotion','miniapp_deal_problem',"
+                "'paid_reply','deal_event_reply','review_auto_reply',"
+                "'event_workflow_step_done','event_workflow_step_pending','event_workflow_step_schedule_pending',"
+                "'workflow_action_done','workflow_action_pending') ORDER BY processed_at,id LIMIT ?)",
                 (str(cutoff), bounded),
             ).rowcount

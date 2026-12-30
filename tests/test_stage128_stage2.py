@@ -22,7 +22,7 @@ class TestStage128FrozenBalance(unittest.TestCase):
         ctx = SimpleNamespace(scope=scope, team_role=None, is_owner=False,
                               plan=SimpleNamespace(value="PRO"))
         sales_scope = SimpleNamespace(
-            category_summary=lambda _category: (10, 500.0, 0, 0),
+            all_time_sales_summary=lambda: (10, 500.0, 0, 0),
             active_summary=lambda: (3, 999.0, 0),
         )
         service = object.__new__(BotService)
@@ -48,7 +48,7 @@ class TestStage128FrozenBalance(unittest.TestCase):
         ctx = SimpleNamespace(scope=scope, team_role=None, is_owner=False,
                               plan=SimpleNamespace(value="PRO"))
         sales_scope = SimpleNamespace(
-            category_summary=lambda _category: (0, 0.0, 0, 0),
+            all_time_sales_summary=lambda: (0, 0.0, 0, 0),
             active_summary=lambda: (4, 400.0, 0),
         )
         service = object.__new__(BotService)

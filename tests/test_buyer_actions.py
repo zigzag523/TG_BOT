@@ -112,3 +112,41 @@ class TestBuyerActions(Base, unittest.IsolatedAsyncioTestCase):
         denied = await self.svc.buyer_reply_start(B, "chat-A")
         self.assertIn("подключите", denied.text.lower())
         self.assertEqual(self.client.sent_messages, [])
+
+    async def test_refund_unknown_outcome_keeps_claim_and_never_blindly_replays(self):
+        from unittest.mock import AsyncMock
+        from core.connections import ClientTransientError
+
+        await self.make_service()
+        self.client.deals["deal-refund"] = {"id": "deal-refund", "direction": "OUT", "status": "PAID"}
+        # Playerok may have accepted the refund while the read side still shows PAID.
+        self.client.rollback_deal = AsyncMock(side_effect=ClientTransientError("timeout"))
+        first = await self.svc.buyer_refund(A, "deal-refund")
+        second = await self.svc.buyer_refund(A, "deal-refund")
+        self.assertIn("неизвест", first.text.lower())
+        self.assertIn("проверьте", second.text.lower())
+        self.assertEqual(self.client.rollback_deal.await_count, 1)
+
+    async def test_confirmation_unknown_outcome_keeps_claim(self):
+        from unittest.mock import AsyncMock
+        from core.connections import ClientTransientError
+
+        await self.make_service()
+        self.client.deals["deal-confirm"] = {"id": "deal-confirm", "direction": "OUT", "status": "SENT"}
+        self.client.confirm_deal = AsyncMock(side_effect=ClientTransientError("timeout"))
+        await self.svc.buyer_confirm(A, "deal-confirm")
+        await self.svc.buyer_confirm(A, "deal-confirm")
+        self.assertEqual(self.client.confirm_deal.await_count, 1)
+
+    async def test_refund_explicit_pre_send_failure_releases_claim(self):
+        from unittest.mock import AsyncMock
+        from core.connections import ClientNotSent
+
+        await self.make_service()
+        self.client.deals["deal-refund"] = {"id": "deal-refund", "direction": "OUT", "status": "PAID"}
+        self.client.rollback_deal = AsyncMock(side_effect=[ClientNotSent("before send"),
+                                                            {"status": "ROLLED_BACK"}])
+        await self.svc.buyer_refund(A, "deal-refund")
+        result = await self.svc.buyer_refund(A, "deal-refund")
+        self.assertIn("ROLLED_BACK", result.text)
+        self.assertEqual(self.client.rollback_deal.await_count, 2)

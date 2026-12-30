@@ -48,9 +48,9 @@ globalThis.window = {
   localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key,value) },
   matchMedia: () => ({ matches: true }), setTimeout, clearTimeout,
 };
-const studio = await import("../../bot/miniapp/static/js/studio.js?v=143");
-const home = await import("../../bot/miniapp/static/js/screens/home.js");
-const core = await import("../../bot/miniapp/static/js/core.js");
+const studio = await import("../../bot/miniapp/static/js/studio.js?v=144");
+const home = await import("../../bot/miniapp/static/js/screens/home.js?v=144");
+const core = await import("../../bot/miniapp/static/js/core.js?v=144");
 
 test("theme toggles locally and updates Telegram chrome; no secret state", () => {
   studio.applyStudioTheme("light");

@@ -4,8 +4,8 @@
  * Сводка из dashboard; распределение продаж из существующего read-only heatmap.
  * Ни одного нового серверного API или торговой операции.
  */
-import { api, bindQuickNav, connectionStatus, esc, money, number, runAppAction, state, timestamp, view } from "../core.js";
-import { enhancePeriodSelect, studioIcon } from "../studio.js?v=143";
+import { api, bindQuickNav, connectionStatus, esc, money, number, runAppAction, state, timestamp, view } from "../core.js?v=144";
+import { enhancePeriodSelect, studioIcon } from "../studio.js?v=144";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 
@@ -134,6 +134,7 @@ function homeMetric(label, value, tone = "") {
 // Pure rendering from the existing heatmap API. Weekday counts are NOT revenue
 // or a chronological series. Unknown event dates are never invented.
 export function renderHomeWeekdays(data) {
+  if (data?.available === false) return `<div class="studio-chart-empty">${esc(data.note || "Статистика недоступна.")}</div>`;
   const labels = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
   const rows = data?.weekdays;
   if (!Array.isArray(rows) || rows.length !== 7 || rows.some((row, i) =>
@@ -207,7 +208,7 @@ export function renderHome() {
     <div class="studio-home-stage">
       <div class="studio-home-main">
         <section class="panel studio-hero">
-          <div class="studio-hero-label">Выручка за всё время</div>
+          <div class="studio-hero-label">Выручка за всё время · до возвратов</div>
           <div class="studio-hero-amount">${esc(sales ? money(sales.revenue) : unavailable)}</div>
           <div class="studio-hero-note">${sales ? (incomplete ? "По сохранённой истории · возможны неполные данные" : "Подтверждённые продажи · локальная история") : "Статистика недоступна для текущего аккаунта"}</div>
           ${chartAllowed ? `<div class="studio-plot-head"><span>Продажи по дням недели</span><select id="studio-home-period" class="field select-field" aria-label="Период продаж"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option><option value="all">Всё время</option></select></div><div id="studio-home-chart" class="studio-chart" aria-busy="true"><div class="studio-chart-empty">Загружаем график…</div></div>` : `<div class="studio-chart-empty"><button class="btn btn-quiet" type="button" data-go="analytics">Открыть аналитику</button></div>`}

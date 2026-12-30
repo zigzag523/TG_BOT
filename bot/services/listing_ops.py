@@ -284,17 +284,10 @@ class ListingOpsMixin:
             unknown_fields = set(data_fields) - available_data_fields.keys()
             if unknown_fields:
                 raise ValueError("Список полей товара устарел. Выберите способ получения заново.")
-            selected_data_fields = []
-            for field_id, definition in available_data_fields.items():
-                value = data_fields.get(field_id, "")
-                if definition["required"] and not value.strip():
-                    raise ValueError(f"Заполните обязательное поле «{definition['label']}».")
-                if value.strip():
-                    # The workbook is downloaded later through a short-lived capability URL
-                    # that Telegram Android fetches without initData. Never copy seller-entered
-                    # item data (logins/passwords and other ITEM_DATA) into that file: keep the
-                    # field definitions and leave the value empty so the seller fills it in Excel.
-                    selected_data_fields.append({**definition, "value": ""})
+            # The download URL is a short-lived capability. Include definitions for
+            # required AND optional fields, never ask for or embed seller-entered secrets.
+            # Required values are checked when the completed workbook is uploaded.
+            selected_data_fields = [{**definition, "value": ""} for definition in available_data_fields.values()]
 
             prefill = {
                 "game_name": str(game.get("name") or game.get("title") or ""),
@@ -362,24 +355,30 @@ class ListingOpsMixin:
             raise ValueError("Повреждён черновик товара.")
         return value
     async def _listing_save_payload(self, ctx: UserContext, draft: dict, payload: dict) -> None:
-        new_ref = await asyncio.to_thread(
-            self.connections.secrets.put, ctx.user_id,
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-        )
-        try:
-            changed = await asyncio.to_thread(
-                ctx.scope.listing_draft_update, draft["id"], secret_ref=new_ref,
-                expected_status="draft",
+        def save():
+            new_ref = self.connections.secrets.put(
+                ctx.user_id, json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             )
-            if not changed:
-                raise RuntimeError("Черновик уже изменён или закрыт.")
-        except BaseException:
-            await asyncio.to_thread(self.connections.secrets.delete, new_ref, ctx.user_id)
-            raise
-        try:
-            await asyncio.to_thread(self.connections.secrets.delete, draft["secret_ref"], ctx.user_id)
-        except SecretStoreError:
-            log.warning("listing_old_secret_cleanup_failed user_id=%s draft_id=%s", ctx.user_id, draft["id"])
+            try:
+                if not ctx.scope.listing_draft_update(
+                    draft["id"], secret_ref=new_ref, expected_status="draft",
+                    expected_secret_ref=draft["secret_ref"],
+                ):
+                    raise RuntimeError("Черновик уже изменён или закрыт.")
+            except BaseException:
+                try:
+                    self.connections.secrets.delete(new_ref, ctx.user_id)
+                except SecretStoreError:
+                    pass
+                raise
+            try:
+                self.connections.secrets.delete(draft["secret_ref"], ctx.user_id)
+            except SecretStoreError:
+                log.warning("listing_old_secret_cleanup_failed user_id=%s draft_id=%s", ctx.user_id, draft["id"])
+
+        # A cancelled HTTP request cannot delete a newly committed draft reference.
+        await asyncio.to_thread(save)
+
     def _listing_preview(self, payload: dict, draft_id: int) -> Reply:
         photos = list(payload.get("photos") or [])
         fields = list(payload.get("data_fields") or [])

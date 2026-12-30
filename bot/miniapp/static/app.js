@@ -2,20 +2,20 @@
  *
  * Раньше весь код лежал в этом файле; теперь экраны — ES-модули в `js/` (P1-05).
  */
-import { renderAccount } from "./js/screens/account.js";
-import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=143";
-import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js";
-import { api, closeMoreMenu, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, toggleMoreMenu, updateWorkspaceChrome, view } from "./js/core.js";
-import { renderCrm } from "./js/screens/crm.js?v=143";
-import { loadDelivery, renderDelivery } from "./js/screens/delivery.js";
-import { renderHome } from "./js/screens/home.js?v=143";
-import { loadItems, renderItems } from "./js/screens/items.js?v=143";
-import { renderOperations } from "./js/screens/operations.js";
-import { renderPlugins } from "./js/screens/plugins.js";
-import { renderTools } from "./js/screens/tools.js?v=143";
-import { renderWallet } from "./js/screens/wallet.js";
+import { renderAccount } from "./js/screens/account.js?v=144";
+import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=144";
+import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?v=144";
+import { api, applyBootstrap, closeMoreMenu, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, toggleMoreMenu, updateWorkspaceChrome, view } from "./js/core.js?v=144";
+import { renderCrm } from "./js/screens/crm.js?v=144";
+import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=144";
+import { renderHome } from "./js/screens/home.js?v=144";
+import { loadItems, renderItems } from "./js/screens/items.js?v=144";
+import { renderOperations } from "./js/screens/operations.js?v=144";
+import { renderPlugins } from "./js/screens/plugins.js?v=144";
+import { renderTools } from "./js/screens/tools.js?v=144";
+import { renderWallet } from "./js/screens/wallet.js?v=144";
 
-import { initStudioTheme } from "./js/studio.js?v=143";
+import { initStudioTheme } from "./js/studio.js?v=144";
 
 function navigate(name) {
   if (!state.bootstrap) return;
@@ -38,17 +38,21 @@ function navigate(name) {
     window.scrollTo({ top: 0, behavior: "auto" });
   }
 }
+let bootstrapRequest = 0;
 async function bootstrap() {
+  const request = ++bootstrapRequest;
   if (!initData) {
     view.innerHTML = `${pageHeader("Вход в панель", "Откройте панель в Telegram", "Рабочее пространство доступно только через Mini App вашего бота.")}<div class="error-panel">Не вводите Telegram ID вручную. Откройте чат Playerok Assistant и нажмите кнопку «Открыть панель».</div>`;
     view.setAttribute("aria-busy", "false");
     return;
   }
   try {
-    state.bootstrap = await api("/api/bootstrap");
+    const data = await api("/api/bootstrap");
+    if (request !== bootstrapRequest) return;
+    applyBootstrap(data);
     updateWorkspaceChrome();
     navigate(state.active);
-  } catch (error) { showError(view, error.message); }
+  } catch (error) { if (request === bootstrapRequest) showError(view, error.message); }
 }
 document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => navigate(button.dataset.view)));
 const moreToggle = document.querySelector("[data-more-toggle]");

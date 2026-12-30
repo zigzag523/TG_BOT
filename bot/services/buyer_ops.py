@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
 from bot.replies import Reply
-from core.connections import ClientAuthError, ClientError, ClientForbidden, ClientRateLimited, ConnectionNotFound
+from core.connections import ClientAuthError, ClientError, ClientForbidden, ClientRateLimited, ClientNotSent, ClientValidationError, ConnectionNotFound
 from core.permissions import Feature
 from modules.auto_replies import MAX_REPLY
 from modules.chat_resolver import is_direct_chat
@@ -455,18 +455,33 @@ class BuyerOpsMixin:
             claimed = await asyncio.to_thread(ctx.scope.claim_event, "buyer_confirm", event_id)
             if not claimed:
                 return Reply("⏳ Подтверждение этой сделки уже выполнялось. Обновите список сделок и проверьте статус.")
+            attempted = False
             try:
                 if progress:
                     await progress("✅ Передаю подтверждение Playerok…")
+                attempted = True
                 if deal.get("quantity") is not None:
                     result = await client.confirm_deal(deal_id, manual=True)
                 else:
                     result = await client.confirm_deal(deal_id)
                 if result.get("status") != "CONFIRMED":
                     raise RuntimeError("Playerok не подтвердил статус сделки")
-            except BaseException:
+            except (ClientNotSent, ClientForbidden, ClientAuthError, ClientRateLimited, ClientValidationError):
+                # A definitive rejection/failed pre-send allows a deliberate retry.
                 await asyncio.to_thread(ctx.scope.release_event, "buyer_confirm", event_id)
                 raise
+            except asyncio.CancelledError:
+                if not attempted:
+                    await asyncio.to_thread(ctx.scope.release_event, "buyer_confirm", event_id)
+                raise
+            except Exception as error:
+                if not attempted:
+                    await asyncio.to_thread(ctx.scope.release_event, "buyer_confirm", event_id)
+                    raise
+                # A timeout or ambiguous response is not proof that the mutation failed.
+                await asyncio.to_thread(ctx.scope.log, "buyer_confirm", "unknown",
+                                        f"deal={deal_id};{type(error).__name__}")
+                return Reply("⚠️ Исход подтверждения неизвестен. Проверьте статус сделки в Playerok. Повторная отправка запроса заблокирована.")
             await asyncio.to_thread(ctx.scope.log, "buyer_confirm", "ok", f"deal={deal_id}")
             return Reply("✅ Сделка подтверждена в Playerok.")
         except Exception as error:  # noqa: BLE001
@@ -511,15 +526,30 @@ class BuyerOpsMixin:
             claimed = await asyncio.to_thread(ctx.scope.claim_event, "buyer_refund", deal_id)
             if not claimed:
                 return Reply("⏳ Возврат этой сделки уже выполнялся. Проверьте статус в Playerok.")
+            attempted = False
             try:
                 if progress:
                     await progress("↩️ Отправляю запрос возврата в Playerok…")
+                attempted = True
                 result = await client.rollback_deal(deal_id)
                 if result.get("status") != "ROLLED_BACK":
                     raise RuntimeError("Playerok не подтвердил возврат")
-            except BaseException:
+            except (ClientNotSent, ClientForbidden, ClientAuthError, ClientRateLimited, ClientValidationError):
+                # A definitive rejection/failed pre-send allows a deliberate retry.
                 await asyncio.to_thread(ctx.scope.release_event, "buyer_refund", deal_id)
                 raise
+            except asyncio.CancelledError:
+                if not attempted:
+                    await asyncio.to_thread(ctx.scope.release_event, "buyer_refund", deal_id)
+                raise
+            except Exception as error:
+                if not attempted:
+                    await asyncio.to_thread(ctx.scope.release_event, "buyer_refund", deal_id)
+                    raise
+                # A timeout or ambiguous response is not proof that the mutation failed.
+                await asyncio.to_thread(ctx.scope.log, "buyer_refund", "unknown",
+                                        f"deal={deal_id};{type(error).__name__}")
+                return Reply("⚠️ Исход возврата неизвестен. Проверьте статус сделки в Playerok. Повторная отправка запроса заблокирована.")
             await asyncio.to_thread(ctx.scope.log, "buyer_refund", "ok", f"deal={deal_id}")
             return Reply("✅ Playerok подтвердил возврат сделки (ROLLED_BACK).")
         except Exception as error:  # noqa: BLE001

@@ -100,55 +100,64 @@ class ExcelOpsMixin:
     def _excel_parse_created_at(value: str):
         return datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
     async def _excel_store_pending(self, ctx: UserContext, token: str, pending: dict) -> None:
-        """Подтверждение хранится в SecretStore, а не в памяти/SQLite: строки могут содержать данные товара."""
+        """Keep payload encrypted; mutate the reference map atomically with SQLite."""
         secret_json = json.dumps(pending, ensure_ascii=False, separators=(",", ":"))
-        secret_ref = await asyncio.to_thread(self.connections.secrets.put, ctx.user_id, secret_json)
-        try:
-            settings = await asyncio.to_thread(ctx.scope.get_settings)
-            existing = settings.get("excel_pending_confirmations", {})
-            pending_refs = dict(existing) if isinstance(existing, dict) else {}
-            now = self._excel_parse_created_at(self.repo.now_iso())
-            for old_token, meta in list(pending_refs.items()):
-                try:
-                    expires = self._excel_parse_created_at(meta.get("created_at")) + self.EXCEL_UPLOAD_TTL
-                    if now > expires:
-                        pending_refs.pop(old_token, None)
-                        old_ref = meta.get("secret_ref")
-                        if old_ref:
-                            try:
-                                await asyncio.to_thread(self.connections.secrets.delete, old_ref, ctx.user_id)
-                            except SecretStoreError:
-                                pass
-                except (TypeError, ValueError, AttributeError):
-                    pending_refs.pop(old_token, None)
-            # Не оставляем неограниченное число ожидающих файлов.
-            while len(pending_refs) >= 5:
-                oldest = min(pending_refs, key=lambda key: str(pending_refs[key].get("created_at", "")))
-                old = pending_refs.pop(oldest)
-                if old.get("secret_ref"):
+
+        def store():
+            secret_ref = self.connections.secrets.put(ctx.user_id, secret_json)
+            now_iso = self.repo.now_iso()
+            now = self._excel_parse_created_at(now_iso)
+
+            def mutate(refs):
+                removed_refs = []
+                for old_token, meta in list(refs.items()):
                     try:
-                        await asyncio.to_thread(self.connections.secrets.delete, old["secret_ref"], ctx.user_id)
-                    except SecretStoreError:
-                        pass
-            pending_refs[token] = {
-                "secret_ref": secret_ref, "created_at": self.repo.now_iso(),
-                "telegram_id": int(ctx.telegram_id), "connection_id": int(pending["connection_id"]),
-                "mode": str(pending["mode"]),
-            }
-            await asyncio.to_thread(ctx.scope.update_settings, {"excel_pending_confirmations": pending_refs})
-        except BaseException:
+                        expires = self._excel_parse_created_at(meta.get("created_at")) + self.EXCEL_UPLOAD_TTL
+                        expired = now > expires
+                    except (TypeError, ValueError, AttributeError):
+                        expired = True
+                    if expired or old_token == token:
+                        old = refs.pop(old_token)
+                        if isinstance(old, dict) and old.get("secret_ref"):
+                            removed_refs.append(old["secret_ref"])
+                while len(refs) >= 5:
+                    oldest = min(refs, key=lambda key: str(refs[key].get("created_at", "")))
+                    old = refs.pop(oldest)
+                    if old.get("secret_ref"):
+                        removed_refs.append(old["secret_ref"])
+                refs[token] = {
+                    "secret_ref": secret_ref, "created_at": now_iso,
+                    "telegram_id": int(ctx.telegram_id), "connection_id": int(pending["connection_id"]),
+                    "mode": str(pending["mode"]),
+                }
+                return removed_refs
+
             try:
-                await asyncio.to_thread(self.connections.secrets.delete, secret_ref, ctx.user_id)
-            except SecretStoreError:
-                pass
-            raise
+                removed = ctx.scope.mutate_excel_pending_refs(mutate)
+            except BaseException:
+                try:
+                    self.connections.secrets.delete(secret_ref, ctx.user_id)
+                except SecretStoreError:
+                    pass
+                raise
+            # Remove evicted secrets only AFTER the new reference map commits.
+            for ref in removed:
+                try:
+                    self.connections.secrets.delete(ref, ctx.user_id)
+                except SecretStoreError:
+                    pass
+
+        await asyncio.to_thread(store)
+
     async def _excel_read_pending(self, ctx: UserContext, token: str) -> tuple[dict, dict] | None:
         settings = await asyncio.to_thread(ctx.scope.get_settings)
         pending_refs = settings.get("excel_pending_confirmations", {})
         meta = pending_refs.get(token) if isinstance(pending_refs, dict) else None
-        if not isinstance(meta, dict) or int(meta.get("telegram_id", 0)) != int(ctx.telegram_id):
+        if not isinstance(meta, dict):
             return None
         try:
+            if int(meta.get("telegram_id", 0)) != int(ctx.telegram_id):
+                return None
             created = self._excel_parse_created_at(meta.get("created_at"))
             now = self._excel_parse_created_at(self.repo.now_iso())
             if now - created > self.EXCEL_UPLOAD_TTL:
@@ -164,19 +173,23 @@ class ExcelOpsMixin:
             await self._excel_drop_pending(ctx, token, meta)
             return None
     async def _excel_drop_pending(self, ctx: UserContext, token: str, meta: dict) -> None:
-        settings = await asyncio.to_thread(ctx.scope.get_settings)
-        pending_refs = settings.get("excel_pending_confirmations", {})
-        pending_refs = dict(pending_refs) if isinstance(pending_refs, dict) else {}
-        current = pending_refs.get(token)
-        if current and current.get("secret_ref") == meta.get("secret_ref"):
-            pending_refs.pop(token, None)
-            await asyncio.to_thread(ctx.scope.update_settings, {"excel_pending_confirmations": pending_refs})
-        secret_ref = meta.get("secret_ref")
-        if secret_ref:
-            try:
-                await asyncio.to_thread(self.connections.secrets.delete, secret_ref, ctx.user_id)
-            except SecretStoreError:
-                pass
+        def drop():
+            def mutate(refs):
+                current = refs.get(token)
+                if isinstance(current, dict) and current.get("secret_ref") == meta.get("secret_ref"):
+                    refs.pop(token)
+                    return current.get("secret_ref")
+                return None
+
+            secret_ref = ctx.scope.mutate_excel_pending_refs(mutate)
+            if secret_ref:
+                try:
+                    self.connections.secrets.delete(secret_ref, ctx.user_id)
+                except SecretStoreError:
+                    pass
+
+        await asyncio.to_thread(drop)
+
     async def excel_write_template(self, telegram_id: int, *, recreate: bool = False, single: bool = False) -> Reply:
         feature = Feature.RECREATE_ITEMS if recreate else Feature.EXCEL_IMPORT_LISTING
         mode = "recreate" if recreate else "create"
