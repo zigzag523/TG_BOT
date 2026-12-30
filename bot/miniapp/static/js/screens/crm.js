@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, apiUpload, makeRequestId, date, esc, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js";
+import { api, beginRead, apiUpload, makeRequestId, date, esc, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js?v=144";
 
 export function renderCrm() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -48,14 +48,18 @@ export function applyBuyerProfileUpdate(buyers, buyerId, updated, card) {
 
 export async function loadBuyerCRM(append = false) {
   const box = document.getElementById("crm-content");
+  if (!box) return;
+  const current = beginRead(box);
   try {
     const offset = append ? state.buyers.length : 0;
     const data = await api(`/api/buyers?limit=50&offset=${offset}&sort=${encodeURIComponent(state.buyerSort)}`);
+    if (!current()) return;
     if (box.isConnected === false) return;
     if (append && state.buyerConnection !== data.connection_id) return loadBuyerCRM(false);
     state.buyerConnection = data.connection_id;
-    state.buyers = append ? state.buyers.concat(Array.isArray(data.items) ? data.items : []) : (Array.isArray(data.items) ? data.items : []);
-    state.buyerHasMore = Boolean(data.has_more);
+    const incoming = Array.isArray(data.items) ? data.items : [];
+    state.buyers = append ? state.buyers.concat(incoming) : incoming;
+    state.buyerHasMore = Boolean(data.has_more && incoming.length);
     state.buyersTotal = Number(data.total) || state.buyers.length;
     const cards = state.buyers.map((buyer) => {
       const buyerTitle = buyer.buyer_display_name || (buyer.buyer_username ? `@${buyer.buyer_username}` : "Покупатель Playerok");
@@ -154,7 +158,7 @@ export async function loadBuyerCRM(append = false) {
       }
     }));
     document.getElementById("buyers-more")?.addEventListener("click", (event) => { event.currentTarget.disabled = true; loadBuyerCRM(true); });
-  } catch (error) { showError(box, error.message); }
+  } catch (error) { if (!current()) return; showError(box, error.message); }
 }
 
 async function openBuyerPaidReply(box, buyer, connection) {
@@ -273,8 +277,10 @@ export async function openBuyerConversation(box, buyer, connection) {
 export async function loadAutoReplies() {
   const box = document.getElementById("crm-content");
   if (!box) return;
+  const current = beginRead(box);
   try {
     const data = await api("/api/auto-replies");
+    if (!current()) return;
     const ruleSource = Array.isArray(data.rules) ? data.rules : [];
     const rules = ruleSource.map((rule) => `<article class="crm-card"><div class="crm-head"><strong>${esc(rule.contains)}</strong><span class="tag ${rule.enabled ? "good" : "warn"}">${rule.enabled ? "Включено" : "Пауза"}</span></div><div class="muted">Условие: ${esc(({contains:"содержит",equals:"точно равно",starts_with:"начинается с"})[rule.match_type] || rule.match_type)}</div><div class="preview-copy">${esc(rule.reply)}</div><div class="delivery-template-actions"><button class="btn btn-quiet" data-auto-rule-toggle="${rule.index}" data-enabled="${rule.enabled ? "1" : "0"}">${rule.enabled ? "Пауза" : "Включить"}</button><button class="btn btn-danger" data-auto-rule-remove="${rule.index}">Удалить</button></div></article>`).join("");
     const eventReplyConfig = data.event_replies && typeof data.event_replies === "object" ? data.event_replies : {};
@@ -308,15 +314,22 @@ export async function loadAutoReplies() {
       try { await api("/api/auto-replies/settings", { method: "POST", body: payload }); toast("Напоминание сохранено."); }
       catch (error) { toast(error.message); }
     });
-  } catch (error) { showError(box, error.message); }
+  } catch (error) { if (!current()) return; showError(box, error.message); }
 }
 
 export async function loadChatInbox(cursor = null, append = false) {
   const box = document.getElementById("crm-content");
+  if (!box) return;
+  const current = beginRead(box);
   try {
     const data = await api(`/api/chats${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
-    state.chats = append ? state.chats.concat(data.items || []) : (data.items || []);
-    state.chatCursor = data.end_cursor || null; state.chatHasNext = Boolean(data.has_next);
+    if (!current()) return;
+    const incoming = Array.isArray(data.items) ? data.items : [];
+    const unique = new Map((append ? state.chats : []).filter(row => row?.id).map(row => [String(row.id), row]));
+    for (const row of incoming) if (row?.id) unique.set(String(row.id), row);
+    state.chats = Array.from(unique.values());
+    state.chatCursor = data.end_cursor || null;
+    state.chatHasNext = Boolean(data.has_next && state.chatCursor && state.chatCursor !== cursor);
     const rows = state.chats.map((chat) => {
       const names = (chat.participants || []).map((person) => person.label).filter(Boolean);
       const participantText = names.length ? names.join(", ") : "Покупатель не определён";
@@ -332,19 +345,21 @@ export async function loadChatInbox(cursor = null, append = false) {
       try { const result = await api("/api/chats/read-all", { method: "POST", body: { confirm: true } }); toast(`Отмечено: ${number(result.marked)} · ошибки: ${number(result.failed)} · осталось: ${result.unread_left < 0 ? "—" : number(result.unread_left)}`); await loadChatInbox(); }
       catch (error) { toast(error.message); markAll.disabled = false; }
     });
-    const more = document.getElementById("chat-more"); if (more) more.addEventListener("click", () => loadChatInbox(state.chatCursor, true));
+    const more = document.getElementById("chat-more"); if (more) more.addEventListener("click", () => { more.disabled = true; loadChatInbox(state.chatCursor, true); });
     box.querySelectorAll("[data-chat-open]").forEach((button) => button.addEventListener("click", () => openChat(button.dataset.chatOpen)));
     if (state.selectedChat) openChat(state.selectedChat);
-  } catch (error) { showError(box, error.message); }
+  } catch (error) { if (!current()) return; showError(box, error.message); }
 }
 
 export async function openChat(chatId) {
   state.selectedChat = chatId;
   const detail = document.getElementById("chat-detail");
   if (!detail) return;
+  const current = beginRead(detail);
   detail.innerHTML = `<div class="muted">Проверяем чат в Playerok…</div>`;
   try {
     const chat = await api(`/api/chats/${encodeURIComponent(chatId)}`);
+    if (!current()) return;
     const participants = Array.isArray(chat.participants) ? chat.participants : [];
     const participantsById = new Map(participants.map((person) => [String(person.id), person.label]));
     const participantTitle = participants.map((person) => person.label).filter(Boolean).join(", ") || "Покупатель не определён";
@@ -365,15 +380,17 @@ export async function openChat(chatId) {
       catch (error) { toast(error.message); }
     });
     detail.querySelectorAll("[data-deal-problem]").forEach((button) => button.addEventListener("click", () => openDealProblem(button.dataset.dealProblem)));
-  } catch (error) { detail.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; detail.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function openDealProblem(dealId) {
   const area = document.getElementById("deal-problem-area");
   if (!area) return;
+  const current = beginRead(area);
   area.innerHTML = `<div class="muted">Загружаем типы обращений для сделки…</div>`;
   try {
     const data = await api(`/api/deals/${encodeURIComponent(dealId)}/problem-templates`);
+    if (!current()) return;
     const rows = (data.items || []).filter((row) => row.id);
     if (!rows.length) { area.innerHTML = `<div class="empty-state">Для этой сделки Playerok не вернул доступных типов обращения.</div>`; return; }
     area.innerHTML = `<section class="panel"><div class="section-title">Обращение по сделке ${esc(dealId)}</div><div class="muted">Статус: ${esc(data.deal_status || "—")} · ${data.template_group === "finished" ? "завершённая сделка" : "активная сделка"}</div><select id="deal-problem-type" class="field select-field">${rows.map((row) => `<option value="${esc(row.id)}">${esc(row.title || row.text || row.id)}</option>`).join("")}</select><textarea id="deal-problem-description" class="field" maxlength="2000" rows="4" placeholder="Опишите проблему подробно (10–2000 символов)"></textarea><button id="deal-problem-submit" class="btn">Отправить обращение</button><div id="deal-problem-result" class="operation-result"></div></section>`;
@@ -393,7 +410,7 @@ export async function openDealProblem(dealId) {
         await pollJob(job.job_id, resultBox, "Отправка обращения");
       } catch (error) { resultBox.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; submit.disabled = false; }
     });
-  } catch (error) { area.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; area.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function sendChatMessage(chatId) {

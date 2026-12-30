@@ -13,7 +13,7 @@ from core.deal_safety import QUANTITY_REVIEW, requires_manual_delivery
 from core.permissions import Feature, UserContext
 from core.secret_store import SecretStoreError
 from playerok.ports import PlayerokWritePort
-from database.repository import DeliveryStockEmpty, iso
+from database.repository import DeliveryStockEmpty, DeliveryTemplateChanged, iso
 
 DEFAULT_TEMPLATE = "*"          # общий шаблон: для товаров без собственного
 NAME_PREFIX = "name:"           # правило по названию: ключ «name:часть названия» (нижний регистр)
@@ -107,19 +107,24 @@ class CustomerDelivery:
                         "status": item.get("status"), "created_at": item.get("created_at"),
                         "approval_date": item.get("approval_date"),
                     }])
-        secret_ref = await asyncio.to_thread(self.secrets.put, ctx.user_id, payload)
-        try:
-            old = await asyncio.to_thread(ctx.scope.get_customer_delivery_item, item_id)
-            await asyncio.to_thread(ctx.scope.set_customer_delivery_item, item_id, secret_ref)
-        except BaseException:
-            await asyncio.to_thread(self.secrets.delete, secret_ref, ctx.user_id)
-            raise
-        if old and old.get("secret_ref") != secret_ref:
+        def save_template():
+            secret_ref = self.secrets.put(ctx.user_id, payload)
             try:
-                await asyncio.to_thread(self.secrets.delete, old["secret_ref"], ctx.user_id)
-            except SecretStoreError:
-                pass
-        await asyncio.to_thread(ctx.scope.log, "customer_delivery_template", "ok", f"item={item_id}")
+                saved = ctx.scope.set_customer_delivery_item(item_id, secret_ref)
+            except BaseException:
+                self.secrets.delete(secret_ref, ctx.user_id)
+                raise
+            old_ref = saved.get("previous_secret_ref")
+            if old_ref and old_ref != secret_ref and not ctx.scope.customer_delivery_ref_in_use(old_ref):
+                try:
+                    self.secrets.delete(old_ref, ctx.user_id)
+                except SecretStoreError:
+                    pass
+            ctx.scope.log("customer_delivery_template", "ok", f"item={item_id}")
+
+        # Keep the secret and DB commit in the same synchronous worker: cancellation
+        # of the coroutine cannot delete a ref which SQLite is still committing.
+        await asyncio.to_thread(save_template)
 
     async def add_stock(self, ctx: UserContext, item_id: str, entries: list[str]) -> dict:
         """Stores unique delivery payloads encrypted; each pool entry can be consumed once."""
@@ -133,20 +138,25 @@ class CustomerDelivery:
             raise CustomerDeliveryError("Добавьте хотя бы одну позицию склада.")
         if len(values) > 500:
             raise CustomerDeliveryError("За один импорт можно добавить не более 500 позиций.")
+        if len(values) != len(set(values)):
+            raise CustomerDeliveryError("В списке есть повторяющиеся позиции. Удалите дубли перед импортом.")
         if any(len(value) > MAX_PAYLOAD for value in values):
             raise CustomerDeliveryError(f"Каждая позиция должна быть не длиннее {MAX_PAYLOAD} символов.")
-        refs: list[str] = []
-        try:
-            for value in values:
-                refs.append(await asyncio.to_thread(self.secrets.put, ctx.user_id, value))
-            added = await asyncio.to_thread(ctx.scope.customer_delivery_stock_add, key, refs)
-        except BaseException:
-            for ref in refs:
-                try:
-                    await asyncio.to_thread(self.secrets.delete, ref, ctx.user_id)
-                except SecretStoreError:
-                    pass
-            raise
+        def save_stock():
+            refs: list[str] = []
+            try:
+                for value in values:
+                    refs.append(self.secrets.put(ctx.user_id, value))
+                return ctx.scope.customer_delivery_stock_add(key, refs)
+            except BaseException:
+                for ref in refs:
+                    try:
+                        self.secrets.delete(ref, ctx.user_id)
+                    except SecretStoreError:
+                        pass
+                raise
+
+        added = await asyncio.to_thread(save_stock)
         await asyncio.to_thread(ctx.scope.log, "customer_delivery_stock_import", "ok",
                                 f"template={key};count={added}")
         counts = await asyncio.to_thread(ctx.scope.customer_delivery_stock_summary)
@@ -236,6 +246,9 @@ class CustomerDelivery:
         if not ref:
             return False
         for secret_ref in [ref, *unused_refs]:
+            # Queued delivery snapshots are immutable and may still need the old payload.
+            if await asyncio.to_thread(ctx.scope.customer_delivery_ref_in_use, secret_ref):
+                continue
             try:
                 await asyncio.to_thread(self.secrets.delete, secret_ref, ctx.user_id)
             except SecretStoreError:
@@ -280,7 +293,9 @@ class CustomerDelivery:
         try:
             delivery_id, created = await asyncio.to_thread(
                 self.repo.begin_customer_delivery, ctx.user_id, deal_id, item_id, chat_id, template["secret_ref"],
-                stock_key, connection_id=ctx.scope.connection_id)
+                stock_key, connection_id=ctx.scope.connection_id, require_current_template=True)
+        except DeliveryTemplateChanged:
+            return "not_configured"
         except DeliveryStockEmpty:
             await asyncio.to_thread(ctx.scope.log, "customer_delivery", "fail", f"deal={deal_id};no_stock")
             await self._alert(ctx, "stock_out_deal", deal_id,

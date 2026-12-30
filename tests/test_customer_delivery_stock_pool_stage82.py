@@ -159,5 +159,60 @@ class TestCustomerDeliveryStockPoolStage82(Base):
         self.assertIsNone(self.ctx_a.scope.customer_delivery_stock_remove(reserved_id))
 
 
+    def test_cancelled_stock_import_never_leaves_a_dangling_secret_reference(self):
+        import threading
+        from unittest.mock import patch
+
+        entered, release, committed = threading.Event(), threading.Event(), threading.Event()
+        original = self.ctx_a.scope.customer_delivery_stock_add
+
+        def slow_add(key, refs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("test timeout")
+            result = original(key, refs)
+            committed.set()
+            return result
+
+        async def scenario():
+            with patch.object(self.ctx_a.scope, "customer_delivery_stock_add", side_effect=slow_add):
+                task = asyncio.create_task(self.delivery.add_stock(self.ctx_a, "*", ["fixture-one"]))
+                self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                task.cancel()
+                try:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                finally:
+                    release.set()
+                self.assertTrue(await asyncio.to_thread(committed.wait, 3))
+        asyncio.run(scenario())
+        with self.db.tx(write=False) as conn:
+            ref = conn.execute("SELECT secret_ref FROM customer_delivery_stock_items WHERE user_id=? AND connection_id=?",
+                               (self.uid_a, self.connection_a)).fetchone()["secret_ref"]
+        self.assertEqual(self.secrets.get(ref, self.uid_a), "fixture-one")
+
+    def test_duplicate_values_in_one_stock_import_are_rejected_without_partial_commit(self):
+        from modules.customer_delivery import CustomerDeliveryError
+
+        with self.assertRaisesRegex(CustomerDeliveryError, "повтор"):
+            asyncio.run(self.delivery.add_stock(self.ctx_a, "*", ["fixture-code", " fixture-code "]))
+        self.assertEqual(self.ctx_a.scope.customer_delivery_stock_summary(), [])
+
+    def test_paused_template_between_resolution_and_claim_never_sends(self):
+        from unittest.mock import AsyncMock
+
+        deal = {"id": "pause-race", "item_id": "item", "item_name": "Item", "chat_id": "chat",
+                "direction": "OUT", "status": "PAID"}
+        async def fresh(deal_id):
+            self.ctx_a.scope.toggle_customer_delivery_item("*", False)
+            return dict(deal)
+        from types import SimpleNamespace
+        client = SimpleNamespace(get_deal=fresh, send_message=AsyncMock())
+        result = asyncio.run(self.delivery.handle(self.ctx_a, client, deal))
+        self.assertEqual(result, "not_configured")
+        client.send_message.assert_not_awaited()
+        self.assertIsNone(self.repo.get_customer_delivery(self.uid_a, "pause-race", self.connection_a))
+
+
 if __name__ == "__main__":
     unittest.main()

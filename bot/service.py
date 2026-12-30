@@ -411,8 +411,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         sales_ctx = self._optional_feature_context(telegram_id, Feature.SALES_STATS)
         if sales_ctx is not None and settings.get("stats_visible", True) is not False:
             # Главная панель показывает накопительные итоги, а не календарный месяц.
-            # category_summary включает исторические сделки без известной даты события.
-            count, revenue, missing_price, unknown_date_count = sales_ctx.scope.category_summary("success")
+            # Same gross confirmed sales as Analytics: includes confirmed legacy rows
+            # and previously confirmed sales that were later refunded.
+            count, revenue, missing_price, unknown_date_count = sales_ctx.scope.all_time_sales_summary()
             waiting_count, waiting_total, _waiting_missing = sales_ctx.scope.active_summary()
             balance_snapshot = settings.get("balance") if isinstance(settings, dict) else None
             frozen_balance = None
@@ -441,6 +442,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             sync = settings.get("sales_sync")
             if isinstance(sync, dict):
                 sales_sync_state = str(sync.get("state") or "loading")[:24]
+            if settings.get("sales_sync_cursor"):
+                sales_sync_state = "partial"
 
         connection_rows = []
         for index, row in enumerate(connections, 1):
@@ -710,6 +713,11 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         if days is not None and days not in {7, 30, 90}:
             raise ValueError("invalid_period")
         ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)
+        settings = await asyncio.to_thread(ctx.scope.get_settings)
+        timezone_name = str(settings.get("stats_timezone") or DEFAULT_STATS_TZ_NAME)[:64]
+        if settings.get("stats_visible", True) is False:
+            return {"available": False, "days": days, "sales_count": None, "hours": [], "weekdays": [],
+                    "timezone": timezone_name, "note": "Статистика продаж скрыта в настройках аккаунта."}
         now = self.repo.clock()
         start = "0001-01-01T00:00:00Z" if days is None else iso(now - timedelta(days=days))
         end = iso(now + timedelta(seconds=1))
@@ -722,9 +730,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         else:  # совместимость с тестовыми/старыми Scope
             rows = await asyncio.to_thread(ctx.scope.list_deal_financial_rows, start, end)
             confirmed = [row for row in rows if row.get("success_at")]
-        settings = await asyncio.to_thread(ctx.scope.get_settings)
-        timezone_name = str(settings.get("stats_timezone") or DEFAULT_STATS_TZ_NAME)[:64]
-        return build_sales_heatmap(confirmed, now=now, days=days, timezone_name=timezone_name)
+        return {**build_sales_heatmap(confirmed, now=now, days=days, timezone_name=timezone_name), "available": True}
 
     async def miniapp_deal_deadlines(self, telegram_id: int) -> dict:
         ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)

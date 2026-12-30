@@ -206,6 +206,9 @@ class ScopeDealsMixin:
                 "WHERE pe.user_id=deals.user_id AND pe.event_type='auto_confirm_delivery_verified' "
                 "AND pe.event_id=CASE WHEN deals.connection_id IS NULL THEN deals.playerok_deal_id "
                 "ELSE CAST(deals.connection_id AS TEXT)||':'||deals.playerok_deal_id END)))) "
+                "AND NOT EXISTS (SELECT 1 FROM processed_events pe WHERE pe.user_id=deals.user_id "
+                "AND pe.event_type='auto_confirm_unknown' AND pe.event_id=CASE WHEN deals.connection_id IS NULL "
+                "THEN deals.playerok_deal_id ELSE CAST(deals.connection_id AS TEXT)||':'||deals.playerok_deal_id END) "
                 "ORDER BY updated_at DESC,id DESC LIMIT ?",
                 (self.user_id, *self._cxp, bounded),
             ).fetchall()

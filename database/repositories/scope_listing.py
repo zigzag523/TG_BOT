@@ -47,7 +47,8 @@ class ScopeListingMixin:
                              secret_ref: str | None = None, fingerprint: str | None = None,
                              status: str | None = None, playerok_item_id: str | None = None,
                              safe_error: str | None = None, publish_state: str | None = None,
-                             published_at: str | None = None, expected_status: str | None = None) -> bool:
+                             published_at: str | None = None, expected_status: str | None = None,
+                             expected_secret_ref: str | None = None) -> bool:
         allowed = {"draft", "creating", "created", "unknown", "cancelled"}
         if status is not None and status not in allowed:
             raise ValueError("Некорректный статус черновика.")
@@ -58,11 +59,12 @@ class ScopeListingMixin:
                 "status=COALESCE(?,status), playerok_item_id=COALESCE(?,playerok_item_id), "
                 "safe_error=COALESCE(?,safe_error), publish_state=COALESCE(?,publish_state), "
                 "published_at=COALESCE(?,published_at), updated_at=? "
-                "WHERE id=? AND user_id=? AND (? IS NULL OR connection_id=?) AND (? IS NULL OR status=?)",
+                "WHERE id=? AND user_id=? AND (? IS NULL OR connection_id=?) AND (? IS NULL OR status=?) "
+                "AND (? IS NULL OR secret_ref=?)",
                 (source_item_id, secret_ref, fingerprint, status, playerok_item_id,
                  str(safe_error)[:500] if safe_error is not None else None, publish_state,
                  published_at, self._now(), int(draft_id), self.user_id, *self._cxp,
-                 expected_status, expected_status),
+                 expected_status, expected_status, expected_secret_ref, expected_secret_ref),
             ).rowcount == 1
 
     def listing_draft_cancel(self, draft_id: int) -> bool:

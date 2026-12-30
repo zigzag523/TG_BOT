@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, date, esc, initData, metric, money, number, pageHeader, pollJob, state, timestamp, toast, view } from "../core.js";
+import { api, beginRead, date, esc, initData, metric, money, number, pageHeader, pollJob, state, timestamp, toast, view } from "../core.js?v=144";
 
 export function renderOperations() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -49,12 +49,15 @@ export async function loadControlCenter() {
   const box = document.getElementById("control-center-state");
   const refresh = document.getElementById("control-refresh");
   if (!box) return;
+  const current = beginRead(box);
   if (refresh) refresh.disabled = true;
   box.innerHTML = `<div class="loader"></div><div class="muted">Обновляем состояние очередей и диагностику…</div>`;
   try {
     const data = await api("/api/operations");
+    if (!current()) return;
     renderControlCenter(box, data);
   } catch (error) {
+    if (!current()) return;
     box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`;
   } finally {
     if (refresh) refresh.disabled = false;
@@ -135,10 +138,13 @@ export function renderControlCenter(box, data) {
 
 export async function loadListingRules() {
   const list = document.getElementById("listing-rule-list");
+  if (!list) return;
+  const current = beginRead(list);
   const builder = document.getElementById("listing-rule-builder");
   if (!list || !builder) return;
   try {
     const data = await api("/api/listing-rules");
+    if (!current()) return;
     const rows = (data.items || []).map((rule) => `
       <div class="automation-row"><div class="automation-main"><strong>${esc(rule.key)} · ${esc(rule.name)}</strong>
         <div class="muted">${number(rule.per_run)} шт. · ${money(rule.price)} · ${rule.publish ? "Публикация" : "Черновики"}${rule.interval_minutes ? ` · каждые ${number(rule.interval_minutes)} мин` : " · один запуск"}</div>
@@ -159,7 +165,7 @@ export async function loadListingRules() {
       catch (error) { toast(error.message); button.disabled = false; }
     }));
     renderListingRuleBuilder(builder);
-  } catch (error) { list.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; list.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export function renderListingRuleBuilder(container) {
@@ -184,17 +190,19 @@ export function renderListingRuleBuilder(container) {
   const searchGames = async () => {
     const query = gameSearch.value.trim();
     if (query.length < 2) { toast("Введите минимум 2 символа названия игры."); return; }
+    const current = beginRead(gameSelect);
     catalogHint.textContent = "Загружаем игры из каталога Playerok…";
     gameSelect.innerHTML = `<option value="">Ищем игры…</option>`; gameSelect.disabled = true;
     categorySelect.innerHTML = `<option value="">Сначала выберите игру</option>`; categorySelect.disabled = true;
     obtainingSelect.innerHTML = `<option value="">Сначала выберите категорию</option>`; obtainingSelect.disabled = true;
     try {
       const data = await api(`/api/listing-catalog/games?q=${encodeURIComponent(query)}`);
+      if (!current()) return;
       const rows = data.items || [];
       gameSelect.innerHTML = `<option value="">${rows.length ? "Выберите игру" : "Игры не найдены"}</option>${rows.map((row) => `<option value="${esc(row.id)}">${esc(row.name)}</option>`).join("")}`;
       gameSelect.disabled = !rows.length;
       catalogHint.textContent = rows.length ? `Найдено игр: ${rows.length}. Выберите нужную.` : "Игры по запросу не найдены.";
-    } catch (error) {
+    } catch (error) { if (!current()) return;
       gameSelect.innerHTML = `<option value="">Не удалось выполнить поиск</option>`;
       catalogHint.textContent = error.message;
     }
@@ -202,25 +210,29 @@ export function renderListingRuleBuilder(container) {
   container.querySelector("#rule-game-search-btn").addEventListener("click", searchGames);
   gameSearch.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); searchGames(); } });
   gameSelect.addEventListener("change", async () => {
+    const current = beginRead(gameSelect);
     categorySelect.innerHTML = `<option value="">Загружаем категории…</option>`; categorySelect.disabled = true;
     obtainingSelect.innerHTML = `<option value="">Сначала выберите категорию</option>`; obtainingSelect.disabled = true;
     if (!gameSelect.value) return;
     try {
       const data = await api(`/api/listing-catalog/games/${encodeURIComponent(gameSelect.value)}/categories`);
+      if (!current()) return;
       categorySelect.innerHTML = `<option value="">Выберите категорию</option>${(data.items || []).map((row) => `<option value="${esc(row.id)}">${esc(row.label || row.name)}</option>`).join("")}`;
       categorySelect.disabled = !(data.items || []).length;
       catalogHint.textContent = (data.items || []).length ? `Категорий: ${(data.items || []).length}. Выберите категорию.` : "Для этой игры не вернулись категории.";
-    } catch (error) { categorySelect.innerHTML = `<option value="">Не удалось загрузить</option>`; catalogHint.textContent = error.message; }
+    } catch (error) { if (!current()) return; categorySelect.innerHTML = `<option value="">Не удалось загрузить</option>`; catalogHint.textContent = error.message; }
   });
   categorySelect.addEventListener("change", async () => {
+    const current = beginRead(gameSelect);
     obtainingSelect.innerHTML = `<option value="">Загружаем способы…</option>`; obtainingSelect.disabled = true;
     if (!categorySelect.value) return;
     try {
       const data = await api(`/api/listing-catalog/categories/${encodeURIComponent(categorySelect.value)}/obtaining`);
+      if (!current()) return;
       obtainingSelect.innerHTML = `<option value="">Выберите способ получения</option>${(data.items || []).map((row) => `<option value="${esc(row.id)}">${esc(row.name)}</option>`).join("")}`;
       obtainingSelect.disabled = !(data.items || []).length;
       catalogHint.textContent = (data.items || []).length ? `Способов получения: ${(data.items || []).length}. ID выбраны автоматически.` : "Для этой категории Playerok не вернул способы получения.";
-    } catch (error) { obtainingSelect.innerHTML = `<option value="">Не удалось загрузить</option>`; catalogHint.textContent = error.message; }
+    } catch (error) { if (!current()) return; obtainingSelect.innerHTML = `<option value="">Не удалось загрузить</option>`; catalogHint.textContent = error.message; }
   });
   const cadence = container.querySelector("#rule-cadence");
   const interval = container.querySelector("#rule-interval");
@@ -468,23 +480,27 @@ export async function loadAutomations(features) {
 export async function loadAutomationHistory() {
   const box = document.getElementById("workflow-history");
   if (!box) return;
+  const current = beginRead(box);
   try {
     const data = await api("/api/automations/history");
+    if (!current()) return;
     const labels = { event_workflow_create: "Сценарий создан", event_workflow_run: "Событие обработано", event_workflow_action: "Отложенный шаг выполнен" };
     const rows = (data.items || []).map((item) => `<div class="metric-row"><div><strong class="metric-name">${esc(labels[item.operation] || item.operation)}</strong><div class="muted">${esc(date(item.created_at))}</div></div><span class="tag ${item.result === "ok" ? "good" : "warn"}">${esc(item.result || "—")}</span></div>`).join("");
     box.innerHTML = rows || `<div class="empty-state">Пока нет выполненных сценариев.</div>`;
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function loadPriceQueue() {
   const box = document.getElementById("price-queue");
   if (!box) return;
+  const current = beginRead(box);
   try {
     const data = await api("/api/price-queue");
+    if (!current()) return;
     const reasonLabels = { manual: "Ручное изменение", discount: "Скидка", competitor_recommendation: "Рекомендация конкурента", competitor_auto_reprice: "Автоснижение по конкуренту" };
     const rows = (data.items || []).map((row) => `<div class="metric-row"><div><div class="metric-name">#${number(row.id)} · ${esc(row.item_id)}</div><div class="muted">${esc(reasonLabels[row.reason] || row.reason || "Изменение цены")} · ${esc(row.status)}${row.error ? ` · ${esc(row.error)}` : ""}</div></div><div class="metric-value">${money(row.old_price)} → ${money(row.new_price)}</div></div>`).join("");
     box.innerHTML = rows || `<div class="empty-state">Очередь пока пуста.</div>`;
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function downloadFinanceCsv() {

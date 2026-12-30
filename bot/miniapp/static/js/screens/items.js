@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, date, downloadListingTemplate, esc, makeRequestId, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, toast, uploadListingWorkbook, view } from "../core.js";
+import { api, beginRead, date, downloadListingTemplate, esc, makeRequestId, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, toast, uploadListingWorkbook, view } from "../core.js?v=144";
 
 export function renderItems() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -10,7 +10,7 @@ export function renderItems() {
   view.innerHTML = `
     ${pageHeader("Каталог", "Мои товары", "Поиск, цены и управление карточками.")}
     <div class="toolbar studio-items-toolbar"><input id="item-search" class="field" type="search" placeholder="Поиск на текущей странице…" value="${esc(state.itemQuery)}" aria-label="Поиск по карточкам"><select id="item-status" class="field select-field" aria-label="Фильтр статуса"><option value="ALL">Все статусы</option><option value="APPROVED">Активные</option><option value="DRAFT">Черновики</option><option value="EXPIRED">Истёкшие</option><option value="SOLD">Проданные</option><option value="PENDING_APPROVAL">На проверке</option><option value="PENDING_MODERATION">Модерация</option><option value="DECLINED">Отклонённые</option><option value="BLOCKED">Заблокированные</option></select><select id="item-folder-filter" class="field select-field" aria-label="Фильтр папки"><option value="">Все папки</option></select><label class="muted" style="display:flex;align-items:center;gap:7px;white-space:nowrap"><input id="item-favorites-only" type="checkbox" ${state.itemFavoritesOnly ? "checked" : ""}> Избранное</label></div>
-    ${listingModes ? `<details class="panel section-spaced studio-import"><summary class="section-title">Excel · создание и пересоздание</summary><p class="muted"><strong>Выберите, в какую игру и категорию создавать товары:</strong> найдите игру, затем категорию и способ получения по понятным названиям. Их технические ID бот подставит в шаблон сам — вручную искать и копировать ID не нужно.</p><div class="bulk-form"><label>Поиск игры Playerok<input id="listing-game-search" class="field" maxlength="100" placeholder="Например, PUBG Mobile"></label><button id="listing-game-search-btn" class="btn btn-quiet">Найти игру</button></div><div class="bulk-form"><label>Игра<select id="listing-game" class="field select-field" disabled><option value="">Сначала найдите игру</option></select></label><label>Категория<select id="listing-category" class="field select-field" disabled><option value="">Сначала выберите игру</option></select></label><label>Способ получения<select id="listing-obtaining" class="field select-field" disabled><option value="">Сначала выберите категорию</option></select></label></div><div id="listing-option-fields"></div><div id="listing-data-fields"></div><p class="muted"><strong>Что делать с файлом:</strong> скачайте его → откройте лист «Импорт» → одна строка = один товар → заполните название, цену и описание → загрузите файл обратно. Категория, способ получения, параметры и введённые обязательные поля сохраняются в шаблоне; ID спрятаны в служебной вкладке. Если потребуется, значения в столбце «Данные товара» можно изменить отдельно для каждой строки. Листы «Инструкция», «Пример строки» и «Примеры JSON» только для пояснения.</p><div class="toolbar"><select id="listing-upload-mode" class="field select-field">${listingModes}</select><input id="listing-workbook" class="field" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></div><div class="action-row"><button id="listing-template" class="btn btn-quiet" disabled>Скачать готовый шаблон</button><button id="listing-upload" class="btn">Проверить заполненный файл</button></div><p class="muted">Загрузка сначала показывает предпросмотр. Создание черновиков или пересоздание старых карточек начинается только после отдельного подтверждения.</p><div id="listing-upload-result" class="operation-result"></div></details>` : ""}
+    ${listingModes ? `<details class="panel section-spaced studio-import"><summary class="section-title">Excel · создание и пересоздание</summary><p class="muted"><strong>Выберите, в какую игру и категорию создавать товары:</strong> найдите игру, затем категорию и способ получения по понятным названиям. Их технические ID бот подставит в шаблон сам — вручную искать и копировать ID не нужно.</p><div class="bulk-form"><label>Поиск игры Playerok<input id="listing-game-search" class="field" maxlength="100" placeholder="Например, PUBG Mobile"></label><button id="listing-game-search-btn" class="btn btn-quiet">Найти игру</button></div><div class="bulk-form"><label>Игра<select id="listing-game" class="field select-field" disabled><option value="">Сначала найдите игру</option></select></label><label>Категория<select id="listing-category" class="field select-field" disabled><option value="">Сначала выберите игру</option></select></label><label>Способ получения<select id="listing-obtaining" class="field select-field" disabled><option value="">Сначала выберите категорию</option></select></label></div><div id="listing-option-fields"></div><div id="listing-data-fields"></div><p class="muted"><strong>Что делать с файлом:</strong> скачайте его → откройте лист «Импорт» → одна строка = один товар → заполните название, цену и описание → загрузите файл обратно. Категория, способ получения, параметры и описания обязательных полей сохраняются в шаблоне; ID спрятаны в служебной вкладке. Значения данных товара вводите только в скачанный Excel для каждой строки. Листы «Инструкция», «Пример строки» и «Примеры JSON» только для пояснения.</p><div class="toolbar"><select id="listing-upload-mode" class="field select-field">${listingModes}</select><input id="listing-workbook" class="field" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></div><div class="action-row"><button id="listing-template" class="btn btn-quiet" disabled>Скачать готовый шаблон</button><button id="listing-upload" class="btn">Проверить заполненный файл</button></div><p class="muted">Загрузка сначала показывает предпросмотр. Создание черновиков или пересоздание старых карточек начинается только после отдельного подтверждения.</p><div id="listing-upload-result" class="operation-result"></div></details>` : ""}
     <div id="items-results"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем каталог</div></section></div>`;
   const select = document.getElementById("item-status");
   select.value = state.itemStatus;
@@ -35,6 +35,7 @@ export function renderItems() {
     let availableListingOptions = [];
     let availableListingDataFields = [];
     let listingDataFieldsLoaded = false;
+    let templateLoading = false;
     const optionGroups = () => {
       const groups = new Map();
       availableListingOptions.forEach((option) => {
@@ -52,26 +53,14 @@ export function renderItems() {
       });
       return [...new Set(ids)];
     };
-    const selectedListingDataValues = () => {
-      const values = {};
-      dataFieldsBox.querySelectorAll("[data-listing-data-field-id]").forEach((control) => {
-        const value = String(control.value || "");
-        if (value.trim()) values[control.dataset.listingDataFieldId] = value;
-      });
-      return values;
-    };
     const updateTemplateAvailability = () => {
       const selected = new Set(selectedOptionIds());
       const requiredGroupsSelected = Array.from(optionGroups().entries()).every(([group, rows]) => {
         if ((rows[0]?.type || "").toUpperCase() !== "SELECTOR") return true;
         return rows.some((row) => selected.has(row.id));
       });
-      const values = selectedListingDataValues();
-      const requiredDataFieldsFilled = listingDataFieldsLoaded && availableListingDataFields.every(
-        (field) => !field.required || String(values[field.id] || "").trim()
-      );
-      templateButton.disabled = !(gameSelect.value && categorySelect.value && obtainingSelect.value
-        && requiredGroupsSelected && requiredDataFieldsFilled);
+      templateButton.disabled = templateLoading || !(gameSelect.value && categorySelect.value && obtainingSelect.value
+        && requiredGroupsSelected && listingDataFieldsLoaded);
     };
     const resetOptionFields = (message = "") => {
       availableListingOptions = [];
@@ -92,16 +81,9 @@ export function renderItems() {
         updateTemplateAvailability();
         return;
       }
-      dataFieldsBox.innerHTML = `<div class="section-title" style="margin:12px 0 8px">Данные аккаунта / обязательные поля</div>` +
-        availableListingDataFields.map((field) => {
-          const required = Boolean(field.required);
-          const input = String(field.input_type || "INPUT").toUpperCase() === "TEXTAREA"
-            ? `<textarea class="field" rows="3" maxlength="10000" data-listing-data-field-id="${esc(field.id)}" placeholder="${required ? "Обязательное поле" : "Необязательно"}"></textarea>`
-            : `<input class="field" type="text" maxlength="10000" data-listing-data-field-id="${esc(field.id)}" placeholder="${required ? "Обязательное поле" : "Необязательно"}">`;
-          return `<label class="field-label">${esc(field.label)}${required ? " <span aria-hidden=\"true\">*</span>" : ""}${input}</label>`;
-        }).join("") +
-        `<p class="muted">Поля со звёздочкой обязательны. Введённые значения будут записаны в Excel-шаблон и применены к строкам, где столбец «Данные товара» оставлен пустым.</p>`;
-      dataFieldsBox.querySelectorAll("input, textarea").forEach((control) => control.addEventListener("input", updateTemplateAvailability));
+      dataFieldsBox.innerHTML = `<div class="section-title" style="margin:12px 0 8px">Поля данных товара</div>` +
+        availableListingDataFields.map((field) => `<div class="metric-row"><span>${esc(field.label)}</span><span class="tag ${field.required ? "warn" : ""}">${field.required ? "Обязательно" : "Необязательно"}</span></div>`).join("") +
+        `<p class="muted">Значения не вводятся в Mini App при скачивании. Заполните поле value в столбце «Данные товара (JSON)» на листе «Импорт». Обязательные поля проверятся при загрузке файла.</p>`;
       updateTemplateAvailability();
     };
     const renderOptionFields = (rows) => {
@@ -138,6 +120,7 @@ export function renderItems() {
       const query = gameSearch.value.trim();
       if (query.length < 2) { toast("Введите хотя бы 2 символа названия игры."); return; }
       const searchButton = document.getElementById("listing-game-search-btn");
+      const current = beginRead(gameSelect);
       searchButton.disabled = true;
       gameSelect.innerHTML = `<option value="">Ищем игры…</option>`;
       gameSelect.disabled = true;
@@ -148,6 +131,7 @@ export function renderItems() {
       updateTemplateAvailability();
       try {
         const data = await api(`/api/listing-catalog/games?q=${encodeURIComponent(query)}&mode=${encodeURIComponent(listingMode.value)}`);
+        if (!current()) return;
         const rows = data.items || [];
         gameSelect.innerHTML = `<option value="">${rows.length ? "Выберите игру из найденных" : "Игры не найдены"}</option>` + rows.map((game) =>
           `<option value="${esc(game.id)}">${esc(game.name)}</option>`).join("");
@@ -155,15 +139,17 @@ export function renderItems() {
         if (!rows.length) toast("Игры не найдены. Попробуйте другое название.");
         else toast(`Найдено игр: ${rows.length}.`);
       } catch (error) {
+        if (!current()) return;
         gameSelect.innerHTML = `<option value="">Не удалось выполнить поиск</option>`;
         toast(error.message || "Не удалось загрузить список игр.");
-      } finally { searchButton.disabled = false; }
+      } finally { if (current()) searchButton.disabled = false; }
     };
     document.getElementById("listing-game-search-btn").addEventListener("click", searchCatalogGames);
     gameSearch.addEventListener("keydown", (event) => {
       if (event.key === "Enter") { event.preventDefault(); searchCatalogGames(); }
     });
     gameSelect.addEventListener("change", async () => {
+      const current = beginRead(gameSelect);
       resetCatalogSelect(categorySelect, "Загружаем категории…");
       resetCatalogSelect(obtainingSelect, "Сначала выберите категорию");
       resetOptionFields();
@@ -172,14 +158,16 @@ export function renderItems() {
       if (!gameSelect.value) return;
       try {
         const data = await api(`/api/listing-catalog/games/${encodeURIComponent(gameSelect.value)}/categories?mode=${encodeURIComponent(listingMode.value)}`);
+        if (!current()) return;
         const rows = data.items || [];
         categorySelect.innerHTML = `<option value="">Выберите категорию</option>` + rows.map((row) =>
           `<option value="${esc(row.id)}">${esc(row.label || row.name)}</option>`).join("");
         categorySelect.disabled = !rows.length;
         if (!rows.length) toast("Для этой игры Playerok не вернул категории.");
-      } catch (error) { resetCatalogSelect(categorySelect, "Не удалось загрузить категории"); toast(error.message); }
+      } catch (error) { if (!current()) return; resetCatalogSelect(categorySelect, "Не удалось загрузить категории"); toast(error.message); }
     });
     categorySelect.addEventListener("change", async () => {
+      const current = beginRead(gameSelect);
       resetCatalogSelect(obtainingSelect, "Загружаем способы получения…");
       resetOptionFields("Загружаем параметры категории…");
       resetDataFields("Выберите способ получения — загрузим обязательные поля товара.");
@@ -192,6 +180,7 @@ export function renderItems() {
           api(`/api/listing-catalog/categories/${categoryId}/obtaining?mode=${mode}`),
           api(`/api/listing-catalog/categories/${categoryId}/options?mode=${mode}`),
         ]);
+        if (!current()) return;
         const rows = obtainingData.items || [];
         obtainingSelect.innerHTML = `<option value="">Выберите способ получения</option>` + rows.map((row) =>
           `<option value="${esc(row.id)}">${esc(row.name)}</option>`).join("");
@@ -199,6 +188,7 @@ export function renderItems() {
         renderOptionFields(optionsData.items || []);
         if (!rows.length) toast("Для категории не найден способ получения.");
       } catch (error) {
+        if (!current()) return;
         resetCatalogSelect(obtainingSelect, "Не удалось загрузить способы получения");
         resetOptionFields(`Не удалось загрузить параметры: ${error.message || "ошибка каталога"}`);
         toast(error.message);
@@ -206,6 +196,7 @@ export function renderItems() {
       updateTemplateAvailability();
     });
     obtainingSelect.addEventListener("change", async () => {
+      const current = beginRead(gameSelect);
       resetDataFields(obtainingSelect.value ? "Загружаем обязательные поля товара…" : "");
       updateTemplateAvailability();
       if (!obtainingSelect.value || !categorySelect.value) return;
@@ -214,14 +205,18 @@ export function renderItems() {
         const obtainingId = encodeURIComponent(obtainingSelect.value);
         const mode = encodeURIComponent(listingMode.value);
         const data = await api(`/api/listing-catalog/categories/${categoryId}/data-fields?obtaining_id=${obtainingId}&mode=${mode}`);
+        if (!current()) return;
         renderDataFields(data.items || []);
       } catch (error) {
+        if (!current()) return;
         resetDataFields(`Не удалось загрузить обязательные поля: ${error.message || "ошибка каталога"}`);
         updateTemplateAvailability();
         toast(error.message || "Не удалось загрузить обязательные поля товара.");
       }
     });
     listingMode.addEventListener("change", () => {
+      beginRead(gameSelect);
+      document.getElementById("listing-game-search-btn").disabled = false;
       resetCatalogSelect(gameSelect, "Найдите игру заново для выбранного режима");
       resetCatalogSelect(categorySelect, "Сначала выберите игру");
       resetCatalogSelect(obtainingSelect, "Сначала выберите категорию");
@@ -229,9 +224,16 @@ export function renderItems() {
       resetDataFields();
       updateTemplateAvailability();
     });
-    templateButton.addEventListener("click", () => downloadListingTemplate(
-      listingMode.value, selectedOptionIds(), selectedListingDataValues()
-    ));
+    templateButton.addEventListener("click", async () => {
+      if (templateLoading || templateButton.disabled) return;
+      const signature = () => JSON.stringify([listingMode.value, gameSelect.value, categorySelect.value,
+        obtainingSelect.value, selectedOptionIds().sort()]);
+      const selection = signature();
+      templateLoading = true;
+      updateTemplateAvailability();
+      try { await downloadListingTemplate(listingMode.value, selectedOptionIds(), {}, () => signature() === selection); }
+      finally { templateLoading = false; if (gameSelect.isConnected !== false) updateTemplateAvailability(); }
+    });
     document.getElementById("listing-upload").addEventListener("click", uploadListingWorkbook);
   }
   loadItems();
@@ -531,12 +533,15 @@ export async function runBulkConfirm(token, box) {
 
 export async function loadItems() {
   const container = document.getElementById("items-results");
+  if (!container) return;
+  const current = beginRead(container);
   if (container) container.innerHTML = `<section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Синхронизируем каталог</div><div class="muted">Запрашиваем данные Playerok</div></section>`;
   try {
     const [data, organization] = await Promise.all([
       api(`/api/items?status=${encodeURIComponent(state.itemStatus)}&page=${state.itemPage}`),
       api("/api/items/organization").catch(() => ({ folders: [] })),
     ]);
+    if (!current()) return;
     state.items = Array.isArray(data.items) ? data.items : [];
     state.itemsMeta = data;
     state.itemFolders = Array.isArray(organization.folders) ? organization.folders.map((row) => row.folder).filter(Boolean) : [];
@@ -547,7 +552,7 @@ export async function loadItems() {
       if (folderSelect.value !== state.itemFolderFilter) state.itemFolderFilter = "";
     }
     paintItems();
-  } catch (error) { showError(container, error.message); }
+  } catch (error) { if (current()) showError(container, error.message); }
 }
 
 export async function previewCosts(fromFile) {

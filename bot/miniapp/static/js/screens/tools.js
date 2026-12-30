@@ -2,10 +2,10 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { pageHeader, state, view } from "../core.js";
-import { calculatePremium, checkComplianceText, loadDealDeadlines, loadSalesHeatmap, loadSellerReviews } from "./wallet.js";
+import { pageHeader, state, view } from "../core.js?v=144";
+import { calculatePremium, checkComplianceText, loadDealDeadlines, loadSalesHeatmap, loadSellerReviews } from "./wallet.js?v=144";
 
-import { enhancePeriodSelect } from "../studio.js?v=143";
+import { enhancePeriodSelect } from "../studio.js?v=144";
 
 export function renderTools() {
   view.innerHTML = `${pageHeader("Инструменты продавца", "Помощники продавца", "Дополнительные инструменты для ежедневной работы: сроки заказов, расчёты, продажи и проверка текста.")}

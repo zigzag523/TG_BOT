@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+class Element extends EventTarget {
+  constructor(){super();this.dataset={};this.style={};this.classList={add(){},remove(){},toggle(){},contains(){return false;}};this.isConnected=true;this.value="";this.disabled=false;this.innerHTML="";}
+  setAttribute(){} removeAttribute(){} querySelectorAll(){return [];} querySelector(){return new Element();} focus(){}
+}
+const nodes=new Map(), byId=id=>{if(!nodes.has(id))nodes.set(id,new Element());return nodes.get(id);};
+let switchButtons=[];
+globalThis.document={body:new Element(),documentElement:new Element(),getElementById:byId,querySelectorAll:s=>s==="[data-connection-switch]"?switchButtons:[],querySelector:()=>null,createElement:()=>new Element(),addEventListener(){}};
+globalThis.window={Telegram:{WebApp:{initData:"test",ready(){},expand(){},setHeaderColor(){},setBackgroundColor(){}}},localStorage:{getItem(){return null;},setItem(){}},matchMedia:()=>({matches:false}),setTimeout:(fn,ms)=>ms===1800?setTimeout(fn,0):setTimeout(fn,ms),clearTimeout,scrollTo(){}};
+let pending=[];
+globalThis.fetch=(path,opts)=>new Promise(resolve=>pending.push({path,opts,resolve}));
+const core=await import("../../bot/miniapp/static/js/core.js?v=144");
+const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=144");
+const items=await import("../../bot/miniapp/static/js/screens/items.js?v=144");
+const wallet=await import("../../bot/miniapp/static/js/screens/wallet.js?v=144");
+const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=144");
+const response=data=>({ok:true,status:200,json:async()=>data});
+function resolve(path,data) {const i=pending.findIndex(x=>x.path===path);assert.notEqual(i,-1,"Missing "+path);pending.splice(i,1)[0].resolve(response(data));}
+function setup(){pending=[];core.state.bootstrap={dashboard:{features:[],connections:[{id:1,active:true}]}};core.state.selectedItemIds.clear();core.state.items=[];core.state.itemPage=1;core.state.itemStatus="ALL";core.state.itemQuery="";core.state.itemFolders=[];core.state.itemFavoritesOnly=false;core.state.itemFolderFilter="";nodes.clear();}
+function finance(value){return {sales:{confirmed_count:1,revenue:value,waiting_count:0,waiting_total:0},start_at:"2026-12-01",end_at:"2026-12-30"};}
+
+test("slow old finance response cannot overwrite newer selected period",async()=>{
+ setup();let older=analytics.loadFinancials(7),newer=analytics.loadFinancials(90);
+ resolve("/api/finance?days=90",finance(999));await newer;
+ resolve("/api/finance?days=7",finance(111));await older;
+ assert.match(byId("finance-content").innerHTML,/999 ₽/);assert.doesNotMatch(byId("finance-content").innerHTML,/111 ₽/);
+});
+
+test("old item page cannot overwrite new filter results",async()=>{
+ setup();core.state.itemStatus="APPROVED";let older=items.loadItems();core.state.itemStatus="EXPIRED";let newer=items.loadItems();
+ const newerOrg=pending.filter(x=>x.path==="/api/items/organization").at(-1);
+ pending.splice(pending.indexOf(newerOrg),1)[0].resolve(response({folders:[]}));
+ resolve("/api/items?status=EXPIRED&page=1",{items:[{id:"new",name:"New"}],page:1});await newer;
+ resolve("/api/items/organization",{folders:[]});resolve("/api/items?status=APPROVED&page=1",{items:[{id:"old",name:"Old"}],page:1});await older;
+ assert.deepEqual(core.state.items.map(x=>x.id),["new"]);
+});
+
+test("older heatmap period cannot repaint current selection",async()=>{
+ setup();let older=wallet.loadSalesHeatmap("7"),newer=wallet.loadSalesHeatmap("90");
+ resolve("/api/seller-tools/heatmap?days=90",{sales_count:90,hours:[],weekdays:[]});await newer;
+ resolve("/api/seller-tools/heatmap?days=7",{sales_count:7,hours:[],weekdays:[]});await older;
+ assert.match(byId("heatmap-content").innerHTML,/90 подтверждённых/);
+});
+
+test("navigating away stops job polling without canceling server job",async()=>{
+ setup();const container=new Element();container.isConnected=false;
+ const poll=core.pollJob("id",container,"job");
+ // If the broken path polls, resolve immediately; don't wait for the 30s network timeout.
+ await new Promise(r=>setTimeout(r,15));
+ const requested=pending.length;
+ if(requested) resolve("/api/jobs/id",{status:"succeeded",result:{message:"ok"}});
+ await poll;
+ assert.equal(requested,0);
+});
+
+test("account switch clears selected items and stale per-account data",async()=>{
+ setup();core.state.selectedItemIds.add("old-account-item");core.state.items=[{id:"old"}];core.state.selectedChat="old-chat";core.state.buyers=[{buyer_id:"old-buyer"}];core.state.relistPreview={confirmation_token:"old"};
+ const button=new Element();button.dataset.connectionSwitch="2";switchButtons=[button];
+ let done;const completed=new Promise(resolve=>done=resolve);
+ core.registerAppAction("bootstrap",()=>{done();});
+ core.bindConnectionSwitch();button.dispatchEvent(new Event("click"));
+ resolve("/api/accounts/active",{message:"ok"});await completed;
+ assert.equal(core.state.selectedItemIds.size,0);
+ assert.deepEqual(core.state.items,[]);assert.deepEqual(core.state.buyers,[]);assert.equal(core.state.selectedChat,"");assert.equal(core.state.relistPreview,null);
+});
+
+test("opening another chat before an earlier response cannot expose the wrong conversation",async()=>{
+ setup();const older=crm.openChat("old-chat"),newer=crm.openChat("new-chat");
+ resolve("/api/chats/new-chat",{participants:[{label:"New buyer"}],messages_available:true,messages:[]});await newer;
+ resolve("/api/chats/old-chat",{participants:[{label:"Old buyer"}],messages_available:true,messages:[]});await older;
+ assert.match(byId("chat-detail").innerHTML,/New buyer/);
+ assert.doesNotMatch(byId("chat-detail").innerHTML,/Old buyer/);
+ assert.equal(core.state.selectedChat,"new-chat");
+});
+
+test("malformed successful response is not accepted as a completed write",async()=>{
+ setup();const write=core.api("/api/example",{method:"POST",body:{}});
+ pending.shift().resolve({ok:true,status:200,json:async()=>{throw new SyntaxError("invalid JSON");}});
+ await assert.rejects(write,/исход|результат/i);
+});
+
+test("competitor recommendations failure does not hide existing watch list",async()=>{
+ setup();const competitors=await import("../../bot/miniapp/static/js/screens/competitors.js?v=144");
+ const request=competitors.loadCompetitors();
+ resolve("/api/competitors",{items:[{id:42,title:"Existing competitor",enabled:true,history:[]}]});
+ await new Promise(r=>setTimeout(r,0));
+ const failed=pending.findIndex(x=>x.path==="/api/competitors/recommendations");
+ assert.notEqual(failed,-1);
+ pending.splice(failed,1)[0].resolve({ok:false,status:503,json:async()=>({message:"Recommendations unavailable"})});
+ await request;
+ assert.match(byId("competitor-watch-list").innerHTML,/Existing competitor|data-toggle-competitor="42"/);
+ assert.match(byId("competitor-recommendations").innerHTML,/Недоступ|недоступ|Recommendations unavailable/i);
+});
+
+test("account switch cannot race a pending mutation; uncertain switch refreshes from server",async()=>{
+ setup();const button=new Element();button.dataset.connectionSwitch="2";switchButtons=[button];core.bindConnectionSwitch();
+ const write=core.api("/api/example",{method:"POST",body:{}});
+ button.dispatchEvent(new Event("click"));
+ assert.equal(pending.filter(x=>x.path==="/api/accounts/active").length,0);
+ resolve("/api/example",{ok:true});await write;
+ let completed;const done=new Promise(resolve=>completed=resolve);
+ core.registerAppAction("bootstrap",()=>{completed();});
+ core.state.selectedItemIds.add("old");
+ button.dispatchEvent(new Event("click"));
+ // Server could already have changed the account before transport failed.
+ const switchRequest=pending.find(x=>x.path==="/api/accounts/active");
+ pending.splice(pending.indexOf(switchRequest),1)[0].resolve({ok:false,status:504,json:async()=>({message:"timeout"})});
+ await done;
+ assert.equal(core.state.selectedItemIds.size,0);
+ assert.equal(core.state.bootstrap,null);
+});
+
+test("server refusal keeps HTTP status and uncertain server failures warn against blind retry",async()=>{
+ setup();const refused=core.api("/api/example",{method:"POST",body:{}});
+ pending.shift().resolve({ok:false,status:403,json:async()=>({message:"Denied",error:"forbidden"})});
+ await assert.rejects(refused,e=>e.status===403&&e.code==="forbidden"&&e.message==="Denied");
+ const failed=core.api("/api/example",{method:"POST",body:{}});
+ pending.shift().resolve({ok:false,status:504,json:async()=>({message:"Timeout"})});
+ await assert.rejects(failed,e=>e.status===504&&/исход операции неизвестен/i.test(e.message));
+});
+
+test("external account change detected at bootstrap invalidates old selections",()=>{
+ setup();core.state.selectedItemIds.add("old");
+ core.applyBootstrap({dashboard:{features:[],connections:[{id:2,active:true}]}});
+ assert.equal(core.state.selectedItemIds.size,0);
+ assert.equal(core.state.bootstrap.dashboard.connections[0].id,2);
+});
+
+test("inbox eliminates duplicate cursors and overlapping chat IDs",async()=>{
+ setup();core.state.selectedChat="";core.state.chats=[{id:"chat1",participants:[]}];core.state.chatCursor="cursor";
+ const request=crm.loadChatInbox("cursor",true);
+ resolve("/api/chats?cursor=cursor",{items:[{id:"chat1",participants:[]},{id:"chat2",participants:[]}],end_cursor:"cursor",has_next:true,unread_chats:0});await request;
+ assert.deepEqual(core.state.chats.map(x=>x.id),["chat1","chat2"]);
+ assert.equal(core.state.chatHasNext,false);
+});
+
+test("listing wizard discards old category responses and downloads without asking for secrets",async()=>{
+ setup();core.state.bootstrap.dashboard.features=["items_list","excel_import_listing"];
+ items.renderItems();
+ resolve("/api/items?status=ALL&page=1",{items:[],page:1});
+ resolve("/api/items/organization",{folders:[]});
+ await new Promise(r=>setTimeout(r,0));
+ const game=byId("listing-game"), category=byId("listing-category"), obtaining=byId("listing-obtaining");
+ byId("listing-upload-mode").value="create";
+ game.value="old";game.dispatchEvent(new Event("change"));
+ game.value="new";game.dispatchEvent(new Event("change"));
+ resolve("/api/listing-catalog/games/new/categories?mode=create",{items:[{id:"new-category",label:"New category"}]});
+ await new Promise(r=>setTimeout(r,0));
+ resolve("/api/listing-catalog/games/old/categories?mode=create",{items:[{id:"old-category",label:"Old category"}]});
+ await new Promise(r=>setTimeout(r,0));
+ assert.match(category.innerHTML,/New category/);assert.doesNotMatch(category.innerHTML,/Old category/);
+ category.value="new-category";category.dispatchEvent(new Event("change"));
+ resolve("/api/listing-catalog/categories/new-category/obtaining?mode=create",{items:[{id:"obt",name:"Sale"}]});
+ resolve("/api/listing-catalog/categories/new-category/options?mode=create",{items:[]});
+ await new Promise(r=>setTimeout(r,0));
+ obtaining.value="obt";obtaining.dispatchEvent(new Event("change"));
+ resolve("/api/listing-catalog/categories/new-category/data-fields?obtaining_id=obt&mode=create",
+  {items:[{id:"login",label:"Логин",type:"ITEM_DATA",input_type:"INPUT",required:true}]});
+ await new Promise(r=>setTimeout(r,0));
+ assert.match(byId("listing-data-fields").innerHTML,/Логин/);
+ assert.doesNotMatch(byId("listing-data-fields").innerHTML,/<input|<textarea/);
+ assert.equal(byId("listing-template").disabled,false);
+});

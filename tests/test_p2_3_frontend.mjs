@@ -49,8 +49,8 @@ globalThis.fetch = async (url) => {
   throw new Error(`unexpected fetch: ${url}`);
 };
 
-const core = await import(pathToFileURL(here.pathname + "../bot/miniapp/static/js/core.js").href);
-const { loadBuyerCRM } = await import(pathToFileURL(here.pathname + "../bot/miniapp/static/js/screens/crm.js").href);
+const core = await import(pathToFileURL(here.pathname + "../bot/miniapp/static/js/core.js").href + "?v=144");
+const { loadBuyerCRM } = await import(pathToFileURL(here.pathname + "../bot/miniapp/static/js/screens/crm.js").href + "?v=144");
 core.state.bootstrap = {
   user: { first_name: "Тест" },
   dashboard: { features: ["new_sales", "new_messages"], connections: [] },

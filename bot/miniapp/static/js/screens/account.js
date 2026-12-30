@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js";
+import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js?v=144";
 
 export function renderAccount() {
   const data = state.bootstrap.dashboard;
@@ -73,8 +73,10 @@ export function renderAccount() {
 export async function loadTeam() {
   const box = document.getElementById("team-settings");
   if (!box) return;
+  const current = beginRead(box);
   try {
     const data = await api("/api/team");
+    if (!current()) return;
     const members = data.members || [];
     box.innerHTML = `<p class="muted">Добавляйте сотрудников по Telegram ID. Оператор может выполнять доступные магазину действия. Аналитик видит товары, продажи и состояние операций, но не может ничего менять. Приглашение начнёт действовать только после подтверждения самим сотрудником в его Telegram-аккаунте.</p>
       <div class="automation-form-grid"><input id="team-telegram-id" class="field" type="number" min="1" step="1" placeholder="Telegram ID сотрудника"><select id="team-role" class="field select-field"><option value="operator">Оператор</option><option value="analyst">Аналитик · только чтение</option></select></div>
@@ -95,12 +97,14 @@ export async function loadTeam() {
       catch (error) { toast(error.message); button.disabled = false; }
     }));
   } catch (error) {
+    if (!current()) return;
     if (String(error.message || "").includes("владельц")) {
       box.innerHTML = `<div class="muted">${esc(error.message)} Командой может управлять только владелец магазина.</div>`;
       return;
     }
     try {
       const invites = (await api("/api/team/invites")).invites || [];
+      if (!current()) return;
       box.innerHTML = `<p class="muted">Входящие приглашения в команду. Доступ появится только после вашего подтверждения.</p>${invites.length ? invites.map((item) => `<div class="metric-row"><div><div class="metric-name">Магазин TG ${esc(item.owner_telegram_id)}</div><div class="muted">${item.role === "analyst" ? "Аналитик · только просмотр" : "Оператор · действия магазина"}</div></div><span><button class="btn" data-team-accept="${esc(item.invite_token)}">Принять</button> <button class="btn btn-quiet" data-team-decline="${esc(item.invite_token)}">Отклонить</button></span></div>`).join("") : `<div class="empty-state">Приглашений нет.</div>`}`;
       const respond = async (id, accept) => {
         try { const result = await api(`/api/team/invites/${id}`, { method: "POST", body: { accept } }); toast(result.message || "Готово."); await runAppAction("bootstrap"); }
@@ -109,6 +113,7 @@ export async function loadTeam() {
       box.querySelectorAll("[data-team-accept]").forEach((button) => button.addEventListener("click", () => respond(button.dataset.teamAccept, true)));
       box.querySelectorAll("[data-team-decline]").forEach((button) => button.addEventListener("click", () => respond(button.dataset.teamDecline, false)));
     } catch (_) {
+      if (!current()) return;
       box.innerHTML = `<div class="muted">${esc(error.message)} ${error.message?.includes("владельцем") ? "Командой может управлять только владелец магазина." : ""}</div>`;
     }
   }
@@ -116,9 +121,11 @@ export async function loadTeam() {
 
 export async function loadSellerAccount() {
   const box = document.getElementById("seller-account-state"); if (!box) return;
+  const current = beginRead(box);
   box.innerHTML = `<div class="muted">Запрашиваем состояние Playerok…</div>`;
   try {
-    const data = await api("/api/seller/account"); const account = data.account || {}; const balance = data.balance || account.balance || {};
+    const data = await api("/api/seller/account");
+    if (!current()) return; const account = data.account || {}; const balance = data.balance || account.balance || {};
     const flags = [
       ["Блокировка", account.is_blocked === true ? "Обнаружена" : account.is_blocked === false ? "Нет" : "Неизвестно", account.is_blocked === true ? "bad" : "good"],
       ["Замороженный баланс", account.has_frozen_balance === true ? "Есть" : account.has_frozen_balance === false ? "Нет" : "Неизвестно", account.has_frozen_balance === true ? "warn" : "good"],
@@ -127,14 +134,16 @@ export async function loadSellerAccount() {
       ["Телефон подтверждён", account.has_confirmed_phone_number === true ? "Да" : account.has_confirmed_phone_number === false ? "Нет" : "Неизвестно", ""],
     ];
     box.innerHTML = `<div class="hero-greeting">${esc(account.username || "Playerok аккаунт")}</div><div class="muted">${esc(account.role || "роль не указана")} · ${account.is_online ? "Онлайн" : "Статус онлайн неизвестен"}</div><div class="kpi-grid">${metric("Рейтинг", account.rating == null ? "—" : `${account.rating} / 5`)}${metric("Отзывы", number(account.reviews_count))}${metric("Доступно", money(balance.available))}${metric("Всего", money(balance.value))}</div>${flags.map(([label, value, kind]) => `<div class="metric-row"><span class="metric-name">${esc(label)}</span><span class="tag ${kind}">${esc(value)}</span></div>`).join("")}${account.is_blocked_for ? `<div class="error-panel">Причина ограничения: ${esc(account.is_blocked_for)}</div>` : ""}${!data.balance_available ? `<div class="muted">${data.balance_error === "forbidden" ? "Нет разрешения на запрос баланса." : "Отдельный баланс временно недоступен."} Показаны только данные профиля.</div>` : ""}${account.demo ? `<div class="muted">Демо-аккаунт</div>` : ""}`;
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function loadNotificationSettings() {
   const box = document.getElementById("notification-settings");
   if (!box) return;
+  const current = beginRead(box);
   try {
     const data = await api("/api/notifications");
+    if (!current()) return;
     const labels = { sales: "Новые продажи", refunds: "Возвраты и неуспешные сделки", messages: "Новые сообщения", competitors: "Изменения цен конкурентов" };
     const modeNames = { sound: "Со звуком", silent: "Без звука", off: "Выключено" };
     const modeRows = Object.entries(data.modes || {}).map(([key, mode]) => `
@@ -177,14 +186,16 @@ export async function loadNotificationSettings() {
       catch (error) { toast(error.message); }
       finally { button.disabled = false; }
     });
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function loadAccountDiagnostics() {
   const box = document.getElementById("account-diagnostics");
   if (!box) return;
+  const current = beginRead(box);
   try {
     const data = await api("/api/diagnostics");
+    if (!current()) return;
     const rows = (data.checks || []).map((item) => `<div class="metric-row"><div><div class="metric-name">${esc(item.title)}</div><div class="muted">${esc(item.message)}</div></div><span class="status-chip ${item.status === "ok" ? "success" : "danger"}">${item.status === "ok" ? "Норма" : "Внимание"}</span></div>`).join("");
     box.innerHTML = `${rows}<div class="button-row" style="display:flex;gap:8px;margin-top:12px"><button id="check-playerok" class="btn">Проверить Playerok</button><button id="refresh-diagnostics" class="btn btn-quiet">Обновить</button></div><div id="playerok-check-result" class="muted" style="margin-top:9px">${esc(data.note || "")}</div>`;
     document.getElementById("refresh-diagnostics").addEventListener("click", loadAccountDiagnostics);
@@ -199,5 +210,5 @@ export async function loadAccountDiagnostics() {
       } catch (error) { if (resultBox) resultBox.textContent = error.message; }
       finally { button.disabled = false; }
     });
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }

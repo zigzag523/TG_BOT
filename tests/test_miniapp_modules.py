@@ -139,7 +139,7 @@ globalThis.fetch = async () => ({ ok: true, status: 200, headers: { get: () => n
   text: async () => "{}", json: async () => ({}) });
 
 const base = process.argv[2];
-const core = await import(`${base}/js/core.js`);
+const core = await import(`${base}/js/core.js?v=144`);
 if (core.state.active !== "home") throw new Error("state.active != home");
 if (core.esc("<x>") !== "&lt;x&gt;") throw new Error("esc сломан");
 const expectedMoney = `${new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 }).format(1234.5)} ₽`;
@@ -147,10 +147,10 @@ if (core.money(1234.5) !== expectedMoney) throw new Error("money сломан");
 
 const screens = JSON.parse(process.argv[3]);
 for (const [name, fn] of Object.entries(screens)) {
-  const mod = await import(`${base}/js/screens/${name}.js`);
+  const mod = await import(`${base}/js/screens/${name}.js?v=144`);
   if (typeof mod[fn] !== "function") throw new Error(`${name}: нет ${fn}`);
 }
-await import(`${base}/app.js`);
+await import(`${base}/app.js?v=144`);
 if (!listeners.some(([type]) => type === "keydown")) throw new Error("обвязка событий не выполнена");
 if (typeof core.registerAppAction !== "function") throw new Error("нет реестра действий ядра");
 if (core.runAppAction("missing-action") !== undefined) throw new Error("реестр действий вернул лишнее");
@@ -189,7 +189,7 @@ const rejections = [];
 process.on("unhandledRejection", (error) => rejections.push(String((error && error.message) || error)));
 
 const base = process.argv[2];
-const core = await import(`${base}/js/core.js`);
+const core = await import(`${base}/js/core.js?v=144`);
 core.state.bootstrap = {
   dashboard: { features: [], connections: [{ id: 1, label: "A", active: true, status: "active" }],
     active_connection_status: "active", plan: "PRO", stats_visible: true },
@@ -198,7 +198,7 @@ core.state.bootstrap = {
 const screens = JSON.parse(process.argv[3]);
 const failures = [];
 for (const [name, fn] of Object.entries(screens)) {
-  const mod = await import(`${base}/js/screens/${name}.js`);
+  const mod = await import(`${base}/js/screens/${name}.js?v=144`);
   try { mod[fn](); } catch (error) {
     failures.push(`${name}: ${(error && error.constructor && error.constructor.name) || "Error"}: ${error && error.message}`);
   }
@@ -297,9 +297,9 @@ class ModuleLoadTests(unittest.TestCase):
         script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
 const node = id => document.getElementById(id);
 const calls = [];
-const ops = await import(`${base}/js/screens/operations.js`);
-const analytics = await import(`${base}/js/screens/analytics.js`);
-const items = await import(`${base}/js/screens/items.js`);
+const ops = await import(`${base}/js/screens/operations.js?v=144`);
+const analytics = await import(`${base}/js/screens/analytics.js?v=144`);
+const items = await import(`${base}/js/screens/items.js?v=144`);
 const dashboard = core.state.bootstrap.dashboard;
 dashboard.features = ["relist_expired", "excel_import_listing"];
 dashboard.analytics_snapshot = {views: 812, deals: null, items: 4, collected_at: "2026-12-01T00:00:00Z"};
@@ -351,8 +351,8 @@ process.exit(0);
 
     def test_individual_reply_and_control_status(self):
         script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
-const crm = await import(`${base}/js/screens/crm.js`);
-const ops = await import(`${base}/js/screens/operations.js`);
+const crm = await import(`${base}/js/screens/crm.js?v=144`);
+const ops = await import(`${base}/js/screens/operations.js?v=144`);
 const box = el();
 ops.renderControlCenter(box, {snapshot:{connection_status:"🟡 ожидает подключения"}});
 if (box.innerHTML.includes("Требует внимания")) throw Error("pending marked broken");
@@ -394,8 +394,8 @@ if (sent.length !== 1 || sent[0][0] !== "/api/chats/selected/messages" || sent[0
 
     def test_local_changes_require_explicit_confirmation(self):
         script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
-const items = await import(`${base}/js/screens/items.js`);
-const competitors = await import(`${base}/js/screens/competitors.js`);
+const items = await import(`${base}/js/screens/items.js?v=144`);
+const competitors = await import(`${base}/js/screens/competitors.js?v=144`);
 const node = id => document.getElementById(id);
 const calls = [];
 const own = {id: "own", name: "<own>", price: 10};
@@ -459,7 +459,7 @@ for (const [screen, fn, id, words] of [
   ["delivery", "loadDelivery", "delivery-templates", ["Товар old"]],
   ["analytics", "loadAnalytics", "analytics-results", ["Конверсия 0,25%", "по 1 из 2", "FAILED"]],
 ]) {
-  await (await import(`${base}/js/screens/${screen}.js`))[fn]();
+  await (await import(`${base}/js/screens/${screen}.js?v=144`))[fn]();
   const html = document.getElementById(id).innerHTML;
   if (!words.every(word => html.includes(word))) throw Error(id + ": " + html.slice(0, 300));
 }

@@ -21,6 +21,32 @@ class ListingRepositoryScopeTests(Base):
         self.assertFalse(b.competitor_watch_remove(watch_id))
         self.assertTrue(a.competitor_watch_remove(watch_id))
 
+    def test_concurrent_draft_editor_cannot_overwrite_newer_secret_ref(self):
+        import asyncio
+        import json
+        from pathlib import Path
+        from types import SimpleNamespace
+        from cryptography.fernet import Fernet
+        from bot.service import BotService
+        from core.secret_store import EncryptedFileSecretStore
+
+        scope = self.scope(A)
+        secrets = EncryptedFileSecretStore(Path(self.tmp.name) / "draft-secrets", Fernet.generate_key())
+        original_ref = secrets.put(scope.user_id, json.dumps({"name": "original"}))
+        draft_id = scope.listing_draft_create(11, "", original_ref)
+        stale = scope.listing_draft_get(draft_id)
+        service = object.__new__(BotService)
+        service.connections = SimpleNamespace(secrets=secrets)
+        ctx = SimpleNamespace(user_id=scope.user_id, scope=scope)
+
+        async def scenario():
+            await service._listing_save_payload(ctx, stale, {"name": "newer edit"})
+            with self.assertRaisesRegex(RuntimeError, "изменён"):
+                await service._listing_save_payload(ctx, stale, {"name": "stale edit"})
+        asyncio.run(scenario())
+        saved = scope.listing_draft_get(draft_id)
+        self.assertEqual(json.loads(secrets.get(saved["secret_ref"], scope.user_id))["name"], "newer edit")
+
     def test_catalog_cost_key_is_variant_specific(self):
         from bot.service import BotService
         base = ("game-1", "category-1", "obtaining-1")

@@ -799,6 +799,9 @@ def _parse_json_objects(raw, *, row_no: int, field_name: str, kind: str) -> list
             for key in ("copyable", "hidden", "required"):
                 if not isinstance(row[key], bool):
                     raise ExcelInputError(f"Строка {row_no}: {key} в поле данных №{index} должен быть true или false.")
+            if row["required"] and (not isinstance(row["value"], str) or not row["value"].strip()):
+                label = str(row.get("label") or f"№{index}")[:160]
+                raise ExcelInputError(f"Строка {row_no}: заполните обязательное поле «{label}» в данных товара.")
         for key, value in row.items():
             if isinstance(value, str) and len(value) > 10_000:
                 raise ExcelInputError(f"Строка {row_no}: слишком длинное значение {key} в {field_name}.")

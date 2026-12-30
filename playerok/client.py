@@ -2516,7 +2516,12 @@ class PlayerokClient:
             if result and result.get("status") == "SENT":
                 return result
             # Мутация могла пройти, даже если ответ потерялся/неполон. Проверяем только чтением.
-            fresh = await self.get_deal(deal_id)
+            try:
+                fresh = await self.get_deal(deal_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                raise ClientTransientError("Запрос отправки товара принят, итог сверки неизвестен.") from None
             if fresh.get("direction") == "OUT" and fresh.get("status") == "SENT":
                 return fresh
             raise ClientTransientError("Playerok не подтвердил перевод сделки в SENT.")
@@ -2554,7 +2559,12 @@ class PlayerokClient:
             await self._api_call(
                 self._account.deals.update, deal_id, {"status": "ROLLED_BACK"}, retry_on_rate_limit=False
             )
-            fresh = await self.get_deal(deal_id)
+            try:
+                fresh = await self.get_deal(deal_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                raise ClientTransientError("Запрос возврата отправлен, результат проверки неизвестен.") from None
             if fresh.get("status") != "ROLLED_BACK":
                 raise ClientTransientError("Playerok не подтвердил возврат сделки.")
             return fresh

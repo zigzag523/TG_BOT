@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, esc, makeRequestId, number, pageHeader, pollJob, providerComparePrefs, state, toast, view } from "../core.js";
-import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js";
+import { api, beginRead, esc, makeRequestId, number, pageHeader, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=144";
+import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=144";
 
 export async function renderPlugins() {
   view.innerHTML = `${pageHeader("Поставщики и подключения", "Поставщики и плагины", "Внешние сервисы с отдельным подключением, защищёнными секретами и контролем платных операций.")}
@@ -15,6 +15,8 @@ export async function renderPlugins() {
     <details class="panel section-spaced provider-panel" id="provider-resellcodes"><summary>ReSellCodes REST · каталог</summary><div class="provider-panel-body"><p class="muted">Сначала выбери игру, затем регион/режим выдачи и конкретный номинал. Загружаются только выбранные подкатегории, а не весь каталог сразу. Только GET-запросы.</p><div id="resellcodes-workspace"><div class="loader"></div></div></div></details>
     <details class="panel section-spaced provider-panel" id="provider-g2bulk"><summary>G2Bulk · публичный каталог</summary><div class="provider-panel-body"><p class="muted">Два независимых каталога: прямые пополнения по играм и ваучеры/коды. У ваучеров API передаёт цену и остаток; у игровых номиналов часть полей (валюта, регион, остаток) в схеме не заявлена. Неизвестные поля не подменяются догадками.</p><div id="g2bulk-workspace"><div class="loader"></div></div></div></details>`;
   const list = document.getElementById("plugin-list"); const workspace = document.getElementById("kosell-workspace");
+  if (!list || !workspace) return;
+  const current = beginRead(list);
   const kosellPanel = document.getElementById("kosell-panel");
   let kosellWorkspaceLoaded = false;
   let kosellCanAccess = false;
@@ -33,6 +35,7 @@ export async function renderPlugins() {
     let data = { plugins: [] };
     let pluginAccessError = null;
     try { data = await api("/api/plugins"); } catch (error) { pluginAccessError = error; }
+    if (!current()) return;
     list.innerHTML = (pluginAccessError ? `<div class="muted">Каталог подключаемых сервисов доступен на ULTRA.</div>` : (data.plugins || []).map((plugin) => `<div class="metric-row"><span><strong>${esc(plugin.title)}</strong><br><span class="muted">${esc(plugin.description)}</span></span><span class="tag ${plugin.connected ? "good" : "warn"}">${plugin.connected ? "Подключён" : "Не подключён"}</span></div>`).join(""));
     const kosell = (data.plugins || []).find((plugin) => plugin.key === "kosell_rentals");
     kosellCanAccess = !pluginAccessError;
@@ -212,7 +215,7 @@ export async function renderPlugins() {
       document.getElementById("provider-compare-game")?.addEventListener("change", () => loadSupplierComparison(false));
       loadSupplierComparison(true);
     }
-  } catch (error) { list.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; workspace.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; list.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; workspace.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function loadKosellOfflineWorkspace() {

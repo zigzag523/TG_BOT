@@ -91,5 +91,22 @@ class MetricsRetentionTests(Base):
         self.assertFalse(any(key.endswith("e1") for key in events))
 
 
+    def test_retention_keeps_durable_trade_deduplication_and_unknown_outcome_guards(self):
+        protected = ["excel_import_row", "buyer_confirm", "buyer_refund", "auto_confirm_unknown",
+                     "auto_confirm_delivery_verified", "auto_confirm_external_required",
+                     "miniapp_promotion_purchase", "miniapp_bulk_promotion"]
+        for event_type in protected:
+            self.scope.claim_event(event_type, f"old-{event_type}")
+        self.scope.claim_event("digest", "old-digest")
+        with self.db.tx() as c:
+            c.execute("UPDATE processed_events SET processed_at='2025-01-01T00:00:00Z' WHERE user_id=?",
+                      (self.scope.user_id,))
+        report = asyncio.run(run_retention(self.repo, self.now, batch=100))
+        self.assertEqual(report["events_deleted"], 1)
+        for event_type in protected:
+            self.assertTrue(self.scope.has_event(event_type, f"old-{event_type}"))
+        self.assertFalse(self.scope.has_event("digest", "old-digest"))
+
+
 if __name__ == "__main__":
     unittest.main()

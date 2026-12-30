@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, date, esc, metric, money, number, pageHeader, pollJob, state, timestamp, toast, view } from "../core.js";
+import { api, beginRead, date, esc, metric, money, number, pageHeader, pollJob, state, timestamp, toast, view } from "../core.js?v=144";
 
 export function renderCompetitors() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -35,11 +35,14 @@ export function renderCompetitors() {
 
 export async function loadCompetitors() {
   const list = document.getElementById("competitor-watch-list");
+  if (!list) return;
+  const current = beginRead(list);
   const recBox = document.getElementById("competitor-recommendations");
   if (!list || !recBox) return;
+  const recommendationsRequest = api("/api/competitors/recommendations").then(data => ({data}), error => ({error}));
   try {
     const data = await api("/api/competitors");
-    const recommendations = await api("/api/competitors/recommendations");
+    if (!current()) return;
     const canAutoReprice = (state.bootstrap.dashboard.features || []).includes("edit_items");
     const rows = data.items || [];
     list.innerHTML = rows.length ? rows.map((item) => {
@@ -90,10 +93,16 @@ export async function loadCompetitors() {
       try { await api(`/api/competitors/${button.dataset.removeCompetitorRule}/rule`, { method: "DELETE", body: {} }); toast("Связь с товаром удалена."); await loadCompetitors(); }
       catch (error) { toast(error.message); }
     }));
-    renderCompetitorRecommendations(recBox, recommendations);
   } catch (error) {
+    if (!current()) return;
     list.innerHTML = `<section class="panel"><div class="error-panel">${esc(error.message)}</div></section>`;
-    recBox.innerHTML = `<div class="muted">Рекомендации недоступны.</div>`;
+  }
+  const recommendations = await recommendationsRequest;
+  if (!current()) return;
+  if (recommendations.error) {
+    recBox.innerHTML = `<div class="error-panel">Рекомендации недоступны: ${esc(recommendations.error.message)}</div>`;
+  } else {
+    renderCompetitorRecommendations(recBox, recommendations.data);
   }
 }
 

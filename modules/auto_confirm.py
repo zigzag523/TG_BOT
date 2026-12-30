@@ -5,6 +5,7 @@ import asyncio
 from typing import Any
 
 from core.deal_safety import requires_manual_delivery
+from core.connections import ClientNotSent, ClientAuthError, ClientForbidden, ClientRateLimited, ClientValidationError
 from core.permissions import Feature, UserContext
 from modules.customer_delivery import resolve_template
 from playerok.ports import PlayerokWritePort
@@ -76,6 +77,8 @@ class AutoConfirm:
         deal_id = str(deal.get("id") or "")
         if not deal_id:
             return "incomplete"
+        if await asyncio.to_thread(ctx.scope.has_event, "auto_confirm_unknown", deal_id):
+            return "unknown"
 
         item_id = str(deal.get("item_id") or "")
         external_required = await self.requires_external_verification(ctx, deal)
@@ -84,6 +87,7 @@ class AutoConfirm:
         )
         customer_delivery_status = await asyncio.to_thread(ctx.scope.customer_delivery_status, deal_id)
         delivery_verified = delivery_verified or external_verified or customer_delivery_status == "sent"
+        verified_evidence = delivery_verified
         if external_required and not delivery_verified:
             await asyncio.to_thread(ctx.scope.log, "auto_confirm", "denied",
                                     f"deal={deal_id};external_delivery_not_verified")
@@ -94,9 +98,18 @@ class AutoConfirm:
             delivery_verified = True
 
         # Lease позволяет восстановиться после аварийного завершения процесса.
-        # Повтор безопасен: перед каждой мутацией ниже статус перечитывается из Playerok.
+        # Автоматический повтор допускается только для явно неотправленного действия
+        # или перехода к другой операции после проверенного статуса.
         if not await asyncio.to_thread(ctx.scope.claim_event_with_ttl, "auto_confirm", deal_id, 300):
             return "duplicate"
+
+        phase = None
+        async def still_enabled():
+            return (await asyncio.to_thread(ctx.scope.get_settings)).get("auto_confirm_enabled") is True
+
+        async def hold_unknown(reason):
+            await asyncio.to_thread(ctx.scope.claim_event, "auto_confirm_unknown", deal_id)
+            await asyncio.to_thread(ctx.scope.log, "auto_confirm", "unknown", f"deal={deal_id};{reason}")
 
         try:
             fresh = await client.get_deal(deal_id)
@@ -114,21 +127,34 @@ class AutoConfirm:
                 await asyncio.to_thread(ctx.scope.log, "auto_confirm", "ok", f"deal={deal_id};already_confirmed")
                 return "confirmed"
             if fresh_status == "PAID":
-                if not delivery_verified:
+                if not await still_enabled():
+                    await asyncio.to_thread(ctx.scope.release_event, "auto_confirm", deal_id)
+                    return "off"
+                if (not delivery_verified or
+                        (await self.requires_external_verification(ctx, fresh) and not verified_evidence)):
                     await asyncio.to_thread(ctx.scope.release_event, "auto_confirm", deal_id)
                     return "delivery_pending"
+                phase = "mark_sent"
                 sent = await client.mark_deal_sent(deal_id)
                 if requires_manual_delivery(sent):
                     return "needs_review"
                 if sent.get("status") != "SENT":
                     raise RuntimeError("sent_status_not_verified")
-                fresh = await client.get_deal(deal_id)
+                try:
+                    fresh = await client.get_deal(deal_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    raise RuntimeError("sent_readback_unknown") from None
                 if requires_manual_delivery(fresh):
                     return "needs_review"
                 if fresh.get("direction") != "OUT" or (item_id and str(fresh.get("item_id") or "") != item_id):
                     await asyncio.to_thread(ctx.scope.release_event, "auto_confirm", deal_id)
                     return "stale"
                 fresh_status = str(fresh.get("status") or "").upper()
+                if fresh_status == "PAID":
+                    raise RuntimeError("sent_readback_stale")
+                phase = None
             if fresh_status == "CONFIRMED":
                 await asyncio.to_thread(ctx.scope.log, "auto_confirm", "ok", f"deal={deal_id};confirmed_after_sent")
                 return "confirmed"
@@ -139,18 +165,39 @@ class AutoConfirm:
                 await asyncio.to_thread(ctx.scope.release_event, "auto_confirm", deal_id)
                 return "stale"
 
+            if not await still_enabled():
+                await asyncio.to_thread(ctx.scope.release_event, "auto_confirm", deal_id)
+                return "off"
+            if await self.requires_external_verification(ctx, fresh) and not verified_evidence:
+                await asyncio.to_thread(ctx.scope.release_event, "auto_confirm", deal_id)
+                return "delivery_pending"
+            phase = "confirm"
             result = await client.confirm_deal(deal_id)
             if result.get("status") != "CONFIRMED":
                 raise RuntimeError("confirmation_not_verified")
-            verified = await client.get_deal(deal_id)
+            try:
+                verified = await client.get_deal(deal_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                raise RuntimeError("confirmation_readback_unknown") from None
             if verified.get("status") != "CONFIRMED":
                 raise RuntimeError("confirmation_not_verified")
         except asyncio.CancelledError:
-            # Запрос мог выполниться; маркер остаётся как lease и восстановится по TTL.
+            if phase is not None:
+                await hold_unknown("cancelled_during_mutation")
+            else:
+                await asyncio.to_thread(ctx.scope.release_event, "auto_confirm", deal_id)
             raise
+        except (ClientNotSent, ClientForbidden, ClientAuthError, ClientRateLimited, ClientValidationError) as error:
+            # The adapter distinguishes an explicit rejection from lost read-back.
+            await asyncio.to_thread(ctx.scope.release_event, "auto_confirm", deal_id)
+            await asyncio.to_thread(ctx.scope.log, "auto_confirm", "retry", f"deal={deal_id};{type(error).__name__}")
+            return "retry"
         except Exception as error:
-            # При доступном read-back безопасно разрешаем повтор только если Playerok
-            # явно оставил сделку незавершённой. Саму мутацию автоматически не повторяем здесь.
+            if phase is None:
+                await asyncio.to_thread(ctx.scope.release_event, "auto_confirm", deal_id)
+                return "retry"
             try:
                 latest = await client.get_deal(deal_id)
             except Exception:
@@ -159,11 +206,13 @@ class AutoConfirm:
             if latest_status == "CONFIRMED":
                 await asyncio.to_thread(ctx.scope.log, "auto_confirm", "ok", f"deal={deal_id};verified_after_error")
                 return "confirmed"
-            if latest_status in {"PAID", "SENT"}:
+            if phase == "mark_sent" and latest_status == "SENT":
+                # A verified SENT may advance to a different operation after recovery.
                 await asyncio.to_thread(ctx.scope.release_event, "auto_confirm", deal_id)
-                await asyncio.to_thread(ctx.scope.log, "auto_confirm", "retry", f"deal={deal_id};{type(error).__name__}")
                 return "retry"
-            await asyncio.to_thread(ctx.scope.log, "auto_confirm", "unknown", f"deal={deal_id};{type(error).__name__}")
+            # An old status may be stale. A TTL alone cannot authorize replaying a
+            # potentially accepted status change. A human can inspect the deal.
+            await hold_unknown(type(error).__name__)
             return "unknown"
 
         await asyncio.to_thread(ctx.scope.log, "auto_confirm", "ok", f"deal={deal_id}")

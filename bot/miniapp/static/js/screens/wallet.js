@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js";
+import { api, beginRead, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js?v=144";
 
 export function renderWallet() {
   const available = state.bootstrap?.dashboard?.wallet_history_available === true;
@@ -170,33 +170,40 @@ export async function loadSellerTransactions(append) {
 
 export async function loadDealDeadlines() {
   const box = document.getElementById("deadlines-content"); if (!box) return;
+  const current = beginRead(box);
   try {
     const data = await api("/api/seller-tools/deadlines");
+    if (!current()) return;
     const rows = (data.items || []).map((item) => `<div class="metric-row"><div><strong>${esc(item.item_name || "Заказ")}</strong><div class="muted">ID ${esc(item.deal_id)} · срок ${date(item.due_at)}</div><div class="muted">${item.seconds_remaining < 0 ? "Просрочен" : `Осталось ${number(Math.ceil(item.seconds_remaining / 3600))} ч`}</div></div><span class="tag ${item.urgency === "critical" ? "bad" : item.urgency === "high" ? "warn" : "good"}">${esc(({paid: "Оплачен", confirmed: "Подтверждён", shipped: "Отправлен", delivered: "Доставлен", pending: "Ожидает"})[item.stage] || item.stage)}</span></div>`).join("");
     box.innerHTML = `<div class="kpi-grid">${metric("Оплачено и не отправлено", number(data.active_paid))}${metric("Время подтверждено", number(data.verified), "kpi-cyan")}${metric("Срочные", number(data.urgent), "kpi-violet")}${metric("Просрочено", number(data.overdue), "kpi-green")}</div>${rows || `<div class="empty-state">Нет активных оплаченных заказов с подтверждённым временем оплаты.</div>`}${data.unverified_timestamp ? `<div class="muted">У ${number(data.unverified_timestamp)} старых заказов нет подтверждённого времени оплаты; срок для них не рассчитывается.</div>` : ""}<div class="muted">${esc(data.note)}</div>`;
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function loadSalesHeatmap(period) {
   const box = document.getElementById("heatmap-content"); if (!box) return;
+  const current = beginRead(box);
   const selectedPeriod = String(period || "30");
   const periodLabel = selectedPeriod === "all" ? "всё время" : `${number(selectedPeriod)} дней`;
   try {
     const data = await api(`/api/seller-tools/heatmap?days=${encodeURIComponent(selectedPeriod)}`);
+    if (!current()) return;
+    if (data.available === false) { box.innerHTML = `<div class="empty-state">${esc(data.note || "Статистика недоступна.")}</div>`; return; }
     const maxHour = Math.max(1, ...(data.hours || []).map((row) => Number(row.sales) || 0));
     const bars = (data.hours || []).map((row) => `<div class="chart-bar-wrap" title="${row.hour}:00 — ${number(row.sales)} продаж"><div class="chart-bar" style="height:${Math.max(3, Math.round(row.sales / maxHour * 100))}%"></div><div class="chart-label">${String(row.hour).padStart(2, "0")}</div></div>`).join("");
     const weekdays = (data.weekdays || []).map((row) => `<div class="metric-row"><span class="metric-name">${esc(row.day)}</span><strong>${number(row.sales)} продаж</strong></div>`).join("");
     box.innerHTML = `<div class="kpi-value">${number(data.sales_count)} подтверждённых продаж</div><div class="muted">Период ${periodLabel} · ${esc(data.timezone)} · локальное время продавца</div><div class="chart-bars" style="margin-top:10px">${bars}</div><div class="section-title" style="margin-top:14px">По дням недели</div>${weekdays}<div class="muted">${esc(data.note)}</div>`;
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function loadSellerReviews(append) {
   const box = document.getElementById("seller-reviews-content"); if (!box) return;
+  const current = beginRead(box);
   if (!append) { state.sellerReviews = []; state.sellerReviewsCursor = null; }
   box.innerHTML = `<div class="muted">Загружаем отзывы Playerok…</div>`;
   try {
     const cursor = append ? state.sellerReviewsCursor : null;
     const data = await api(`/api/seller/reviews${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+    if (!current()) return;
     if (box !== document.getElementById("seller-reviews-content")) return;
     const unique = new Map((append ? state.sellerReviews : []).map(row => [row.id, row]));
     for (const row of data.items || []) if (row.id) unique.set(row.id, row);
@@ -206,6 +213,7 @@ export async function loadSellerReviews(append) {
     box.innerHTML = `${data.stale ? `<div class="muted">${esc(data.warning || "Показаны сохранённые отзывы; обновление API временно недоступно.")}</div>` : ""}${data.sync_status?.synced_at ? `<div class="muted">Последняя локальная синхронизация: ${esc(timestamp(data.sync_status.synced_at))}</div>` : ""}<div class="kpi-grid">${metric("Загружено опубликованных", number(state.sellerReviews.length))}${metric("Средняя оценка страницы", data.average_rating_page == null ? "—" : `${data.average_rating_page} / 5`)}</div>${data.invalid_rating_count ? `<div class="muted">В ${number(data.invalid_rating_count)} отзывах рейтинг не распознан; они не включены в среднюю оценку.</div>` : ""}${rows || `<div class="empty-state">Отзывы пока не вернулись из Playerok.</div>`}${state.sellerReviewsHasNext ? `<button id="seller-reviews-more" class="btn btn-quiet">Загрузить ещё</button>` : ""}`;
     document.getElementById("seller-reviews-more")?.addEventListener("click", () => loadSellerReviews(true));
    } catch (error) {
+    if (!current()) return;
     box.innerHTML = `<div class="error-panel">${esc(error.message)}${isTransientHttpError(error) ? " Повторите запрос позже." : ""}</div><button id="seller-reviews-retry" class="btn btn-quiet">Повторить загрузку отзывов</button>`;
     document.getElementById("seller-reviews-retry")?.addEventListener("click", () => loadSellerReviews(false));
   }
