@@ -76,16 +76,16 @@ export async function loadTeam() {
   try {
     const data = await api("/api/team");
     const members = data.members || [];
-    box.innerHTML = `<p class="muted">Добавляйте сотрудников по Telegram ID. Оператор может выполнять доступные магазину действия. Аналитик видит товары, продажи и состояние операций, но не может ничего менять.</p>
+    box.innerHTML = `<p class="muted">Добавляйте сотрудников по Telegram ID. Оператор может выполнять доступные магазину действия. Аналитик видит товары, продажи и состояние операций, но не может ничего менять. Приглашение начнёт действовать только после подтверждения самим сотрудником в его Telegram-аккаунте.</p>
       <div class="automation-form-grid"><input id="team-telegram-id" class="field" type="number" min="1" step="1" placeholder="Telegram ID сотрудника"><select id="team-role" class="field select-field"><option value="operator">Оператор</option><option value="analyst">Аналитик · только чтение</option></select></div>
-      <button id="team-add" class="btn" style="margin-top:9px">Добавить сотрудника</button>
-      <div class="section-note" style="margin-top:14px">Сотрудники</div>${members.length ? members.map((item) => `<div class="metric-row"><div><div class="metric-name">${esc(item.member_telegram_id)}</div><div class="muted">${item.role === "analyst" ? "Аналитик · только просмотр" : "Оператор · действия магазина"}</div></div><button class="btn btn-danger" data-team-remove="${number(item.id)}">Удалить</button></div>`).join("") : `<div class="empty-state">Сотрудников пока нет.</div>`}`;
+      <button id="team-add" class="btn" style="margin-top:9px">Пригласить сотрудника</button>
+      <div class="section-note" style="margin-top:14px">Сотрудники</div>${members.length ? members.map((item) => `<div class="metric-row"><div><div class="metric-name">${esc(item.member_telegram_id)}</div><div class="muted">${item.role === "analyst" ? "Аналитик · только просмотр" : "Оператор · действия магазина"}${item.consent_status === "pending" ? " · ожидает подтверждения" : item.consent_status === "declined" ? " · приглашение отклонено" : ""}</div></div><button class="btn btn-danger" data-team-remove="${number(item.id)}">Удалить</button></div>`).join("") : `<div class="empty-state">Сотрудников пока нет.</div>`}`;
     document.getElementById("team-add").addEventListener("click", async (event) => {
       const button = event.currentTarget; const raw = document.getElementById("team-telegram-id").value.trim();
       const memberId = Number(raw); const role = document.getElementById("team-role").value;
       if (!/^\d{1,20}$/.test(raw) || !Number.isSafeInteger(memberId) || memberId <= 0) { toast("Введите корректный Telegram ID."); return; }
       button.disabled = true;
-      try { const result = await api("/api/team", { method: "POST", body: { telegram_id: memberId, role } }); toast(result.message || "Сотрудник добавлен."); await loadTeam(); }
+      try { const result = await api("/api/team", { method: "POST", body: { telegram_id: memberId, role } }); toast(result.message || "Приглашение отправлено."); await loadTeam(); }
       catch (error) { toast(error.message); button.disabled = false; }
     });
     box.querySelectorAll("[data-team-remove]").forEach((button) => button.addEventListener("click", async () => {
@@ -95,7 +95,22 @@ export async function loadTeam() {
       catch (error) { toast(error.message); button.disabled = false; }
     }));
   } catch (error) {
-    box.innerHTML = `<div class="muted">${esc(error.message)} ${error.message?.includes("владельцем") ? "Командой может управлять только владелец магазина." : ""}</div>`;
+    if (String(error.message || "").includes("владельц")) {
+      box.innerHTML = `<div class="muted">${esc(error.message)} Командой может управлять только владелец магазина.</div>`;
+      return;
+    }
+    try {
+      const invites = (await api("/api/team/invites")).invites || [];
+      box.innerHTML = `<p class="muted">Входящие приглашения в команду. Доступ появится только после вашего подтверждения.</p>${invites.length ? invites.map((item) => `<div class="metric-row"><div><div class="metric-name">Магазин TG ${esc(item.owner_telegram_id)}</div><div class="muted">${item.role === "analyst" ? "Аналитик · только просмотр" : "Оператор · действия магазина"}</div></div><span><button class="btn" data-team-accept="${number(item.id)}">Принять</button> <button class="btn btn-quiet" data-team-decline="${number(item.id)}">Отклонить</button></span></div>`).join("") : `<div class="empty-state">Приглашений нет.</div>`}`;
+      const respond = async (id, accept) => {
+        try { const result = await api(`/api/team/invites/${id}`, { method: "POST", body: { accept } }); toast(result.message || "Готово."); await runAppAction("bootstrap"); }
+        catch (error) { toast(error.message); }
+      };
+      box.querySelectorAll("[data-team-accept]").forEach((button) => button.addEventListener("click", () => respond(button.dataset.teamAccept, true)));
+      box.querySelectorAll("[data-team-decline]").forEach((button) => button.addEventListener("click", () => respond(button.dataset.teamDecline, false)));
+    } catch (_) {
+      box.innerHTML = `<div class="muted">${esc(error.message)} ${error.message?.includes("владельцем") ? "Командой может управлять только владелец магазина." : ""}</div>`;
+    }
   }
 }
 

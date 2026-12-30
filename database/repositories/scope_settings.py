@@ -67,11 +67,12 @@ class ScopeSettingsMixin:
     def team_members_list(self) -> list[dict]:
         with self._db.tx(write=False) as c:
             return [dict(row) for row in c.execute(
-                "SELECT id,member_telegram_id,role,created_at,updated_at FROM team_members "
-                "WHERE owner_user_id=? ORDER BY created_at DESC,id DESC", (self.user_id,)
+                "SELECT id,member_telegram_id,role,consent_status,accepted_at,created_at,updated_at "
+                "FROM team_members WHERE owner_user_id=? ORDER BY created_at DESC,id DESC", (self.user_id,)
             )]
 
     def team_member_add(self, member_telegram_id: int, role: str) -> dict | None:
+        """Create or refresh a pending invitation; access starts only after consent."""
         if isinstance(member_telegram_id, bool) or int(member_telegram_id) <= 0:
             raise ValueError("Некорректный Telegram ID сотрудника.")
         if role not in {"operator", "analyst"}:
@@ -81,19 +82,38 @@ class ScopeSettingsMixin:
             owner = c.execute("SELECT telegram_id, id AS user_id FROM users WHERE id=?", (self.user_id,)).fetchone()
             if owner is None or int(owner["telegram_id"]) == int(member_telegram_id):
                 raise ValueError("Нельзя добавить владельца как сотрудника.")
-            try:
-                c.execute(
-                    "INSERT INTO team_members(owner_user_id,member_telegram_id,role,created_at,updated_at) "
-                    "VALUES (?,?,?,?,?) ON CONFLICT(member_telegram_id) DO UPDATE SET "
-                    "role=excluded.role,updated_at=excluded.updated_at "
-                    "WHERE team_members.owner_user_id=excluded.owner_user_id",
-                    (self.user_id, int(member_telegram_id), role, now, now),
-                )
-            except sqlite3.IntegrityError:
-                return None
+            personal = c.execute("SELECT id AS user_id FROM users WHERE telegram_id=?", (int(member_telegram_id),)).fetchone()
+            if personal is not None:
+                if self._repo.user_has_personal_account(int(personal["user_id"])):
+                    raise ValueError("У этого Telegram ID уже есть собственный аккаунт продавца.")
+            existing = c.execute(
+                "SELECT id,owner_user_id,consent_status FROM team_members WHERE member_telegram_id=?",
+                (int(member_telegram_id),),
+            ).fetchone()
+            if existing is not None:
+                if int(existing["owner_user_id"]) != self.user_id and existing["consent_status"] == "accepted":
+                    return None
+                # Same owner re-invites (or an unaccepted invitation from another shop is
+                # replaced): consent is reset, so no previous acceptance is inherited.
+                changed = c.execute(
+                    "UPDATE team_members SET owner_user_id=?,member_telegram_id=?,role=?,"
+                    "consent_status='pending',accepted_at=NULL,created_at=?,updated_at=? WHERE id=?",
+                    (self.user_id, int(member_telegram_id), role, now, now, int(existing["id"])),
+                ).rowcount
+                if changed != 1:
+                    return None
+            else:
+                try:
+                    c.execute(
+                        "INSERT INTO team_members(owner_user_id,member_telegram_id,role,"
+                        "consent_status,accepted_at,created_at,updated_at) VALUES (?,?,?,'pending',NULL,?,?)",
+                        (self.user_id, int(member_telegram_id), role, now, now),
+                    )
+                except sqlite3.IntegrityError:
+                    return None
             row = c.execute(
-                "SELECT id,member_telegram_id,role,created_at,updated_at FROM team_members "
-                "WHERE owner_user_id=? AND member_telegram_id=?",
+                "SELECT id,member_telegram_id,role,consent_status,accepted_at,created_at,updated_at "
+                "FROM team_members WHERE owner_user_id=? AND member_telegram_id=? AND consent_status='pending'",
                 (self.user_id, int(member_telegram_id)),
             ).fetchone()
             return dict(row) if row else None

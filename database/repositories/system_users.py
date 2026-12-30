@@ -71,15 +71,80 @@ class RepositoryUsersMixin:
             return _user(r) if r else None
 
     def find_team_member_by_telegram_id(self, telegram_id: int) -> dict | None:
-        """Resolve an explicitly-added staff identity to its owner; no client-supplied owner ID."""
+        """Resolve an accepted staff identity to its owner; no client-supplied owner ID.
+
+        Pending/declined invitations never grant access, and legacy rows migrated by
+        migration 048 start as pending until the invited account explicitly accepts.
+        """
         with self.db.tx(write=False) as c:
             row = c.execute(
                 "SELECT tm.owner_user_id,tm.role,u.status AS owner_status "
                 "FROM team_members tm JOIN users u ON u.id=tm.owner_user_id "
-                "WHERE tm.member_telegram_id=?",
+                "WHERE tm.member_telegram_id=? AND tm.consent_status='accepted'",
                 (int(telegram_id),),
             ).fetchone()
             return dict(row) if row else None
+
+    def pending_team_invites(self, telegram_id: int) -> list[dict]:
+        """Pending invitations addressed to this Telegram account."""
+        with self.db.tx(write=False) as c:
+            rows = c.execute(
+                "SELECT tm.id,tm.owner_user_id,tm.member_telegram_id,tm.role,tm.consent_status,"
+                "tm.created_at,u.telegram_id AS owner_telegram_id,u.status AS owner_status "
+                "FROM team_members tm JOIN users u ON u.id=tm.owner_user_id "
+                "WHERE tm.member_telegram_id=? AND tm.consent_status='pending' "
+                "ORDER BY tm.created_at DESC,tm.id DESC",
+                (int(telegram_id),),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def respond_team_invite(self, telegram_id: int, invite_id: int, accept: bool) -> dict | None:
+        """Accept or decline an invitation only from the invited Telegram account.
+
+        The caller must already have verified ``telegram_id`` via Telegram initData/update.
+        Existing personal seller accounts are refused at accept time as well as at invite
+        time, so an invitation can never rebind or shadow their account.
+        """
+        now = self.now_iso()
+        with self.db.tx() as c:
+            row = c.execute(
+                "SELECT id,owner_user_id,member_telegram_id,role,consent_status "
+                "FROM team_members WHERE id=? AND member_telegram_id=? AND consent_status='pending'",
+                (int(invite_id), int(telegram_id)),
+            ).fetchone()
+            if row is None:
+                return None
+            if accept:
+                personal = c.execute("SELECT id FROM users WHERE telegram_id=?", (int(telegram_id),)).fetchone()
+                if personal is not None and self._user_has_personal_account(c, int(personal["id"])):
+                    raise ValueError("У этого Telegram ID уже есть собственный аккаунт продавца.")
+            status = "accepted" if accept else "declined"
+            changed = c.execute(
+                "UPDATE team_members SET consent_status=?, accepted_at=?, updated_at=? "
+                "WHERE id=? AND member_telegram_id=? AND consent_status='pending'",
+                (status, now if accept else None, now, int(invite_id), int(telegram_id)),
+            ).rowcount
+            if changed != 1:
+                return None
+            updated = c.execute(
+                "SELECT id,owner_user_id,member_telegram_id,role,consent_status,accepted_at,updated_at "
+                "FROM team_members WHERE id=?",
+                (int(invite_id),),
+            ).fetchone()
+            return dict(updated) if updated else None
+
+    def user_has_personal_account(self, user_id: int) -> bool:
+        with self.db.tx(write=False) as c:
+            return self._user_has_personal_account(c, int(user_id))
+
+    @staticmethod
+    def _user_has_personal_account(conn: sqlite3.Connection, user_id: int) -> bool:
+        """True when this user already has their own subscription or Playerok connection."""
+        if conn.execute("SELECT 1 FROM subscriptions WHERE user_id=? LIMIT 1", (user_id,)).fetchone():
+            return True
+        return conn.execute(
+            "SELECT 1 FROM playerok_connections WHERE user_id=? LIMIT 1", (user_id,)
+        ).fetchone() is not None
 
     def get_user(self, user_id: int) -> User | None:
         with self.db.tx(write=False) as c:

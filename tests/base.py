@@ -48,3 +48,12 @@ class Base(unittest.TestCase):
         if not scope.set_connection_status(connection.id, "active", account_id):
             raise AssertionError("Не удалось создать тестовое подключение Playerok")
         return connection.id
+
+    def accept_team_invite(self, member_telegram_id: int, owner_user_id: int | None = None) -> dict:
+        """Подтверждает ожидающее приглашение от имени приглашённого Telegram ID."""
+        invites = self.repo.pending_team_invites(int(member_telegram_id))
+        if owner_user_id is not None:
+            invites = [row for row in invites if int(row["owner_user_id"]) == int(owner_user_id)]
+        if not invites:
+            raise AssertionError("Ожидающее приглашение не найдено")
+        return self.repo.respond_team_invite(int(member_telegram_id), int(invites[0]["id"]), True)

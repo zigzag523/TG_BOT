@@ -1095,6 +1095,41 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             raise AccessDenied("team_owner_only", "Управлять командой может только владелец магазина.")
         return {"members": ctx.scope.team_members_list()}
 
+    def team_pending_invites(self, telegram_id: int) -> list[dict]:
+        """Invitations addressed to this Telegram account (content is server-derived)."""
+        return self.repo.pending_team_invites(int(telegram_id))
+
+    def team_invite_respond(self, telegram_id: int, invite_id: int, accept: bool) -> Reply:
+        """Accept/decline only an invitation addressed to the caller's Telegram ID."""
+        try:
+            invite_id = int(invite_id)
+            if invite_id <= 0:
+                raise ValueError
+            result = self.repo.respond_team_invite(int(telegram_id), invite_id, bool(accept))
+        except (TypeError, ValueError) as error:
+            return Reply(f"🚫 {error}" if str(error) else "Некорректное приглашение.")
+        if result is None:
+            return Reply("Приглашение не найдено, уже обработано или относится к другому Telegram ID.")
+        if accept:
+            try:
+                self.repo.log(result["owner_user_id"], "team_invite_accept", "ok",
+                              f"member={int(telegram_id)};role={result['role']}")
+            except Exception as error:  # noqa: BLE001 — аудит не должен отменять согласие
+                log.warning("team_invite_accept_log: %s", type(error).__name__)
+            return Reply("✅ Приглашение принято. Откройте меню заново, чтобы войти в магазин команды.")
+        return Reply("Приглашение отклонено. Доступ не выдан.")
+
+    def miniapp_team_invites(self, telegram_id: int) -> dict:
+        """Pending invitations for the signed Mini App user."""
+        self.users.register(int(telegram_id))
+        return {"invites": self.team_pending_invites(telegram_id)}
+
+    def miniapp_team_invite_respond(self, telegram_id: int, invite_id: int, accept: bool) -> dict:
+        reply = self.team_invite_respond(telegram_id, invite_id, accept)
+        if reply.text.startswith("🚫"):
+            raise ValueError(reply.text.lstrip("🚫 ").strip() or "invalid_invite")
+        return {"accepted": bool(accept), "message": reply.text}
+
     def miniapp_team_add(self, telegram_id: int, member_telegram_id: int, role: str) -> dict:
         ctx = self.perms.authorize_basic(telegram_id)
         if ctx.team_role is not None:
@@ -1104,8 +1139,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         member = ctx.scope.team_member_add(member_telegram_id, role)
         if member is None:
             raise ValueError("Этот Telegram ID уже привязан к другой команде или не удалось добавить сотрудника.")
-        ctx.scope.log("team_member_add", "ok", f"member={int(member_telegram_id)};role={role}")
-        return {"member": member, "message": "Сотрудник добавлен. Доступ появится после открытия Mini App из Telegram."}
+        ctx.scope.log("team_member_invite", "ok", f"member={int(member_telegram_id)};role={role}")
+        return {"member": member,
+                "message": "Приглашение отправлено. Сотрудник получит доступ только после подтверждения в своём Telegram-аккаунте."}
 
     def miniapp_team_remove(self, telegram_id: int, member_id: int) -> dict:
         ctx = self.perms.authorize_basic(telegram_id)
@@ -1158,7 +1194,17 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             text = "🤖 Добро пожаловать в Playerok Assistant!\nУ вас нет активной подписки. Активируйте код: /activate КОД"
         else:
             text = f"🤖 Playerok Assistant. Ваш тариф: {ctx.plan.value}."
-        return Reply(text, self._menu(ctx))
+        menu = list(self._menu(ctx))
+        invites = self.team_pending_invites(telegram_id) if not ctx.is_owner and ctx.team_role is None else []
+        if invites:
+            lines = ["", "✉️ Входящие приглашения в команду:"]
+            for invite in invites[:5]:
+                lines.append(f"• магазин TG {invite['owner_telegram_id']} · роль {invite['role']}")
+                menu.append((f"✅ Принять приглашение #{invite['id']}", f"m:team:accept:{invite['id']}"))
+                menu.append((f"❌ Отклонить #{invite['id']}", f"m:team:decline:{invite['id']}"))
+            lines.append("Доступ появится только после вашего согласия.")
+            text += "\n".join(lines)
+        return Reply(text, tuple(menu))
 
     def help_text(self) -> Reply:
         return Reply("📖 Команды:\n/start — меню\n/health — состояние операций\n/operation_log — журнал событий\n/activate КОД — активировать подписку\n"
