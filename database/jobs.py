@@ -27,6 +27,30 @@ def _iso(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+MAX_RESULT_CHARS = 20_000
+
+
+def _encode_result(result: Any) -> str:
+    """Сериализует результат так, чтобы усечение никогда не ломало JSON."""
+    try:
+        encoded = json.dumps(result, ensure_ascii=False)
+    except (TypeError, ValueError):
+        encoded = json.dumps({"message": str(result)[:2000]}, ensure_ascii=False)
+    if len(encoded) <= MAX_RESULT_CHARS:
+        return encoded
+    if isinstance(result, dict):
+        compact = {str(key)[:64]: (value[:500] if isinstance(value, str) else value)
+                   for key, value in list(result.items())[:40]
+                   if isinstance(value, (str, int, float, bool, type(None)))}
+    else:
+        compact = {"message": str(result)[:500]}
+    compact["truncated"] = True
+    encoded = json.dumps(compact, ensure_ascii=False)
+    if len(encoded) <= MAX_RESULT_CHARS:
+        return encoded
+    return json.dumps({"truncated": True, "message": str(result)[:500]}, ensure_ascii=False)
+
+
 class MiniAppJobStore:
     """Persisted Mini App jobs with lease-based protection against double execution."""
 
@@ -77,16 +101,22 @@ class MiniAppJobStore:
                 (bounded, self._now(), self._lease_until(self._clock()), str(job_id)),
             ).rowcount == 1
 
+    def touch(self, job_id: str) -> bool:
+        """Продлевает lease активного задания (heartbeat)."""
+        with self.db.tx() as conn:
+            return conn.execute(
+                "UPDATE miniapp_jobs SET updated_at = ?, lease_until = ?"
+                " WHERE job_id = ? AND status = 'running'",
+                (self._now(), self._lease_until(self._clock()), str(job_id)),
+            ).rowcount == 1
+
     def finish(self, job_id: str, status: str, result: dict[str, Any] | None = None,
                error_code: str | None = None) -> bool:
         if status not in TERMINAL_STATUSES:
             raise ValueError("Недопустимый конечный статус задания")
         payload = None
         if result is not None:
-            try:
-                payload = json.dumps(result, ensure_ascii=False)[:20_000]
-            except (TypeError, ValueError):
-                payload = json.dumps({"message": str(result)[:2000]}, ensure_ascii=False)
+            payload = _encode_result(result)
         with self.db.tx() as conn:
             return conn.execute(
                 "UPDATE miniapp_jobs SET status = ?, result_json = ?, error_code = ?, progress = 100,"
@@ -144,11 +174,12 @@ class MiniAppJobStore:
         return self._row(row) if row else None
 
     def find_running(self, telegram_id: int, action: str) -> dict[str, Any] | None:
+        now = self._now()
         with self.db.tx(write=False) as conn:
             row = conn.execute(
                 "SELECT * FROM miniapp_jobs WHERE telegram_id = ? AND action = ? AND status = 'running'"
-                " ORDER BY created_at DESC LIMIT 1",
-                (int(telegram_id), str(action)),
+                " AND lease_until IS NOT NULL AND lease_until > ? ORDER BY created_at DESC LIMIT 1",
+                (int(telegram_id), str(action), now),
             ).fetchone()
         return self._row(row) if row else None
 
@@ -163,6 +194,17 @@ class MiniAppJobStore:
                 ).fetchone()
         return int(row["n"] or 0)
 
+    def count_running_pair(self, telegram_id: int) -> tuple[int, int]:
+        """(всего активных, активных у пользователя) одним запросом."""
+        with self.db.tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS total,"
+                " SUM(CASE WHEN telegram_id = ? THEN 1 ELSE 0 END) AS own"
+                " FROM miniapp_jobs WHERE status = 'running'",
+                (int(telegram_id),),
+            ).fetchone()
+        return int(row["total"] or 0), int(row["own"] or 0)
+
     def recent(self, telegram_id: int, limit: int = 10) -> list[dict[str, Any]]:
         bounded = min(20, max(1, int(limit)))
         with self.db.tx(write=False) as conn:
@@ -175,9 +217,12 @@ class MiniAppJobStore:
                  "status": str(row["status"])[:16], "created_at": row["created_at"]} for row in rows]
 
     def held_lease(self, job_id: str, telegram_id: int) -> bool:
-        """True — задание всё ещё считается активным и не должно запускаться повторно."""
+        """True — задание всё ещё активно: running и lease не истёк."""
         job = self.get(telegram_id, job_id)
-        return bool(job and job["status"] == "running")
+        if not job or job["status"] != "running":
+            return False
+        lease = str(job.get("lease_until") or "")
+        return bool(lease) and lease > self._now()
 
     @staticmethod
     def _row(row) -> dict[str, Any]:

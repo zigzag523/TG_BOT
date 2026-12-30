@@ -86,6 +86,44 @@ class MiniAppJobStoreTests(Base):
         self.store.create("job-2", A, "relist", connection_id=other)
         self.assertEqual(self.store.count_running(A), 2)
 
+    def test_expired_lease_is_not_considered_running(self):
+        self.store.create("job-lease", A, "relist")
+        self.assertEqual(self.store.find_running(A, "relist")["job_id"], "job-lease")
+        self.assertTrue(self.store.held_lease("job-lease", A))
+        self.now += timedelta(seconds=901)
+        self.assertIsNone(self.store.find_running(A, "relist"))
+        self.assertFalse(self.store.held_lease("job-lease", A))
+
+    def test_large_result_is_truncated_to_valid_json(self):
+        self.store.create("job-big", A, "relist")
+        payload = {"message": "x" * 50_000, "items": [{"id": i} for i in range(5000)], "success": True}
+        self.assertTrue(self.store.finish("job-big", "succeeded", payload))
+        job = self.store.get(A, "job-big")
+        self.assertIsInstance(job["result"], dict)
+        self.assertTrue(job["result"].get("truncated"))
+        self.assertEqual(job["status"], "succeeded")
+
+    def test_different_idempotency_keys_are_not_merged(self):
+        manager = MiniAppJobManager(store=self.store)
+
+        async def scenario():
+            release = asyncio.Event()
+
+            async def runner():
+                await release.wait()
+                return {"message": "ok"}
+
+            first = manager.start(A, "promotion_purchase", runner, idempotency_key="req-A")
+            second = manager.start(A, "promotion_purchase", runner, idempotency_key="req-B")
+            release.set()
+            await asyncio.sleep(0.02)
+            await manager.close()
+            return first, second
+
+        first, second = asyncio.run(scenario())
+        self.assertNotEqual(first["job_id"], second["job_id"])
+        self.assertTrue(first["reused"] is False and second["reused"] is False)
+
 
 class MiniAppJobManagerPersistenceTests(Base):
     def setUp(self):
