@@ -259,7 +259,11 @@ class ListingOpsMixin:
                 if definition["required"] and not value.strip():
                     raise ValueError(f"Заполните обязательное поле «{definition['label']}».")
                 if value.strip():
-                    selected_data_fields.append({**definition, "value": value})
+                    # The workbook is downloaded later through a short-lived capability URL
+                    # that Telegram Android fetches without initData. Never copy seller-entered
+                    # item data (logins/passwords and other ITEM_DATA) into that file: keep the
+                    # field definitions and leave the value empty so the seller fills it in Excel.
+                    selected_data_fields.append({**definition, "value": ""})
 
             prefill = {
                 "game_name": str(game.get("name") or game.get("title") or ""),
