@@ -226,6 +226,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self._local_previews: dict[tuple, tuple] = {}
         self._miniapp_bulk_promotion_pending: dict[str, dict] = {}  # платное массовое продвижение: одноразовый preview, TTL 5 минут
         self._miniapp_promotion_pending: dict[str, dict] = {}  # одиночное платное продвижение: одноразовый preview, TTL 5 минут
+        self._kosell_confirmation_pending: dict[str, dict] = {}  # платные действия KOSell: одноразовый preview, TTL 5 минут
         # Полезная нагрузка подтверждений хранится зашифрованно в SecretStore;
         # в памяти остаётся только краткоживущий lock от двойного callback.
         self._excel_running: set[str] = set()
