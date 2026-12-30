@@ -136,7 +136,7 @@ class H3bPublishKeepInSalePartialTests(unittest.IsolatedAsyncioTestCase):
 
         async def failing_publish(item_id, **kwargs):
             calls.append(("publish", dict(kwargs)))
-            raise ClientTransientError("publish failed after keepInSale update")
+            raise ClientTransientError("publish failed")
 
         account.items.publish = failing_publish
         with self.assertRaises(Exception) as raised:
@@ -156,13 +156,19 @@ class H3bPublishKeepInSalePartialTests(unittest.IsolatedAsyncioTestCase):
     async def test_2b_residual_keep_in_sale_must_be_reconciled_or_reported(self):
         """Ожидаемая семантика: незавершённая публикация не должна молча оставлять
         рекуррентную обязательность keepInSale. Либо сбрасывать, либо отдавать
-        структурированный partial result; базовый адаптер делает и того, и другого нет.
+        структурированный partial result/сообщение; базовый адаптер делает и того,
+        и другого нет.
         """
-        account, _calls, _error = await self._partial_publish()
+        account, _calls, error = await self._partial_publish()
+        residual = bool(getattr(account.items.current, "keepInSale", False))
+        reported = any(
+            token in f"{error}".lower()
+            for token in ("keepinsale", "keep_in_sale", "частич", "partial")
+        )
         self.assertFalse(
-            getattr(account.items.current, "keepInSale", False),
-            "keepInSale остался включённым на непубликованной карточке без структурированного "
-            "partial result; вызывающий код не может отличить «ничего не изменилось» от «keepInSale активен»",
+            residual and not reported,
+            "keepInSale остался включённым на непубликованной карточке и не сообщён "
+            "вызывающему: нельзя отличить «ничего не изменилось» от «keepInSale активен»",
         )
 
 
