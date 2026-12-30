@@ -126,5 +126,46 @@ class TestTeamInviteConsent(Base):
         self.assertEqual(self.perms.authorize_basic(771206).team_role, "operator")
 
 
+class TestRoleAndTariffGuards(Base):
+    """P2-1: read-only analyst and missing SALES_STATS cannot change shared settings."""
+
+    def _service(self):
+        service = object.__new__(BotService)
+        service.perms = self.perms
+        service.users = self.users
+        service.repo = self.repo
+        service.config = self.config
+        service._ctx = lambda telegram_id: self.perms.authorize_basic(telegram_id)
+        return service
+
+    def test_analyst_cannot_change_digest_or_notification_settings(self):
+        self.give(A, Plan.ULTRA)
+        owner = self.perms.authorize_basic(A)
+        owner.scope.team_member_add(771300, "analyst")
+        self.accept_team_invite(771300, owner.user_id)
+        service = self._service()
+        before = self.scope(A).get_settings()
+
+        reply = asyncio.run(service.digest_set(771300, "off"))
+        self.assertIn("🚫", reply.text)
+        self.assertIn("только владельцу", reply.text)
+        with self.assertRaises(AccessDenied) as denied:
+            asyncio.run(service.miniapp_update_notification_settings(771300, {"radar": False}))
+        self.assertEqual(denied.exception.code, "team_role_restricted")
+        self.assertEqual(self.scope(A).get_settings(), before)
+
+    def test_timezone_requires_sales_stats_tariff(self):
+        self.users.register(771301)  # active personal row, no subscription / no SALES_STATS
+        service = self._service()
+        with self.assertRaises(AccessDenied) as denied:
+            asyncio.run(service.miniapp_update_notification_settings(
+                771301, {"timezone": "Asia/Bishkek"}))
+        self.assertEqual(denied.exception.code, "no_subscription")
+        reply = asyncio.run(service.digest_set(771301, "off"))
+        self.assertIn("🚫", reply.text)
+        self.assertNotIn("stats_timezone", self.repo.scope(
+            self.repo.find_user_by_telegram_id(771301).id).get_settings())
+
+
 if __name__ == "__main__":
     unittest.main()
