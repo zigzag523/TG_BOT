@@ -140,10 +140,13 @@ class TestMultiAccount(Base):
         self.assertEqual(s2.get_deal_by_playerok_id("same-deal").item_name, "Shop 2")
         self.assertEqual(s1.record_deal("same-deal", "PAID", "Shop 1", 100), "duplicate")
 
-        s1.items_cache_upsert([{"id": "same-item", "name": "Shop 1", "status": "APPROVED", "approval_date": "2026-11-01T00:00:00Z"}])
+        s1.items_cache_upsert([{"id": "same-item", "name": "Shop 1", "photo_url": "https://cdn.playerok.com/a.jpg",
+                                "status": "APPROVED", "approval_date": "2026-11-01T00:00:00Z"}])
         s2.items_cache_upsert([{"id": "same-item", "name": "Shop 2", "status": "EXPIRED", "approval_date": "2026-11-02T00:00:00Z"}])
         self.assertEqual(s1.items_cache_old("APPROVED", "2099-01-01T00:00:00Z", 10)[0]["name"], "Shop 1")
         self.assertEqual(s2.items_cache_old("EXPIRED", "2099-01-01T00:00:00Z", 10)[0]["name"], "Shop 2")
+        self.assertEqual(s1.items_cache_list()[0]["photo_url"], "https://cdn.playerok.com/a.jpg")
+        self.assertIsNone(s2.items_cache_list()[0]["photo_url"])
         self.assertEqual(s1.items_cache_names(["same-item"]), {"same-item": "Shop 1"})
         self.assertEqual(s2.items_cache_search("SHOP", 10)[0]["name"], "Shop 2")
         self.assertEqual(s1.items_cache_search("shop 2", 10), [])

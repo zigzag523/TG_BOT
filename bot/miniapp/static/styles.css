@@ -2382,3 +2382,37 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
 #heatmap-content .chart-bars-hours .chart-bar-wrap .chart-label { visibility:visible;font-size:11px; }
 .studio-plot-svg { pointer-events:none; }
 .studio-plot-points { z-index:1; }
+
+/* Consistent Studio picker in dynamically rendered forms, native control remains authoritative. */
+.studio-value-trigger { width:100%;min-width:0;justify-content:space-between;text-align:left;white-space:normal;font-weight:600; }
+.studio-value-trigger > span { min-width:0;overflow-wrap:anywhere; }
+.studio-value-trigger > svg { flex:0 0 16px; }
+.studio-period-option[hidden] { display:none!important; }
+.studio-select-search { position:sticky;top:0;z-index:1;background:var(--surface); }
+.studio-period-option { min-height:48px; padding:9px 12px; }
+.field-row .studio-value-trigger,.toolbar .studio-value-trigger { flex:1 1 140px;width:auto; }
+.bulk-form .studio-value-trigger { width:100%; }
+
+/* Less vertical space in competitor forms, without shrinking touch targets. */
+.competitor-compact .field,.competitor-compact .studio-value-trigger,.competitor-compact .btn { min-height:44px;padding:7px 10px;font-size:14px; }
+.competitor-compact .field-row { display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;align-items:center; }
+.competitor-compact .field-row .btn { width:auto; }
+.competitor-compact .competitor-threshold { grid-template-columns:minmax(0,1fr) 80px; }
+.competitor-compact .competitor-grid { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px; }
+.competitor-compact .competitor-grid label { min-width:0;display:grid;gap:4px;font-size:12px;color:var(--muted);margin:0; }
+.competitor-compact .competitor-wide { grid-column:1/-1;min-width:0; }
+.competitor-compact .competitor-grid .field { width:100%; }
+.competitor-compact .competitor-advanced { margin-top:10px; }
+.compact-ranking { padding:9px 12px; }
+.compact-ranking-row { display:grid;grid-template-columns:24px minmax(0,1fr) auto;align-items:center;gap:3px 8px;padding:8px 0;border-bottom:1px solid var(--stroke); }
+.compact-ranking-row:last-child { border-bottom:0; }
+.compact-rank,.compact-ranking-value span { font-size:11px;color:var(--muted); }
+.compact-ranking-value { display:grid;text-align:right; }
+.compact-ranking-row .analytics-item-copy strong { font-size:13px;overflow-wrap:anywhere; }
+.compact-ranking-row .muted { font-size:11px;line-height:1.35; }
+.compact-rank-detail { grid-column:2/-1; }
+.compact-money-row { padding:8px 0;gap:8px; }
+.compact-money-row strong,.compact-money-total strong { white-space:nowrap; }
+.compact-money-total { border-radius:10px;background:var(--accent-soft);padding:10px 8px;margin:5px 0;gap:8px;font-weight:700; }
+.compact-finance-details { margin-top:7px; }
+.crm-head .tag[hidden] { display:none!important; }

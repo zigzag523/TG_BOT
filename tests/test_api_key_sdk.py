@@ -56,6 +56,29 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.sdk.ws._init_params()["Authorization"], "Bearer " + KEY)
         self.assertTrue({"viewer", "viewerBalance", "MyItemsWithMetrics", "DealsWithUpdatedAt", "Chats"} <= set(calls))
 
+    async def test_item_photos_are_owned_and_from_playerok(self):
+        from PlayerokAPI.types import ItemProfile
+        from playerok.client import _item_dict
+
+        url = "https://cdn.playerok.com/items/1.jpg?size=small&v=1"
+        own = {"id": "i", "user": {"id": "seller"}, "attachment": {"url": url}}
+        self.assertEqual(_item_dict(ItemProfile.from_dict(own))["photo_url"], url)
+        for bad in ("http://playerok.com/i", "https://playerok.com.evil.org/i", "https://playerok.com@evil.org/i",
+                    "javascript:alert(1)", "https://127.0.0.1/i", 'https://playerok.com/i" onclick="x'):
+            self.assertIsNone(_item_dict({"attachment": {"url": bad}}).get("photo_url"))
+
+        async def send(request, **kwargs):
+            other = {**own, "id": "other", "user": {"id": "stranger"}}
+            page = {"edges": [{"node": own}, {"node": other}], "pageInfo": {"hasNextPage": False}}
+            return httpx.Response(200, request=request, json={"data": {
+                "viewer": {"id": "seller"}, "items": page,
+                "item": {"id": "i", "user": {"id": "seller"}, "attachments": [{"url": url}]}}})
+
+        with patch.object(self.sdk.http.client, "send", send):
+            rows = (await self.client.list_my_items(None, None))["items"]
+            self.assertEqual([(r["id"], r["photo_url"]) for r in rows], [("i", url)])
+            self.assertEqual((await self.client.get_item("i"))["photo_url"], url)
+
     async def test_detail_preserves_own_counters(self):
         async def send(request, **kwargs):
             return httpx.Response(200, request=request, json={"data": {
@@ -419,7 +442,7 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
 
 
 class TestMaskedOldItem(ServiceBase):
-    def test_confirm_recreate_explains_manual_replacement_without_marketplace_writes(self):
+    def test_preview_recreate_explains_manual_replacement_without_marketplace_writes(self):
         self.give(A, Plan.ULTRA)
         item_id = "00000000-0000-4000-8000-000000000001"
         self.svc.recreate = RecreateService(nosleep, clock=lambda: self.now)
@@ -460,14 +483,14 @@ class TestMaskedOldItem(ServiceBase):
                     self.assertEqual(snapshot["attributes"], {"region": "eu"})
                     self.assertEqual(snapshot["fields"], [{"fieldId": "other", "value": "EU"}])
                     preview = await self.svc.miniapp_recreate_preview(A)
-                    self.assertTrue(preview["can_confirm"])
-                    result = await self.svc.miniapp_recreate_confirm(A, preview["confirmation_token"])
-                self.assertFalse(result["success"])
-                self.assertIn("Пропущено: 1", result["message"])
-                self.assertIn("Playerok скрыл данные для выдачи", result["message"])
-                self.assertIn("Пересоздать товары из Excel", result["message"])
-                self.assertIn("подтвердите", result["message"])
-                self.assertNotIn("••••", result["message"])
+                    self.assertFalse(preview["can_confirm"])
+                    self.assertEqual(preview["confirmation_token"], "")
+                    with self.assertRaisesRegex(ValueError, "recreate_preview_missing"):
+                        await self.svc.miniapp_recreate_confirm(A, preview["confirmation_token"])
+                self.assertIn("Playerok скрыл данные для выдачи", preview["message"])
+                self.assertIn("Замена из Excel", preview["message"])
+                self.assertIn("старая карточка сохранена", preview["message"])
+                self.assertNotIn("••••", preview["message"])
                 self.assertIsNone(ctx.scope.recreate_get(item_id))
                 self.assertEqual(set(queries), {"viewer", "Item"})
             finally:

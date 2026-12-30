@@ -26,6 +26,26 @@ class TestRecreateOldPreviewAndConfirm(ServiceBase):
             self.assertIn(word, self.run_(self.svc.recreate_old_preview(B, raw)).text)
         self.assertEqual({row["result"] for row in self.logs(B) if row["operation"] == "recreate_old_preview"}, {"fail"})
 
+    def test_masked_copy_preflight_never_offers_confirmation(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        self.give(B, Plan.ULTRA)
+        self.connect_test_account(B)
+        ctx = self.svc.perms.authorize(B, Feature.RECREATE_ITEMS)
+        client = SimpleNamespace(get_recreate_snapshot=AsyncMock(return_value={
+            "masked": True, "blockers": ["hidden"], "data_fields": ["SECRET_DO_NOT_RETURN"]
+        }))
+        self.svc._api = AsyncMock(return_value=(ctx, ctx.scope.connection_id, client))
+        self.svc.recreate.find_older_than = AsyncMock(return_value=([
+            {"id": "old", "name": "Old", "approval_date": "2025-01-01", "remaining_days": 1}
+        ], 1, False))
+        result = self.run_(self.svc.miniapp_recreate_preview(B))
+        self.assertFalse(result["can_confirm"])
+        self.assertIn("скрыл данные", result["message"])
+        self.assertNotIn("SECRET_DO_NOT_RETURN", result["message"])
+        self.assertNotIn(B, self.svc._recreate_old_pending)
+        client.get_recreate_snapshot.assert_awaited_once_with("old")
+
     def test_confirm_is_single_shot_and_log_never_raises(self):
         self.give(B, Plan.ULTRA)
         self.svc._recreate_old_pending[B] = {"user_id": 0, "connection_id": 0, "items": [], "expires_at": time.monotonic() + 60}

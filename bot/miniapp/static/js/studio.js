@@ -1,5 +1,5 @@
 /** Presentation-only controls. Native select values and existing change handlers remain authoritative. */
-import { tg } from "./core.js?v=144";
+import { state, tg } from "./core.js?v=144";
 
 export function studioIcon(name) {
   // Only call with internal, constant symbol names.
@@ -38,6 +38,7 @@ export function initStudioTheme() {
 let activeTrigger = null;
 let activeSelect = null;
 let closing = false;
+const selectControls = new WeakMap();
 
 function closePeriodDialog() {
   const dialog = document.getElementById("studio-period-dialog");
@@ -65,13 +66,27 @@ function closePeriodDialog() {
 function openPeriodDialog(select, trigger, label) {
   const dialog = document.getElementById("studio-period-dialog");
   const options = document.getElementById("studio-period-options");
-  if (!dialog || !options || closing || dialog.open || !select.isConnected) return;
+  if (!dialog || !options || closing || dialog.open || !select.isConnected || select.disabled) return;
   activeTrigger = trigger;
   activeSelect = select;
   document.getElementById("studio-period-title").textContent = label;
   options.replaceChildren();
-  for (const option of select.options) {
-    if (option.hidden || option.disabled) continue;
+  const choices = Array.from(select.options).filter(option =>
+    !option.hidden && !option.disabled && !option.closest?.("optgroup")?.disabled);
+  const rendered = [];
+  if (choices.length > 10) {
+    const search = document.createElement("input");
+    search.type = "search";
+    search.className = "field studio-select-search";
+    search.placeholder = "Найти вариант";
+    search.setAttribute("aria-label", "Найти вариант");
+    search.addEventListener("input", () => {
+      const query = search.value.trim().toLocaleLowerCase("ru");
+      for (const [item,button] of rendered) button.hidden = !item.textContent.toLocaleLowerCase("ru").includes(query);
+    });
+    options.appendChild(search);
+  }
+  for (const option of choices) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "studio-period-option";
@@ -85,7 +100,9 @@ function openPeriodDialog(select, trigger, label) {
     check.textContent = selected ? "✓" : "";
     button.append(text, check);
     button.addEventListener("click", () => {
-      if (closing || activeSelect !== select || !select.isConnected || select.disabled || option.disabled) {
+      if (closing || activeSelect !== select || !select.isConnected || select.disabled ||
+          option.hidden || option.disabled || option.closest?.("optgroup")?.disabled ||
+          !Array.from(select.options).includes(option)) {
         closePeriodDialog(); return;
       }
       if (select.value !== option.value) {
@@ -94,6 +111,7 @@ function openPeriodDialog(select, trigger, label) {
       }
       closePeriodDialog();
     });
+    rendered.push([option,button]);
     options.appendChild(button);
   }
   trigger.setAttribute("aria-expanded", "true");
@@ -101,29 +119,37 @@ function openPeriodDialog(select, trigger, label) {
   (options.querySelector('[aria-pressed="true"]') || options.querySelector("button"))?.focus();
 }
 
-/** Upgrade just the explicitly named period selectors. Old WebViews keep the native control. */
-export function enhancePeriodSelect(select, label = "Выберите период") {
+/** Keep the actual select and its existing form/change logic. Native fallback for old WebViews. */
+export function enhancePeriodSelect(select, label = "Выберите период", generic = false) {
   const dialog = document.getElementById("studio-period-dialog");
-  if (!select?.options || !select.insertAdjacentElement || typeof dialog?.showModal !== "function" || select.dataset.studioEnhanced) return;
+  if (!select?.options || !select.insertAdjacentElement || typeof dialog?.showModal !== "function" ||
+      select.dataset.studioEnhanced || select.hidden || select.multiple || select.required || Number(select.size) > 1) return;
   select.dataset.studioEnhanced = "true";
   const trigger = document.createElement("button");
   trigger.type = "button";
-  trigger.className = "studio-period-trigger";
+  trigger.className = generic ? "studio-period-trigger studio-value-trigger" : "studio-period-trigger";
+  if (generic && select.classList.contains?.("competitor-wide")) trigger.classList.add("competitor-wide");
   trigger.setAttribute("aria-haspopup", "dialog");
   trigger.setAttribute("aria-controls", "studio-period-dialog");
   trigger.setAttribute("aria-expanded", "false");
+  trigger.innerHTML = (generic ? "" : studioIcon("calendar")) + '<span></span>' + studioIcon("down");
+  const caption = trigger.querySelector("span");
   const sync = () => {
-    trigger.innerHTML = studioIcon("calendar") + '<span></span>' + studioIcon("down");
-    trigger.querySelector("span").textContent = select.selectedOptions[0]?.textContent || label;
-    trigger.setAttribute("aria-label", `${label}: ${select.selectedOptions[0]?.textContent || ""}`);
-    trigger.disabled = select.disabled;
+    const text = select.selectedOptions[0]?.textContent || label;
+    if (caption.textContent !== text) {
+      caption.textContent = text;
+      trigger.setAttribute("aria-label", `${label}: ${text}`);
+    }
+    const disabled = Boolean(select.disabled || select.matches?.(":disabled"));
+    if (trigger.disabled !== disabled) trigger.disabled = disabled;
   };
   sync();
   select.insertAdjacentElement("afterend", trigger);
   select.hidden = true;
   select.classList.add("studio-native-period");
+  selectControls.set(select, sync);
   select.addEventListener("change", sync);
-  trigger.addEventListener("click", () => openPeriodDialog(select, trigger, label));
+  trigger.addEventListener("click", () => { sync(); openPeriodDialog(select, trigger, label); });
   if (!dialog.dataset.studioBound) {
     dialog.dataset.studioBound = "true";
     document.getElementById("studio-period-close").addEventListener("click", closePeriodDialog);
@@ -139,4 +165,39 @@ export function enhancePeriodSelect(select, label = "Выберите перио
       activeTrigger = null; activeSelect = null; closing = false;
     });
   }
+}
+
+function selectLabel(select) {
+  const explicit = select.getAttribute("aria-label");
+  if (explicit) return explicit;
+  const label = select.labels?.[0];
+  if (label?.cloneNode) {
+    const copy = label.cloneNode(true);
+    copy.querySelectorAll("select, input, button").forEach(node => node.remove());
+    const text = copy.textContent.trim();
+    if (text) return text;
+  }
+  const placeholder = Array.from(select.options).find(option => !option.value);
+  return placeholder?.textContent?.trim() || "Выберите значение";
+}
+
+/** Dynamic async forms: new selects and server-loaded options are refreshed in one observer pass. */
+export function initStudioSelects(container) {
+  if (!container || typeof MutationObserver === "undefined") return;
+  const refresh = () => {
+    // The supplier/plugin screen is intentionally left as-is.
+    if (activeSelect && (!activeSelect.isConnected || activeSelect.disabled)) closePeriodDialog();
+    if (state.active === "plugins") return;
+    for (const select of container.querySelectorAll("select")) {
+      const sync = selectControls.get(select);
+      if (sync) sync();
+      else if (!select.hidden && !select.multiple && !select.required && Number(select.size) <= 1)
+        enhancePeriodSelect(select, selectLabel(select), true);
+    }
+  };
+  const observer = new MutationObserver(refresh);
+  observer.observe(container, {childList:true,subtree:true,characterData:true,attributes:true,
+    attributeFilter:["disabled","selected","value","hidden"]});
+  container.addEventListener("change", refresh);
+  refresh();
 }

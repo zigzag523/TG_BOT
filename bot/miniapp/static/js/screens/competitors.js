@@ -11,7 +11,7 @@ export function renderCompetitors() {
     return;
   }
   view.innerHTML = `${pageHeader("Мониторинг рынка", "Конкуренты", "Свяжите публичную карточку конкурента со своим товаром. Получайте рекомендации по цене с защитой минимальной прибыли.")}
-    <section class="panel"><div class="section-title">Связать один товар</div>
+    <section class="panel competitor-compact"><div class="section-title">Связать один товар</div>
       <div class="field-row"><input class="field" data-own-search="single" maxlength="100" placeholder="Название моего товара">
         <button class="btn btn-quiet" data-search-own-item="single">Найти</button></div>
       <div class="muted" data-own-search-result="single"></div>
@@ -19,9 +19,9 @@ export function renderCompetitors() {
       <input id="link-ref" class="field" maxlength="500" placeholder="ID или ссылка на товар конкурента">
       <button class="btn" id="link-preview">Проверить пару</button><div id="link-result"></div>
     </section>
-    <section class="panel"><div class="section-title">Добавить публичную карточку</div><p class="muted">Укажите ссылку Playerok. Система проверит только публичную карточку и сохранит её текущую цену.</p>
+    <section class="panel competitor-compact"><div class="section-title">Добавить публичную карточку</div><p class="muted">Укажите ссылку Playerok. Система проверит только публичную карточку и сохранит её текущую цену.</p>
       <input id="competitor-url" class="field" maxlength="500" placeholder="https://playerok.com/products/..." aria-label="Ссылка конкурента">
-      <div class="field-row" style="margin-top:9px"><label class="field-label" for="competitor-threshold">Порог уведомления, %</label><input id="competitor-threshold" class="field" type="number" min="1" max="50" value="5"></div>
+      <div class="field-row competitor-threshold" style="margin-top:9px"><label class="field-label" for="competitor-threshold">Порог уведомления, %</label><input id="competitor-threshold" class="field" type="number" min="1" max="50" value="5"></div>
       <button id="competitor-add" class="btn" style="width:100%;margin-top:9px">Добавить наблюдение</button></section>
     <div class="section-head"><div class="section-title">Наблюдения и правила</div><button id="competitor-refresh" class="btn btn-quiet">Обновить</button></div>
     <div id="competitor-watch-list"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем публичные цены</div></section></div>
@@ -48,31 +48,28 @@ export async function loadCompetitors() {
     list.innerHTML = rows.length ? rows.map((item) => {
       const points = (item.history || []).map((point) => `<span class="tag">${money(point.price)} · ${esc(date(point.recorded_at))}</span>`).join(" ");
       const rule = item.rule;
-      return `<article class="panel section-spaced">
+      return `<article class="panel section-spaced competitor-compact">
         <div class="delivery-template-head"><div><div class="delivery-template-title">${esc(item.label || item.item_id)}</div><div class="muted">${esc(item.item_id)}</div></div><span class="tag ${item.enabled ? "good" : "warn"}">${item.enabled ? "Работает" : "На паузе"}</span></div>
         <div class="kpi-grid">${metric("Текущая цена", money(item.last_price))}${metric("Базовая цена", money(item.baseline_price))}</div>
         <div class="muted">Последняя проверка: ${esc(timestamp(item.last_checked_at))} · порог ${number(item.threshold_percent)}%</div>
         <div class="section-note" style="margin-top:10px">История изменений цены</div><div class="price-history-points">${points || "Истории изменений пока нет."}</div>
         <div class="section-title" style="margin-top:14px">${rule ? "Связанный товар и стратегия" : "Связать со своим товаром"}</div>
-        <div class="automation-form-grid">
-          <div class="field-row"><input class="field" data-own-search="${item.id}" maxlength="100" placeholder="Название моего товара"><button class="btn btn-quiet" type="button" data-search-own-item="${item.id}">Найти</button></div>
-          <select class="field select-field" data-own-item="${item.id}"><option value="${esc(rule?.own_item_id || "")}">${esc(rule ? (rule.own_item_name || `Связанный товар · ${rule.own_item_id}`) : "Сначала найдите свой товар")}</option></select>
-          <div class="muted" data-own-search-result="${item.id}">Выберите собственную карточку по названию. ID будет повторно проверен Playerok при сохранении.</div>
-          <select class="field select-field" data-strategy="${item.id}"><option value="undercut" ${!rule || rule.strategy === "undercut" ? "selected" : ""}>Ниже конкурента</option><option value="match" ${rule?.strategy === "match" ? "selected" : ""}>На уровне конкурента</option></select>
-          <input class="field" data-adjustment="${item.id}" type="number" min="0" max="100000" value="${Number(rule?.adjustment ?? 1)}" placeholder="Сколько ₽ ниже">
-          <input class="field" data-min-price="${item.id}" type="number" min="1" max="1000000000" value="${Number(rule?.min_price ?? 1)}" placeholder="Минимальная цена ₽">
-          <input class="field" data-target-profit="${item.id}" type="number" min="1" max="1000000000" value="${rule?.target_profit == null ? "" : Number(rule.target_profit)}" placeholder="Целевая прибыль ₽ (необязательно)">
+        <div class="automation-form-grid competitor-grid">
+          <div class="field-row competitor-wide"><input class="field" data-own-search="${item.id}" maxlength="100" placeholder="Название моего товара"><button class="btn btn-quiet" type="button" data-search-own-item="${item.id}">Найти</button></div>
+          <select class="field select-field competitor-wide" data-own-item="${item.id}" aria-label="Мой товар"><option value="${esc(rule?.own_item_id || "")}">${esc(rule ? (rule.own_item_name || `Связанный товар · ${rule.own_item_id}`) : "Сначала найдите свой товар")}</option></select>
+          <div class="muted competitor-wide" data-own-search-result="${item.id}">Выберите собственную карточку по названию. ID будет повторно проверен Playerok при сохранении.</div>
+          <label class="competitor-wide">Стратегия<select class="field select-field" data-strategy="${item.id}"><option value="undercut" ${!rule || rule.strategy === "undercut" ? "selected" : ""}>Ниже конкурента</option><option value="match" ${rule?.strategy === "match" ? "selected" : ""}>На уровне конкурента</option></select></label>
+          <label>Шаг, ₽<input class="field" data-adjustment="${item.id}" type="number" min="0" max="100000" value="${Number(rule?.adjustment ?? 1)}" placeholder="Сколько ₽ ниже"></label>
+          <label>Минимум, ₽<input class="field" data-min-price="${item.id}" type="number" min="1" max="1000000000" value="${Number(rule?.min_price ?? 1)}" placeholder="Минимальная цена ₽"></label>
+          <label class="competitor-wide">Целевая прибыль, ₽ (необязательно)<input class="field" data-target-profit="${item.id}" type="number" min="1" max="1000000000" value="${rule?.target_profit == null ? "" : Number(rule.target_profit)}" placeholder="Не задана"></label>
         </div>
         <div class="muted">Если указана целевая прибыль, минимальная цена будет рассчитана по себестоимости и комиссии. Если данных не хватает, правило не сохранится.</div>
-        <div class="section-note" style="margin-top:12px">Автоматическое снижение цены</div>
+        <details class="studio-card-details competitor-advanced" ${rule?.auto_apply ? "open" : ""}><summary>Автоматическое снижение и ограничения</summary>
         <label class="item-select"><input type="checkbox" data-auto-apply="${item.id}" ${rule?.auto_apply ? "checked" : ""} ${canAutoReprice ? "" : "disabled"}> Снижать цену автоматически при снижении цены конкурента</label>
-        <label class="field-label" for="auto-drop-${item.id}">Максимальное снижение за один шаг, %</label>
-        <input id="auto-drop-${item.id}" class="field" data-max-drop="${item.id}" type="number" min="1" max="25" value="${Number(rule?.max_drop_percent ?? 10)}" ${canAutoReprice ? "" : "disabled"}>
-        <label class="field-label" for="auto-daily-drop-${item.id}">Максимальное суммарное снижение за 24 часа, %</label>
-        <input id="auto-daily-drop-${item.id}" class="field" data-max-daily-drop="${item.id}" type="number" min="1" max="25" value="${Number(rule?.max_daily_drop_percent ?? 10)}" ${canAutoReprice ? "" : "disabled"}>
-        <label class="field-label" for="auto-cooldown-${item.id}">Пауза между автоснижениями, минут (15–1440)</label>
-        <input id="auto-cooldown-${item.id}" class="field" data-cooldown="${item.id}" type="number" min="15" max="1440" value="${Number(rule?.cooldown_minutes ?? 60)}" ${canAutoReprice ? "" : "disabled"}>
-        <div class="muted">По умолчанию выключено. Бот ограничивает снижение за шаг и за скользящие 24 часа, выдерживает паузу между изменениями, не пересекает защитный минимум и пропускает карточки с продажей за последние 24 часа. Изменение проходит через очередь; автоматического повышения нет.</div>
+        <div class="competitor-grid"><label class="field-label" for="auto-drop-${item.id}">За шаг, %<input id="auto-drop-${item.id}" class="field" data-max-drop="${item.id}" type="number" min="1" max="25" value="${Number(rule?.max_drop_percent ?? 10)}" ${canAutoReprice ? "" : "disabled"}></label>
+        <label class="field-label" for="auto-daily-drop-${item.id}">За 24 ч, %<input id="auto-daily-drop-${item.id}" class="field" data-max-daily-drop="${item.id}" type="number" min="1" max="25" value="${Number(rule?.max_daily_drop_percent ?? 10)}" ${canAutoReprice ? "" : "disabled"}></label>
+        <label class="field-label competitor-wide" for="auto-cooldown-${item.id}">Пауза, мин (15–1440)<input id="auto-cooldown-${item.id}" class="field" data-cooldown="${item.id}" type="number" min="15" max="1440" value="${Number(rule?.cooldown_minutes ?? 60)}" ${canAutoReprice ? "" : "disabled"}></label></div>
+        <div class="muted">По умолчанию выключено. Бот ограничивает снижение за шаг и за скользящие 24 часа, выдерживает паузу между изменениями, не пересекает защитный минимум и пропускает карточки с продажей за последние 24 часа. Изменение проходит через очередь; автоматического повышения нет.</div></details>
         <div class="delivery-template-actions"><button class="btn" data-save-competitor-rule="${item.id}">Сохранить стратегию</button><button class="btn btn-quiet" data-toggle-competitor="${item.id}" data-enabled="${item.enabled ? "1" : "0"}">${item.enabled ? "Пауза" : "Включить"}</button><button class="btn btn-danger" data-remove-competitor="${item.id}">Удалить наблюдение</button>${rule ? `<button class="btn btn-quiet" data-remove-competitor-rule="${item.id}">Отвязать товар</button>` : ""}</div>
       </article>`;
     }).join("") : `<section class="panel"><div class="empty-state">Пока нет наблюдений. Добавьте публичную карточку конкурента выше.</div></section>`;

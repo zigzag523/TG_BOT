@@ -26,7 +26,7 @@ def commission_rate(settings: dict, item_id: str | None) -> int | None:
 
 def net_summary(rows: list[dict], settings: dict) -> dict:
     """Чистая прибыль = цена × (1 − комиссия) − себестоимость; только там, где известны все три величины."""
-    out = {"commission": 0.0, "net_profit": 0.0, "net_count": 0, "no_commission": 0, "revenue_net": 0.0}
+    out = {"commission": 0.0, "net_profit": 0.0, "net_count": 0, "no_commission": 0, "revenue_net": 0.0, "actual_fee_count": 0, "estimated_fee_count": 0, "cost_for_net": 0.0, "revenue_for_net": 0.0}
     for row in rows:
         if row["cost_price"] is None:
             continue
@@ -37,11 +37,38 @@ def net_summary(rows: list[dict], settings: dict) -> dict:
                 out["no_commission"] += 1
                 continue
             fee = row["price"] * rate / 100
+            out["estimated_fee_count"] += 1
+        else:
+            out["actual_fee_count"] += 1
+        out["cost_for_net"] += row["cost_price"]
+        out["revenue_for_net"] += row["price"]
         out["commission"] += fee
         out["net_profit"] += row["price"] - fee - row["cost_price"]
         out["revenue_net"] += row["price"] - fee      # сумма, которая реально приходит на баланс и выводится
         out["net_count"] += 1
     return out
+
+
+def profit_net_breakdown(net: dict, settings: dict) -> dict:
+    """Only same-deal, costed totals; withdrawal is explicitly an estimate."""
+    count = int(net["net_count"])
+    rate = settings.get("withdraw_fee_percent")
+    valid_rate = isinstance(rate, (int, float)) and not isinstance(rate, bool) and 0 <= rate < 100
+    withdrawal = net["revenue_net"] * rate / 100 if count and valid_rate else None
+    return {
+        "commission": round(net["commission"], 2),
+        "net_profit": round(net["net_profit"], 2) if count else None,
+        "net_count": count,
+        "no_commission": int(net["no_commission"]),
+        "actual_fee_count": int(net["actual_fee_count"]),
+        "estimated_fee_count": int(net["estimated_fee_count"]),
+        "revenue_for_net": round(net["revenue_for_net"], 2) if count else None,
+        "cost_for_net": round(net["cost_for_net"], 2) if count else None,
+        "revenue_net": round(net["revenue_net"], 2) if count else None,
+        "withdraw_fee_percent": rate if valid_rate else None,
+        "estimated_withdraw_fee": round(withdrawal, 2) if withdrawal is not None else None,
+        "profit_after_withdrawal_estimate": round(net["net_profit"] - withdrawal, 2) if withdrawal is not None else None,
+    }
 
 
 def build_profit_report(scope: UserScope, kind: str, now: datetime) -> str:

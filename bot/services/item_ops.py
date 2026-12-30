@@ -223,6 +223,7 @@ class ItemOpsMixin:
                 "name": str(item.get("name") or "Без названия")[:180],
                 "status": str(item.get("status") or "UNKNOWN")[:40].upper(),
                 "price": price_value,
+                "photo_url": item.get("photo_url"),
                 **({"quantity_listing": True} if is_quantity_item(item) else {}),
                 "views": _safe_metric_int(item.get("views_counter")),
                 "deals": _safe_metric_int(item.get("deals_counter")),

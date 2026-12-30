@@ -16,6 +16,27 @@ class CommissionTests(Base):
         self.assertEqual((r["net_profit"], r["commission"], r["net_count"], r["no_commission"]), (700.0, 300.0, 2, 1))
         self.assertEqual(net_summary(rows, {**settings, "commission_default": 20})["no_commission"], 0)
 
+    def test_withdrawal_estimate_uses_post_sale_commission_credit_and_costed_scope(self):
+        from modules.profit import profit_net_breakdown
+        rows = [
+            {"item_id": "a", "price": 1000, "cost_price": 400, "transaction_fee": 200},
+            {"item_id": "b", "price": 1000, "cost_price": 500, "transaction_fee": 100},
+            {"item_id": "c", "price": 100, "cost_price": None, "transaction_fee": 20},
+        ]
+        settings = {"commission_default": 20, "withdraw_fee_percent": 10}
+        data = profit_net_breakdown(net_summary(rows, settings), settings)
+        self.assertEqual(data["actual_fee_count"], 2)
+        self.assertEqual(data["estimated_fee_count"], 0)
+        self.assertEqual(data["commission"], 300)
+        self.assertEqual(data["revenue_net"], 1700)
+        self.assertEqual(data["cost_for_net"], 900)
+        self.assertEqual(data["net_profit"], 800)
+        self.assertEqual(data["estimated_withdraw_fee"], 170)
+        self.assertEqual(data["profit_after_withdrawal_estimate"], 630)
+        self.assertIsNone(profit_net_breakdown(net_summary([], settings), settings)["net_profit"])
+        missing = profit_net_breakdown(net_summary(rows, {}), {})
+        self.assertIsNone(missing["estimated_withdraw_fee"])
+
     def test_invalid_rate_ignored(self):
         self.assertIsNone(commission_rate({"commission_by_item": {"i": 15}}, "i"))
 

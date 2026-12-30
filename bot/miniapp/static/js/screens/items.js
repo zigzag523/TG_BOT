@@ -4,6 +4,16 @@
  */
 import { api, beginRead, date, downloadListingTemplate, esc, makeRequestId, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, toast, uploadListingWorkbook, view } from "../core.js?v=144";
 
+function productMark(item) {
+  const initials = esc(String(item.name || "Т").trim().slice(0, 2).toLocaleUpperCase("ru-RU"));
+  const url = item.photo_url;
+  const safe = typeof url === "string" && url.length <= 2048 &&
+    /^https:\/\/(?:[a-z0-9-]+\.)*playerok\.com\/[^\s\\<>"'\x00-\x1f\x7f]+$/i.test(url);
+  return `<span class="studio-product-mark" aria-hidden="true" style="position:relative;overflow:hidden">${initials}${safe
+    ? `<img data-item-photo loading="lazy" decoding="async" alt="" referrerpolicy="no-referrer" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:var(--surface)" src="${esc(url)}">`
+    : ""}</span>`;
+}
+
 export function renderItems() {
   const features = new Set(state.bootstrap.dashboard.features || []);
   const listingModes = `${features.has("excel_import_listing") ? `<option value="create">Создать черновики из Excel</option>` : ""}${features.has("recreate_items") ? `<option value="recreate">Пересоздать товары из Excel</option>` : ""}`;
@@ -260,7 +270,7 @@ export function paintItems() {
   const cards = items.map((item) => `
     <article class="product-card">
       ${canSelect ? `<label class="item-select"><input type="checkbox" data-select-item="${esc(item.id)}" ${state.selectedItemIds.has(item.id) ? "checked" : ""} ${!state.selectedItemIds.has(item.id) && state.selectedItemIds.size >= 50 ? "disabled" : ""}> Выбрать для массового действия</label>` : ""}
-      <div class="product-title-row"><span class="studio-product-mark" aria-hidden="true">${esc(String(item.name || "Т").trim().slice(0, 2).toLocaleUpperCase("ru-RU"))}</span><div class="product-title">${esc(item.name)}</div><div class="product-price">${money(item.price)}</div></div>
+      <div class="product-title-row">${productMark(item)}<div class="product-title">${esc(item.name)}</div><div class="product-price">${money(item.price)}</div></div>
       <div class="product-meta"><span class="tag ${statusClass(item.status)}">${esc(statusName(item.status))}</span><span>◉ ${item.views == null ? "Просмотры: нет данных" : `${number(item.views)} просмотров`}</span><span>↗ ${item.deals == null ? "Сделки: нет данных" : `${number(item.deals)} сделок`}</span>${item.favorite ? "<span class='tag good'>Избранное</span>" : ""}</div>
       <details class="studio-card-details"><summary>Детали и управление товаром</summary><div class="product-foot"><span>ID: ${esc(item.id)}</span><span>Создан: ${date(item.created_at)}</span></div>
       <div class="product-foot"><span>Опубликован: ${date(item.published_at)}</span><span>${esc(item.folder || "Без папки")}</span></div>
@@ -293,6 +303,10 @@ export function paintItems() {
     ${cards ? `<div class="product-list">${cards}</div>` : `<div class="empty-state"><div class="empty-icon">▦</div>${needle ? "На текущей странице совпадений нет. Переключите страницу или очистите поиск." : "На этой странице карточек нет."}</div>`}
     <div class="pager"><button id="prev-page" class="btn btn-quiet" ${!state.itemsMeta || !state.itemsMeta.has_previous ? "disabled" : ""}>← Назад</button><span class="muted">Страница ${state.itemsMeta ? state.itemsMeta.page : state.itemPage}</span><button id="next-page" class="btn" ${!state.itemsMeta || !state.itemsMeta.has_next ? "disabled" : ""}>Далее →</button></div>
     <div class="muted" style="margin:10px 3px 0">Зачем очередь цен: она выполняет изменения по одному и защищает от конфликтов. Перед записью бот перечитывает цену на Playerok; если вы уже поменяли её вручную, устаревший запрос отменится, а не затрёт новое значение. Это не платная услуга и не комиссия. Статус — раздел «Автоматизации → Смены цен».</div>`;
+  container.querySelectorAll("[data-item-photo]").forEach((image) => {
+    image.addEventListener("error", () => image.remove(), { once: true });
+    if (image.complete && !image.naturalWidth) image.remove();
+  });
   document.getElementById("prev-page").addEventListener("click", () => { state.itemPage = Math.max(1, state.itemPage - 1); loadItems(); });
   document.getElementById("next-page").addEventListener("click", () => { state.itemPage += 1; loadItems(); });
   document.getElementById("refresh-items").addEventListener("click", () => loadItems());

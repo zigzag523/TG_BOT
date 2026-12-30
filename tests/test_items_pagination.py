@@ -18,6 +18,7 @@ class _CountingItemsClient:
     async def list_my_items(self, status, cursor, first=20):
         self.calls += 1
         items = [{"id": f"item-{self.calls}-{i}", "name": "Товар", "price": 10,
+                  "photo_url": f"https://cdn.playerok.com/{i}.jpg",
                   "status": "APPROVED", "views_counter": 1, "deals_counter": 0}
                  for i in range(first)]
         return {"items": items, "has_next": True, "end_cursor": f"cursor-{self.calls}", "total": 10_000}
@@ -42,7 +43,9 @@ class ItemsPaginationTests(ServiceBase, unittest.IsolatedAsyncioTestCase):
         self.svc._api = fake_api
 
     async def test_warm_page_navigation_uses_one_upstream_request_per_page(self):
-        await self.svc.miniapp_items(A, status="ALL", page=1)
+        first = await self.svc.miniapp_items(A, status="ALL", page=1)
+        self.assertEqual(first["items"][0]["photo_url"], "https://cdn.playerok.com/0.jpg")
+        self.assertEqual(self.scope.items_cache_list()[0]["photo_url"], first["items"][0]["photo_url"])
         self.assertEqual(self.client.calls, 1)
         before = self.client.calls
         await self.svc.miniapp_items(A, status="ALL", page=2)

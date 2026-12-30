@@ -172,6 +172,7 @@ class AnalyticsOpsMixin:
             top_items.append({
                 "id": str(item.get("id") or "")[:128],
                 "name": str(item.get("name") or "Без названия")[:180],
+                "photo_url": item.get("photo_url"),
                 "status": str(item.get("status") or "UNKNOWN")[:40].upper(),
                 "views": views,
                 "deals": deals if deals is not None else local_sales_by_item.get(str(item.get("id") or "")),
@@ -259,13 +260,16 @@ class AnalyticsOpsMixin:
                     profit_ctx.scope.period_profit_summary, "0001-01-01T00:00:00Z", iso(now_utc + timedelta(seconds=1)))
                 all_rows = await asyncio.to_thread(
                     profit_ctx.scope.period_profit_rows, "0001-01-01T00:00:00Z", iso(now_utc + timedelta(seconds=1)))
-                from modules.profit import net_summary
-                net = net_summary(all_rows, await asyncio.to_thread(profit_ctx.scope.get_settings))
+                from modules.profit import net_summary, profit_net_breakdown
+                all_settings = await asyncio.to_thread(profit_ctx.scope.get_settings)
+                net = net_summary(all_rows, all_settings)
+                breakdown = profit_net_breakdown(net, all_settings)
                 all_time.update({
                     "gross_profit": round(float(all_summary["gross_profit"]), 2),
-                    "net_profit": round(float(net["net_profit"]), 2),
+                    **breakdown,
                     "missing_cost": int(all_summary["missing_cost"]),
                     "costed_count": int(all_summary["costed_count"]),
+                    "profit_sales_count": int(all_summary["sales_count"]),
                 })
 
         # Mini App тоже собирает контрольную точку, но не чаще раза в 15 минут.
@@ -381,7 +385,7 @@ class AnalyticsOpsMixin:
             summary = await asyncio.to_thread(
                 profit_ctx.scope.period_profit_summary, start_iso, end_iso
             )
-            from modules.profit import net_summary
+            from modules.profit import net_summary, profit_net_breakdown
             profit_rows = await asyncio.to_thread(
                 profit_ctx.scope.period_profit_rows, start_iso, end_iso
             )
@@ -395,10 +399,7 @@ class AnalyticsOpsMixin:
                 "costed_count": int(summary["costed_count"]),
                 "missing_cost": int(summary["missing_cost"]),
                 "missing_price": int(summary["missing_price"]),
-                "commission": round(float(net["commission"]), 2),
-                "net_profit": round(float(net["net_profit"]), 2),
-                "net_count": int(net["net_count"]),
-                "no_commission": int(net["no_commission"]),
+                **profit_net_breakdown(net, profit_settings),
             }
         return {
             "period_days": days,
@@ -440,7 +441,7 @@ class AnalyticsOpsMixin:
                 profit_rows = await asyncio.to_thread(scoped.scope.period_profit_rows, start, end)
                 from modules.profit import net_summary
                 net = net_summary(profit_rows, settings)
-                profit = round(float(net.get("net_profit") or 0), 2)
+                profit = round(float(net["net_profit"]), 2) if net["net_count"] else None
             rows.append({"connection_id": connection.id, "label": f"Аккаунт {index}", "visible": True,
                          "sales_count": int(sales_count), "revenue": round(float(revenue), 2),
                          "missing_price": int(missing), "refund_count": int(refund_count),
@@ -541,7 +542,16 @@ class AnalyticsOpsMixin:
                     return {**cached, "stale": True, "cache_age_seconds": age, "warning": warning}
             raise
         page_data = page if isinstance(page, dict) else {}
-        items = [dict(row) for row in (page_data.get("items") or []) if isinstance(row, dict)]
+        items = []
+        seen = set()
+        for row in page_data.get("items") or []:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("id") or "").strip()
+            if key and key in seen:
+                continue
+            seen.add(key)
+            items.append(dict(row))
         # Реквизиты/props уже удалены в PlayerokClient; здесь оставляем только ленту и агрегаты страницы.
         inflow = Decimal("0")
         outflow = Decimal("0")
@@ -564,6 +574,8 @@ class AnalyticsOpsMixin:
                     amount = None
                 if amount is None or not amount.is_finite():
                     row[field] = None
+                    if field == "fee":
+                        row["invalid_fee"] = True
                     invalid_amounts += 1
                     parsed[field] = None
                 else:
@@ -579,7 +591,10 @@ class AnalyticsOpsMixin:
             if fee is not None:
                 fees += abs(fee)
         end_cursor = page_data.get("end_cursor")
-        result = {"items": items, "has_next": bool(page_data.get("has_next") and end_cursor and end_cursor != cursor),
+        can_continue = bool(page_data.get("has_next") and items and isinstance(end_cursor, str)
+                            and end_cursor.strip() and len(end_cursor) <= 512 and end_cursor != cursor)
+        result = {"items": items, "has_next": can_continue,
+                  "incomplete": bool(page_data.get("incomplete") or (page_data.get("has_next") and not can_continue)),
                   "end_cursor": end_cursor, "total": page_data.get("total"),
                   "page_summary": {"inflow": str(inflow), "outflow": str(outflow), "fees": str(fees)},
                   "invalid_amount_count": invalid_amounts, "stale": False}

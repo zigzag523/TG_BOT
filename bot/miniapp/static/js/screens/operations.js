@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, esc, initData, metric, money, number, pageHeader, pollJob, state, timestamp, toast, view } from "../core.js?v=144";
+import { api, beginRead, date, esc, initData, metric, money, number, pageHeader, pollJob, runAppAction, state, timestamp, toast, view } from "../core.js?v=144";
 
 export function renderOperations() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -17,13 +17,13 @@ export function renderOperations() {
       <button id="control-refresh" class="btn btn-quiet">Обновить</button>
       <div id="control-center-state" class="operation-result"></div></details>
     ${canRelist ? `<section class="panel section-spaced"><div class="section-title">Массовое автоподнятие просроченных карточек</div><p class="muted">Автоподнятие здесь означает повторную публикацию только товаров со статусом «истёк», а не покупку платного продвижения. Можно выбрать до 20 карточек за запуск (для первого пробного запуска — 1); перед каждой операцией проверяется статус и доступность бесплатного тарифа. Для регулярного запуска создайте автоматизацию ниже.</p><label class="field-label">Лимит за запуск (1–20, сохранится при проверке)<input id="relist-limit" class="field" type="number" min="1" max="20" step="1" required value="${esc(state.bootstrap.dashboard.relist_limit ?? 20)}"></label><button id="relist-preview" class="btn">Проверить истёкшие</button><div id="relist-box" class="operation-result"></div></section>` : ""}
-    ${canRecreate ? `<section class="panel section-spaced"><div class="section-title">Пересоздание карточки</div><p class="muted">Копия и исходная карточка проверяются существующим сценарием подтверждения. Необратимая операция.</p><p class="muted">Playerok может отклонить одинаковую карточку. Если создание не подтверждено, проверьте оригинал и черновики в Playerok перед повтором.</p><button id="recreate-preview" class="btn">Подготовить предпросмотр</button><div id="recreate-box" class="operation-result"></div></section>` : ""}
+    ${canRecreate ? `<section class="panel section-spaced"><div class="section-title">Замена старой карточки</div><p class="muted">Сначала проверим, доступно ли безопасное копирование. Если Playerok скрыл данные для выдачи, используйте собственные исходные значения через Excel. Старая карточка не удаляется до проверки новой. Действуют правила площадки о дубликатах.</p><div class="action-row"><button id="recreate-preview" class="btn">Проверить возможность замены</button><button id="recreate-manual" class="btn btn-quiet">Замена из Excel</button></div><div id="recreate-box" class="operation-result"></div></section>` : ""}
     ${canAutomation ? `<section class="panel section-spaced"><div class="section-title">Автоматизации</div><div class="muted">Управление задачами, которые уже поддерживаются планировщиком.</div><div id="automation-list" class="operation-result"><div class="loader"></div></div>
       <div id="automation-create-area" class="automation-create"></div><div class="section-head"><div class="section-title">История сценариев</div><button id="workflow-history-refresh" class="btn btn-quiet">Обновить</button></div><div id="workflow-history" class="operation-result"><div class="loader"></div></div></section>` : `<section class="panel section-spaced"><div class="muted">Повторные автоматизации недоступны на текущем тарифе или выключены владельцем.</div></section>`}
-    ${canListingRules ? `<section class="panel section-spaced"><div class="section-title">Конструктор расписания создания товаров</div><p class="muted">Это не редактор существующей карточки. Здесь один раз задаёте шаблон имени, игру, категорию, цену и количество; бот затем создаёт новые карточки по расписанию. Выберите «Черновики», чтобы сначала проверить их вручную, или «Публиковать» — только если готовы размещать их автоматически. Для изменения уже сохранённого расписания используйте ту же метку правила.</p>
+    ${canListingRules ? `<details class="panel section-spaced"><summary class="section-title">Дополнительно · расписание новых карточек</summary><p class="muted">Не перевыставляет старые товары. Сохраняет шаблон нового товара и запускает его создание по расписанию. Подходит только если вам действительно нужны разные новые карточки и это разрешено правилами Playerok. Для проверки сначала используйте черновики. Не создавайте дубликаты.</p>
       <div class="builder-flow"><span>1 · Расписание</span><span class="builder-arrow">→</span><span>2 · Создать товары</span><span class="builder-arrow">→</span><span>3 · Черновик / публикация</span></div>
       <div id="listing-rule-list" class="operation-result"><div class="loader"></div></div>
-      <div id="listing-rule-builder" class="automation-create"></div></section>` : ""}
+      <div id="listing-rule-builder" class="automation-create"></div></details>` : ""}
     ${canEdit ? `<section class="panel section-spaced"><div class="section-title">Смены цен · защита от конфликтов</div><p class="muted">Это список запросов на изменение цены, а не дополнительная комиссия. Бот выполняет их по очереди, перед записью заново читает цену на Playerok и отменяет устаревшее изменение, если цена уже была изменена вручную. Здесь видны ожидание, результат и ошибки.</p><div id="price-queue" class="operation-result"><div class="loader"></div></div></section>` : ""}`;
 
   const controlRefresh = document.getElementById("control-refresh");
@@ -36,7 +36,10 @@ export function renderOperations() {
       document.getElementById("relist-box").textContent = "Проверьте список заново после изменения лимита.";
     });
   }
-  if (canRecreate) document.getElementById("recreate-preview").addEventListener("click", loadRecreatePreview);
+  if (canRecreate) {
+    document.getElementById("recreate-preview").addEventListener("click", loadRecreatePreview);
+    document.getElementById("recreate-manual")?.addEventListener("click", openManualRecreate);
+  }
   if (canAutomation) {
     loadAutomations(features); loadAutomationHistory();
     document.getElementById("workflow-history-refresh")?.addEventListener("click", loadAutomationHistory);
@@ -314,12 +317,26 @@ export async function runRelist() {
   } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
+export function openManualRecreate() {
+  runAppAction("navigate", "items");
+  const details = document.querySelector("details.studio-import");
+  const mode = document.getElementById("listing-upload-mode");
+  if (!details || !mode || !Array.from(mode.options).some(option => option.value === "recreate")) return;
+  details.open = true;
+  mode.value = "recreate";
+  mode.dispatchEvent(new Event("change", {bubbles:true}));
+  details.scrollIntoView?.({block:"start"});
+}
+
 export async function loadRecreatePreview() {
   const box = document.getElementById("recreate-box");
   if (!box) return;
+  const current = beginRead(box);
+  state.recreatePreview = "";
   box.innerHTML = `<div class="muted">Подбираем карточку и проверяем ограничения…</div>`;
   try {
     const data = await api("/api/actions/recreate/preview", { method: "POST", body: {} });
+    if (!current()) return;
     state.recreatePreview = data.can_confirm ? String(data.confirmation_token || "") : "";
     box.innerHTML = `<div class="preview-copy">${esc(data.message).replace(/\n/g, "<br>")}</div>${data.can_confirm ? `<div class="action-row"><button id="recreate-confirm" class="btn">Подтверждаю пересоздание</button><button id="recreate-cancel" class="btn btn-quiet">Отмена</button></div>` : ""}`;
     const confirm = document.getElementById("recreate-confirm");
@@ -329,7 +346,7 @@ export async function loadRecreatePreview() {
       try { const result = await api("/api/actions/recreate/cancel", { method: "POST", body: {} }); box.innerHTML = `<div class="muted">${esc(result.message)}</div>`; state.recreatePreview = ""; }
       catch (error) { toast(error.message); }
     });
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (current()) box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function runRecreate() {

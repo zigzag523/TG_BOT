@@ -109,16 +109,16 @@ class ScopeCatalogMixin:
         now = self._now()
         with self._db.tx() as c:
             c.executemany(
-                "INSERT INTO items_cache(user_id,item_id,name,price,status,approval_date,synced_at,connection_id,created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?) "
+                "INSERT INTO items_cache(user_id,item_id,name,price,status,approval_date,synced_at,connection_id,created_at,photo_url) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(user_id, COALESCE(connection_id, 0), item_id) DO UPDATE SET name=excluded.name, "
                 "price=excluded.price, status=excluded.status, "
                 "approval_date=COALESCE(excluded.approval_date, items_cache.approval_date), "
                 "created_at=COALESCE(excluded.created_at, items_cache.created_at), "
-                "synced_at=excluded.synced_at",
+                "photo_url=excluded.photo_url, synced_at=excluded.synced_at",
                 [(self.user_id, str(r["id"]), str(r.get("name") or "Без названия"),
                   r.get("price"), str(r.get("status") or ""), r.get("approval_date"), now, self.connection_id,
-                  r.get("created_at")) for r in rows])
+                  r.get("created_at"), r.get("photo_url")) for r in rows])
 
     def items_cache_prune(self, status: str, before_iso: str) -> int:
         with self._db.tx() as c:
@@ -143,7 +143,7 @@ class ScopeCatalogMixin:
         """Полный локальный каталог текущего аккаунта для быстрой аналитики."""
         with self._db.tx(write=False) as c:
             rows = c.execute(
-                "SELECT item_id AS id,name,price,status,approval_date,created_at "
+                "SELECT item_id AS id,name,price,status,approval_date,created_at,photo_url "
                 "FROM items_cache WHERE user_id=? AND (? IS NULL OR connection_id=?) "
                 "ORDER BY item_id",
                 (self.user_id, *self._cxp),

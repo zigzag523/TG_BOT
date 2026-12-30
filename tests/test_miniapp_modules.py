@@ -438,6 +438,58 @@ if (calls.length !== 5 || calls[4][1].confirmation_token !== "pair") throw Error
                                     text=True, timeout=15, check=False)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
+    def test_wallet_local_days_cursor_cycles_limit_and_product_images(self):
+        script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
+process.env.TZ = "America/New_York";
+const wallet = await import(`${base}/js/screens/wallet.js?v=144`);
+const now = new Date("2026-03-12T16:00:00Z");
+for (const [days, start] of [[7, "2026-03-06"], [30, "2026-02-11"], [90, "2025-12-13"]]) {
+  const boundary = new Date(start + "T05:00:00Z");
+  const rows = [boundary.toISOString(), new Date(+boundary - 1).toISOString(), "bad", null,
+                new Date(+now + 1).toISOString()].map(created_at => ({created_at}));
+  const result = wallet.walletPeriod(rows, days, now);
+  if (result.length !== 1 || result[0] !== rows[0] || wallet.walletPeriod(rows, 0).length !== 5) throw Error(days);
+}
+const row = {id: "one", direction: "IN", value: "5", status: "CONFIRMED", fee: "1"};
+let calls = 0;
+globalThis.fetch = async path => {
+  const cursor = [null, "A", "B"][calls];
+  if (path !== "/api/seller/transactions" + (cursor ? "?cursor=" + cursor : "")) throw Error(path);
+  const end_cursor = ["A", "B", "A"][calls++];
+  return {ok: true, json: async () => ({items: [row, {...row, id: String(calls), status: "FAILED"}],
+    has_next: true, end_cursor})};
+};
+for (let i = 0; i < 4; i++) await wallet.loadSellerTransactions(i > 0);
+const totals = wallet.walletSummary(core.state.sellerTransactions);
+if (calls !== 3 || totals.inflow !== 5 || totals.fees !== 1 || core.state.sellerTransactionsHasNext ||
+    !document.getElementById("seller-transactions-content").innerHTML.includes("История неполная")) throw Error("cycle");
+calls = 0;
+globalThis.fetch = async () => ({ok: true, json: async () => ({
+  items: [{...row, id: String(++calls)}], has_next: true, end_cursor: String(calls)})});
+for (let i = 0; i < 12; i++) await wallet.loadSellerTransactions(i > 0);
+if (calls !== 10 || core.state.sellerTransactionsHasNext) throw Error("limit");
+calls = 0;
+globalThis.fetch = async () => ({ok: true, json: async () => {
+  const n = ++calls;
+  return {items:[{...row,id:"auto-"+n}],has_next:n<3,end_cursor:n<3?String(n):null,total:3};
+}});
+await wallet.loadWalletHistory();
+if (calls !== 3 || core.state.sellerTransactions.length !== 3 || core.state.walletAutoLoading ||
+    core.state.sellerTransactionsHasNext) throw Error("automatic history pagination");
+core.state.items = ["https://cdn.playerok.com/item.jpg", "https://playerok.com.evil.org/x", null]
+  .map((photo_url, i) => ({id: String(i), name: "Товар", photo_url}));
+(await import(`${base}/js/screens/items.js?v=144`)).paintItems();
+const html = document.getElementById("items-results").innerHTML;
+if ((html.match(/data-item-photo/g) || []).length !== 1 || html.includes("evil.org") ||
+    !html.includes("https://cdn.playerok.com/item.jpg")) throw Error("photo");
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "wallet.mjs"
+            script.write_text(script_body, encoding="utf-8")
+            result = subprocess.run(["node", str(script), str(STATIC)], capture_output=True,
+                                    text=True, timeout=15, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
     def test_populated_screens(self):
         script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
 const responses = {
@@ -452,7 +504,7 @@ const responses = {
 };
 globalThis.fetch = async path => ({ok: true, json: async () => responses[path.split("?")[0]] || {}});
 for (const [screen, fn, id, words] of [
-  ["account", "loadSellerAccount", "seller-account-state", ["Shop", "номер скрыт", "Неизвестно"]],
+  ["account", "loadSellerAccount", "seller-account-state", ["Shop", "номер скрыт", "не передаёт сам номер", "Неизвестно"]],
   ["wallet", "loadSellerTransactions", "seller-transactions-content", ["Продажа"]],
   ["wallet", "loadSellerReviews", "seller-reviews-content", ["Отлично"]],
   ["crm", "loadBuyerCRM", "crm-content", ["buyer-42"]],

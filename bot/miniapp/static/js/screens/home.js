@@ -5,7 +5,7 @@
  * Ни одного нового серверного API или торговой операции.
  */
 import { api, bindQuickNav, connectionStatus, esc, money, number, runAppAction, state, timestamp, view } from "../core.js?v=144";
-import { enhancePeriodSelect, studioIcon } from "../studio.js?v=144";
+import { enhancePeriodSelect, studioIcon } from "../studio.js?v=147";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 

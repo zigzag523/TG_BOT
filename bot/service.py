@@ -2855,9 +2855,24 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             settings = await asyncio.to_thread(ctx.scope.get_settings)
             age = age_days_from_settings(settings)
             expiry_window = expiry_days_from_settings(settings)
+            self._recreate_old_pending.pop(int(telegram_id), None)
             candidates, checked, truncated = await self.recreate.find_older_than(
                 client, limit, protected_ids, age, ctx=ctx, progress=progress
             )
+            # The Mini App previews a single card. Check copy availability
+            # now, before offering an irreversible confirm that will only skip.
+            # This is a read-only owner-scoped snapshot; never store private
+            # delivery fields in the pending preview or return them to the UI.
+            snapshot_reader = getattr(client, "get_recreate_snapshot", None)
+            if limit == 1 and candidates and callable(snapshot_reader):
+                snapshot = await snapshot_reader(candidates[0]["id"])
+                if snapshot.get("masked"):
+                    return Reply("Playerok скрыл данные для выдачи товара. Автоматическая замена невозможна, "
+                                 "старая карточка сохранена. Используйте «Замена из Excel» с вашими "
+                                 "исходными значениями, если замена разрешена правилами Playerok.")
+                if snapshot.get("blockers"):
+                    return Reply("Карточка не подходит для автоматической замены. Старая карточка сохранена. "
+                                 "Причина: " + ", ".join(str(reason) for reason in snapshot["blockers"])[:400])
         except Exception as error:  # noqa: BLE001
             await self._log(auth, "recreate_old_preview", "fail", type(error).__name__)
             return await self._api_error(telegram_id, error)

@@ -400,6 +400,7 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
                 return {
                     "items": [
                         {"id": "in", "status": "CONFIRMED", "direction": "IN", "value": "10", "fee": None},
+                        {"id": "in", "status": "CONFIRMED", "direction": "IN", "value": "10", "fee": None},
                         {"id": "failed", "status": "FAILED", "direction": "OUT", "value": "75", "fee": "9"},
                         {"id": "pending", "status": "PENDING", "direction": "IN", "value": "91"},
                         {"id": "out", "status": "CONFIRMED", "direction": "OUT", "value": "-20", "fee": "-1"},
@@ -415,6 +416,8 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["page_summary"], {"inflow": "10", "outflow": "20", "fees": "1"})
         self.assertEqual(result["invalid_amount_count"], 0)
         self.assertFalse(result["has_next"])
+        self.assertTrue(result["incomplete"])
+        self.assertEqual(len(result["items"]), 4)
 
     async def test_wallet_forbidden_does_not_fall_back_to_cached_snapshot(self):
         from core.connections import ClientForbidden

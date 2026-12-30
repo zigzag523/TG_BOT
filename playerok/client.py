@@ -417,6 +417,18 @@ def _deal_dict(deal) -> dict | None:
     }
 
 
+def _item_photo(item: Any) -> str | None:
+    # ItemProfile (list) has one attachment, Item (detail) has a list.
+    files = _value(item, "attachments")
+    for file in [_value(item, "attachment"), *(files if isinstance(files, list) else [])]:
+        url = _value(file, "url")
+        if isinstance(url, str) and len(url) <= 2048 and re.fullmatch(
+            r"""https://(?:[a-z0-9-]+\.)*playerok\.com/[^\s\\<>"'\x00-\x1f\x7f]+""", url, re.I | re.ASCII
+        ):
+            return url
+    return None
+
+
 def _item_dict(item) -> dict | None:
     """Карточка товара. «Свой» определяется как в good37 is_owned_item_profile: user.id или is_mine."""
     if item is None:
@@ -425,6 +437,8 @@ def _item_dict(item) -> dict | None:
     if quantity is None:
         quantity = _value(_value(item, "raw"), "quantity")
     marker = {}
+    if _value(item, "attachment") is not None or _value(item, "attachments") is not None:
+        marker["photo_url"] = _item_photo(item)
     if quantity is not None:
         marker["quantity"] = {
             key: _value(quantity, key, _value(quantity, attr))
@@ -1430,8 +1444,10 @@ class PlayerokClient:
                         execute,
                         _MY_ITEMS_WITH_METRICS_QUERY,
                         {"filter": filters, "pagination": {"first": safe_first, "after": cursor}},
-                        operation_name="MyItemsWithMetrics",
+                        operation_name="MyItemsWithMetrics", _max_attempts=1,
                     )
+                except (ClientForbidden, ClientRateLimited):
+                    raise
                 except (ClientTransientError, ClientValidationError):
                     # Ошибка дополнительной GraphQL-проекции не должна останавливать
                     # синхронизацию всего каталога. Возвращаемся к штатному SDK-запросу;
@@ -1491,7 +1507,7 @@ class PlayerokClient:
                 self._owned_item_ids.add(d["id"])
                 items.append({k: d[k] for k in (
                     "id", "name", "slug", "price", "raw_price", "prev_price", "status",
-                    "created_at", "approval_date", "description", "views_counter", "deals_counter", "quantity"
+                    "created_at", "approval_date", "description", "views_counter", "deals_counter", "quantity", "photo_url"
                 ) if k in d})
         return {"items": items, "has_next": has_next,
                 "end_cursor": str(end_cursor) if end_cursor else None,
@@ -1515,7 +1531,7 @@ class PlayerokClient:
         if d is None:
             raise ClientTransientError("Товар не найден.")
         fields = ("id", "name", "price", "raw_price", "prev_price", "status", "created_at",
-                  "approval_date", "description", "quantity", "views_counter", "deals_counter")
+                  "approval_date", "description", "quantity", "views_counter", "deals_counter", "photo_url")
         return {key: d[key] for key in fields if key in d}
 
     async def get_public_item_summary(self, item_id: str, *, require_competitor: bool = False) -> dict[str, Any]:
@@ -2697,7 +2713,8 @@ class PlayerokClient:
         # Identity presence alone says nothing about verification. Never
         # expose displayName, remoteId or an unmasked number.
         if any(_enum(_value(identity, "provider")) == "PHONE"
-               and not _value(identity, "deleted_at") for identity in identities):
+               and not _value(identity, "deleted_at") and not _value(identity, "deletedAt")
+               for identity in identities):
             result["phone_linked"] = True
 
         result.pop("email", None)
@@ -2821,12 +2838,7 @@ class PlayerokClient:
 
         try:
             if callable(legacy):
-                try:
-                    page = await self._safe_history_read(legacy, count=safe_first, after_cursor=cursor)
-                except (ClientForbidden, ClientTransientError):
-                    if not callable(search):
-                        raise
-                    page = await read_search()
+                page = await self._safe_history_read(legacy, count=safe_first, after_cursor=cursor)
             elif callable(search):
                 page = await read_search()
             else:
@@ -2883,10 +2895,9 @@ class PlayerokClient:
             total = int(total) if total is not None else None
         except (TypeError, ValueError):
             total = None
-        # The continuation flag is authoritative; total_count is the full history count.
-        if not end_cursor:
-            has_next = False
-        return {"items": rows, "has_next": bool(has_next),
+        can_continue = bool(has_next and rows and isinstance(end_cursor, str)
+                            and end_cursor.strip() and len(end_cursor) <= 512 and end_cursor != cursor)
+        return {"items": rows, "has_next": can_continue, "incomplete": bool(has_next and not can_continue),
                 "end_cursor": str(end_cursor) if end_cursor else None, "total": total}
 
     async def get_item_testimonial_stats(self, item_id: str) -> dict[str, Any]:

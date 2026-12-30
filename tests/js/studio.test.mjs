@@ -48,8 +48,8 @@ globalThis.window = {
   localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key,value) },
   matchMedia: () => ({ matches: true }), setTimeout, clearTimeout,
 };
-const studio = await import("../../bot/miniapp/static/js/studio.js?v=144");
-const home = await import("../../bot/miniapp/static/js/screens/home.js?v=144");
+const studio = await import("../../bot/miniapp/static/js/studio.js?v=147");
+const home = await import("../../bot/miniapp/static/js/screens/home.js?v=147");
 const core = await import("../../bot/miniapp/static/js/core.js?v=144");
 
 test("theme toggles locally and updates Telegram chrome; no secret state", () => {
@@ -159,4 +159,79 @@ test("bar charts show actual values by tap without rendering untrusted item name
   b.click(); assert.equal(detail.textContent,rows[1].detail);
   assert.equal(a.getAttribute("aria-pressed"),"false");
   assert.equal(b.getAttribute("aria-pressed"),"true");
+});
+
+test("generic choices keep actual select authority, reject removed options and preserve native fallback", () => {
+  const dialog = byId("studio-period-dialog");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; dialog.dispatchEvent(new Event("close")); };
+  const sel = new NodeMock();
+  const old = {value:"a",textContent:"Старый вариант"}, fresh = {value:"b",textContent:"Новый вариант"};
+  sel.options = [old,fresh]; sel.value = "a";
+  Object.defineProperty(sel,"selectedOptions",{get(){return sel.options.filter(o=>o.value===sel.value);}});
+  let changes=0; sel.addEventListener("change",()=>changes++);
+  studio.enhancePeriodSelect(sel,"Категория",true);
+  assert.equal(sel.hidden,true);
+  const trigger = sel.after;
+  trigger.click();
+  const options = byId("studio-period-options");
+  sel.options = [old]; options.children[1].click();
+  assert.equal(sel.value,"a");
+  assert.equal(changes,0);
+  const native = new NodeMock(); native.options=[old,fresh]; native.multiple=true;
+  studio.enhancePeriodSelect(native,"Метка",true);
+  assert.equal(native.hidden,false);
+  const required = new NodeMock(); required.options=[old,fresh]; required.required=true;
+  studio.enhancePeriodSelect(required,"Обязательное поле",true);
+  assert.equal(required.hidden,false);
+});
+
+test("review pagination deduplicates across pages, filters unpublished reviews and halts cursor loops", async () => {
+  const { reviewPageProgress } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=147");
+  const session={items:[],seen:new Set(),total:null};
+  reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"hidden",status:"PENDING",rating:1}],has_next:true,end_cursor:"a"},null);
+  reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"b",rating:3}],has_next:true,end_cursor:"b"},"a");
+  assert.equal(session.items.length,2);
+  assert.equal(session.average,4);
+  reviewPageProgress(session,{items:[{id:"b",rating:3}],has_next:true,end_cursor:"a"},"b");
+  assert.equal(session.hasNext,false);
+  assert.equal(session.stalled,true);
+});
+
+test("profit breakdown distinguishes actual commission, net credit and withdrawal estimate",async()=>{
+  const {renderProfitBreakdown}=await import("../../bot/miniapp/static/js/screens/analytics.js?v=147");
+  const html=renderProfitBreakdown({net_count:2,sales_count:3,actual_fee_count:2,
+    revenue_for_net:2000,commission:300,revenue_net:1700,cost_for_net:900,net_profit:800,
+    estimated_withdraw_fee:170,withdraw_fee_percent:10,profit_after_withdrawal_estimate:630,missing_cost:1});
+  assert.match(html,/Прибыль до вывода/);
+  assert.match(html,/Комиссия вывода \(10%, оценка\)/);
+  assert.match(html,/После вывода \(оценка\)/);
+  assert.match(html,/Без себестоимости: 1/);
+  assert.match(renderProfitBreakdown({net_count:0,missing_cost:3}),/Прибыль не рассчитана/);
+});
+
+test("dynamic select observer refreshes server-loaded options and disabled state", () => {
+  const dialog = byId("studio-period-dialog");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; dialog.dispatchEvent(new Event("close")); };
+  core.state.active = "items";
+  const select = new NodeMock();
+  select.size = 0; select.value = ""; select.disabled = true;
+  select.options = [{value:"",textContent:"Загрузка…"}];
+  Object.defineProperty(select,"selectedOptions",{get(){return select.options.filter(o=>o.value===select.value);}});
+  const box = new NodeMock(); box.querySelectorAll=()=>[select];
+  let refresh = null;
+  globalThis.MutationObserver = class {constructor(fn){refresh=fn;} observe(){}};
+  try {
+    studio.initStudioSelects(box);
+    const trigger = select.after;
+    assert.equal(trigger.disabled,true);
+    assert.equal(trigger.querySelector("span").textContent,"Загрузка…");
+    select.options = [{value:"new",textContent:"Новая категория"}]; select.value="new"; select.disabled=false;
+    refresh();
+    assert.equal(trigger.disabled,false);
+    assert.equal(trigger.querySelector("span").textContent,"Новая категория");
+    refresh();
+    assert.equal(select.after,trigger);
+  } finally { delete globalThis.MutationObserver; }
 });
