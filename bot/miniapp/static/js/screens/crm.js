@@ -22,6 +22,30 @@ export function renderCrm() {
   else document.getElementById("crm-content").innerHTML = `<div class="empty-state">Раздел недоступен в текущей подписке.</div>`;
 }
 
+const SEGMENT_LABELS = {regular: "Обычный", vip: "VIP", watch: "Внимание", blocked: "Чёрный список"};
+const SEGMENT_BADGES = {regular: "", vip: "good", watch: "warn", blocked: "bad"};
+
+export function applyBuyerProfileUpdate(buyers, buyerId, updated, card) {
+  const index = buyers.findIndex((row) => row.buyer_id === buyerId);
+  if (index < 0) return false;
+  if (updated && updated.buyer_id) buyers[index] = { ...buyers[index], ...updated };
+  const buyer = buyers[index];
+  if (card) {
+    const select = card.querySelector("[data-buyer-segment]");
+    if (select) select.value = buyer.segment;
+    const tags = card.querySelector("[data-buyer-tags]");
+    if (tags) tags.value = (buyer.tags || []).join(", ");
+    const note = card.querySelector("[data-buyer-note]");
+    if (note) note.value = buyer.note || "";
+    const badge = card.querySelector(".crm-head .tag");
+    if (badge) {
+      badge.textContent = SEGMENT_LABELS[buyer.segment] || buyer.segment;
+      badge.className = `tag ${SEGMENT_BADGES[buyer.segment] || ""}`.trim();
+    }
+  }
+  return true;
+}
+
 export async function loadBuyerCRM(append = false) {
   const box = document.getElementById("crm-content");
   try {
@@ -92,8 +116,13 @@ export async function loadBuyerCRM(append = false) {
         note: card.querySelector("[data-buyer-note]").value,
       };
       button.disabled = true;
-      try { await api(`/api/buyers/${encodeURIComponent(button.dataset.buyerSave)}`, { method: "PATCH", body }); toast("Профиль покупателя сохранён."); }
-      catch (error) { toast(error.message); }
+      try {
+        const updated = await api(`/api/buyers/${encodeURIComponent(button.dataset.buyerSave)}`, { method: "PATCH", body });
+        const merged = updated && updated.buyer_id ? updated : { ...body, buyer_id: button.dataset.buyerSave };
+        applyBuyerProfileUpdate(state.buyers, button.dataset.buyerSave, merged, card);
+        filterBuyerCards();
+        toast("Профиль покупателя сохранён.");
+      } catch (error) { toast(error.message); }
       finally { button.disabled = false; }
     }));
     box.querySelectorAll("[data-buyer-apply-suggestion]").forEach((button) => button.addEventListener("click", async () => {
