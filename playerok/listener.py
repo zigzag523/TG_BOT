@@ -25,6 +25,11 @@ BALANCE_TTL = 60.0          # не чаще раза в минуту на пол
 BALANCE_PARALLEL = 3
 DEAL_SYNC_PAGE_SIZE = 20
 DEAL_SYNC_PAGE_PAUSE = 0.2
+HISTORY_RECONNECT_TTL = 900.0
+ITEMS_RECONNECT_TTL = 600.0
+REVIEWS_RECONNECT_TTL = 600.0
+CHAT_CACHE_POSITIVE_TTL = 3600.0
+CHAT_CACHE_NEGATIVE_TTL = 120.0
 
 
 def _safe_error_detail(error: Exception) -> str:
@@ -82,7 +87,7 @@ class ListenerManager:
         self.event_workflows = event_workflows  # EventWorkflowRunner | None — безопасные сценарии событий
         self._tasks: dict[int, tuple[int, asyncio.Task, UserContext]] = {}   # connection_id -> (connection_id, задача, контекст)
         self._balance_at: dict[int, float] = {}                              # connection_id -> время последнего снимка
-        self._chat_cache: dict[tuple[int, str], str] = {}     # (user_id, deal_id) -> chat_id, ограниченный размер
+        self._chat_cache: dict[tuple[int, str], tuple[float, str | None]] = {}  # (user_id, deal_id) -> (expires_at, chat_id)
         # (connection_id, deal_id) -> (next_check_at, attempts): не опрашивать зависшую сделку каждые 60 с.
         self._auto_confirm_backoff: dict[tuple[int, str], tuple[float, int]] = {}
         self._sync_page_pause = max(0.0, float(sync_page_pause))
@@ -105,6 +110,37 @@ class ListenerManager:
         for row in rows:                              # слушатель нужен каждому аккаунту, а не только активному
             await self.start(ctx, row.id)
         return any(not t[1].done() for t in (self._tasks.get(r.id) for r in rows) if t)
+
+    def _is_recent_iso(self, value, ttl: float) -> bool:
+        if not isinstance(value, str) or not value:
+            return False
+        try:
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        age = (self.repo.clock() - moment.astimezone(timezone.utc)).total_seconds()
+        return 0 <= age <= float(ttl)
+
+    async def _recent_sync_timestamp(self, ctx: UserContext, key: str, ttl: float) -> bool:
+        try:
+            settings = await asyncio.to_thread(ctx.scope.get_settings)
+        except Exception:  # noqa: BLE001 — ошибка чтения настроек не должна отключать sync
+            return False
+        if not isinstance(settings, dict):
+            return False
+        return self._is_recent_iso(settings.get(key), ttl)
+
+    async def _history_sync_fresh(self, ctx: UserContext, ttl: float = HISTORY_RECONNECT_TTL) -> bool:
+        try:
+            settings = await asyncio.to_thread(ctx.scope.get_settings)
+        except Exception:  # noqa: BLE001
+            return False
+        state = settings.get("sales_sync") if isinstance(settings, dict) else None
+        if not isinstance(state, dict) or state.get("state") != "done":
+            return False
+        return self._is_recent_iso(state.get("at"), ttl)
 
     @staticmethod
     async def _sync_mark(ctx: UserContext, **fields) -> None:
@@ -249,9 +285,6 @@ class ListenerManager:
                     result = await asyncio.to_thread(ingest_deal, ctx.scope, deal, historical=True)
                     changed += int(result in ("new", "updated"))
                     processed += 1
-                    if processed % 5 == 0:
-                        await self._sync_mark(ctx, state="running", pages=pages,
-                                              changed=changed, processed=processed)
 
                 pages += 1
                 await self._sync_mark(ctx, state="running", pages=pages, changed=changed, processed=processed)
@@ -333,6 +366,10 @@ class ListenerManager:
                 )
                 pages = inserted = 0
                 completed = False
+                if (settings.get("seller_review_sync_partial") is not True
+                        and self._is_recent_iso(settings.get("seller_review_sync_at"), REVIEWS_RECONNECT_TTL)):
+                    await self._sleep(SELLER_REVIEW_SYNC_EVERY)
+                    continue
                 while pages < SELLER_REVIEW_SYNC_MAX_PAGES:
                     page = await client.list_my_reviews(
                         cursor=cursor if isinstance(cursor, str) and cursor else None,
@@ -420,7 +457,8 @@ class ListenerManager:
             key = (ctx.user_id, connection_id)
             ready = self._catalog_passes[key] = asyncio.Event()
             try:
-                await self.item_sync.run(ctx, client)
+                if not await self._recent_sync_timestamp(ctx, "own_items_catalog_synced_at", ITEMS_RECONNECT_TTL):
+                    await self.item_sync.run(ctx, client)
             except asyncio.CancelledError:
                 raise
             except ClientAuthError:
@@ -599,7 +637,17 @@ class ListenerManager:
         event_task = asyncio.create_task(listen())
         balance_task = (asyncio.create_task(self.refresh_balance(ctx, connection_id))
                         if connection_id is not None else None)
-        sync_task = asyncio.create_task(self._sync_sales_history_until_success(ctx, client))
+        # После короткого обрыва WebSocket не повторяем полный обход истории,
+        # если недавно завершённая сверка уже подтвердила актуальность.
+        history_fresh = (await self._history_sync_fresh(ctx)) if connection_id is not None else False
+
+        async def completed_history():
+            return (0, 0)
+
+        sync_task = asyncio.create_task(
+            completed_history() if history_fresh
+            else self._sync_sales_history_until_success(ctx, client)
+        )
         items_task = (asyncio.create_task(self._sync_items_loop(ctx, client, connection_id))
                       if self.item_sync is not None and connection_id is not None else None)
         online_task = asyncio.create_task(self._online_keepalive_loop(ctx, client))
@@ -852,8 +900,9 @@ class ListenerManager:
     async def _resolve_chat(self, ctx: UserContext, client, deal: dict) -> str | None:
         """chat_id по списку чатов; при любой ошибке или неоднозначности — None (отправка пропускается)."""
         key = (ctx.user_id, str(deal.get("id") or ""))
-        if key in self._chat_cache:
-            return self._chat_cache[key]
+        cached = self._chat_cache.get(key)
+        if cached is not None and self._clock() < cached[0]:
+            return cached[1]
         try:
             chat_id = await resolve_chat_id(client, deal)
         except asyncio.CancelledError:
@@ -863,10 +912,11 @@ class ListenerManager:
         except Exception as error:   # noqa: BLE001
             log.warning("chat resolve user_id=%s: %s", ctx.user_id, type(error).__name__)
             return None
+        ttl = CHAT_CACHE_POSITIVE_TTL if chat_id else CHAT_CACHE_NEGATIVE_TTL
+        if len(self._chat_cache) >= 500:
+            self._chat_cache.pop(next(iter(self._chat_cache)))
+        self._chat_cache[key] = (self._clock() + ttl, chat_id)
         if chat_id:
-            if len(self._chat_cache) >= 500:
-                self._chat_cache.pop(next(iter(self._chat_cache)))
-            self._chat_cache[key] = chat_id
             await asyncio.to_thread(ctx.scope.log, "chat_resolved", "ok", f"deal={key[1]}")
         return chat_id
 
