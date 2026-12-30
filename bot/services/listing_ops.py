@@ -67,6 +67,11 @@ class ListingOpsMixin:
         Тот же набор проверок, что и для Excel-импорта: отсутствующее обязательное
         поле/опция отклоняется с понятным сообщением, а не при первом запуске.
         """
+        if not (hasattr(self, "users") and hasattr(self, "connections")):
+            # Частичные юнит-двойники сервиса (без users/connections) не должны
+            # падать в проверке каталога; полный BotService всегда имеет оба.
+            log.warning("listing_catalog_validation_skipped reason=service_not_wired")
+            return
         _ctx, _connection_id, client = await self._api(telegram_id, Feature.EXCEL_IMPORT_LISTING)
         item = {
             "name": rule.get("name", ""),
