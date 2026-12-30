@@ -787,21 +787,34 @@ def create_app(config: Config, service) -> web.Application:
             idempotency_key=request_id,
         ), status=202)
 
+    async def item_promotion_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"priority_status_id"}:
+            raise ValueError("invalid_promotion_preview")
+        status_id = body.get("priority_status_id")
+        if not isinstance(status_id, str) or not status_id or len(status_id) > 128:
+            raise ValueError("invalid_promotion_preview")
+        return web.json_response(await service.miniapp_promotion_preview(
+            current.telegram_id, request.match_info.get("item_id", ""), status_id
+        ))
+
     async def item_promotion_purchase(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if set(body) != {"priority_status_id", "request_id"}:
+        if set(body) != {"confirmation_token", "request_id"}:
             raise ValueError("invalid_promotion_purchase")
-        status_id = body.get("priority_status_id")
+        token = body.get("confirmation_token")
         request_id = body.get("request_id")
-        if (not isinstance(status_id, str) or not status_id or len(status_id) > 128
+        if (not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)
                 or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100):
             raise ValueError("invalid_promotion_purchase")
         return web.json_response(jobs.start(
             current.telegram_id, "promotion_purchase",
             lambda: service.miniapp_promotion_purchase(
-                current.telegram_id, request.match_info.get("item_id", ""), status_id, request_id
+                current.telegram_id, request.match_info.get("item_id", ""), token, request_id
             ),
             idempotency_key=request_id
         ), status=202)
@@ -2199,6 +2212,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/deals/{deal_id}/problem-templates", deal_problem_templates)
     app.router.add_post("/api/deals/{deal_id}/problem", deal_problem_report)
     app.router.add_get("/api/items/{item_id}/promotion-options", item_promotion_options)
+    app.router.add_post("/api/items/{item_id}/promotion/preview", item_promotion_preview)
     app.router.add_post("/api/items/{item_id}/promotion/purchase", item_promotion_purchase)
     app.router.add_get("/api/chats", chats)
     app.router.add_get("/api/chats/{chat_id}", chat_detail)

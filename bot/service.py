@@ -225,6 +225,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self._bulk_pending: dict[str, dict] = {}  # подтверждения массовых правок; только в памяти, fail-closed после перезапуска
         self._local_previews: dict[tuple, tuple] = {}
         self._miniapp_bulk_promotion_pending: dict[str, dict] = {}  # платное массовое продвижение: одноразовый preview, TTL 5 минут
+        self._miniapp_promotion_pending: dict[str, dict] = {}  # одиночное платное продвижение: одноразовый preview, TTL 5 минут
         # Полезная нагрузка подтверждений хранится зашифрованно в SecretStore;
         # в памяти остаётся только краткоживущий lock от двойного callback.
         self._excel_running: set[str] = set()
@@ -957,18 +958,16 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             return {"status": status, "message": "Обращение отправлено в Playerok."}
         return {"status": "unknown", "message": "Playerok не подтвердил создание обращения. Проверьте сделку перед повтором."}
 
-    async def miniapp_promotion_purchase(
-        self, telegram_id: int, item_id: str, priority_status_id: str, request_id: str,
+    async def miniapp_promotion_preview(
+        self, telegram_id: int, item_id: str, priority_status_id: str,
     ) -> dict:
-        """Однократная покупка статуса продвижения с проверкой тарифа, цены и баланса."""
+        """One-shot server preview for a paid single-card promotion (no charge yet)."""
         item_id = str(item_id or "").strip()
         priority_status_id = str(priority_status_id or "").strip()
-        request_id = str(request_id or "").strip()
         if (not item_id or len(item_id) > 128 or any(ch.isspace() for ch in item_id)
                 or not priority_status_id or len(priority_status_id) > 128
-                or any(ch.isspace() for ch in priority_status_id)
-                or not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", request_id)):
-            raise ValueError("invalid_promotion_purchase")
+                or any(ch.isspace() for ch in priority_status_id)):
+            raise ValueError("invalid_promotion_preview")
         ctx, connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
         item = await client.get_item(item_id)
         if str(item.get("status") or "").upper() != "APPROVED":
@@ -983,9 +982,80 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             available = Decimal(str(balance.get("available") or "0"))
         except (InvalidOperation, TypeError, ValueError):
             raise ValueError("Не удалось проверить стоимость и доступный баланс.") from None
-        if option.get("is_free") or price <= 0:
+        if option.get("is_free") or not price.is_finite() or price <= 0 or price > Decimal("1000000000000"):
             raise ValueError("Этот статус бесплатный и не требует покупки.")
-        if available < price:
+        if not available.is_finite() or available < price:
+            raise ValueError("Недостаточно доступного баланса Playerok.")
+        now = time.monotonic()
+        for old_token, old in list(self._miniapp_promotion_pending.items()):
+            if old.get("expires", 0) <= now or old.get("telegram_id") == int(telegram_id):
+                self._miniapp_promotion_pending.pop(old_token, None)
+        token = secrets.token_hex(16)
+        self._miniapp_promotion_pending[token] = {
+            "telegram_id": int(telegram_id), "user_id": int(ctx.user_id),
+            "connection_id": int(connection_id), "item_id": item_id,
+            "priority_status_id": priority_status_id, "price": format(price, "f"),
+            "expires": now + 300,
+        }
+        while len(self._miniapp_promotion_pending) > 100:
+            self._miniapp_promotion_pending.pop(next(iter(self._miniapp_promotion_pending)))
+        return {
+            "ready": True,
+            "item_id": item_id,
+            "item_name": str(item.get("name") or item_id)[:140],
+            "priority_status_id": priority_status_id,
+            "name": str(option.get("name") or option.get("type") or "Продвижение")[:120],
+            "period_days": option.get("period_days"),
+            "price": format(price, "f"),
+            "available_balance": format(available, "f"),
+            "confirmation_token": token,
+            "expires_in": 300,
+            "message": "Проверьте сумму и срок. Средства спишутся только после подтверждения.",
+        }
+
+    async def miniapp_promotion_purchase(
+        self, telegram_id: int, item_id: str, confirmation_token: str, request_id: str,
+    ) -> dict:
+        """Однократная покупка статуса продвижения по серверному preview-токену."""
+        item_id = str(item_id or "").strip()
+        confirmation_token = str(confirmation_token or "").strip()
+        request_id = str(request_id or "").strip()
+        if (not item_id or len(item_id) > 128 or any(ch.isspace() for ch in item_id)
+                or not re.fullmatch(r"[a-f0-9]{32}", confirmation_token)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", request_id)):
+            raise ValueError("invalid_promotion_purchase")
+        pending = self._miniapp_promotion_pending.get(confirmation_token)
+        if not pending or pending.get("telegram_id") != int(telegram_id):
+            raise ValueError("promotion_preview_missing")
+        self._miniapp_promotion_pending.pop(confirmation_token, None)  # consume before first await
+        if time.monotonic() > float(pending.get("expires") or 0):
+            raise ValueError("promotion_preview_expired")
+        if str(pending.get("item_id")) != item_id:
+            raise ValueError("promotion_preview_mismatch")
+        priority_status_id = str(pending.get("priority_status_id") or "")
+        ctx, connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
+        if (int(ctx.user_id) != int(pending.get("user_id", -1))
+                or int(connection_id) != int(pending.get("connection_id", -1))):
+            raise ValueError("promotion_preview_stale")
+        item = await client.get_item(item_id)
+        if str(item.get("status") or "").upper() != "APPROVED":
+            raise ValueError("Продвигать можно только опубликованную карточку.")
+        page = await client.get_promotion_options(item_id)
+        option = next((row for row in page.get("options", []) if row.get("id") == priority_status_id), None)
+        if option is None:
+            raise ValueError("Тариф изменился. Обновите варианты продвижения.")
+        try:
+            price = Decimal(str(option.get("price") or "0"))
+            expected = Decimal(str(pending.get("price") or "-1"))
+            balance = await client.get_balance()
+            available = Decimal(str(balance.get("available") or "0"))
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError("Не удалось проверить стоимость и доступный баланс.") from None
+        if option.get("is_free") or not price.is_finite() or price <= 0:
+            raise ValueError("Этот статус бесплатный и не требует покупки.")
+        if price != expected:
+            raise ValueError("promotion_price_changed: цена изменилась после предпросмотра. Ничего не списано; создайте предпросмотр заново.")
+        if not available.is_finite() or available < price:
             raise ValueError("Недостаточно доступного баланса Playerok.")
         claimed = await asyncio.to_thread(ctx.scope.claim_event, "miniapp_promotion_purchase", request_id)
         if not claimed:
