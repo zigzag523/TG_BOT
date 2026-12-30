@@ -61,6 +61,25 @@ class ListingOpsMixin:
                 if settings.get("state") in {"paused_error", "paused_unknown", "paused_limit"} else "",
             })
         return {"items": items, "available": active is not None}
+    async def _validate_listing_rule_catalog(self, telegram_id: int, rule: dict) -> None:
+        """P1-05: обязательные поля категории проверяем до сохранения правила.
+
+        Тот же набор проверок, что и для Excel-импорта: отсутствующее обязательное
+        поле/опция отклоняется с понятным сообщением, а не при первом запуске.
+        """
+        _ctx, _connection_id, client = await self._api(telegram_id, Feature.EXCEL_IMPORT_LISTING)
+        item = {
+            "name": rule.get("name", ""),
+            "price": rule.get("price"),
+            "game_category_id": rule.get("game_category_id", ""),
+            "obtaining_type_id": rule.get("obtaining_type_id", ""),
+            "options": rule.get("options") or [],
+            "data_fields": rule.get("data_fields") or [],
+        }
+        problems = await self._catalog_row_problems(client, [item])
+        if problems:
+            raise ValueError(self._catalog_problems_message(problems))
+
     async def miniapp_listing_preview(self, telegram_id: int, payload: dict) -> dict:
         """Validate and preview an existing listing-rule workflow; no listing is created yet."""
         ctx = self.perms.authorize(telegram_id, Feature.EXCEL_IMPORT_LISTING)
@@ -70,6 +89,9 @@ class ListingOpsMixin:
         active = self._active_conn(ctx)
         if active is None or getattr(active, "status", "active") != "active":
             raise ConnectionNotFound("Подключите активный аккаунт Playerok.")
+        # Проверяем каталог до подготовки токена: правило с обязательным полем
+        # категории нельзя сохранить, даже если preview формально прошёл.
+        await self._validate_listing_rule_catalog(telegram_id, rule)
         self.listing_schedule.check_access(ctx, [rule])
         existing_tasks = await self.listing_schedule.status(ctx)
         replaces_existing = any(
@@ -119,6 +141,10 @@ class ListingOpsMixin:
         if active is None or int(active.id) != int(pending["connection_id"]):
             self._miniapp_listing_pending.pop(int(telegram_id), None)
             raise ValueError("Активный аккаунт изменился. Подготовьте предпросмотр заново.")
+
+        # Каталог мог измениться с момента preview: обязательные поля проверяем ещё раз,
+        # до создания задачи, и не расходуем токен на правило, которое нельзя сохранить.
+        await self._validate_listing_rule_catalog(telegram_id, pending["rule"])
 
         # Consume before persistence to make concurrent/retried confirmations single-use.
         self._miniapp_listing_pending.pop(int(telegram_id), None)
