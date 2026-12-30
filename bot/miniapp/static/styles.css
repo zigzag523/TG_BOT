@@ -2365,3 +2365,20 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
 @media (max-width:380px) {
   .studio-plot { margin-left:-9px;margin-right:-9px; }
 }
+
+/* Explicit selection feedback and a full tap area on each chart column. */
+.studio-plot-point { height:132px; cursor:pointer; touch-action:manipulation; border-radius:8px; }
+.studio-plot-point[aria-pressed="true"] { background:rgba(75,132,255,.14);background:color-mix(in srgb,var(--studio-plot) 14%,transparent); }
+.studio-plot-point:focus-visible,.chart-bars-interactive button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+.studio-plot-point[aria-pressed="true"] .studio-plot-dot { width:13px;height:13px; }
+.plot-detail { display:block;min-height:44px;padding:10px 12px;margin-top:9px;border:1px solid var(--stroke);border-radius:12px;color:var(--text);font-size:13px;line-height:1.4;overflow-wrap:anywhere; }
+.studio-plot-detail { color:var(--studio-hero-text);border-color:var(--studio-hero-edge); }
+.chart-bars-interactive { gap:3px; padding:6px 0 10px;height:142px; }
+.chart-bars-interactive .chart-bar-wrap { background:transparent;border:0;border-radius:9px;padding:5px 3px;cursor:pointer;touch-action:manipulation; }
+.chart-bars-interactive .chart-bar-wrap[aria-pressed="true"] { background:rgba(75,132,255,.17);background:color-mix(in srgb,var(--accent) 17%,transparent); box-shadow:inset 0 0 0 1px var(--accent); }
+.chart-bars-interactive .chart-bar-wrap[aria-pressed="true"] .chart-bar { box-shadow:0 0 9px var(--studio-plot-glow); }
+#heatmap-content .chart-bars-hours { overflow-x:auto;overflow-y:hidden;justify-content:flex-start;scroll-snap-type:x proximity; }
+#heatmap-content .chart-bars-hours .chart-bar-wrap { flex:0 0 44px;min-width:44px;touch-action:auto;scroll-snap-align:start; }
+#heatmap-content .chart-bars-hours .chart-bar-wrap .chart-label { visibility:visible;font-size:11px; }
+.studio-plot-svg { pointer-events:none; }
+.studio-plot-points { z-index:1; }

@@ -2,6 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
+import { bindInteractiveBars, renderInteractiveBars } from "../chart.js?v=146";
 import { api, beginRead, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js?v=144";
 
 export function renderWallet() {
@@ -188,10 +189,16 @@ export async function loadSalesHeatmap(period) {
     const data = await api(`/api/seller-tools/heatmap?days=${encodeURIComponent(selectedPeriod)}`);
     if (!current()) return;
     if (data.available === false) { box.innerHTML = `<div class="empty-state">${esc(data.note || "Статистика недоступна.")}</div>`; return; }
-    const maxHour = Math.max(1, ...(data.hours || []).map((row) => Number(row.sales) || 0));
-    const bars = (data.hours || []).map((row) => `<div class="chart-bar-wrap" title="${row.hour}:00 — ${number(row.sales)} продаж"><div class="chart-bar" style="height:${Math.max(3, Math.round(row.sales / maxHour * 100))}%"></div><div class="chart-label">${String(row.hour).padStart(2, "0")}</div></div>`).join("");
+    const hours = (Array.isArray(data.hours) ? data.hours : []).filter(row =>
+      Number.isInteger(row.hour) && row.hour >= 0 && row.hour < 24 &&
+      Number.isInteger(row.sales) && row.sales >= 0).map(row => ({
+        label: String(row.hour).padStart(2, "0"), value: row.sales,
+        detail: `${String(row.hour).padStart(2, "0")}:00 · ${number(row.sales)} подтверждённых продаж`,
+      }));
+    const bars = renderInteractiveBars(hours, true);
     const weekdays = (data.weekdays || []).map((row) => `<div class="metric-row"><span class="metric-name">${esc(row.day)}</span><strong>${number(row.sales)} продаж</strong></div>`).join("");
-    box.innerHTML = `<div class="kpi-value">${number(data.sales_count)} подтверждённых продаж</div><div class="muted">Период ${periodLabel} · ${esc(data.timezone)} · локальное время продавца</div><div class="chart-bars" style="margin-top:10px">${bars}</div><div class="section-title" style="margin-top:14px">По дням недели</div>${weekdays}<div class="muted">${esc(data.note)}</div>`;
+    box.innerHTML = `<div class="kpi-value">${number(data.sales_count)} подтверждённых продаж</div><div class="muted">Период ${periodLabel} · ${esc(data.timezone)} · локальное время продавца</div>${bars || `<div class="empty-state">Нет данных по часам.</div>`}<div class="section-title" style="margin-top:14px">По дням недели</div>${weekdays}<div class="muted">${esc(data.note)}</div>`;
+    bindInteractiveBars(box, hours);
   } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 

@@ -3,17 +3,17 @@
  * Раньше весь код лежал в этом файле; теперь экраны — ES-модули в `js/` (P1-05).
  */
 import { renderAccount } from "./js/screens/account.js?v=144";
-import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=145";
+import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=146";
 import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?v=144";
 import { api, applyBootstrap, closeMoreMenu, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, toggleMoreMenu, updateWorkspaceChrome, view } from "./js/core.js?v=144";
 import { renderCrm } from "./js/screens/crm.js?v=144";
 import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=144";
-import { renderHome } from "./js/screens/home.js?v=144";
+import { renderHome } from "./js/screens/home.js?v=146";
 import { loadItems, renderItems } from "./js/screens/items.js?v=144";
 import { renderOperations } from "./js/screens/operations.js?v=144";
 import { renderPlugins } from "./js/screens/plugins.js?v=144";
-import { renderTools } from "./js/screens/tools.js?v=144";
-import { renderWallet } from "./js/screens/wallet.js?v=144";
+import { renderTools } from "./js/screens/tools.js?v=146";
+import { renderWallet } from "./js/screens/wallet.js?v=146";
 
 import { initStudioTheme } from "./js/studio.js?v=144";
 
