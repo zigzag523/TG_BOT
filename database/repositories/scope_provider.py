@@ -66,7 +66,8 @@ class ScopeProviderMixin:
                 "last_error_code=NULL,updated_at=excluded.updated_at",
                 (self.user_id, provider_key, encoded, now, now, now),
             )
-        return self.get_provider_catalog_cache(provider_key) or {}
+        return {"payload": payload, "sync_status": "ok", "last_attempt_at": now,
+                "last_success_at": now, "last_error_code": None}
 
     def mark_provider_catalog_sync_error(self, provider_key: str, error_code: str) -> dict:
         provider_key = str(provider_key).strip().lower()

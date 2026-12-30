@@ -785,93 +785,101 @@ class CompetitorOpsMixin:
                                 f"price={current_price}->{target_price}")
         return {"status": "queued", "change_id": int(change_id), "old_price": current_price,
                 "new_price": target_price}
-    async def competitor_prices_once(self) -> None:
-        """Плановая проверка только публичных полей; уведомление — один раз при пересечении порога."""
-        for connection_id, _user_id, telegram_id in self.repo.list_retryable_connections():
-            try:
-                ctx = self.perms.authorize(telegram_id, Feature.COMPETITOR_PRICES).for_connection(connection_id)
-                watches = await asyncio.to_thread(ctx.scope.competitor_watches, 50)
-                if not watches:
+    async def _competitor_check_connection(self, connection_id: int, telegram_id: int) -> None:
+        try:
+            ctx = await asyncio.to_thread(
+                self.perms.authorize, telegram_id, Feature.COMPETITOR_PRICES, audit=False
+            )
+            ctx = ctx.for_connection(connection_id)
+            watches = await asyncio.to_thread(ctx.scope.competitor_watches, 50)
+            if not watches:
+                return
+            client = await self.connections.get_client(ctx, connection_id)
+            for watch in watches:
+                if not watch.get("enabled"):
                     continue
-                client = await self.connections.get_client(ctx, connection_id)
-                for watch in watches:
-                    if not watch.get("enabled"):
+                try:
+                    summary = await client.get_public_item_summary(str(watch["item_id"]))
+                    if is_quantity_item(summary):
                         continue
-                    try:
-                        summary = await client.get_public_item_summary(str(watch["item_id"]))
-                        if is_quantity_item(summary):
-                            continue
-                        current = float(summary.get("price"))
-                        if current <= 0:
-                            continue
-                    except Exception as error:
-                        log.warning("competitor_price_read: %s", type(error).__name__)
+                    current = float(summary.get("price"))
+                    if current <= 0:
                         continue
-                    now = self.repo.now_iso()
-                    await asyncio.to_thread(ctx.scope.competitor_price_snapshot, watch["id"], current, now)
-                    baseline = float(watch.get("last_alert_price") or watch.get("baseline_price") or current)
-                    threshold = float(watch.get("threshold_percent") or 5.0)
-                    changed = baseline > 0 and abs(current - baseline) / baseline * 100 >= threshold
-                    auto_result = None
-                    auto_price_marker = None
-                    auto_rule = await asyncio.to_thread(ctx.scope.competitor_price_rule_get, int(watch["id"]))
-                    auto_enabled = bool(auto_rule and auto_rule.get("auto_apply"))
-                    if auto_enabled:
-                        # This baseline is independent from Telegram delivery. A failed notification
-                        # must never cause the same automatic reduction to be queued again.
-                        auto_baseline = float(watch.get("last_auto_price") or watch.get("last_price")
-                                              or watch.get("baseline_price") or current)
-                        auto_changed = (auto_baseline > 0 and current < auto_baseline and
-                                        (auto_baseline - current) / auto_baseline * 100 >= threshold)
-                        if auto_changed:
-                            try:
-                                competitor_int = _exact_positive_price(current)
-                                baseline_int = _exact_positive_price(auto_baseline)
-                                auto_result = await self._auto_reprice_competitor(
-                                    ctx, client, watch, competitor_int, baseline_int)
-                            except AccessDenied:
-                                auto_result = {"status": "skipped_permission"}
-                            except Exception as error:  # noqa: BLE001 — preserve baseline to retry transient errors
-                                log.warning("competitor_auto_reprice: %s", type(error).__name__)
-                                auto_result = {"status": "error"}
-                            if auto_result and auto_result.get("status") != "error":
-                                auto_price_marker = current
-                        else:
-                            # Successful poll: keep the next comparison anchored to the latest observed price.
+                except Exception as error:  # noqa: BLE001
+                    log.warning("competitor_price_read: %s", type(error).__name__)
+                    continue
+                now = self.repo.now_iso()
+                await asyncio.to_thread(ctx.scope.competitor_price_snapshot, watch["id"], current, now)
+                baseline = float(watch.get("last_alert_price") or watch.get("baseline_price") or current)
+                threshold = float(watch.get("threshold_percent") or 5.0)
+                changed = baseline > 0 and abs(current - baseline) / baseline * 100 >= threshold
+                auto_result = None
+                auto_price_marker = None
+                auto_rule = await asyncio.to_thread(ctx.scope.competitor_price_rule_get, int(watch["id"]))
+                auto_enabled = bool(auto_rule and auto_rule.get("auto_apply"))
+                if auto_enabled:
+                    auto_baseline = float(watch.get("last_auto_price") or watch.get("last_price")
+                                          or watch.get("baseline_price") or current)
+                    auto_changed = (auto_baseline > 0 and current < auto_baseline and
+                                    (auto_baseline - current) / auto_baseline * 100 >= threshold)
+                    if auto_changed:
+                        try:
+                            competitor_int = _exact_positive_price(current)
+                            baseline_int = _exact_positive_price(auto_baseline)
+                            auto_result = await self._auto_reprice_competitor(
+                                ctx, client, watch, competitor_int, baseline_int)
+                        except AccessDenied:
+                            auto_result = {"status": "skipped_permission"}
+                        except Exception as error:  # noqa: BLE001
+                            log.warning("competitor_auto_reprice: %s", type(error).__name__)
+                            auto_result = {"status": "error"}
+                        if auto_result and auto_result.get("status") != "error":
                             auto_price_marker = current
-                    # Keep the repricing baseline separate from notification delivery retries.
-                    await asyncio.to_thread(ctx.scope.competitor_watch_update, watch["id"], price=current,
-                                            checked_at=now, auto_price=auto_price_marker)
-                    prefs = await asyncio.to_thread(ctx.scope.get_settings)
-                    if changed and prefs.get("notify_competitors", True) is False:
-                        await asyncio.to_thread(ctx.scope.competitor_watch_update, watch["id"], alert_price=current)
-                        continue
-                    if changed and self.notify_user is not None:
-                        direction = "подешевела" if current < baseline else "подорожала"
-                        text = (f"📉 Изменилась цена отслеживаемой карточки\n{str(summary.get('name') or watch['item_id'])[:140]}\n"
-                                f"Было: {baseline:g} ₽ → стало: {current:g} ₽ ({direction})\n"
-                                f"https://playerok.com/products/{watch['item_id']}")
-                        if auto_result and auto_result.get("status") == "queued":
-                            text += (f"\n\n🤖 Автоснижение: {auto_result['old_price']} → "
-                                     f"{auto_result['new_price']} ₽ добавлено в защищённую очередь.")
-                        try:
-                            # Сохраняем совместимость с ранее переданными callback на два аргумента.
-                            # В штатном main.notify поддерживается silent, в нём учитываем настройку.
-                            callback_params = inspect.signature(self.notify_user).parameters.values()
-                            supports_silent = any(p.name == "silent" or p.kind == inspect.Parameter.VAR_KEYWORD
-                                                  for p in callback_params)
-                        except (TypeError, ValueError):
-                            supports_silent = False
-                        try:
-                            if supports_silent:
-                                await self.notify_user(telegram_id, text, silent=prefs.get("notify_competitors_silent") is True)
-                            else:
-                                await self.notify_user(telegram_id, text)
-                        except Exception as error:
-                            log.warning("competitor_price_notify: %s", type(error).__name__)
+                    else:
+                        auto_price_marker = current
+                await asyncio.to_thread(ctx.scope.competitor_watch_update, watch["id"], price=current,
+                                        checked_at=now, auto_price=auto_price_marker)
+                prefs = await asyncio.to_thread(ctx.scope.get_settings)
+                if changed and prefs.get("notify_competitors", True) is False:
+                    await asyncio.to_thread(ctx.scope.competitor_watch_update, watch["id"], alert_price=current)
+                    continue
+                if changed and self.notify_user is not None:
+                    direction = "подешевела" if current < baseline else "подорожала"
+                    text = (f"📉 Изменилась цена отслеживаемой карточки\n{str(summary.get('name') or watch['item_id'])[:140]}\n"
+                            f"Было: {baseline:g} ₽ → стало: {current:g} ₽ ({direction})\n"
+                            f"https://playerok.com/products/{watch['item_id']}")
+                    if auto_result and auto_result.get("status") == "queued":
+                        text += (f"\n\n🤖 Автоснижение: {auto_result['old_price']} → "
+                                 f"{auto_result['new_price']} ₽ добавлено в защищённую очередь.")
+                    try:
+                        callback_params = inspect.signature(self.notify_user).parameters.values()
+                        supports_silent = any(p.name == "silent" or p.kind == inspect.Parameter.VAR_KEYWORD
+                                              for p in callback_params)
+                    except (TypeError, ValueError):
+                        supports_silent = False
+                    try:
+                        if supports_silent:
+                            await self.notify_user(telegram_id, text, silent=prefs.get("notify_competitors_silent") is True)
                         else:
-                            await asyncio.to_thread(ctx.scope.competitor_watch_update, watch["id"], alert_price=current)
-            except AccessDenied:
-                continue
-            except Exception as error:
-                log.warning("competitor_prices_once: %s", type(error).__name__)
+                            await self.notify_user(telegram_id, text)
+                    except Exception as error:
+                        log.warning("competitor_price_notify: %s", type(error).__name__)
+                    else:
+                        await asyncio.to_thread(ctx.scope.competitor_watch_update, watch["id"], alert_price=current)
+        except AccessDenied:
+            return
+        except Exception as error:  # noqa: BLE001
+            log.warning("competitor_prices_once: %s", type(error).__name__)
+
+    async def competitor_prices_once(self) -> None:
+        """Плановая проверка только публичных полей; подключения обрабатываются ограниченно параллельно."""
+        rows = await asyncio.to_thread(self.repo.list_retryable_connections)
+        if not rows:
+            return
+        semaphore = asyncio.Semaphore(3)
+
+        async def run(connection_id: int, telegram_id: int) -> None:
+            async with semaphore:
+                await self._competitor_check_connection(connection_id, telegram_id)
+
+        await asyncio.gather(*(run(row[0], row[2]) for row in rows), return_exceptions=True)

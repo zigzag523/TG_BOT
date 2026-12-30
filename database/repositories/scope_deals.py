@@ -168,6 +168,16 @@ class ScopeDealsMixin:
                                  (self.user_id, *self._cxp, limit))
             return [_deal(r) for r in rows]
 
+    def has_recent_deal(self, item_id: str, since: str) -> bool:
+        """Есть ли активная/успешная сделка по товару с оплатой не раньше since (без загрузки 500 строк)."""
+        with self._db.tx(write=False) as c:
+            row = c.execute(
+                "SELECT 1 FROM deals WHERE user_id=? AND (? IS NULL OR connection_id=?)"
+                " AND item_id=? AND category IN ('active','success') AND paid_at IS NOT NULL AND paid_at>=? LIMIT 1",
+                (self.user_id, *self._cxp, str(item_id), str(since)),
+            ).fetchone()
+        return row is not None
+
     def buyer_reminder_candidates(self, cutoff: str, limit: int = 20) -> list[dict]:
         """SENT-заказы, ожидающие подтверждения дольше интервала; только текущий аккаунт."""
         bounded = max(1, min(int(limit), 50))

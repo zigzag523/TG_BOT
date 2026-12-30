@@ -297,16 +297,24 @@ async def main() -> None:
                 log.warning("workflow delayed actions: %s", type(error).__name__)
 
     async def pricing_once() -> None:
-        for connection_id, _user_id, telegram_id in repo.list_retryable_connections():
-            try:
-                ctx = await bg_ctx(telegram_id, Feature.EDIT_ITEMS, connection_id=connection_id)
-                if ctx is None:
-                    continue
-                await pricing.run_due(ctx, await manager.get_client(ctx, connection_id))
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # noqa: BLE001
-                log.error("pricing scheduler: %s", type(error).__name__)
+        rows = await asyncio.to_thread(repo.list_retryable_connections)
+        if not rows:
+            return
+        semaphore = asyncio.Semaphore(3)
+
+        async def run(connection_id: int, telegram_id: int) -> None:
+            async with semaphore:
+                try:
+                    ctx = await bg_ctx(telegram_id, Feature.EDIT_ITEMS, connection_id=connection_id)
+                    if ctx is None:
+                        return
+                    await pricing.run_due(ctx, await manager.get_client(ctx, connection_id))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:  # noqa: BLE001
+                    log.error("pricing scheduler: %s", type(error).__name__)
+
+        await asyncio.gather(*(run(row[0], row[2]) for row in rows), return_exceptions=True)
 
     async def recreate_auto_once() -> None:
         for connection_id, _user_id, telegram_id in repo.list_retryable_connections():
