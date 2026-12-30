@@ -1083,8 +1083,13 @@ def build_deals_workbook(rows: list[dict], settings: dict, start: str, end: str,
         cost = float(source["cost_price"]) if source.get("cost_price") is not None else None
         is_confirmed = (str(source.get("status") or "").upper() == "CONFIRMED" or
                         str(source.get("category") or "").lower() == "success")
-        rate = commission_rate(settings, item_id) if is_confirmed else None
-        fee = price * rate / 100 if is_confirmed and price is not None and rate is not None else None
+        verified_fee = source.get("transaction_fee") if is_confirmed else None
+        if verified_fee is not None and price is not None:
+            fee = float(verified_fee)
+            rate = fee / price * 100 if price else None
+        else:
+            rate = commission_rate(settings, item_id) if is_confirmed else None
+            fee = price * rate / 100 if is_confirmed and price is not None and rate is not None else None
         gross = price - cost if is_confirmed and price is not None and cost is not None else None
         net = price - cost - fee if gross is not None and fee is not None else None
         row_no = ws.max_row + 1

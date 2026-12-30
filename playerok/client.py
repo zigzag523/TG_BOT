@@ -341,6 +341,23 @@ def _deal_dict(deal) -> dict | None:
     if deal_price is not None and not isinstance(deal_price, (str, int, float)):
         deal_price = (_value(deal_price, "value", None) or _value(deal_price, "amount", None)
                       or _value(deal_price, "price", None))
+    # OUT sale wallet transaction.value is the seller's net credit; fee is
+    # separate (verified against real Playerok sales). Never use an SDK default
+    # zero as evidence that the API returned a fee.
+    transaction_fee = None
+    if transaction is not None and _enum(_value(deal, "direction")) == "OUT":
+        raw_tx = _value(transaction, "raw", None)
+        fee_raw = raw_tx.get("fee") if isinstance(raw_tx, dict) else _value(transaction, "fee", None)
+        net_raw = raw_tx.get("value") if isinstance(raw_tx, dict) else transaction_value
+        try:
+            net, fee = Decimal(str(net_raw)), Decimal(str(fee_raw))
+            gross = net + fee
+            if (net.is_finite() and fee.is_finite() and gross.is_finite()
+                    and net >= 0 and fee >= 0 and gross < Decimal("1000000000000000")):
+                deal_price = float(gross.quantize(Decimal("0.01")))
+                transaction_fee = float(fee.quantize(Decimal("0.01")))
+        except (InvalidOperation, TypeError, ValueError, OverflowError):
+            pass
     review_raw = _value(deal, "review", None) or _value(deal, "testimonial", None)
     review = None
     if review_raw is not None:
@@ -390,6 +407,7 @@ def _deal_dict(deal) -> dict | None:
         # Не подменяем сумму сделки текущей ценой карточки: это разные значения.
         # Если transaction.value/Deal.price недоступны, цена останется неизвестной.
         "item_price": deal_price,
+        **({"transaction_fee": transaction_fee} if transaction_fee is not None else {}),
         "item_id": str(_value(item, "id", "") or ""),
         "chat_id": str(_value(deal, "chat_id", "") or _value(_value(deal, "chat"), "id", "") or ""),
         "buyer_id": str(_value(buyer, "id", "") or ""),
@@ -1997,10 +2015,17 @@ class PlayerokClient:
 
     @staticmethod
     def _apply_deal_details(deal: dict, full: dict, raw: Any = None) -> dict:
-        for field in ("quantity", "completed_at", "created_at", "refund_at", "cancel_at", "item_name", "item_id", "item_price"):
+        for field in ("quantity", "completed_at", "created_at", "refund_at", "cancel_at", "item_name", "item_id"):
             value = full.get(field)
             if value not in (None, ""):
                 deal[field] = value
+        # The price/fee are a pair. Do not replace verified gross with a
+        # net-only detail response or combine amounts from different responses.
+        if full.get("item_price") is not None and (
+                full.get("transaction_fee") is not None or deal.get("transaction_fee") is None):
+            deal["item_price"] = full["item_price"]
+            if full.get("transaction_fee") is not None:
+                deal["transaction_fee"] = full["transaction_fee"]
         deal["chat_id"] = deal.get("chat_id") or full.get("chat_id") or ""
         # SDK 0.6.1 DealQuantity.total is the fixed purchase total in RUB.
         # The SDK defaults missing totals to zero, so zero alone is not evidence of a price.
