@@ -28,6 +28,12 @@ from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, require_
 from core.connections import (ClientAuthError, ClientError, ClientForbidden, ClientNotSent, ClientRateLimited,
                               ClientItemNotFound, ClientItemNotOwned, ClientTransientError, ClientValidationError)
 
+# Ограниченный fallback обогащения сделок: без неподдерживаемых bulk-запросов.
+MAX_DEAL_DETAIL_ENRICH_PER_PAGE = 5
+DEAL_DETAIL_CACHE_SIZE = 500
+DEAL_DETAIL_CACHE_TTL = 300.0
+HISTORY_READ_BUDGET_SECONDS = 25.0
+
 
 _RECREATE_EXTRAS_QUERY = """
 query RecreateItemExtras($id: UUID) {
@@ -451,39 +457,76 @@ def _message_dict(message, me_id: str) -> dict | None:
 class ApiGate:
     """Общий для процесса лимитер запросов к Playerok.
 
-    Не чаще одного запроса за min_interval секунд на ВСЕХ пользователей вместе. Тариф влияет только на очередь:
-    запрос старшего тарифа обходит до PRIORITY_STEP чужих запросов, число запросов в секунду не растёт.
+    Не чаще одного запроса за min_interval секунд на ВСЕХ пользователей вместе. Слоты
+    распределяются честно по «полосам» (арендаторам): внутри полосы действует приоритет
+    тарифа, между полосами — round-robin, чтобы один продавец не вытеснял остальных.
+    PRIORITY_STEP ограничивает обгон внутри полосы двадцатью слотами.
     """
+
     PRIORITY_STEP = 20
 
     def __init__(self, min_interval: float = 0.25, *, sleep=asyncio.sleep, monotonic=time.monotonic):
         self.min_interval = max(0.0, float(min_interval))
         self._sleep, self._monotonic = sleep, monotonic
-        self._heap: list[tuple[int, int, asyncio.Future]] = []
+        self._lanes: dict[object, list[tuple[int, int, asyncio.Future]]] = {}
+        self._order: list[object] = []
         self._seq = itertools.count()
         self._next_at = 0.0
         self._runner: asyncio.Task | None = None
 
-    async def acquire(self, priority: int = 0) -> None:
+    @staticmethod
+    def _lane_key(lane):
+        return lane if lane is not None else "__default__"
+
+    async def acquire(self, priority: int = 0, lane=None) -> None:
         if self.min_interval <= 0:
             return
+        key = self._lane_key(lane)
         future: asyncio.Future = asyncio.get_running_loop().create_future()
-        heapq.heappush(self._heap, (next(self._seq) - int(priority) * self.PRIORITY_STEP, id(future), future))
+        entry = (next(self._seq) - int(priority) * self.PRIORITY_STEP, id(future), future)
+        heap = self._lanes.get(key)
+        if heap is None:
+            heap = []
+            self._lanes[key] = heap
+            self._order.append(key)
+        heapq.heappush(heap, entry)
         if self._runner is None or self._runner.done():
             self._runner = asyncio.get_running_loop().create_task(self._run())
         await future
 
+    def _pick_next(self):
+        while self._order:
+            key = self._order.pop(0)
+            heap = self._lanes.get(key)
+            if not heap:
+                self._lanes.pop(key, None)
+                continue
+            chosen = None
+            while heap:
+                entry = heapq.heappop(heap)
+                if not entry[2].done():
+                    chosen = entry
+                    break
+            if chosen is None:
+                self._lanes.pop(key, None)
+                continue
+            if heap:
+                self._order.append(key)
+            else:
+                self._lanes.pop(key, None)
+            return chosen[2]
+        return None
+
     async def _run(self) -> None:
-        while self._heap:
+        while True:
             wait = self._next_at - self._monotonic()
             if wait > 0:
                 await self._sleep(wait)
-            while self._heap:
-                _, _, future = heapq.heappop(self._heap)
-                if not future.done():          # отменённые ожидания пропускаем
-                    future.set_result(None)
-                    self._next_at = self._monotonic() + self.min_interval
-                    break
+            future = self._pick_next()
+            if future is None:
+                return
+            future.set_result(None)
+            self._next_at = self._monotonic() + self.min_interval
 
 
 class PlayerokClient:
@@ -502,9 +545,11 @@ class PlayerokClient:
         monotonic=time.monotonic,
         gate: ApiGate | None = None,
         priority: int = 0,
+        lane: object | None = None,
     ):
         self._account, self._stack = account, stack
         self._gate, self.priority = gate, int(priority)     # priority = ранг тарифа; выставляет ConnectionManager
+        self.lane = lane                                    # арендатор для честной очереди ApiGate (user_id)
         self._base_interval = max(0.0, float(min_request_interval))
         self._last_rate_limit_at = float("-inf")
         # _api_lock резервирует слот по времени; до трёх read-запросов могут выполняться одновременно.
@@ -521,6 +566,8 @@ class PlayerokClient:
         self._blocked_until = 0.0
         self._rate_limit_streak = 0
         self._owned_item_ids: set[str] = set()
+        # deal_id -> (expires_at, full_deal): не повторять deals.get при повторном чтении истории.
+        self._deal_detail_cache: dict[str, tuple[float, dict]] = {}
 
     async def _reserve_api_slot(self) -> None:
         """Резервирует общий слот частоты, не удерживая lock во время сетевого I/O."""
@@ -533,7 +580,7 @@ class PlayerokClient:
                     break
             await self._sleep(wait)
         if self._gate is not None:
-            await self._gate.acquire(self.priority)
+            await self._gate.acquire(self.priority, lane=self.lane if self.lane is not None else id(self))
 
     async def _rate_limit(self, error: BaseException, retry: bool) -> float:
         async with self._api_lock:
@@ -558,25 +605,32 @@ class PlayerokClient:
         )
         return delay
 
-    async def _api_call(self, method, *args, retry_on_rate_limit: bool = True, **kwargs):
+    async def _api_call(self, method, *args, retry_on_rate_limit: bool = True,
+                        _max_attempts: int | None = None, **kwargs):
         """Единый retry/rate-limit слой; SDK retries отключены в фабрике.
 
         Повторяются только чтения: сетевой сбой, 5xx и один раз 429 после
         Retry-After. При 401 нужен новый ключ.
         Любая мутация выполняется ровно один раз — неопределённый результат
-        нельзя повторять автоматически.
+        нельзя повторять автоматически. Read-слот удерживается только на одну
+        попытку, чтобы ретраи чтений не блокировали мутации.
         """
-        max_attempts = self._read_retry_attempts if retry_on_rate_limit else 1
+        configured_attempts = self._read_retry_attempts if retry_on_rate_limit else 1
+        max_attempts = configured_attempts if _max_attempts is None else max(1, int(_max_attempts))
         attempt = 0
         rate_limit_retry_used = False
 
-        async def invoke():
+        async def invoke(use_read_slot: bool):
             nonlocal attempt, max_attempts, rate_limit_retry_used
             while attempt < max_attempts:
                 attempt += 1
                 await self._reserve_api_slot()
                 try:
-                    result = await method(*args, **kwargs)
+                    if use_read_slot:
+                        async with self._read_slots:
+                            result = await method(*args, **kwargs)
+                    else:
+                        result = await method(*args, **kwargs)
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:  # noqa: BLE001
@@ -607,8 +661,7 @@ class PlayerokClient:
             raise ClientTransientError("Playerok не ответил после повторных безопасных чтений.")
 
         if retry_on_rate_limit:
-            async with self._read_slots:
-                return await invoke()
+            return await invoke(True)
 
         # Эксклюзивная мутация: дождаться всех чтений и не допустить параллельных записей.
         async with self._write_lock:
@@ -617,20 +670,42 @@ class PlayerokClient:
                 for _ in range(3):
                     await self._read_slots.acquire()
                     acquired += 1
-                return await invoke()
+                return await invoke(False)
             finally:
                 for _ in range(acquired):
                     self._read_slots.release()
 
     async def _safe_history_read(self, method, *args, **kwargs):
-        """Один дополнительный безопасный повтор только для истории/отзывов при сети/5xx."""
+        """Ограниченный по времени безопасный повтор для истории/отзывов.
+
+        Внешний слой делает не более двух одиночных попыток с общим бюджетом
+        HISTORY_READ_BUDGET_SECONDS вместо двойного retry-цикла (до 8 попыток).
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + HISTORY_READ_BUDGET_SECONDS
+
+        async def one_attempt():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise ClientTransientError("Playerok не ответил в отведённое время.")
+            try:
+                return await asyncio.wait_for(
+                    self._api_call(method, *args, _max_attempts=1, **kwargs),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                raise ClientTransientError("Playerok не ответил в отведённое время.") from None
+
         try:
-            return await self._api_call(method, *args, **kwargs)
+            return await one_attempt()
         except ClientForbidden:
             raise
         except ClientTransientError:
-            await self._sleep(0.8)
-            return await self._api_call(method, *args, **kwargs)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise
+            await self._sleep(min(0.8, remaining))
+            return await one_attempt()
 
     async def _own_item_id_by_slug(self, slug: str) -> str | None:
         """UUID своего товара по slug/префиксу из ссылки (все статусы, до 240 товаров)."""
@@ -1866,41 +1941,100 @@ class PlayerokClient:
                 "page_count": len(raw_deals)}
 
     async def _enrich_deal_page(self, candidates: list[tuple[dict, Any]]) -> list[dict]:
-        """Обогащает одну страницу сделок ограниченным параллелизмом read-запросов."""
+        """Обогащает одну страницу сделок ограниченным параллелизмом и бюджетом запросов."""
         semaphore = asyncio.Semaphore(3)
+        budget = MAX_DEAL_DETAIL_ENRICH_PER_PAGE
+        budget_lock = asyncio.Lock()
 
         async def enrich(deal: dict, raw: Any) -> dict:
+            nonlocal budget
+            if not self._needs_deal_details(deal):
+                return deal
+            cached = self._cached_deal_details(deal.get("id"))
+            if cached is not None:
+                self._apply_deal_details(deal, cached, raw)
+                return deal
+            async with budget_lock:
+                if budget <= 0:
+                    # Неполные поля остаются неизвестными (None), без N+1 по всей странице.
+                    return deal
+                budget -= 1
             async with semaphore:
                 return await self._enrich_deal_details(deal, raw)
 
         return await asyncio.gather(*(enrich(deal, raw) for deal, raw in candidates))
 
-    async def _enrich_deal_details(self, deal: dict, raw: Any = None) -> dict:
-        """Добирает отсутствующие цену/название/дату события через deals.get, не угадывая поля."""
-        needs_details = (
+    @staticmethod
+    def _needs_deal_details(deal: dict) -> bool:
+        return (
             deal.get("item_price") is None or not deal.get("item_name") or not deal.get("item_id")
             or (deal.get("status") == "CONFIRMED" and not deal.get("completed_at"))
             or (deal.get("status") == "FAILED" and not deal.get("cancel_at"))
             or (deal.get("status") == "ROLLED_BACK" and not deal.get("refund_at"))
         )
-        if not needs_details:
+
+    def _cached_deal_details(self, deal_id: Any) -> dict | None:
+        key = str(deal_id or "")
+        if not key:
+            return None
+        entry = self._deal_detail_cache.get(key)
+        if entry is None:
+            return None
+        expires_at, full = entry
+        if self._monotonic() >= expires_at:
+            self._deal_detail_cache.pop(key, None)
+            return None
+        return full
+
+    def _remember_deal_details(self, deal_id: Any, full: Any) -> None:
+        key = str(deal_id or "")
+        if not key or not isinstance(full, dict):
+            return
+        if len(self._deal_detail_cache) >= DEAL_DETAIL_CACHE_SIZE:
+            oldest = min(self._deal_detail_cache, key=lambda k: self._deal_detail_cache[k][0])
+            self._deal_detail_cache.pop(oldest, None)
+        self._deal_detail_cache[key] = (self._monotonic() + DEAL_DETAIL_CACHE_TTL, dict(full))
+
+    @staticmethod
+    def _apply_deal_details(deal: dict, full: dict, raw: Any = None) -> dict:
+        for field in ("quantity", "completed_at", "created_at", "refund_at", "cancel_at", "item_name", "item_id", "item_price"):
+            value = full.get(field)
+            if value not in (None, ""):
+                deal[field] = value
+        deal["chat_id"] = deal.get("chat_id") or full.get("chat_id") or ""
+        # SDK 0.6.1 DealQuantity.total is the fixed purchase total in RUB.
+        # The SDK defaults missing totals to zero, so zero alone is not evidence of a price.
+        total_minor = (deal.get("quantity") or {}).get("totalMinor")
+        if deal.get("item_price") is None and type(total_minor) is int and 0 < total_minor < 2**63:
+            deal["item_price"] = total_minor / 100
+        if raw is not None:
+            raw_updated = _utc_iso(_value(raw, "updated_at") or _value(raw, "updatedAt"))
+            if deal.get("status") == "CONFIRMED" and not deal.get("completed_at"):
+                deal["completed_at"] = raw_updated
+            elif deal.get("status") == "ROLLED_BACK" and not deal.get("refund_at"):
+                deal["refund_at"] = raw_updated
+        return deal
+
+    async def _enrich_deal_details(self, deal: dict, raw: Any = None) -> dict:
+        """Добирает отсутствующие цену/название/дату события через deals.get, не угадывая поля."""
+        if not self._needs_deal_details(deal):
             return deal
+        cached = self._cached_deal_details(deal.get("id"))
+        if cached is not None:
+            return self._apply_deal_details(deal, cached, raw)
         full = None
         try:
             full = await self.get_deal(deal["id"])
+            self._remember_deal_details(deal.get("id"), full)
         except (ClientAuthError, ClientRateLimited):
             raise
         except (ClientForbidden, ClientTransientError):
             # Дополнительная карточка закрыта: оставляем недостающие данные неизвестными.
             pass
         if full:
-            for field in ("quantity", "completed_at", "created_at", "refund_at", "cancel_at", "item_name", "item_id", "item_price"):
-                value = full.get(field)
-                if value not in (None, ""):
-                    deal[field] = value
-            deal["chat_id"] = deal.get("chat_id") or full.get("chat_id") or ""
-        # SDK 0.6.1 DealQuantity.total is the fixed purchase total in RUB.
-        # The SDK defaults missing totals to zero, so zero alone is not evidence of a price.
+            self._apply_deal_details(deal, full, raw)
+            return deal
+        # Fallback по доступным полям, если deals.get не дал полной карточки.
         total_minor = (deal.get("quantity") or {}).get("totalMinor")
         if deal.get("item_price") is None and type(total_minor) is int and 0 < total_minor < 2**63:
             deal["item_price"] = total_minor / 100

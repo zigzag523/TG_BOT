@@ -25,6 +25,11 @@ BALANCE_TTL = 60.0          # не чаще раза в минуту на пол
 BALANCE_PARALLEL = 3
 DEAL_SYNC_PAGE_SIZE = 20
 DEAL_SYNC_PAGE_PAUSE = 0.2
+HISTORY_RECONNECT_TTL = 900.0
+ITEMS_RECONNECT_TTL = 600.0
+REVIEWS_RECONNECT_TTL = 600.0
+CHAT_CACHE_POSITIVE_TTL = 3600.0
+CHAT_CACHE_NEGATIVE_TTL = 120.0
 
 
 def _safe_error_detail(error: Exception) -> str:
@@ -56,6 +61,8 @@ def ingest_deal(scope: UserScope, deal: dict, *, historical: bool = False) -> st
 ITEMS_SYNC_EVERY = 1800
 ONLINE_PING_EVERY = 120         # «Вечный онлайн»: лёгкий запрос get_me, пока включено и слушатель жив
 AUTO_CONFIRM_RECOVERY_EVERY = 60.0
+AUTO_CONFIRM_RECHECK_BASE = 120.0
+AUTO_CONFIRM_RECHECK_MAX = 900.0
 SELLER_REVIEW_SYNC_EVERY = 900.0
 SELLER_REVIEW_SYNC_PAGE_SIZE = 24
 SELLER_REVIEW_SYNC_MAX_PAGES = 8
@@ -80,7 +87,9 @@ class ListenerManager:
         self.event_workflows = event_workflows  # EventWorkflowRunner | None — безопасные сценарии событий
         self._tasks: dict[int, tuple[int, asyncio.Task, UserContext]] = {}   # connection_id -> (connection_id, задача, контекст)
         self._balance_at: dict[int, float] = {}                              # connection_id -> время последнего снимка
-        self._chat_cache: dict[tuple[int, str], str] = {}     # (user_id, deal_id) -> chat_id, ограниченный размер
+        self._chat_cache: dict[tuple[int, str], tuple[float, str | None]] = {}  # (user_id, deal_id) -> (expires_at, chat_id)
+        # (connection_id, deal_id) -> (next_check_at, attempts): не опрашивать зависшую сделку каждые 60 с.
+        self._auto_confirm_backoff: dict[tuple[int, str], tuple[float, int]] = {}
         self._sync_page_pause = max(0.0, float(sync_page_pause))
         self._history_sync_sem = asyncio.Semaphore(2)  # не более двух параллельных исторических обходов
 
@@ -96,11 +105,42 @@ class ListenerManager:
     async def ensure_running(self, ctx: UserContext) -> bool:
         """Запускает слушатель, если он не работает (упал/не стартовал); вызывается при открытии статистики."""
         rows = [c for c in await asyncio.to_thread(ctx.scope.list_connections) if c.status in ("pending", "active", "error")]
-        if not rows or not self.perms.has_access(ctx.user_id):
+        if not rows or not await asyncio.to_thread(self.perms.has_access, ctx.user_id):
             return False
         for row in rows:                              # слушатель нужен каждому аккаунту, а не только активному
             await self.start(ctx, row.id)
         return any(not t[1].done() for t in (self._tasks.get(r.id) for r in rows) if t)
+
+    def _is_recent_iso(self, value, ttl: float) -> bool:
+        if not isinstance(value, str) or not value:
+            return False
+        try:
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        age = (self.repo.clock() - moment.astimezone(timezone.utc)).total_seconds()
+        return 0 <= age <= float(ttl)
+
+    async def _recent_sync_timestamp(self, ctx: UserContext, key: str, ttl: float) -> bool:
+        try:
+            settings = await asyncio.to_thread(ctx.scope.get_settings)
+        except Exception:  # noqa: BLE001 — ошибка чтения настроек не должна отключать sync
+            return False
+        if not isinstance(settings, dict):
+            return False
+        return self._is_recent_iso(settings.get(key), ttl)
+
+    async def _history_sync_fresh(self, ctx: UserContext, ttl: float = HISTORY_RECONNECT_TTL) -> bool:
+        try:
+            settings = await asyncio.to_thread(ctx.scope.get_settings)
+        except Exception:  # noqa: BLE001
+            return False
+        state = settings.get("sales_sync") if isinstance(settings, dict) else None
+        if not isinstance(state, dict) or state.get("state") != "done":
+            return False
+        return self._is_recent_iso(state.get("at"), ttl)
 
     @staticmethod
     async def _sync_mark(ctx: UserContext, **fields) -> None:
@@ -115,12 +155,13 @@ class ListenerManager:
     async def start_all(self) -> int:
         """При запуске бота: слушатели для всех подключений с действующим доступом."""
         started = 0
-        for connection_id, user_id, telegram_id in self.repo.list_retryable_connections():
+        rows = await asyncio.to_thread(self.repo.list_retryable_connections)
+        for connection_id, user_id, telegram_id in rows:
             try:
-                ctx = self.perms.authorize_basic(telegram_id)
+                ctx = await asyncio.to_thread(self.perms.authorize_basic, telegram_id)
             except Exception:   # noqa: BLE001 — заблокирован/удалён
                 continue
-            if self.perms.has_access(user_id) and await self.start(ctx, connection_id):
+            if await asyncio.to_thread(self.perms.has_access, user_id) and await self.start(ctx, connection_id):
                 started += 1
         return started
 
@@ -143,8 +184,10 @@ class ListenerManager:
 
     async def sweep(self) -> list[int]:
         """Останавливает слушатели тех, у кого закончилась подписка или кто заблокирован."""
-        stopped = [(cid, entry[2].user_id) for cid, entry in list(self._tasks.items())
-                   if not self.perms.has_access(entry[2].user_id)]
+        stopped = []
+        for cid, entry in list(self._tasks.items()):
+            if not await asyncio.to_thread(self.perms.has_access, entry[2].user_id):
+                stopped.append((cid, entry[2].user_id))
         for connection_id, _user_id in stopped:
             await self.stop_connection(connection_id)
         return [user_id for _cid, user_id in stopped]
@@ -245,9 +288,6 @@ class ListenerManager:
                     result = await asyncio.to_thread(ingest_deal, ctx.scope, deal, historical=True)
                     changed += int(result in ("new", "updated"))
                     processed += 1
-                    if processed % 5 == 0:
-                        await self._sync_mark(ctx, state="running", pages=pages,
-                                              changed=changed, processed=processed)
 
                 pages += 1
                 await self._sync_mark(ctx, state="running", pages=pages, changed=changed, processed=processed)
@@ -329,6 +369,10 @@ class ListenerManager:
                 )
                 pages = inserted = 0
                 completed = False
+                if (settings.get("seller_review_sync_partial") is not True
+                        and self._is_recent_iso(settings.get("seller_review_sync_at"), REVIEWS_RECONNECT_TTL)):
+                    await self._sleep(SELLER_REVIEW_SYNC_EVERY)
+                    continue
                 while pages < SELLER_REVIEW_SYNC_MAX_PAGES:
                     page = await client.list_my_reviews(
                         cursor=cursor if isinstance(cursor, str) and cursor else None,
@@ -416,7 +460,8 @@ class ListenerManager:
             key = (ctx.user_id, connection_id)
             ready = self._catalog_passes[key] = asyncio.Event()
             try:
-                await self.item_sync.run(ctx, client)
+                if not await self._recent_sync_timestamp(ctx, "own_items_catalog_synced_at", ITEMS_RECONNECT_TTL):
+                    await self.item_sync.run(ctx, client)
             except asyncio.CancelledError:
                 raise
             except ClientAuthError:
@@ -450,6 +495,24 @@ class ListenerManager:
                 log.warning("Пинг онлайна user_id=%s: %s", ctx.user_id, type(error).__name__)
             await self._sleep(wait)
 
+    def _auto_confirm_allowed(self, connection_id: int, deal_id: str) -> bool:
+        entry = self._auto_confirm_backoff.get((connection_id, deal_id))
+        return entry is None or self._clock() >= entry[0]
+
+    def _auto_confirm_mark(self, connection_id: int, deal_id: str, *, retry: bool) -> None:
+        """Экспоненциальный backoff для сделки, которая остаётся открытой после проверки."""
+        key = (connection_id, str(deal_id))
+        if not retry or not deal_id:
+            self._auto_confirm_backoff.pop(key, None)
+            return
+        previous = self._auto_confirm_backoff.get(key)
+        attempts = (previous[1] + 1) if previous else 1
+        delay = min(AUTO_CONFIRM_RECHECK_MAX, AUTO_CONFIRM_RECHECK_BASE * (2 ** (attempts - 1)))
+        self._auto_confirm_backoff[key] = (self._clock() + delay, attempts)
+        if len(self._auto_confirm_backoff) > 2000:
+            oldest = min(self._auto_confirm_backoff, key=self._auto_confirm_backoff.get)
+            self._auto_confirm_backoff.pop(oldest, None)
+
     async def _auto_confirm_recovery_loop(self, ctx: UserContext, client, connection_id: int) -> None:
         """Периодически добирает SENT-сделки, если WebSocket-событие подтверждения потерялось."""
         while True:
@@ -460,48 +523,72 @@ class ListenerManager:
                 confirm_ctx = self.perms.authorize(
                     ctx.telegram_id, Feature.AUTO_CONFIRM, audit=False
                 ).for_connection(connection_id)
-                # Перед общим recovery сначала восстанавливаем признак KOSell-заказов:
-                # такой товар нельзя подтверждать, пока провайдер не вернул sent.
+                settings = await asyncio.to_thread(ctx.scope.get_settings)
+                settings = settings if isinstance(settings, dict) else {}
+                auto_confirm_enabled = settings.get("auto_confirm_enabled") is True
+                plugin_ctx = None
                 if self.plugin_manager is not None:
                     try:
-                        # Обнаружение сохранённой KOSell-привязки не должно зависеть от
-                        # текущего доступа к плагину: при отключённом тарифе всё равно нельзя
-                        # ошибочно подтвердить заказ как обычный товар.
+                        plugin_ctx = self.perms.authorize(
+                            ctx.telegram_id, Feature.PLUGINS, audit=False
+                        ).for_connection(connection_id)
+                        self.perms.authorize(ctx.telegram_id, Feature.AUTO_DELIVERY, audit=False)
+                    except Exception:
                         plugin_ctx = None
-                        try:
-                            plugin_ctx = self.perms.authorize(
-                                ctx.telegram_id, Feature.PLUGINS, audit=False
-                            ).for_connection(connection_id)
-                            self.perms.authorize(ctx.telegram_id, Feature.AUTO_DELIVERY, audit=False)
-                        except Exception:
-                            plugin_ctx = None
+                # Выключенное автоподтверждение без включённых плагинов не должно
+                # порождать ни одного запроса к Playerok.
+                if not auto_confirm_enabled and plugin_ctx is None:
+                    continue
+                if plugin_ctx is not None:
+                    try:
                         candidates = await asyncio.to_thread(ctx.scope.list_auto_confirm_candidates, 20)
                         for candidate in candidates:
                             deal_id = str(candidate.playerok_deal_id or "")
-                            if not deal_id:
+                            if not deal_id or not self._auto_confirm_allowed(connection_id, deal_id):
+                                continue
+                            # Дешёвая локальная проверка привязки: get_deal только для KOSell-сделок.
+                            probe = {"direction": "OUT", "item_id": getattr(candidate, "item_id", None),
+                                     "id": deal_id, "playerok_deal_id": deal_id}
+                            try:
+                                mapped = await self.plugin_manager.is_kosell_mapped(confirm_ctx, probe)
+                            except Exception:
+                                mapped = False
+                            if not mapped:
                                 continue
                             fresh_candidate = await client.get_deal(deal_id)
                             if requires_manual_delivery(fresh_candidate):
+                                self._auto_confirm_mark(connection_id, deal_id, retry=False)
                                 continue
                             if fresh_candidate.get("direction") != "OUT" or fresh_candidate.get("status") not in {"PAID", "SENT"}:
+                                self._auto_confirm_mark(connection_id, deal_id, retry=False)
                                 continue
                             if await self.plugin_manager.is_kosell_mapped(confirm_ctx, fresh_candidate):
                                 await asyncio.to_thread(ctx.scope.claim_event,
                                                         "auto_confirm_external_required", deal_id)
-                                if plugin_ctx is not None and fresh_candidate.get("status") == "PAID":
+                                if fresh_candidate.get("status") == "PAID":
                                     plugin_result = await self.plugin_manager.kosell_auto_fulfill(
                                         plugin_ctx, client, fresh_candidate
                                     )
                                     if plugin_result.get("status") in {"sent", "duplicate"}:
                                         await asyncio.to_thread(ctx.scope.claim_event,
                                                                 "auto_confirm_delivery_verified", deal_id)
+                            self._auto_confirm_mark(connection_id, deal_id, retry=True)
                     except asyncio.CancelledError:
                         raise
                     except Exception as plugin_error:  # noqa: BLE001 — plugin failure must not enable confirmation
                         log.warning("KOSell recovery user_id=%s: %s", ctx.user_id, type(plugin_error).__name__)
-                confirmed_ids = await self.auto_confirm.recover_pending(confirm_ctx, client, limit=20)
+                if not auto_confirm_enabled:
+                    continue
+                confirmed_ids = await self.auto_confirm.recover_pending(
+                    confirm_ctx, client, limit=20,
+                    should_check=lambda deal_id: self._auto_confirm_allowed(connection_id, deal_id),
+                    on_checked=lambda deal_id, outcome: self._auto_confirm_mark(
+                        connection_id, deal_id, retry=outcome not in {"confirmed", "stale", "needs_review", "skipped"}
+                    ),
+                )
                 synced = 0
                 for deal_id in confirmed_ids:
+                    self._auto_confirm_mark(connection_id, deal_id, retry=False)
                     try:
                         fresh = await client.get_deal(deal_id)
                         if fresh.get("direction") == "OUT" and fresh.get("status") == "CONFIRMED":
@@ -553,7 +640,17 @@ class ListenerManager:
         event_task = asyncio.create_task(listen())
         balance_task = (asyncio.create_task(self.refresh_balance(ctx, connection_id))
                         if connection_id is not None else None)
-        sync_task = asyncio.create_task(self._sync_sales_history_until_success(ctx, client))
+        # После короткого обрыва WebSocket не повторяем полный обход истории,
+        # если недавно завершённая сверка уже подтвердила актуальность.
+        history_fresh = (await self._history_sync_fresh(ctx)) if connection_id is not None else False
+
+        async def completed_history():
+            return (0, 0)
+
+        sync_task = asyncio.create_task(
+            completed_history() if history_fresh
+            else self._sync_sales_history_until_success(ctx, client)
+        )
         items_task = (asyncio.create_task(self._sync_items_loop(ctx, client, connection_id))
                       if self.item_sync is not None and connection_id is not None else None)
         online_task = asyncio.create_task(self._online_keepalive_loop(ctx, client))
@@ -593,7 +690,7 @@ class ListenerManager:
 
     async def _run(self, ctx: UserContext, connection_id: int) -> None:
         delay = FIRST_DELAY
-        while self.perms.has_access(ctx.user_id):
+        while await asyncio.to_thread(self.perms.has_access, ctx.user_id):
             started = self._clock()
             try:
                 client = await self.connections.get_client(ctx, connection_id)
@@ -806,8 +903,9 @@ class ListenerManager:
     async def _resolve_chat(self, ctx: UserContext, client, deal: dict) -> str | None:
         """chat_id по списку чатов; при любой ошибке или неоднозначности — None (отправка пропускается)."""
         key = (ctx.user_id, str(deal.get("id") or ""))
-        if key in self._chat_cache:
-            return self._chat_cache[key]
+        cached = self._chat_cache.get(key)
+        if cached is not None and self._clock() < cached[0]:
+            return cached[1]
         try:
             chat_id = await resolve_chat_id(client, deal)
         except asyncio.CancelledError:
@@ -817,10 +915,11 @@ class ListenerManager:
         except Exception as error:   # noqa: BLE001
             log.warning("chat resolve user_id=%s: %s", ctx.user_id, type(error).__name__)
             return None
+        ttl = CHAT_CACHE_POSITIVE_TTL if chat_id else CHAT_CACHE_NEGATIVE_TTL
+        if len(self._chat_cache) >= 500:
+            self._chat_cache.pop(next(iter(self._chat_cache)))
+        self._chat_cache[key] = (self._clock() + ttl, chat_id)
         if chat_id:
-            if len(self._chat_cache) >= 500:
-                self._chat_cache.pop(next(iter(self._chat_cache)))
-            self._chat_cache[key] = chat_id
             await asyncio.to_thread(ctx.scope.log, "chat_resolved", "ok", f"deal={key[1]}")
         return chat_id
 

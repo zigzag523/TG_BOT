@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import os
+import shutil
 import sqlite3
 import tempfile
 from datetime import datetime, timezone
@@ -26,6 +27,43 @@ def make_backup(db: Database, directory: Path | str, keep: int = 14,
     dest = directory / f"{PREFIX}{stamp}.db"
     if dest.exists():
         raise FileExistsError(f"Резервная копия уже существует: {dest}")
+
+    # Если свободного места мало, освобождаем его за счёт самых старых копий;
+    # при неудачном бэкапе остальные копии не удаляем заранее.
+    existing = sorted(directory.glob(f"{PREFIX}*.db"))
+    try:
+        needed = Path(str(db.path)).stat().st_size
+    except OSError:
+        needed = 0
+    wal = Path(str(db.path) + "-wal")
+    try:
+        needed += wal.stat().st_size
+    except OSError:
+        pass
+    try:
+        free = shutil.disk_usage(directory).free
+    except OSError:
+        free = None
+    required = int(needed * 1.2)
+    if free is not None and needed:
+        available = free + sum((path.stat().st_size for path in existing
+                                if path.exists()), 0)
+        if available < required:
+            raise RuntimeError(
+                f"Недостаточно свободного места для резервной копии: нужно ~{required} байт, доступно {free}."
+            )
+        while free < required and existing:
+            oldest = existing.pop(0)
+            try:
+                size = oldest.stat().st_size
+                oldest.unlink(missing_ok=True)
+                free += size
+            except OSError:
+                break
+        if free < required:
+            raise RuntimeError(
+                f"Недостаточно свободного места для резервной копии: нужно ~{required} байт, доступно {free}."
+            )
 
     # Не показываем частично записанный backup как готовый. Сначала создаём
     # временный файл в той же папке, проверяем SQLite, затем атомарно публикуем.

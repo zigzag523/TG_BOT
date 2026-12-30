@@ -255,6 +255,9 @@ class PricingService:
         return await asyncio.to_thread(ctx.scope.delete_task, task.id)
 
     async def _sold_recently(self, ctx, item_id: str, since: str) -> bool:
+        reader = getattr(ctx.scope, "has_recent_deal", None)
+        if callable(reader):
+            return bool(await asyncio.to_thread(reader, str(item_id), str(since)))
         deals = await asyncio.to_thread(ctx.scope.list_deals, None, 500)
         return any(getattr(d, "item_id", None) == item_id and (d.paid_at or "") >= since and d.category in ("active", "success")
                    for d in deals)
