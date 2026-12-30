@@ -419,20 +419,23 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/")
         self.assertEqual(response.status, 200)
         body = await response.text()
-        self.assertIn("РАБОЧЕЕ ПРОСТРАНСТВО ПРОДАВЦА", body)
+        self.assertIn("Рабочее пространство продавца", body)
+        self.assertIn('id="theme-toggle"', body)
+        self.assertIn('id="studio-period-dialog"', body)
         self.assertIn('class="desktop-sidebar"', body)
         self.assertIn('aria-label="Основная навигация"', body)
         self.assertIn('data-view="delivery"', body)
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
-        self.assertIn("styles.css?v=147", body)
-        self.assertIn('type="module" src="/static/app.js?v=142"', body)
-        self.assertIn("app.js?v=142", body)
+        self.assertIn("styles.css?v=148", body)
+        self.assertIn('type="module" src="/static/app.js?v=143"', body)
+        self.assertIn("app.js?v=143", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
 
     async def test_es_modules_are_served_as_javascript(self):
-        for path in ("/static/app.js", "/static/js/core.js", "/static/js/screens/items.js"):
+        for path in ("/static/app.js", "/static/js/core.js", "/static/js/screens/items.js",
+                     "/static/js/studio.js", "/static/js/theme-init.js"):
             response = await self.client.get(path)
             self.assertEqual(response.status, 200, path)
             self.assertIn("javascript", response.headers.get("Content-Type", ""), path)

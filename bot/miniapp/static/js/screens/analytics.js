@@ -3,6 +3,7 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { api, date, esc, metric, money, number, pageHeader, showError, state, statusName, timestamp, view } from "../core.js";
+import { enhancePeriodSelect } from "../studio.js?v=143";
 import { downloadFinanceCsv } from "./operations.js";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
@@ -69,10 +70,12 @@ export async function loadAnalytics() {
       return `<div class="chart-bar-wrap" title="${esc(item.name)}: ${number(views)} просмотров"><div class="chart-bar" style="height:${height}%"></div><div class="chart-label">${String(index + 1).padStart(2, "0")}</div></div>`;
     }).join("");
     container.innerHTML = `
+      <div class="section-head"><div class="section-title">Продажи и возвраты за всё время</div><div class="section-note">${historyNote}</div></div>
+      <section class="panel studio-financial-hero">${data.all_time ? `<div class="kpi-grid">${metric("Выручка", money(data.all_time.revenue), "kpi-cyan")}${metric("Подтверждено", number(data.all_time.sales_count))}${metric("Возвраты", `${number(data.all_time.refund_count)} · ${money(data.all_time.refund_amount)}`, "kpi-violet")}${metric("Неудачные сделки", `${number(data.all_time.cancellation_count)} · ${money(data.all_time.cancellation_amount)}`, "kpi-green")}</div><div class="metric-row"><span class="metric-name">Без цены · продажи / возвраты / неудачные сделки</span><strong>${number(data.all_time.missing_price)} / ${number(data.all_time.refund_missing_price)} / ${number(data.all_time.cancellation_missing_price)}</strong></div><div class="metric-row"><span class="metric-name">Оплачено, ожидает завершения</span><strong>${number(data.all_time.active_count)} · ${money(data.all_time.active_amount)}</strong></div>${data.all_time.net_profit == null ? "" : `<div class="metric-row"><span class="metric-name">Чистая прибыль за всё время</span><strong>${money(data.all_time.net_profit)}</strong></div>`}<div class="muted">${failedNote} ${number(data.all_time.missing_price)} продаж без цены · ${number(data.all_time.missing_cost || 0)} продаж без себестоимости. Без даты: ${number(data.all_time.sales_unknown_date_count || 0)} продаж, ${number(data.all_time.refund_unknown_date_count || 0)} возвратов, ${number(data.all_time.cancellation_unknown_date_count || 0)} неудачных сделок. Они учитываются в общем количестве, но не распределяются по периодам. Если цена отсутствовала в сохранённой сделке, она указана в счётчике «без цены» и не входит в денежную сумму. Данные из сохранённой истории сделок.</div>` : `<div class="empty-state">Финансовая сводка недоступна или скрыта в настройках статистики.</div>`}</section>
+      <div class="section-head"><div class="section-title">Каталог</div></div>
       <div class="kpi-grid">${metric("Карточек", number(data.items_count))}${metric("Просмотры", data.views_total == null ? "Нет данных" : number(data.views_total), "kpi-cyan")}${metric("Сделки по карточкам", data.deals_total == null ? (Number(data.local_deals_total) > 0 ? `${number(data.local_deals_total)}*` : "Нет данных") : number(data.deals_total), "kpi-violet")}${metric("Истёкшие карточки", number(data.expired_count), "kpi-green")}</div>
       <div class="muted">Счётчики Playerok: просмотры ${number(data.views_known_count || 0)} из ${number(data.items_count || 0)} карточек, сделки ${number(data.deals_known_count || 0)}. Общая сумма показывается только при наличии данных по всем карточкам. Дополнительно локальная история содержит ${number(data.local_deals_total || 0)} подтверждённых продаж по ${number(data.local_deals_items_count || 0)} карточкам; они отмечены отдельно и не подменяют счётчик Playerok.${freshness}</div>
-      <div class="section-head"><div class="section-title">Продажи и возвраты за всё время</div><div class="section-note">${historyNote}</div></div>
-      <section class="panel">${data.all_time ? `<div class="kpi-grid">${metric("Подтверждено", number(data.all_time.sales_count))}${metric("Выручка", money(data.all_time.revenue), "kpi-cyan")}${metric("Возвраты", `${number(data.all_time.refund_count)} · ${money(data.all_time.refund_amount)}`, "kpi-violet")}${metric("Неудачные сделки", `${number(data.all_time.cancellation_count)} · ${money(data.all_time.cancellation_amount)}`, "kpi-green")}</div><div class="metric-row"><span class="metric-name">Без цены · продажи / возвраты / неудачные сделки</span><strong>${number(data.all_time.missing_price)} / ${number(data.all_time.refund_missing_price)} / ${number(data.all_time.cancellation_missing_price)}</strong></div><div class="metric-row"><span class="metric-name">Оплачено, ожидает завершения</span><strong>${number(data.all_time.active_count)} · ${money(data.all_time.active_amount)}</strong></div>${data.all_time.net_profit == null ? "" : `<div class="metric-row"><span class="metric-name">Чистая прибыль за всё время</span><strong>${money(data.all_time.net_profit)}</strong></div>`}<div class="muted">${failedNote} ${number(data.all_time.missing_price)} продаж без цены · ${number(data.all_time.missing_cost || 0)} продаж без себестоимости. Без даты: ${number(data.all_time.sales_unknown_date_count || 0)} продаж, ${number(data.all_time.refund_unknown_date_count || 0)} возвратов, ${number(data.all_time.cancellation_unknown_date_count || 0)} неудачных сделок. Они учитываются в общем количестве, но не распределяются по периодам. Если цена отсутствовала в сохранённой сделке, она указана в счётчике «без цены» и не входит в денежную сумму. Данные из сохранённой истории сделок.</div>` : `<div class="empty-state">Финансовая сводка недоступна или скрыта в настройках статистики.</div>`}</section>
+
       <div class="section-head"><div class="section-title">Конверсия карточек</div><div class="section-note">Сделки / просмотры</div></div>
       <section class="panel"><div class="kpi-value">${data.conversion_percent != null
         ? `${conversionFormat.format(data.conversion_percent)}%`
@@ -95,9 +98,12 @@ export async function loadAnalytics() {
     document.getElementById("export-finance").addEventListener("click", downloadFinanceCsv);
     const periodSelect = document.getElementById("finance-period");
     periodSelect.addEventListener("change", () => loadFinancials(Number(periodSelect.value)));
+    enhancePeriodSelect(periodSelect, "Период финансов");
     loadFinancials(30);
     loadAccountsAnalytics(30);
-    document.getElementById("accounts-analytics-period").addEventListener("change", (event) => loadAccountsAnalytics(Number(event.target.value)));
+    const accountPeriod = document.getElementById("accounts-analytics-period");
+    accountPeriod.addEventListener("change", (event) => loadAccountsAnalytics(Number(event.target.value)));
+    enhancePeriodSelect(accountPeriod, "Период по подключениям");
     loadSellerIntelligence();
   } catch (error) { showError(container, error.message); }
 }

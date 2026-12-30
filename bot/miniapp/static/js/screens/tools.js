@@ -5,6 +5,8 @@
 import { pageHeader, state, view } from "../core.js";
 import { calculatePremium, checkComplianceText, loadDealDeadlines, loadSalesHeatmap, loadSellerReviews } from "./wallet.js";
 
+import { enhancePeriodSelect } from "../studio.js?v=143";
+
 export function renderTools() {
   view.innerHTML = `${pageHeader("Инструменты продавца", "Помощники продавца", "Дополнительные инструменты для ежедневной работы: сроки заказов, расчёты, продажи и проверка текста.")}
     <section class="panel"><div class="section-head"><div class="section-title">Сроки выполнения заказов</div><button id="deadlines-refresh" class="btn btn-quiet">Обновить</button></div><p class="wallet-intro-copy">Показываем оплаченные заказы, по которым ещё важно выполнить обязательства.</p><div id="deadlines-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем активные заказы…</div></div></section>
@@ -18,7 +20,9 @@ export function renderTools() {
   loadSellerReviews(false);
   document.getElementById("seller-reviews-refresh").addEventListener("click", () => loadSellerReviews(false));
   document.getElementById("deadlines-refresh").addEventListener("click", loadDealDeadlines);
-  document.getElementById("heatmap-days").addEventListener("change", (event) => loadSalesHeatmap(event.target.value));
+  const heatmapPeriod = document.getElementById("heatmap-days");
+  heatmapPeriod.addEventListener("change", (event) => loadSalesHeatmap(event.target.value));
+  enhancePeriodSelect(heatmapPeriod, "Период активности продаж");
   document.getElementById("premium-calculate").addEventListener("click", calculatePremium);
   document.getElementById("compliance-check").addEventListener("click", checkComplianceText);
 }
