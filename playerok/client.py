@@ -1662,7 +1662,7 @@ class PlayerokClient:
         if not category_id: blockers.append("категория не прочитана")
         if not obtaining_id: blockers.append("способ передачи не прочитан")
         if not attributes_read: blockers.append("характеристики не прочитаны")
-        if is_masked: blockers.append("значения полей замаскированы")
+        if is_masked: blockers.append("Playerok скрыл данные для выдачи товара")
         if not fields_read: blockers.append("поля товара не прочитаны")
         if not photo_urls: blockers.append("у товара нет доступных фотографий")
         if not approval_date: blockers.append("нет даты approvalDate")
@@ -1862,7 +1862,8 @@ class PlayerokClient:
                 candidates.append((converted, raw))
         items = await self._enrich_deal_page(candidates)
         return {"items": items, "has_next": has_next,
-                "end_cursor": str(end_cursor) if end_cursor else None, "total": total}
+                "end_cursor": str(end_cursor) if end_cursor else None, "total": total,
+                "page_count": len(raw_deals)}
 
     async def _enrich_deal_page(self, candidates: list[tuple[dict, Any]]) -> list[dict]:
         """Обогащает одну страницу сделок ограниченным параллелизмом read-запросов."""
@@ -1898,6 +1899,11 @@ class PlayerokClient:
                 if value not in (None, ""):
                     deal[field] = value
             deal["chat_id"] = deal.get("chat_id") or full.get("chat_id") or ""
+        # SDK 0.6.1 DealQuantity.total is the fixed purchase total in RUB.
+        # The SDK defaults missing totals to zero, so zero alone is not evidence of a price.
+        total_minor = (deal.get("quantity") or {}).get("totalMinor")
+        if deal.get("item_price") is None and type(total_minor) is int and 0 < total_minor < 2**63:
+            deal["item_price"] = total_minor / 100
         if raw is not None:
             raw_updated = _utc_iso(_value(raw, "updated_at") or _value(raw, "updatedAt"))
             if deal.get("status") == "CONFIRMED" and not deal.get("completed_at"):
@@ -1919,7 +1925,8 @@ class PlayerokClient:
                 deal["chat_id"] = deal.get("chat_id") or str(getattr(chat, "id", "") or "")
                 candidates.append((deal, raw))
         items = await self._enrich_deal_page(candidates)
-        return {"items": items, "has_next": chats["has_next"], "end_cursor": chats["end_cursor"], "total": None}
+        return {"items": items, "has_next": chats["has_next"], "end_cursor": chats["end_cursor"],
+                "total": None, "history_source": "chats"}
 
     async def list_chats_raw(self, cursor: str | None, first: int) -> dict:
         try:
@@ -2090,7 +2097,8 @@ class PlayerokClient:
                              (getattr(chat, "participants", None) or getattr(chat, "users", None) or [])],
                 "deal_ids": [str(getattr(deal, "id", deal) or "") for deal in deals],
                 "messages": messages, "messages_available": isinstance(raw_messages, (list, tuple)),
-                "texting_allowed": _value(chat, "is_texting_allowed"),
+                "texting_allowed": (_value(chat, "raw").get("isTextingAllowed")
+                                    if isinstance(_value(chat, "raw"), dict) else _value(chat, "is_texting_allowed")),
             }
         except ClientError:
             raise

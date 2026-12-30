@@ -10,8 +10,14 @@ from PlayerokAPI import Account
 from PlayerokAPI.types import Chat, Deal
 
 from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited, ClientTransientError
+from core.permissions import Feature
+from database.models import Plan
+from modules.recreate import RecreateService
 from playerok.client import PlayerokClientFactory, _deal_dict
+from tests.base import A
+from tests.test_bot_service import ServiceBase
 from tests.test_connect_flow import KEY
+from tests.test_priority1 import nosleep
 
 
 class TestSdkKey(unittest.IsolatedAsyncioTestCase):
@@ -410,3 +416,61 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bodies), 1)
         for expected in (b"UploadChatImage", b"image.webp", b"image/webp"):
             self.assertIn(expected, bodies[0])
+
+
+class TestMaskedOldItem(ServiceBase):
+    def test_confirm_recreate_explains_manual_replacement_without_marketplace_writes(self):
+        self.give(A, Plan.ULTRA)
+        item_id = "00000000-0000-4000-8000-000000000001"
+        self.svc.recreate = RecreateService(nosleep, clock=lambda: self.now)
+        item = {
+            "id": item_id, "user": {"id": "seller"}, "name": "Example item",
+            "description": "Example description", "price": 100, "status": "APPROVED",
+            "approvalDate": "2026-11-01T00:00:00Z", "quantity": None,
+            "category": {"id": "category"}, "obtainingType": {"id": "obtaining"},
+            "attachments": [{"url": "https://example.invalid/image.jpg"}],
+            "attributes": {"region": "eu"}, "dataMask": {"masked": True, "canReveal": True},
+            "dataFields": [
+                {"id": "other", "type": "ITEM_DATA", "label": "Сервер", "value": "EU"},
+                {"id": "delivery-value", "type": "ITEM_DATA", "label": "Вход", "required": True,
+                 "hidden": True, "copyable": True, "value": "••••"},
+            ],
+        }
+        queries = []
+
+        async def send(request, **kwargs):
+            operation = json.loads(request.content)["operationName"]
+            queries.append(operation)
+            self.assertIn(operation, {"viewer", "Item"})
+            return httpx.Response(200, request=request, json={"data": {
+                "viewer": {"id": "seller"}, "item": item}})
+
+        async def scenario():
+            with patch("PlayerokAPI.Account", Account):
+                client = await PlayerokClientFactory().create(KEY)
+            try:
+                ctx = self.svc.perms.authorize(A, Feature.RECREATE_ITEMS)
+                with (patch.object(client._account.http.client, "send", send),
+                      patch.object(self.svc, "_api", return_value=(ctx, 1, client)),
+                      patch.object(self.svc.recreate, "find_older_than", return_value=(
+                          [{"id": item_id, "name": item["name"], "remaining_days": 0,
+                            "approval_date": item["approvalDate"]}], 1, False))):
+                    snapshot = await client.get_recreate_snapshot(item_id)
+                    self.assertEqual(snapshot["category_id"], "category")
+                    self.assertEqual(snapshot["attributes"], {"region": "eu"})
+                    self.assertEqual(snapshot["fields"], [{"fieldId": "other", "value": "EU"}])
+                    preview = await self.svc.miniapp_recreate_preview(A)
+                    self.assertTrue(preview["can_confirm"])
+                    result = await self.svc.miniapp_recreate_confirm(A, preview["confirmation_token"])
+                self.assertFalse(result["success"])
+                self.assertIn("Пропущено: 1", result["message"])
+                self.assertIn("Playerok скрыл данные для выдачи", result["message"])
+                self.assertIn("Пересоздать товары из Excel", result["message"])
+                self.assertIn("подтвердите", result["message"])
+                self.assertNotIn("••••", result["message"])
+                self.assertIsNone(ctx.scope.recreate_get(item_id))
+                self.assertEqual(set(queries), {"viewer", "Item"})
+            finally:
+                await client.close()
+
+        asyncio.run(scenario())

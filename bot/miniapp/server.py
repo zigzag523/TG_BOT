@@ -273,8 +273,8 @@ def _build_job_store(service):
 def create_app(config: Config, service) -> web.Application:
     limiter = RateLimiter(max(10, config.rate_limit_requests), max(10.0, config.rate_limit_window_seconds))
     jobs = MiniAppJobManager(store=_build_job_store(service))
-    # One-shot authenticated template tickets allow WebView/Telegram to download
-    # the file through a normal URL without exposing initData in a query string.
+    # Short-lived workbook capabilities keep Telegram initData in the signed POST.
+    template_ticket_ttl = 120
     template_tickets: dict[str, tuple[float, bytes, str]] = {}
 
     @web.middleware
@@ -408,6 +408,9 @@ def create_app(config: Config, service) -> web.Application:
             )
         except (ValueError, TypeError, QuantityItemError) as error:
             messages = {
+                "invalid_buyer_paid_reply": "Введите текст автоответа длиной до 1500 символов.",
+                "buyer_paid_reply_text_required": "Введите текст, чтобы включить автоответ.",
+                "buyer_paid_reply_policy": "Уберите внешние контакты, ссылки и предложения оплаты вне Playerok.",
                 "invalid_link": "Выберите свой товар и укажите ID или ссылку https://playerok.com/products/…",
                 "invalid_competitor": "Нужна активная публичная карточка другого продавца.",
                 "stale_preview": "Данные изменились или время истекло. Повторите проверку.",
@@ -709,6 +712,21 @@ def create_app(config: Config, service) -> web.Application:
         return web.json_response(await service.miniapp_buyers(
             current.telegram_id, limit=limit, offset=offset, sort=sort))
 
+    async def buyer_conversation(request: web.Request) -> web.Response:
+        current = identity(request)
+        cid = int(request.query.get("connection_id", ""))
+        return web.json_response(await service.miniapp_buyer_conversation(
+            current.telegram_id, request.match_info["buyer_id"], cid))
+
+    async def buyer_paid_reply(request: web.Request) -> web.Response:
+        if request.method == "PATCH":
+            check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request) if request.method == "PATCH" else None
+        connection_id = body.get("connection_id") if body is not None else int(request.query.get("connection_id", ""))
+        return web.json_response(await service.miniapp_buyer_paid_reply(
+            current.telegram_id, request.match_info["buyer_id"], connection_id, body))
+
     async def buyer_profile(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
@@ -844,12 +862,18 @@ def create_app(config: Config, service) -> web.Application:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
+        recipient = {}
+        if set(body) == {"text", "request_id", "buyer_id", "connection_id", "confirm"}:
+            if (body.pop("confirm") is not True or type(body["connection_id"]) is not int
+                    or not isinstance(body["buyer_id"], str) or not body["buyer_id"]):
+                raise ValueError("invalid_recipient")
+            recipient = {key: body.pop(key) for key in ("buyer_id", "connection_id")}
         if set(body) != {"text", "request_id"} or not isinstance(body.get("text"), str) \
                 or not isinstance(body.get("request_id"), str):
             raise ValueError("invalid_chat_message")
         return web.json_response(await service.miniapp_chat_send(
             current.telegram_id, request.match_info.get("chat_id", ""),
-            body["text"], body["request_id"],
+            body["text"], body["request_id"], **recipient,
         ), status=202)
 
     async def chat_mark_read(request: web.Request) -> web.Response:
@@ -1219,24 +1243,20 @@ def create_app(config: Config, service) -> web.Application:
             current.telegram_id, mode, body["game_id"], body["category_id"], body["obtaining_id"],
             option_ids, data_fields,
         )
-        now = time.monotonic()
-        for key, ticket in list(template_tickets.items()):
-            if ticket[0] <= now:
-                template_tickets.pop(key, None)
         token = secrets.token_urlsafe(32)
         filename = "playerok_create_template.xlsx" if mode == "create" else "playerok_recreate_template.xlsx"
-        # Keep the download link alive long enough for Telegram Android's
-        # external download prompt and the in-page fallback link.
-        template_tickets[token] = (now + 900, content, filename)
+        template_tickets[token] = (time.monotonic() + template_ticket_ttl, content, filename)
+        asyncio.get_running_loop().call_later(template_ticket_ttl, template_tickets.pop, token, None)
         return web.json_response({"url": f"/download/listings/template/{token}", "filename": filename,
-                                  "expires_in": 900})
+                                  "expires_in": template_ticket_ttl})
 
     async def listing_template_download(request: web.Request) -> web.Response:
         token = request.match_info.get("token", "")
         ticket = template_tickets.get(token)
         if ticket is None or ticket[0] <= time.monotonic():
             template_tickets.pop(token, None)
-            raise web.HTTPGone(text="Ссылка на шаблон истекла. Сформируйте новую из Mini App.")
+            return web.Response(status=410, text="Ссылка на шаблон истекла. Подготовьте шаблон заново.",
+                                headers={"Cache-Control": "no-store, private"})
         _expires, content, filename = ticket
         headers = {
             "Content-Disposition": f'attachment; filename="{filename}"',
@@ -1247,13 +1267,12 @@ def create_app(config: Config, service) -> web.Application:
             "Access-Control-Allow-Origin": "https://web.telegram.org",
             "Vary": "Origin",
         }
-        # WebViews can probe download URLs with HEAD before issuing GET.
-        # A probe must never consume the one-time capability token.
+        # Telegram Android uses a GET to inspect the MIME type and size before
+        # DownloadManager makes a separate GET. Both require the same capability.
         if request.method == "HEAD":
             headers["Content-Length"] = str(len(content))
             return web.Response(status=200, headers=headers,
                                 content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        template_tickets.pop(token, None)
         return web.Response(body=content,
             content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers=headers)
@@ -2153,6 +2172,9 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_patch("/api/auto-replies/{index}", auto_reply_rule_toggle)
     app.router.add_delete("/api/auto-replies/{index}", auto_reply_rule_remove)
     app.router.add_get("/api/buyers", buyers)
+    app.router.add_get("/api/buyers/{buyer_id}/conversation", buyer_conversation)
+    app.router.add_get("/api/buyers/{buyer_id}/paid-reply", buyer_paid_reply)
+    app.router.add_patch("/api/buyers/{buyer_id}/paid-reply", buyer_paid_reply)
     app.router.add_patch("/api/buyers/{buyer_id}", buyer_profile)
     app.router.add_get("/api/seller/account", seller_account)
     app.router.add_get("/api/seller/reviews", seller_reviews)

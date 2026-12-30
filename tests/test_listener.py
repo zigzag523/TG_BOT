@@ -147,7 +147,7 @@ class TestListener(ListenerBase):
             def __init__(self):
                 self.calls = []
 
-            async def handle_paid(self, ctx, client, deal):
+            async def handle_paid(self, ctx, client, deal, *, new_order=False):
                 self.calls.append(str(deal["id"]))
                 return "sent"
 

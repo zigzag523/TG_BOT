@@ -139,7 +139,9 @@ export async function apiUpload(path, formData) {
 export async function downloadListingTemplate(mode, optionIds = [], dataFields = {}) {
   if (!initData) { toast("Откройте панель через кнопку в Telegram-боте."); return; }
   const button = document.getElementById("listing-template");
-  if (button) button.disabled = true;
+  const resultBox = document.getElementById("listing-upload-result");
+  if (!button || !resultBox) return;
+  button.disabled = true;
   try {
     const gameId = document.getElementById("listing-game")?.value || "";
     const categoryId = document.getElementById("listing-category")?.value || "";
@@ -148,17 +150,40 @@ export async function downloadListingTemplate(mode, optionIds = [], dataFields =
       toast("Сначала выберите игру, категорию и способ получения по названиям.");
       return;
     }
+    resultBox.innerHTML = '<div class="muted">Готовим шаблон Excel…</div>';
     const ticket = await api("/api/listings/template-ticket", { method: "POST", body: {
       mode, game_id: gameId, category_id: categoryId, obtaining_id: obtainingId, option_ids: optionIds,
       data_fields: dataFields
     } });
-    const url = `${window.location.origin}${ticket.url}`;
-    const fileName = ticket.filename || (mode === "recreate" ? "playerok_recreate_template.xlsx" : "playerok_create_template.xlsx");
-    const resultBox = document.getElementById("listing-upload-result");
-    if (resultBox) resultBox.innerHTML = `<div class="success-panel">Шаблон подготовлен. Нажмите ссылку ниже — файл будет скачан в формате Excel.</div><a class="btn" href="${esc(url)}" download="${esc(fileName)}" rel="noopener">Скачать Excel-шаблон</a><div class="muted">Ссылка действует 15 минут и используется один раз. После скачивания заполните лист «Импорт» и выберите файл в этом разделе. Сам файл после скачивания не ограничен по сроку.</div>`;
-    toast("Шаблон готов. Нажмите появившуюся ссылку «Скачать Excel-шаблон».");
-  } catch (error) { toast(error.message || "Не удалось подготовить шаблон."); }
-  finally { if (button) button.disabled = false; }
+    if (!/^\/download\/listings\/template\/[A-Za-z0-9_-]{43}$/.test(ticket.url)) {
+      throw new Error("Не удалось получить ссылку на шаблон. Подготовьте его заново.");
+    }
+    const url = new URL(ticket.url, window.location.origin);
+    const fileName = ticket.filename;
+    const canDownloadInTelegram = url.protocol === "https:" && typeof tg?.downloadFile === "function"
+      && tg.isVersionAtLeast?.("8.0");
+    const canOpenInBrowser = typeof tg?.openLink === "function";
+    resultBox.innerHTML = `<div class="success-panel">Шаблон Excel готов.</div>
+      <div class="action-row">
+        ${canDownloadInTelegram ? '<button type="button" id="listing-download-native" class="btn">Скачать в Telegram</button>' : ""}
+        ${canOpenInBrowser
+          ? '<button type="button" id="listing-download-browser" class="btn btn-quiet">Скачать в браузере</button>'
+          : `<a class="btn" href="${esc(url.href)}" download="${esc(fileName)}" rel="noreferrer">Скачать в браузере</a>`}
+      </div>
+      <p class="muted">Ссылка действует 2 минуты. После скачивания заполните лист «Импорт» и загрузите файл сюда.</p>`;
+    // Telegram Android requires a fresh tap, including after a slow template request.
+    resultBox.querySelector("#listing-download-native")?.addEventListener("click", () => {
+      try { tg.downloadFile({ url: url.href, file_name: fileName }); }
+      catch (_) { toast("Не удалось открыть загрузку в Telegram. Скачайте файл в браузере."); }
+    });
+    resultBox.querySelector("#listing-download-browser")?.addEventListener("click", () => {
+      try { tg.openLink(url.href); }
+      catch (_) { toast("Не удалось открыть браузер. Обновите Telegram и повторите попытку."); }
+    });
+    resultBox.scrollIntoView({ block: "nearest" });
+  } catch (error) {
+    resultBox.innerHTML = `<div class="error-panel">${esc(error.message || "Не удалось подготовить шаблон.")}</div>`;
+  } finally { button.disabled = false; }
 }
 
 export async function uploadListingWorkbook() {

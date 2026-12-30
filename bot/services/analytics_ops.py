@@ -210,20 +210,23 @@ class AnalyticsOpsMixin:
                     "waiting_count": waiting_count,
                     "waiting_total": round(waiting_total, 2),
                 }
-                all_start = "0001-01-01T00:00:00Z"
-                all_end = iso(now_utc + timedelta(seconds=1))
-                all_sales_count, all_revenue, all_missing_price = await asyncio.to_thread(
-                    sales_ctx.scope.period_summary, "success_at", all_start, all_end)
+                all_sales_count, all_revenue, all_missing_price, all_unknown_date = await asyncio.to_thread(
+                    sales_ctx.scope.all_time_sales_summary)
                 all_refunds, refund_amount, missing_refund_price, refund_unknown_date = await asyncio.to_thread(
                     sales_ctx.scope.category_summary, "refund")
                 all_cancellations, cancel_amount, missing_cancel_price, cancel_unknown_date = await asyncio.to_thread(
                     sales_ctx.scope.category_summary, "cancelled")
                 all_waiting, all_waiting_amount, all_waiting_missing = await asyncio.to_thread(
                     sales_ctx.scope.active_summary)
+                sync = stats_settings.get("sales_sync")
+                history_status = sync.get("state") if isinstance(sync, dict) else None
+                if stats_settings.get("sales_sync_cursor"):
+                    history_status = "partial"
                 all_time = {
                     "sales_count": int(all_sales_count),
                     "revenue": round(float(all_revenue), 2),
                     "missing_price": int(all_missing_price),
+                    "sales_unknown_date_count": int(all_unknown_date),
                     "refund_count": int(all_refunds),
                     "refund_amount": round(float(refund_amount), 2),
                     "refund_missing_price": int(missing_refund_price),
@@ -236,6 +239,7 @@ class AnalyticsOpsMixin:
                     "active_amount": round(float(all_waiting_amount), 2),
                     "active_missing_price": int(all_waiting_missing),
                     "source": "local_deal_history",
+                    "history_status": history_status if history_status in ("running", "partial", "done") else "unknown",
                 }
 
         profit = None

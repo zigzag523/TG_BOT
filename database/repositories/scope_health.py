@@ -96,11 +96,19 @@ class ScopeHealthMixin:
                 "item_count": max(0, int(item.get("item_count") or 0)),
             }
         with self._db.tx() as c:
-            c.execute(
-                "UPDATE seller_radar_incidents SET status='resolved', resolved_at=? "
+            # Leave continuing incidents active so the upsert retains notified_at.
+            active = c.execute(
+                "SELECT incident_key FROM seller_radar_incidents "
                 "WHERE user_id=? AND connection_key=? AND status='active'",
-                (now, self.user_id, connection_key),
-            )
+                (self.user_id, connection_key),
+            ).fetchall()
+            for row in active:
+                if row["incident_key"] not in clean:
+                    c.execute(
+                        "UPDATE seller_radar_incidents SET status='resolved', resolved_at=? "
+                        "WHERE user_id=? AND connection_key=? AND incident_key=?",
+                        (now, self.user_id, connection_key, row["incident_key"]),
+                    )
             for key, item in clean.items():
                 c.execute(
                     "INSERT INTO seller_radar_incidents "

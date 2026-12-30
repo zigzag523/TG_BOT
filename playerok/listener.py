@@ -107,7 +107,7 @@ class ListenerManager:
         """Прогресс загрузки истории для экрана статистики; готовая история не откатывается в «загружается»."""
         settings = await asyncio.to_thread(ctx.scope.get_settings)
         state = dict(settings.get("sales_sync") or {})
-        if state.get("state") == "done" and fields.get("state") != "done":
+        if state.get("state") in {"done", "partial"} and fields.get("state") == "running":
             return
         state.update(fields)
         await asyncio.to_thread(ctx.scope.update_settings, {"sales_sync": state})
@@ -226,9 +226,10 @@ class ListenerManager:
         async with self._history_sync_sem:
             settings = await asyncio.to_thread(ctx.scope.get_settings)
             cursor = settings.get("sales_sync_cursor")
-            if cursor is not None and not isinstance(cursor, str):
-                cursor = None
-                await asyncio.to_thread(ctx.scope.update_settings, {"sales_sync_cursor": None})
+            cursor = cursor if isinstance(cursor, str) and cursor else None
+            scanned = settings.get("sales_sync_scanned") if cursor else 0
+            # Cursors saved by previous versions have no reliable preceding row count.
+            scanned = scanned if type(scanned) is int and scanned >= 0 else None
             seen_cursors = {cursor} if cursor else set()
             pages = changed = processed = 0
             await self._sync_mark(ctx, state="running", pages=0, changed=0, processed=0)
@@ -250,19 +251,35 @@ class ListenerManager:
 
                 pages += 1
                 await self._sync_mark(ctx, state="running", pages=pages, changed=changed, processed=processed)
-                has_next = bool(page.get("has_next"))
+                page_count = page.get("page_count", len(page["items"]))
+                if type(page_count) is not int or page_count < len(page["items"]):
+                    page_count = len(page["items"])
+                if scanned is not None:
+                    scanned += page_count
+                total = page.get("total")
+                count_indicates_more = scanned is not None and type(total) is int and total > scanned
+                has_next = bool(page.get("has_next")) or count_indicates_more
                 next_cursor = page.get("end_cursor")
                 if not has_next:
-                    await asyncio.to_thread(ctx.scope.update_settings, {"sales_sync_cursor": None})
-                    await self._sync_mark(ctx, state="done", pages=pages, changed=changed,
+                    # A chat scan can recover known deals, but cannot verify the deal list.
+                    coverage_unknown = (page.get("history_source") == "chats"
+                                        or (scanned is None and type(total) is int and total > page_count))
+                    await asyncio.to_thread(ctx.scope.update_settings, {
+                        "sales_sync_cursor": None, "sales_sync_scanned": None,
+                    })
+                    await self._sync_mark(ctx, state="partial" if coverage_unknown else "done",
+                                          pages=pages, changed=changed,
                                           processed=processed,
                                           at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
                     break
                 if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor or next_cursor in seen_cursors:
-                    raise ClientTransientError("Playerok вернул повторяющийся курсор истории сделок.")
+                    await self._sync_mark(ctx, state="partial", pages=pages, changed=changed, processed=processed)
+                    raise ClientTransientError("Playerok не продвинул курсор истории сделок.")
 
                 # Сохраняем только после успешной записи всей страницы — сбой не пропустит сделки.
-                await asyncio.to_thread(ctx.scope.update_settings, {"sales_sync_cursor": next_cursor})
+                await asyncio.to_thread(ctx.scope.update_settings, {
+                    "sales_sync_cursor": next_cursor, "sales_sync_scanned": scanned,
+                })
                 cursor = next_cursor
                 seen_cursors.add(cursor)
                 if self._sync_page_pause:
@@ -621,7 +638,8 @@ class ListenerManager:
                             paid_ctx = None
                         if paid_ctx is not None:
                             try:
-                                await self.auto_replies.handle_paid(paid_ctx, client, deal)
+                                # CRM overrides require a deal first recorded by this live callback.
+                                await self.auto_replies.handle_paid(paid_ctx, client, deal, new_order=result == "new")
                             except asyncio.CancelledError:
                                 raise
                             except Exception as error:  # noqa: BLE001

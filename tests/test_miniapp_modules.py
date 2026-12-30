@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import urlsplit
 
 STATIC = Path(__file__).resolve().parents[1] / "bot" / "miniapp" / "static"
 ENTRY = STATIC / "app.js"
@@ -214,7 +215,7 @@ console.log("mini app screens render: OK");
 class ModuleLayoutTests(unittest.TestCase):
     def test_entry_point_is_small_and_uses_the_module_loader(self):
         html = (STATIC / "index.html").read_text(encoding="utf-8")
-        self.assertIn('type="module" src="/static/app.js?v=139"', html)
+        self.assertRegex(html, r'type="module" src="/static/app\.js\?v=\d+"')
         lines = ENTRY.read_text(encoding="utf-8").splitlines()
         self.assertLess(len(lines), 120, "app.js — только точка входа: маршрутизация и обвязка")
 
@@ -247,7 +248,7 @@ class ModuleLayoutTests(unittest.TestCase):
         for path in MODULES:
             text = path.read_text(encoding="utf-8")
             for names, spec in IMPORT_RE.findall(text):
-                target = (path.parent / spec).resolve()
+                target = (path.parent / urlsplit(spec).path).resolve()
                 self.assertTrue(target.exists(), f"{path.name}: нет файла {spec}")
                 imported = {name.strip().split(" as ")[0] for name in names.split(",") if name.strip()}
                 missing = imported - exported[target]
@@ -343,6 +344,49 @@ process.exit(0);
 """
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "termux.mjs"
+            script.write_text(script_body, encoding="utf-8")
+            result = subprocess.run(["node", str(script), str(STATIC)], capture_output=True,
+                                    text=True, timeout=15, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_individual_reply_and_control_status(self):
+        script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
+const crm = await import(`${base}/js/screens/crm.js`);
+const ops = await import(`${base}/js/screens/operations.js`);
+const box = el();
+ops.renderControlCenter(box, {snapshot:{connection_status:"🟡 ожидает подключения"}});
+if (box.innerHTML.includes("Требует внимания")) throw Error("pending marked broken");
+ops.renderControlCenter(box, {snapshot_available:false, warnings:["нет данных"]});
+if (!box.innerHTML.includes("нет данных") || box.innerHTML.includes("не обнаружено")) throw Error("false resolution");
+ops.renderControlCenter(box, {snapshot:{connection_status:"🟢 активно", delivery_attention:1}});
+if (!box.innerHTML.includes("Требует внимания")) throw Error("missing alert");
+const controls = {};
+box.querySelector = key => controls[key] ??= {...el(), addEventListener(event, fn) {this[event] = fn;}};
+const sent = [];
+globalThis.fetch = async (path, opts) => {
+  if (opts.method === "POST") {
+    sent.push([path, JSON.parse(opts.body)]);
+    throw Error("offline");
+  }
+  return {ok:true, json:async () => ({chat_id:"selected", texting_allowed:true,
+    messages:[{buyer:true, text:"<hi>"}], history:[]})};
+};
+core.state.selectedChat = "previous";
+await crm.openBuyerConversation(box, "buyer", 1);
+if (!box.innerHTML.includes("&lt;hi&gt;")) throw Error("history");
+const field = controls["textarea"];
+field.value = "Первый";
+controls["[data-preview]"].click();
+field.value = "Второй";
+field.input();
+if (!controls["[data-confirm]"].hidden || sent.length) throw Error("stale confirmation");
+controls["[data-preview]"].click();
+await controls["[data-confirm]"].click();
+if (sent.length !== 1 || sent[0][0] !== "/api/chats/selected/messages" || sent[0][1].buyer_id !== "buyer"
+    || sent[0][1].text !== "Второй" || !sent[0][1].confirm || field.value !== "Второй") throw Error("recipient or draft");
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "reply.mjs"
             script.write_text(script_body, encoding="utf-8")
             result = subprocess.run(["node", str(script), str(STATIC)], capture_output=True,
                                     text=True, timeout=15, check=False)

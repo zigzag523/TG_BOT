@@ -1012,9 +1012,11 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         """Control Center: собственный снимок очередей, Seller Radar и безопасная история."""
         ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.OPERATIONS_HEALTH)
         warnings: list[str] = []
+        snapshot_available = True
         try:
             snapshot = await self.operations_health.snapshot(ctx)
         except Exception as error:  # noqa: BLE001 — a local diagnostics failure must not blank the whole Mini App
+            snapshot_available = False
             log.warning("miniapp_operations_snapshot: %s", type(error).__name__)
             snapshot = OperationsHealthSnapshot(connection_label="", connection_status="не удалось прочитать")
             warnings.append("Не удалось прочитать основную сводку операций. История и остальные разделы доступны отдельно.")
@@ -1022,7 +1024,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         # malformed legacy row must not turn the whole local Control Center into
         # an HTTP 5xx response and hide the main health snapshot.
         try:
-            incidents = await self.operations_health.refresh_radar(ctx, snapshot)
+            incidents = await self.operations_health.refresh_radar(ctx, snapshot) if snapshot_available else ()
         except Exception as error:  # noqa: BLE001 — expose no DB details to the Mini App
             log.warning("miniapp_operations_radar: %s", type(error).__name__)
             incidents = ()
@@ -1035,6 +1037,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             warnings.append("История операций временно недоступна. Остальные показатели загружены.")
         return {
             "generated_at": iso(self.repo.clock()),
+            "snapshot_available": snapshot_available,
             "snapshot": asdict(snapshot),
             "incidents": [asdict(item) for item in incidents[:30]],
             # recent_history отдаёт только operation/result/created_at; details никогда не читаются.
