@@ -72,6 +72,7 @@ from bot.miniapp.server import start_server as start_miniapp_server
 from bot.miniapp.tunnel import CloudflareQuickTunnel
 from core import logsafe
 from core.backup import make_backup
+from core.maintenance import run_retention
 from core.ratelimit import RateLimiter
 
 log = logging.getLogger("main")
@@ -435,6 +436,14 @@ async def main() -> None:
         path = await asyncio.to_thread(make_backup, db, config.backup_dir, config.backup_keep)
         log.info("Резервная копия БД: %s", path.name)
 
+    async def maintenance_once() -> None:
+        try:
+            await run_retention(repo, repo.clock())
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 — обслуживание не должно ронять бота
+            log.warning("retention job failed: %s", type(error).__name__)
+
     try:   # минимальный список в BotFather; /admin виден только владельцу
         base = [BotCommand(command="start", description="Главное меню"), BotCommand(command="help", description="Справка"),
                 ]
@@ -477,6 +486,7 @@ async def main() -> None:
 
     scheduler = PeriodicScheduler()
     scheduler.add("db_backup", 6 * 3600, backup_once, run_immediately=True)
+    scheduler.add("retention", 6 * 3600, maintenance_once)
     scheduler.add("subscription_sweep", 300, sweep_once)
     scheduler.add("owner_delivery_retry", 60, owner_delivery_once)
     scheduler.add("automation", 60, automation_once)
