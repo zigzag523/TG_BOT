@@ -1,0 +1,1074 @@
+[
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "load",
+    "status": "PASS",
+    "detail": "real frontend served; bootstrap OK; chart rendered; initial CLS=0.0000"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "chart_tap_home",
+    "status": "PASS",
+    "detail": "tap point -> Среда · 15 подтверждённых продаж"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "period_picker_home",
+    "status": "PASS",
+    "detail": "sheet opens, 30->7 commits select change once, triggers days=7 request, focus restored"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "theme_toggle",
+    "status": "PASS",
+    "detail": "local theme toggles dark<->other and restores"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "home_layout",
+    "status": "PASS",
+    "detail": "no horizontal overflow; width=360"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "analytics_finance_period",
+    "status": "PASS",
+    "detail": "analytics loaded; finance period sheet -> 90 days"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "product_photo_fallback",
+    "status": "PASS",
+    "detail": "allowed photo loads; 404 image removed leaving initials; http/foreign hosts not rendered or requested"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "dynamic_listing_form",
+    "status": "PASS",
+    "detail": "search->game->category->obtaining->option dynamic selects enhanced and updated; required fields shown; template enabled"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "competitor_compact_fields",
+    "status": "PASS",
+    "detail": "2-col compact grid, 44px fields, gap<=10px, no overflow; card heights=[1217, 844]"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "competitor_dynamic_forms",
+    "status": "PASS",
+    "detail": "async-loaded select enhanced to sheet; own-item search populates 2 options"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "wallet_pagination",
+    "status": "PASS",
+    "detail": "3 pages auto-loaded, duplicate tx-3 deduped, 7 unique rows"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "wallet_partial",
+    "status": "PASS",
+    "detail": "repeated cursor stopped, partial coverage warning shown, 4 rows"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "wallet_error_429",
+    "status": "PASS",
+    "detail": "429 on page 2 keeps 4 rows, shows error + retry"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "wallet_error_403",
+    "status": "PASS",
+    "detail": "403 code shows explicit Playerok restriction state, no stale rows"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "chart_tap_heatmap",
+    "status": "PASS",
+    "detail": "bar tap -> 05:00 · 8 подтверждённых продаж"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "reviews_pagination",
+    "status": "PASS",
+    "detail": "approved-only dedupe, 3->5 reviews via 3 cursor pages once each, DECLINED filtered"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "reviews_partial",
+    "status": "PASS",
+    "detail": "stalled cursor detected, warning shown, no replay"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "reviews_error",
+    "status": "PASS",
+    "detail": "429 shows error panel with retry action"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "reviews_retry",
+    "status": "PASS",
+    "detail": "retry after error reloads reviews"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "store_switch",
+    "status": "PASS",
+    "detail": "account switch -> POST /api/accounts/active -> bootstrap reset -> topbar and revenue reflect second store"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "contrast",
+    "status": "PASS",
+    "detail": "98 visible text/control samples meet WCAG AA; min=4.7"
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "smoothness",
+    "status": "PASS",
+    "detail": "scroll frames=16.0ms avg / 16.7ms p95; startup CLS=0.0000; session CLS=0.2126; longTasks=0 max=0ms",
+    "metrics": {
+      "frames": 29,
+      "avgFrameMs": 16.0,
+      "p95FrameMs": 16.7,
+      "maxFrameMs": 16.8,
+      "startupCls": 0,
+      "longTasks": 0,
+      "maxLong": 0,
+      "cls": 0.21257861328125002,
+      "shifts": [
+        {
+          "value": 0.21257861328125002,
+          "t": 4063,
+          "sources": [
+            {
+              "tag": "DIV",
+              "cls": "",
+              "id": "analytics-results"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "viewport_theme": "360x800-dark",
+    "scenario": "console",
+    "status": "PASS",
+    "detail": "no unexpected console errors/pageerrors"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "load",
+    "status": "PASS",
+    "detail": "real frontend served; bootstrap OK; chart rendered; initial CLS=0.0000"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "chart_tap_home",
+    "status": "PASS",
+    "detail": "tap point -> Среда · 15 подтверждённых продаж"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "period_picker_home",
+    "status": "PASS",
+    "detail": "sheet opens, 30->7 commits select change once, triggers days=7 request, focus restored"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "theme_toggle",
+    "status": "PASS",
+    "detail": "local theme toggles light<->other and restores"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "home_layout",
+    "status": "PASS",
+    "detail": "no horizontal overflow; width=360"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "analytics_finance_period",
+    "status": "PASS",
+    "detail": "analytics loaded; finance period sheet -> 90 days"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "product_photo_fallback",
+    "status": "PASS",
+    "detail": "allowed photo loads; 404 image removed leaving initials; http/foreign hosts not rendered or requested"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "dynamic_listing_form",
+    "status": "PASS",
+    "detail": "search->game->category->obtaining->option dynamic selects enhanced and updated; required fields shown; template enabled"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "competitor_compact_fields",
+    "status": "PASS",
+    "detail": "2-col compact grid, 44px fields, gap<=10px, no overflow; card heights=[1217, 844]"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "competitor_dynamic_forms",
+    "status": "PASS",
+    "detail": "async-loaded select enhanced to sheet; own-item search populates 2 options"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "wallet_pagination",
+    "status": "PASS",
+    "detail": "3 pages auto-loaded, duplicate tx-3 deduped, 7 unique rows"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "wallet_partial",
+    "status": "PASS",
+    "detail": "repeated cursor stopped, partial coverage warning shown, 4 rows"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "wallet_error_429",
+    "status": "PASS",
+    "detail": "429 on page 2 keeps 4 rows, shows error + retry"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "wallet_error_403",
+    "status": "PASS",
+    "detail": "403 code shows explicit Playerok restriction state, no stale rows"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "chart_tap_heatmap",
+    "status": "PASS",
+    "detail": "bar tap -> 05:00 · 8 подтверждённых продаж"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "reviews_pagination",
+    "status": "PASS",
+    "detail": "approved-only dedupe, 3->5 reviews via 3 cursor pages once each, DECLINED filtered"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "reviews_partial",
+    "status": "PASS",
+    "detail": "stalled cursor detected, warning shown, no replay"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "reviews_error",
+    "status": "PASS",
+    "detail": "429 shows error panel with retry action"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "reviews_retry",
+    "status": "PASS",
+    "detail": "retry after error reloads reviews"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "store_switch",
+    "status": "PASS",
+    "detail": "account switch -> POST /api/accounts/active -> bootstrap reset -> topbar and revenue reflect second store"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "contrast",
+    "status": "PASS",
+    "detail": "98 visible text/control samples meet WCAG AA; min=4.95"
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "smoothness",
+    "status": "PASS",
+    "detail": "scroll frames=16.0ms avg / 16.8ms p95; startup CLS=0.0000; session CLS=0.2126; longTasks=0 max=0ms",
+    "metrics": {
+      "frames": 29,
+      "avgFrameMs": 16.0,
+      "p95FrameMs": 16.8,
+      "maxFrameMs": 16.8,
+      "startupCls": 0,
+      "longTasks": 0,
+      "maxLong": 0,
+      "cls": 0.21257861328125002,
+      "shifts": [
+        {
+          "value": 0.21257861328125002,
+          "t": 4023,
+          "sources": [
+            {
+              "tag": "DIV",
+              "cls": "",
+              "id": "analytics-results"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "viewport_theme": "360x800-light",
+    "scenario": "console",
+    "status": "PASS",
+    "detail": "no unexpected console errors/pageerrors"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "load",
+    "status": "PASS",
+    "detail": "real frontend served; bootstrap OK; chart rendered; initial CLS=0.0000"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "chart_tap_home",
+    "status": "PASS",
+    "detail": "tap point -> Среда · 15 подтверждённых продаж"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "period_picker_home",
+    "status": "PASS",
+    "detail": "sheet opens, 30->7 commits select change once, triggers days=7 request, focus restored"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "theme_toggle",
+    "status": "PASS",
+    "detail": "local theme toggles dark<->other and restores"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "home_layout",
+    "status": "PASS",
+    "detail": "no horizontal overflow; width=390"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "analytics_finance_period",
+    "status": "PASS",
+    "detail": "analytics loaded; finance period sheet -> 90 days"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "product_photo_fallback",
+    "status": "PASS",
+    "detail": "allowed photo loads; 404 image removed leaving initials; http/foreign hosts not rendered or requested"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "dynamic_listing_form",
+    "status": "PASS",
+    "detail": "search->game->category->obtaining->option dynamic selects enhanced and updated; required fields shown; template enabled"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "competitor_compact_fields",
+    "status": "PASS",
+    "detail": "2-col compact grid, 44px fields, gap<=10px, no overflow; card heights=[1148, 844]"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "competitor_dynamic_forms",
+    "status": "PASS",
+    "detail": "async-loaded select enhanced to sheet; own-item search populates 2 options"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "wallet_pagination",
+    "status": "PASS",
+    "detail": "3 pages auto-loaded, duplicate tx-3 deduped, 7 unique rows"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "wallet_partial",
+    "status": "PASS",
+    "detail": "repeated cursor stopped, partial coverage warning shown, 4 rows"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "wallet_error_429",
+    "status": "PASS",
+    "detail": "429 on page 2 keeps 4 rows, shows error + retry"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "wallet_error_403",
+    "status": "PASS",
+    "detail": "403 code shows explicit Playerok restriction state, no stale rows"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "chart_tap_heatmap",
+    "status": "PASS",
+    "detail": "bar tap -> 05:00 · 8 подтверждённых продаж"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "reviews_pagination",
+    "status": "PASS",
+    "detail": "approved-only dedupe, 3->5 reviews via 3 cursor pages once each, DECLINED filtered"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "reviews_partial",
+    "status": "PASS",
+    "detail": "stalled cursor detected, warning shown, no replay"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "reviews_error",
+    "status": "PASS",
+    "detail": "429 shows error panel with retry action"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "reviews_retry",
+    "status": "PASS",
+    "detail": "retry after error reloads reviews"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "store_switch",
+    "status": "PASS",
+    "detail": "account switch -> POST /api/accounts/active -> bootstrap reset -> topbar and revenue reflect second store"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "contrast",
+    "status": "PASS",
+    "detail": "98 visible text/control samples meet WCAG AA; min=4.7"
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "smoothness",
+    "status": "PASS",
+    "detail": "scroll frames=16.5ms avg / 16.7ms p95; startup CLS=0.0000; session CLS=0.2052; longTasks=0 max=0ms",
+    "metrics": {
+      "frames": 29,
+      "avgFrameMs": 16.5,
+      "p95FrameMs": 16.7,
+      "maxFrameMs": 16.8,
+      "startupCls": 0,
+      "longTasks": 0,
+      "maxLong": 0,
+      "cls": 0.20523522256350937,
+      "shifts": [
+        {
+          "value": 0.20523522256350937,
+          "t": 4024,
+          "sources": [
+            {
+              "tag": "DIV",
+              "cls": "",
+              "id": "analytics-results"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "viewport_theme": "390x844-dark",
+    "scenario": "console",
+    "status": "PASS",
+    "detail": "no unexpected console errors/pageerrors"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "load",
+    "status": "PASS",
+    "detail": "real frontend served; bootstrap OK; chart rendered; initial CLS=0.0000"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "chart_tap_home",
+    "status": "PASS",
+    "detail": "tap point -> Среда · 15 подтверждённых продаж"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "period_picker_home",
+    "status": "PASS",
+    "detail": "sheet opens, 30->7 commits select change once, triggers days=7 request, focus restored"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "theme_toggle",
+    "status": "PASS",
+    "detail": "local theme toggles light<->other and restores"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "home_layout",
+    "status": "PASS",
+    "detail": "no horizontal overflow; width=390"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "analytics_finance_period",
+    "status": "PASS",
+    "detail": "analytics loaded; finance period sheet -> 90 days"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "product_photo_fallback",
+    "status": "PASS",
+    "detail": "allowed photo loads; 404 image removed leaving initials; http/foreign hosts not rendered or requested"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "dynamic_listing_form",
+    "status": "PASS",
+    "detail": "search->game->category->obtaining->option dynamic selects enhanced and updated; required fields shown; template enabled"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "competitor_compact_fields",
+    "status": "PASS",
+    "detail": "2-col compact grid, 44px fields, gap<=10px, no overflow; card heights=[1148, 844]"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "competitor_dynamic_forms",
+    "status": "PASS",
+    "detail": "async-loaded select enhanced to sheet; own-item search populates 2 options"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "wallet_pagination",
+    "status": "PASS",
+    "detail": "3 pages auto-loaded, duplicate tx-3 deduped, 7 unique rows"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "wallet_partial",
+    "status": "PASS",
+    "detail": "repeated cursor stopped, partial coverage warning shown, 4 rows"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "wallet_error_429",
+    "status": "PASS",
+    "detail": "429 on page 2 keeps 4 rows, shows error + retry"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "wallet_error_403",
+    "status": "PASS",
+    "detail": "403 code shows explicit Playerok restriction state, no stale rows"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "chart_tap_heatmap",
+    "status": "PASS",
+    "detail": "bar tap -> 05:00 · 8 подтверждённых продаж"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "reviews_pagination",
+    "status": "PASS",
+    "detail": "approved-only dedupe, 3->5 reviews via 3 cursor pages once each, DECLINED filtered"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "reviews_partial",
+    "status": "PASS",
+    "detail": "stalled cursor detected, warning shown, no replay"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "reviews_error",
+    "status": "PASS",
+    "detail": "429 shows error panel with retry action"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "reviews_retry",
+    "status": "PASS",
+    "detail": "retry after error reloads reviews"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "store_switch",
+    "status": "PASS",
+    "detail": "account switch -> POST /api/accounts/active -> bootstrap reset -> topbar and revenue reflect second store"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "contrast",
+    "status": "PASS",
+    "detail": "98 visible text/control samples meet WCAG AA; min=4.95"
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "smoothness",
+    "status": "PASS",
+    "detail": "scroll frames=16.1ms avg / 16.7ms p95; startup CLS=0.0000; session CLS=0.2052; longTasks=0 max=0ms",
+    "metrics": {
+      "frames": 29,
+      "avgFrameMs": 16.1,
+      "p95FrameMs": 16.7,
+      "maxFrameMs": 16.8,
+      "startupCls": 0,
+      "longTasks": 0,
+      "maxLong": 0,
+      "cls": 0.20523522256350937,
+      "shifts": [
+        {
+          "value": 0.20523522256350937,
+          "t": 4100,
+          "sources": [
+            {
+              "tag": "DIV",
+              "cls": "",
+              "id": "analytics-results"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "viewport_theme": "390x844-light",
+    "scenario": "console",
+    "status": "PASS",
+    "detail": "no unexpected console errors/pageerrors"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "load",
+    "status": "PASS",
+    "detail": "real frontend served; bootstrap OK; chart rendered; initial CLS=0.0180"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "chart_tap_home",
+    "status": "PASS",
+    "detail": "tap point -> Среда · 15 подтверждённых продаж"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "period_picker_home",
+    "status": "PASS",
+    "detail": "sheet opens, 30->7 commits select change once, triggers days=7 request, focus restored"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "theme_toggle",
+    "status": "PASS",
+    "detail": "local theme toggles dark<->other and restores"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "home_layout",
+    "status": "PASS",
+    "detail": "no horizontal overflow; width=1280"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "analytics_finance_period",
+    "status": "PASS",
+    "detail": "analytics loaded; finance period sheet -> 90 days"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "product_photo_fallback",
+    "status": "PASS",
+    "detail": "allowed photo loads; 404 image removed leaving initials; http/foreign hosts not rendered or requested"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "dynamic_listing_form",
+    "status": "PASS",
+    "detail": "search->game->category->obtaining->option dynamic selects enhanced and updated; required fields shown; template enabled"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "competitor_compact_fields",
+    "status": "PASS",
+    "detail": "2-col compact grid, 44px fields, gap<=10px, no overflow; card heights=[1011, 761]"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "competitor_dynamic_forms",
+    "status": "PASS",
+    "detail": "async-loaded select enhanced to sheet; own-item search populates 2 options"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "wallet_pagination",
+    "status": "PASS",
+    "detail": "3 pages auto-loaded, duplicate tx-3 deduped, 7 unique rows"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "wallet_partial",
+    "status": "PASS",
+    "detail": "repeated cursor stopped, partial coverage warning shown, 4 rows"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "wallet_error_429",
+    "status": "PASS",
+    "detail": "429 on page 2 keeps 4 rows, shows error + retry"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "wallet_error_403",
+    "status": "PASS",
+    "detail": "403 code shows explicit Playerok restriction state, no stale rows"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "chart_tap_heatmap",
+    "status": "PASS",
+    "detail": "bar tap -> 05:00 · 8 подтверждённых продаж"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "reviews_pagination",
+    "status": "PASS",
+    "detail": "approved-only dedupe, 3->5 reviews via 3 cursor pages once each, DECLINED filtered"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "reviews_partial",
+    "status": "PASS",
+    "detail": "stalled cursor detected, warning shown, no replay"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "reviews_error",
+    "status": "PASS",
+    "detail": "429 shows error panel with retry action"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "reviews_retry",
+    "status": "PASS",
+    "detail": "retry after error reloads reviews"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "store_switch",
+    "status": "PASS",
+    "detail": "account switch -> POST /api/accounts/active -> bootstrap reset -> topbar and revenue reflect second store"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "contrast",
+    "status": "PASS",
+    "detail": "98 visible text/control samples meet WCAG AA; min=4.7"
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "smoothness",
+    "status": "PASS",
+    "detail": "scroll frames=16.2ms avg / 16.8ms p95; startup CLS=0.0180; session CLS=0.0725; longTasks=0 max=0ms",
+    "metrics": {
+      "frames": 29,
+      "avgFrameMs": 16.2,
+      "p95FrameMs": 16.8,
+      "maxFrameMs": 16.8,
+      "startupCls": 0.018,
+      "longTasks": 0,
+      "maxLong": 0,
+      "cls": 0.07246194529533385,
+      "shifts": [
+        {
+          "value": 0.0019681717157363893,
+          "t": 121,
+          "sources": [
+            {
+              "tag": null,
+              "cls": "",
+              "id": null
+            },
+            {
+              "tag": null,
+              "cls": "",
+              "id": null
+            },
+            {
+              "tag": "DIV",
+              "cls": "topbar-right",
+              "id": ""
+            }
+          ]
+        },
+        {
+          "value": 0.00036003584861755376,
+          "t": 191,
+          "sources": [
+            {
+              "tag": "DIV",
+              "cls": "topbar-right",
+              "id": ""
+            }
+          ]
+        },
+        {
+          "value": 0.015683373069763185,
+          "t": 204,
+          "sources": [
+            {
+              "tag": "DIV",
+              "cls": "studio-chart",
+              "id": "studio-home-chart"
+            },
+            {
+              "tag": "DIV",
+              "cls": "studio-summary",
+              "id": ""
+            },
+            {
+              "tag": "DIV",
+              "cls": "quick-grid home-quick studio-shortcuts",
+              "id": ""
+            }
+          ]
+        },
+        {
+          "value": 0.05445036466121673,
+          "t": 4018,
+          "sources": [
+            {
+              "tag": "DIV",
+              "cls": "",
+              "id": "analytics-results"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "viewport_theme": "desktop-dark",
+    "scenario": "console",
+    "status": "PASS",
+    "detail": "no unexpected console errors/pageerrors"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "load",
+    "status": "PASS",
+    "detail": "real frontend served; bootstrap OK; chart rendered; initial CLS=0.0179"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "chart_tap_home",
+    "status": "PASS",
+    "detail": "tap point -> Среда · 15 подтверждённых продаж"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "period_picker_home",
+    "status": "PASS",
+    "detail": "sheet opens, 30->7 commits select change once, triggers days=7 request, focus restored"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "theme_toggle",
+    "status": "PASS",
+    "detail": "local theme toggles light<->other and restores"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "home_layout",
+    "status": "PASS",
+    "detail": "no horizontal overflow; width=1280"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "analytics_finance_period",
+    "status": "PASS",
+    "detail": "analytics loaded; finance period sheet -> 90 days"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "product_photo_fallback",
+    "status": "PASS",
+    "detail": "allowed photo loads; 404 image removed leaving initials; http/foreign hosts not rendered or requested"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "dynamic_listing_form",
+    "status": "PASS",
+    "detail": "search->game->category->obtaining->option dynamic selects enhanced and updated; required fields shown; template enabled"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "competitor_compact_fields",
+    "status": "PASS",
+    "detail": "2-col compact grid, 44px fields, gap<=10px, no overflow; card heights=[1011, 761]"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "competitor_dynamic_forms",
+    "status": "PASS",
+    "detail": "async-loaded select enhanced to sheet; own-item search populates 2 options"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "wallet_pagination",
+    "status": "PASS",
+    "detail": "3 pages auto-loaded, duplicate tx-3 deduped, 7 unique rows"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "wallet_partial",
+    "status": "PASS",
+    "detail": "repeated cursor stopped, partial coverage warning shown, 4 rows"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "wallet_error_429",
+    "status": "PASS",
+    "detail": "429 on page 2 keeps 4 rows, shows error + retry"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "wallet_error_403",
+    "status": "PASS",
+    "detail": "403 code shows explicit Playerok restriction state, no stale rows"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "chart_tap_heatmap",
+    "status": "PASS",
+    "detail": "bar tap -> 05:00 · 8 подтверждённых продаж"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "reviews_pagination",
+    "status": "PASS",
+    "detail": "approved-only dedupe, 3->5 reviews via 3 cursor pages once each, DECLINED filtered"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "reviews_partial",
+    "status": "PASS",
+    "detail": "stalled cursor detected, warning shown, no replay"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "reviews_error",
+    "status": "PASS",
+    "detail": "429 shows error panel with retry action"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "reviews_retry",
+    "status": "PASS",
+    "detail": "retry after error reloads reviews"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "store_switch",
+    "status": "PASS",
+    "detail": "account switch -> POST /api/accounts/active -> bootstrap reset -> topbar and revenue reflect second store"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "contrast",
+    "status": "PASS",
+    "detail": "98 visible text/control samples meet WCAG AA; min=4.95"
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "smoothness",
+    "status": "PASS",
+    "detail": "scroll frames=16.4ms avg / 16.7ms p95; startup CLS=0.0179; session CLS=0.0714; longTasks=0 max=0ms",
+    "metrics": {
+      "frames": 29,
+      "avgFrameMs": 16.4,
+      "p95FrameMs": 16.7,
+      "maxFrameMs": 16.8,
+      "startupCls": 0.0179,
+      "longTasks": 0,
+      "maxLong": 0,
+      "cls": 0.07137201950550079,
+      "shifts": [
+        {
+          "value": 0.0019681717157363893,
+          "t": 105,
+          "sources": [
+            {
+              "tag": null,
+              "cls": "",
+              "id": null
+            },
+            {
+              "tag": null,
+              "cls": "",
+              "id": null
+            },
+            {
+              "tag": "DIV",
+              "cls": "topbar-right",
+              "id": ""
+            }
+          ]
+        },
+        {
+          "value": 0.00036003584861755376,
+          "t": 177,
+          "sources": [
+            {
+              "tag": "DIV",
+              "cls": "topbar-right",
+              "id": ""
+            }
+          ]
+        },
+        {
+          "value": 0.015598690223693848,
+          "t": 188,
+          "sources": [
+            {
+              "tag": "DIV",
+              "cls": "studio-chart",
+              "id": "studio-home-chart"
+            },
+            {
+              "tag": "DIV",
+              "cls": "studio-summary",
+              "id": ""
+            },
+            {
+              "tag": "DIV",
+              "cls": "quick-grid home-quick studio-shortcuts",
+              "id": ""
+            }
+          ]
+        },
+        {
+          "value": 0.053445121717453005,
+          "t": 3973,
+          "sources": [
+            {
+              "tag": "DIV",
+              "cls": "",
+              "id": "analytics-results"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "viewport_theme": "desktop-light",
+    "scenario": "console",
+    "status": "PASS",
+    "detail": "no unexpected console errors/pageerrors"
+  }
+]
