@@ -222,7 +222,9 @@ class AnalyticsOpsMixin:
                 history_status = sync.get("state") if isinstance(sync, dict) else None
                 if stats_settings.get("sales_sync_cursor"):
                     history_status = "partial"
+                settlement = await asyncio.to_thread(sales_ctx.scope.all_time_settlement_summary)
                 all_time = {
+                    "settlement": settlement,
                     "sales_count": int(all_sales_count),
                     "revenue": round(float(all_revenue), 2),
                     "missing_price": int(all_missing_price),

@@ -30,11 +30,13 @@ def net_summary(rows: list[dict], settings: dict) -> dict:
     for row in rows:
         if row["cost_price"] is None:
             continue
-        rate = commission_rate(settings, row["item_id"])
-        if rate is None:
-            out["no_commission"] += 1
-            continue
-        fee = row["price"] * rate / 100
+        fee = row.get("transaction_fee")
+        if fee is None:
+            rate = commission_rate(settings, row["item_id"])
+            if rate is None:
+                out["no_commission"] += 1
+                continue
+            fee = row["price"] * rate / 100
         out["commission"] += fee
         out["net_profit"] += row["price"] - fee - row["cost_price"]
         out["revenue_net"] += row["price"] - fee      # сумма, которая реально приходит на баланс и выводится
