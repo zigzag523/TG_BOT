@@ -22,6 +22,30 @@ export function renderCrm() {
   else document.getElementById("crm-content").innerHTML = `<div class="empty-state">Раздел недоступен в текущей подписке.</div>`;
 }
 
+const SEGMENT_LABELS = {regular: "Обычный", vip: "VIP", watch: "Внимание", blocked: "Чёрный список"};
+const SEGMENT_BADGES = {regular: "", vip: "good", watch: "warn", blocked: "bad"};
+
+export function applyBuyerProfileUpdate(buyers, buyerId, updated, card) {
+  const index = buyers.findIndex((row) => row.buyer_id === buyerId);
+  if (index < 0) return false;
+  if (updated && updated.buyer_id) buyers[index] = { ...buyers[index], ...updated };
+  const buyer = buyers[index];
+  if (card) {
+    const select = card.querySelector("[data-buyer-segment]");
+    if (select) select.value = buyer.segment;
+    const tags = card.querySelector("[data-buyer-tags]");
+    if (tags) tags.value = (buyer.tags || []).join(", ");
+    const note = card.querySelector("[data-buyer-note]");
+    if (note) note.value = buyer.note || "";
+    const badge = card.querySelector(".crm-head .tag");
+    if (badge) {
+      badge.textContent = SEGMENT_LABELS[buyer.segment] || buyer.segment;
+      badge.className = `tag ${SEGMENT_BADGES[buyer.segment] || ""}`.trim();
+    }
+  }
+  return true;
+}
+
 export async function loadBuyerCRM(append = false) {
   const box = document.getElementById("crm-content");
   try {
@@ -50,7 +74,7 @@ export async function loadBuyerCRM(append = false) {
         ${state.bootstrap.dashboard.features.includes("autoreply") ? `<div class="action-row"><button class="btn btn-quiet" data-open-buyer-paid-reply>Автоответ после оплаты</button></div><div data-buyer-paid-reply></div>` : ""}
       </article>`;
     }).join("");
-    box.innerHTML = `<section class="panel"><div class="section-title">Покупатели: ваша база клиентов</div><p class="muted">Список собирается из покупателей в сделках текущего аккаунта. VIP, «Обычный» и «Внимание» — ваши группы для сортировки, теги и заметка видны только вам, а «Чёрный список» — личная метка, которая не блокирует покупателя на Playerok. Загружено ${number(state.buyers.length)} из ${number(state.buyersTotal)}; кнопка «Показать ещё 50» добавит следующую страницу. Рекомендация — подсказка по локальной истории.</p><div class="muted">Уникальных покупателей: ${number(state.buyers.length)} из ${number(state.buyersTotal)} · Сделок в истории: ${number(data.coverage?.deals_total)} · С найденным покупателем: ${number(data.coverage?.with_buyer)} · Без ID покупателя: ${number(data.coverage?.without_buyer)} · восстановлено ID за этот запрос: ${number(data.backfilled)}</div><div class="toolbar" style="margin-top:12px"><input id="buyer-search" class="field" type="search" maxlength="100" placeholder="Поиск по имени, нику, ID или заметке" value="${esc(state.buyerSearch)}"><select id="buyer-segment-filter" class="field select-field"><option value="all">Все сегменты</option><option value="vip">VIP</option><option value="regular">Обычные</option><option value="watch">Внимание</option><option value="blocked">Чёрный список</option></select><select id="buyer-sort" class="field select-field"><option value="spent">Сумма покупок</option><option value="sales">Количество покупок</option><option value="recent">Последняя активность</option><option value="average">Средний чек</option></select></div><div class="muted" id="buyer-filter-count"></div></section><div id="buyer-cards">${cards || `<div class="empty-state">Покупатели отображаются по уникальному Playerok ID. Старые сделки без ID учитываются отдельно в покрытии базы. Приватные контакты сюда не попадают.</div>`}</div>${state.buyerHasMore ? `<button id="buyers-more" class="btn btn-quiet">Показать ещё 50 покупателей</button>` : ""}<button id="buyers-refresh" class="btn btn-quiet">↻ Обновить покупателей</button>`;
+    box.innerHTML = `<section class="panel"><div class="section-title">Покупатели: ваша база клиентов</div><p class="muted">Список собирается из покупателей в сделках текущего аккаунта. VIP, «Обычный» и «Внимание» — ваши группы для сортировки, теги и заметка видны только вам, а «Чёрный список» — личная метка, которая не блокирует покупателя на Playerok. Загружено ${number(state.buyers.length)} из ${number(state.buyersTotal)}; кнопка «Показать ещё 50» добавит следующую страницу. Рекомендация — подсказка по локальной истории.</p><div class="muted">Уникальных покупателей: ${number(state.buyers.length)} из ${number(state.buyersTotal)} · Сделок в истории: ${number(data.coverage?.deals_total)} · С найденным покупателем: ${number(data.coverage?.with_buyer)} · Без ID покупателя: ${number(data.coverage?.without_buyer)} · восстановлено ID за этот запрос: ${number(data.backfilled)}</div><div class="toolbar" style="margin-top:12px"><input id="buyer-search" class="field" type="search" maxlength="100" placeholder="${state.buyersTotal > state.buyers.length ? `Поиск по загруженным (${state.buyers.length} из ${state.buyersTotal})` : "Поиск по имени, нику, ID или заметке"}" value="${esc(state.buyerSearch)}"><select id="buyer-segment-filter" class="field select-field"><option value="all">Все сегменты</option><option value="vip">VIP</option><option value="regular">Обычные</option><option value="watch">Внимание</option><option value="blocked">Чёрный список</option></select><select id="buyer-sort" class="field select-field"><option value="spent">Сумма покупок</option><option value="sales">Количество покупок</option><option value="recent">Последняя активность</option><option value="average">Средний чек</option></select></div>${state.buyersTotal > state.buyers.length ? `<div class="muted" style="margin-top:8px">Поиск и фильтры применяются к загруженным ${state.buyers.length} из ${state.buyersTotal} покупателей. Нажмите «Показать ещё 50», чтобы загрузить следующую страницу.</div>` : ""}<div class="muted" id="buyer-filter-count"></div></section><div id="buyer-cards">${cards || `<div class="empty-state">Покупатели отображаются по уникальному Playerok ID. Старые сделки без ID учитываются отдельно в покрытии базы. Приватные контакты сюда не попадают.</div>`}</div>${state.buyerHasMore ? `<button id="buyers-more" class="btn btn-quiet">Показать ещё 50 покупателей</button>` : ""}<button id="buyers-refresh" class="btn btn-quiet">↻ Обновить покупателей</button>`;
     const searchInput = document.getElementById("buyer-search");
     const segmentSelect = document.getElementById("buyer-segment-filter");
     const sortSelect = document.getElementById("buyer-sort");
@@ -73,7 +97,7 @@ export async function loadBuyerCRM(append = false) {
         return segmentOk && queryOk;
       });
       const count = document.getElementById("buyer-filter-count");
-      if (count) count.textContent = `Показано ${matched.length} из ${cards.length}`;
+      if (count) count.textContent = `Показано ${matched.length} из ${cards.length} загруженных${state.buyersTotal > state.buyers.length ? ` из ${state.buyersTotal}` : ""}`;
     };
     searchInput.addEventListener("input", filterBuyerCards);
     segmentSelect.addEventListener("change", filterBuyerCards);
@@ -92,8 +116,13 @@ export async function loadBuyerCRM(append = false) {
         note: card.querySelector("[data-buyer-note]").value,
       };
       button.disabled = true;
-      try { await api(`/api/buyers/${encodeURIComponent(button.dataset.buyerSave)}`, { method: "PATCH", body }); toast("Профиль покупателя сохранён."); }
-      catch (error) { toast(error.message); }
+      try {
+        const updated = await api(`/api/buyers/${encodeURIComponent(button.dataset.buyerSave)}`, { method: "PATCH", body });
+        const merged = updated && updated.buyer_id ? updated : { ...body, buyer_id: button.dataset.buyerSave };
+        applyBuyerProfileUpdate(state.buyers, button.dataset.buyerSave, merged, card);
+        filterBuyerCards();
+        toast("Профиль покупателя сохранён.");
+      } catch (error) { toast(error.message); }
       finally { button.disabled = false; }
     }));
     box.querySelectorAll("[data-buyer-apply-suggestion]").forEach((button) => button.addEventListener("click", async () => {
@@ -226,8 +255,10 @@ export async function openBuyerConversation(box, buyer, connection) {
           field.value = text = "";
           result.textContent = "Сообщение отправлено.";
         } else result.textContent = "Проверьте переписку в Playerok перед повтором.";
-      } catch {
-        result.textContent = "Отправка не подтверждена. Проверьте чат в Playerok. Черновик сохранён в форме.";
+      } catch (error) {
+        result.textContent = error && error.status === 403
+          ? `Playerok запретил отправку: ${error.message}`
+          : "Отправка не подтверждена. Проверьте чат в Playerok. Черновик сохранён в форме.";
       } finally {
         confirm.hidden = true;
         confirm.disabled = preview.disabled = field.disabled = false;

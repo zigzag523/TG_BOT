@@ -43,8 +43,8 @@ class MockPlayerokStore:
             if exists:
                 return False
             items = [
-                ("item-001", "Демо-товар: Starter Pack", 199.0, "ACTIVE"),
-                ("item-002", "Демо-товар: Premium Account", 450.0, "ACTIVE"),
+                ("item-001", "Демо-товар: Starter Pack", 199.0, "APPROVED"),
+                ("item-002", "Демо-товар: Premium Account", 450.0, "APPROVED"),
                 ("item-003", "Демо-товар: Old Listing", 120.0, "EXPIRED"),
             ]
             deals = [
@@ -72,13 +72,20 @@ class MockPlayerokStore:
             )
         return True
 
+    @staticmethod
+    def _item_status(status: Any) -> str:
+        # Демо-данные могут быть созданы старой версией с ACTIVE; наружу отдаём
+        # тот же статус, что ожидает клиент (APPROVED).
+        value = str(status or "").upper()
+        return "APPROVED" if value == "ACTIVE" else value
+
     def list_items(self, user_id: int) -> list[dict[str, Any]]:
         with self.db.tx(write=False) as c:
             rows = c.execute(
-                "SELECT mock_item_id AS id,title,price,status,created_at FROM mock_playerok_items WHERE user_id=? ORDER BY id",
+                "SELECT mock_item_id AS id,title AS name,price,status,created_at FROM mock_playerok_items WHERE user_id=? ORDER BY id",
                 (user_id,),
             ).fetchall()
-            return [dict(row) for row in rows]
+            return [{**dict(row), "status": self._item_status(row["status"])} for row in rows]
 
     def list_deals(self, user_id: int) -> list[dict[str, Any]]:
         with self.db.tx(write=False) as c:
@@ -94,7 +101,11 @@ class MockPlayerokStore:
                 "SELECT mock_item_id AS id,title AS name,price,status,created_at,description FROM mock_playerok_items "
                 "WHERE user_id=? AND mock_item_id=?", (user_id, str(item_id)),
             ).fetchone()
-            return dict(row) if row else None
+            if row is None:
+                return None
+            item = dict(row)
+            item["status"] = self._item_status(item["status"])
+            return item
 
     def get_deal(self, user_id: int, deal_id: str) -> dict[str, Any] | None:
         with self.db.tx(write=False) as c:
@@ -219,7 +230,7 @@ class MockPlayerokStore:
     def dashboard(self, user_id: int) -> MockDashboard:
         with self.db.tx(write=False) as c:
             items = c.execute(
-                "SELECT COUNT(*) total, SUM(CASE WHEN status='ACTIVE' THEN 1 ELSE 0 END) active FROM mock_playerok_items WHERE user_id=?",
+                "SELECT COUNT(*) total, SUM(CASE WHEN status IN ('APPROVED','ACTIVE') THEN 1 ELSE 0 END) active FROM mock_playerok_items WHERE user_id=?",
                 (user_id,),
             ).fetchone()
             deals = c.execute(
@@ -335,7 +346,10 @@ class MockPlayerokClient(PlayerokReadPort):
 
     async def list_my_items(self, status: str | None, cursor: str | None, first: int = 24) -> dict[str, Any]:
         self._check()
-        rows = [x for x in self.store.list_items(self.user_id) if status is None or x["status"] == status]
+        rows = self.store.list_items(self.user_id)
+        if status is not None:
+            wanted = "APPROVED" if str(status).upper() == "ACTIVE" else str(status).upper()
+            rows = [x for x in rows if str(x.get("status") or "").upper() == wanted]
         offset = int(cursor or 0)
         selected = rows[offset:offset + first]
         next_offset = offset + len(selected)

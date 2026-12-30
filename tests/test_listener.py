@@ -221,7 +221,9 @@ class TestListener(ListenerBase):
         self.assertEqual(rows["missed-1"].category, "success")
         self.assertEqual(rows["missed-1"].success_at, "2026-12-02T10:00:00Z")
         self.assertEqual(rows["missed-2"].category, "active")
-        self.assertEqual(rows["missed-2"].paid_at, "2026-12-02T09:30:00Z")
+        # PAID без доказанного времени оплаты не получает created_at как оплату.
+        self.assertIsNone(rows["missed-2"].paid_at)
+        self.assertFalse(rows["missed-2"].paid_at_verified)
         self.assertEqual(rows["missed-3"].category, "success")
         self.assertTrue(await until(lambda: "sales_sync_cursor" not in self.ctx[A].scope.get_settings()))   # курсор снимается после завершения
 

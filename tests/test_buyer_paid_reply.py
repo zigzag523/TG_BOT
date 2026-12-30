@@ -37,7 +37,9 @@ class BuyerPaidReplyTests(ServiceBase, unittest.IsolatedAsyncioTestCase):
     def paid(self, deal_id, buyer_id="buyer", **changes):
         return {"id": deal_id, "buyer_id": buyer_id, "direction": "OUT", "status": "PAID",
                 "chat_id": f"chat-{deal_id}", "buyer_name": "Имя покупателя",
-                "created_at": self.now.isoformat(), **changes}
+                "created_at": self.now.isoformat(),
+                "paid_at": self.now.isoformat(), "completed_at": self.now.isoformat(),
+                **changes}
 
     def listener(self, *events, ctx=None):
         ctx = ctx or self.ctx
@@ -136,8 +138,23 @@ class BuyerPaidReplyTests(ServiceBase, unittest.IsolatedAsyncioTestCase):
         await self.play(self.event({**fresh, "buyer_id": "", "chat_id": "spoofed"}, fresh=fresh))
         self.client.send_message.assert_awaited_once_with("chat-real", "Личный ответ {buyer_name}")
 
+    async def test_rule_and_payment_same_second_sends_and_retry_does_not_stick(self):
+        await self.set_rule()
+        # Правило и оплата в одну секунду: раньше это давало stale и держало claim.
+        same_second = self.paid("same-second")
+        await self.play(self.event(same_second))
+        self.client.send_message.assert_awaited_once_with("chat-same-second", "Личный ответ {buyer_name}")
+        self.assertTrue(self.ctx.scope.has_event("paid_reply", "same-second"))
+        # Повтор после сдвига времени не должен получать duplicate из-за застрявшего маркера.
+        self.now += timedelta(seconds=5)
+        await self.play(self.event(self.paid("same-second", created_at=self.now.isoformat(),
+                                            paid_at=self.now.isoformat(), completed_at=self.now.isoformat())))
+        self.assertEqual(self.client.send_message.await_count, 1)
+
     async def test_history_import_replay_and_old_unseen_order(self):
         old = self.paid("old")
+        # Старый заказ создан до правила: правило не должно применяться к нему.
+        self.now += timedelta(seconds=30)
         await self.set_rule()
         self.now += timedelta(seconds=5)
         imported = self.paid("imported")

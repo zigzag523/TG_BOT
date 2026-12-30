@@ -275,6 +275,15 @@ class BuyerOpsMixin:
         except asyncio.CancelledError:
             await asyncio.to_thread(ctx.scope.log, "miniapp_chat_image", "unknown", f"chat={chat_id};request={request_id[:32]}")
             raise
+        except ClientForbidden as error:
+            # 403 — явный отказ: отправки не было, повтор безопасен после исправления доступа.
+            await asyncio.to_thread(ctx.scope.log, "miniapp_chat_image", "refused", f"chat={chat_id};source={error.source}")
+            try:
+                await asyncio.to_thread(ctx.scope.release_event, "miniapp_chat_image", request_id)
+            except Exception:  # noqa: BLE001 — маркер не критичен для отказа
+                pass
+            return {"status": "refused", "reason": error.source,
+                    "message": "Playerok запретил отправку изображения. Проверьте доступ к чату и повторите."}
         except Exception as error:  # noqa: BLE001 — исход отправки неясен, повторять нельзя
             await asyncio.to_thread(ctx.scope.log, "miniapp_chat_image", "unknown", f"chat={chat_id};{type(error).__name__}")
             return {"status": "unknown", "message": "Исход отправки неизвестен. Проверьте чат в Playerok; автоматического повтора нет."}
@@ -377,6 +386,15 @@ class BuyerOpsMixin:
         except asyncio.CancelledError:
             await asyncio.to_thread(ctx.scope.log, "miniapp_chat_send", "unknown", f"chat={chat_id};request={request_id[:32]}")
             raise
+        except ClientForbidden as error:
+            # 403 — явный отказ: сообщение не ушло, повтор безопасен после исправления доступа.
+            await asyncio.to_thread(ctx.scope.log, "miniapp_chat_send", "refused", f"chat={chat_id};source={error.source}")
+            try:
+                await asyncio.to_thread(ctx.scope.release_event, "miniapp_chat_send", request_id)
+            except Exception:  # noqa: BLE001 — маркер не критичен для отказа
+                pass
+            return {"status": "refused", "reason": error.source,
+                    "message": "Playerok запретил отправку сообщения. Проверьте доступ к чату и повторите."}
         except Exception as error:  # noqa: BLE001 — отправка могла пройти, claim оставляем
             await asyncio.to_thread(ctx.scope.log, "miniapp_chat_send", "unknown", f"chat={chat_id};{type(error).__name__}")
             return {"status": "unknown", "message": "Исход отправки неизвестен. Проверьте чат в Playerok; автоматического повтора нет."}
