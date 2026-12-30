@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TextIO
 
 
-def _lock_path() -> Path:
+def _lock_path(filename: str = "instance.lock") -> Path:
     """Возвращает стабильный путь в приватной файловой системе пользователя."""
     try:
         root = Path.home() / ".cache" / "playerok-assistant"
@@ -27,10 +27,10 @@ def _lock_path() -> Path:
         # от /storage/emulated/0, куда пользователь обычно распаковывает проект.
         root = Path(tempfile.gettempdir()) / f"playerok-assistant-{getattr(os, 'getuid', lambda: 0)()}"
         root.mkdir(parents=True, exist_ok=True)
-    return root / "instance.lock"
+    return root / filename
 
 
-def acquire_instance_lock(project_root: Path) -> TextIO:
+def acquire_instance_lock(project_root: Path, *, filename: str = "instance.lock") -> TextIO:
     """Захватывает межпроцессную блокировку; ОС освободит её при любом завершении.
 
     Содержимое lock-файла (в том числе устаревший PID) не считается блокировкой:
@@ -41,7 +41,7 @@ def acquire_instance_lock(project_root: Path) -> TextIO:
     except ImportError as error:  # pragma: no cover - deployment guard
         raise RuntimeError("Защита от второго экземпляра поддерживается на Linux/Android/Unix.") from error
 
-    lock_path = _lock_path()
+    lock_path = _lock_path(filename)
     try:
         handle = lock_path.open("a+", encoding="utf-8")
     except OSError as error:
