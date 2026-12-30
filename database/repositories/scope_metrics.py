@@ -40,9 +40,15 @@ class ScopeMetricsMixin:
     def item_metric_history(self, limit: int = 500) -> list[dict]:
         with self._db.tx(write=False) as c:
             return [dict(r) for r in c.execute(
-                "SELECT item_id,views,deals,collected_at FROM item_metric_snapshots "
-                "WHERE user_id=? AND (? IS NULL OR connection_id=?) ORDER BY collected_at DESC LIMIT ?",
-                (self.user_id, *self._cxp, int(limit))) ]
+                "SELECT item_id,views,deals,collected_at FROM ("
+                " SELECT item_id,views,deals,collected_at FROM item_metric_snapshots"
+                " WHERE user_id=? AND (? IS NULL OR connection_id=?)"
+                " UNION ALL"
+                " SELECT item_id,views,deals,captured_at AS collected_at FROM item_metric_daily"
+                " WHERE user_id=? AND (? IS NULL OR connection_key=?)"
+                ") ORDER BY collected_at DESC LIMIT ?",
+                (self.user_id, *self._cxp, self.user_id, self.connection_id, self.connection_id or 0,
+                 int(limit)))]
 
     def latest_metric_totals(self) -> dict | None:
         """Small local preview of a single batch, never a sum across batches."""

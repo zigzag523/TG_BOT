@@ -30,6 +30,8 @@ IDENTITY_KEY = web.AppKey("telegram_identity", object)
 JOBS_KEY = web.AppKey("jobs", object)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 JOB_TTL_SECONDS = 3600
+# Верхняя граница одного HTTP-запроса Mini App: долгие операции должны уходить в job.
+MINIAPP_REQUEST_TIMEOUT_SECONDS = 60.0
 # POST is used to enqueue this read-only report; it does not mutate Playerok listings/deals.
 READ_ONLY_POST_PATHS = frozenset({"/api/analytics/jobs"})
 
@@ -60,6 +62,7 @@ class MiniAppJobManager:
         self._jobs: dict[str, dict] = {}
         self._idempotency: dict[tuple[int, str, str], str] = {}
         self._tasks: set[asyncio.Task] = set()
+        self._last_store_prune = 0.0
 
     def _remove(self, job_id: str) -> None:
         job = self._jobs.pop(job_id, None)
@@ -70,7 +73,9 @@ class MiniAppJobManager:
         for job_id, job in list(self._jobs.items()):
             if job["status"] != "running" and now - job["created_mono"] > JOB_TTL_SECONDS:
                 self._remove(job_id)
-        if self.store is not None:
+        # Очистка SQLite-истории не чаще раза в минуту, чтобы не блокировать loop на каждом старте.
+        if self.store is not None and now - self._last_store_prune >= 60.0:
+            self._last_store_prune = now
             try:
                 self.store.prune(keep_seconds=JOB_TTL_SECONDS)
             except Exception as error:  # noqa: BLE001 — очистка истории не должна ломать новые задания
@@ -110,22 +115,22 @@ class MiniAppJobManager:
             if existing is not None:
                 return {"job_id": existing_id, "status": existing["status"], "reused": True}
         for job_id, job in self._jobs.items():
-            if job["telegram_id"] == telegram_id and job["action"] == action and job["status"] == "running":
+            if (not idempotency_key and job["telegram_id"] == telegram_id and
+                    job["action"] == action and job["status"] == "running"):
                 return {"job_id": job_id, "status": "running", "reused": True}
         # Устойчивое хранилище: повтор запроса после рестарта возвращает существующее задание,
-        # а не запускает торговую мутацию второй раз.
+        # а не запускает торговую мутацию второй раз. Разные idempotency_key не схлопываются.
         if self.store is not None:
             stored = None
             if idempotency_key:
                 stored = self.store.find_by_idempotency(telegram_id, action, idempotency_key)
-            if stored is None:
+            else:
                 stored = self.store.find_running(telegram_id, action)
             if stored is not None:
                 return {"job_id": stored["job_id"], "status": stored["status"], "reused": True}
 
         if self.store is not None:
-            active_global = self.store.count_running()
-            active_user = self.store.count_running(telegram_id)
+            active_global, active_user = self.store.count_running_pair(telegram_id)
         else:
             active_global = sum(job["status"] == "running" for job in self._jobs.values())
             active_user = sum(job["telegram_id"] == telegram_id and job["status"] == "running"
@@ -160,7 +165,21 @@ class MiniAppJobManager:
         task.add_done_callback(self._tasks.discard)
         return {"job_id": job_id, "status": "running", "reused": False}
 
+    async def _heartbeat(self, job_id: str) -> None:
+        while True:
+            await asyncio.sleep(60)
+            if self.store is None:
+                return
+            try:
+                await asyncio.to_thread(self.store.touch, job_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 — heartbeat не должен ронять задание
+                log.warning("miniapp_job_heartbeat_failed exception=%s", type(error).__name__)
+
     async def _execute(self, job_id: str, runner, timeout_seconds: float | None = None) -> None:
+        heartbeat = (asyncio.create_task(self._heartbeat(job_id), name=f"miniapp-heartbeat:{job_id[:8]}")
+                     if self.store is not None else None)
         try:
             if timeout_seconds is None:
                 result = await runner()
@@ -196,6 +215,10 @@ class MiniAppJobManager:
                 job["result"] = {"message": "Операция не завершена. Проверьте состояние товара в Playerok и журнал операций.",
                                   "error": type(error).__name__}
                 self._persist(job_id, "failed", job["result"], error_code=type(error).__name__)
+        finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
 
     def _persist(self, job_id: str, status: str, result: dict | None, *, error_code: str | None = None) -> None:
         """Сохраняет конечное состояние; сбой записи не должен терять ответ пользователю."""
@@ -341,7 +364,16 @@ def create_app(config: Config, service) -> web.Application:
 
     async def _dispatch(request: web.Request, handler) -> web.StreamResponse:
         try:
-            return await handler(request)
+            try:
+                async with asyncio.timeout(MINIAPP_REQUEST_TIMEOUT_SECONDS):
+                    return await handler(request)
+            except TimeoutError:
+                log.warning("miniapp_request_timeout path=%s", request.path)
+                return web.json_response(
+                    {"error": "request_timeout",
+                     "message": "Операция заняла слишком много времени. Повторите позже."},
+                    status=504,
+                )
         except AccessDenied as error:
             return web.json_response({"error": "access_denied", "message": str(error)}, status=403)
         except PermissionError as error:
@@ -2370,7 +2402,7 @@ async def start_server(config: Config, service, *, force: bool = False) -> web.A
     """Start the private HTTP origin when a public URL or managed tunnel is configured."""
     if not config.mini_app_url and not force:
         return None
-    runner = web.AppRunner(create_app(config, service), access_log=None)
+    runner = web.AppRunner(create_app(config, service), access_log=None, handler_cancellation=True)
     await runner.setup()
     try:
         site = web.TCPSite(runner, host=config.mini_app_host, port=config.mini_app_port)

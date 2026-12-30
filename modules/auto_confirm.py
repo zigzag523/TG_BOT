@@ -169,7 +169,8 @@ class AutoConfirm:
         await asyncio.to_thread(ctx.scope.log, "auto_confirm", "ok", f"deal={deal_id}")
         return "confirmed"
 
-    async def recover_pending(self, ctx: UserContext, client: PlayerokWritePort, *, limit: int = 20) -> list[str]:
+    async def recover_pending(self, ctx: UserContext, client: PlayerokWritePort, *, limit: int = 20,
+                              should_check=None, on_checked=None) -> list[str]:
         """Восстанавливает автоподтверждение после пропущенного события/рестарта процесса.
 
         Обычные товары Playerok подтверждаются сразу после PAID. Для KOSell, лицензий
@@ -186,21 +187,31 @@ class AutoConfirm:
             deal_id = str(row.playerok_deal_id or "")
             if not deal_id:
                 continue
+            if should_check is not None and not should_check(deal_id):
+                continue
+            outcome = "skipped"
             try:
                 fresh = await client.get_deal(deal_id)
                 if fresh.get("direction") != "OUT":
+                    outcome = "stale"
                     continue
                 status = str(fresh.get("status") or "").upper()
                 if status in {"SENT", "PAID"}:
                     result = await self.handle(ctx, client, fresh)
+                    outcome = result
                 else:
+                    outcome = "stale"
                     continue
                 if result == "confirmed":
                     confirmed.append(deal_id)
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 — одна сделка не блокирует восстановление остальных
+                outcome = "error"
                 await asyncio.to_thread(ctx.scope.log, "auto_confirm_recovery", "retry",
                                         f"deal={deal_id};{type(error).__name__}")
+            finally:
+                if on_checked is not None:
+                    on_checked(deal_id, outcome)
         return confirmed
 
