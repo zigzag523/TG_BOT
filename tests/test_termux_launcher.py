@@ -56,7 +56,19 @@ def launcher(tmp_path):
     for name in ("start_termux.sh", "bootstrap_env.py", "config.py", "core/instance_lock.py",
                  "tools/__init__.py", "tools/termux_launcher.py"):
         shutil.copy(ROOT / name, project / name)
-    (project / ".venv/bin/python").symlink_to(sys.executable)
+    # Копируем метаданные venv, чтобы подпроцесс видел установленные зависимости
+    # (а не системный python без cryptography); это исправляет окружение теста.
+    source_venv = Path(sys.executable).parent.parent
+    if (source_venv / "pyvenv.cfg").is_file() and sys.prefix != sys.base_prefix:
+        shutil.copy2(source_venv / "pyvenv.cfg", project / ".venv" / "pyvenv.cfg")
+        version_dir = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        source_lib = source_venv / "lib" / version_dir
+        if source_lib.is_dir():
+            (project / ".venv" / "lib").mkdir(parents=True, exist_ok=True)
+            (project / ".venv" / "lib" / version_dir).symlink_to(source_lib)
+        (project / ".venv/bin/python").symlink_to(sys.executable)
+    else:
+        (project / ".venv/bin/python").symlink_to(sys.executable)
     (project / "main.py").write_text(BOT)
     token = tmp_path / "tunnel secret.key"
     token.write_text(TOKEN)
