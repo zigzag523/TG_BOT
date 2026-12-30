@@ -395,36 +395,41 @@ class AutoReplies:
     async def _send_buyer_paid_reply(self, ctx: UserContext, client: PlayerokWritePort, deal_id: str,
                                      buyer_id: str, rule: dict, fresh: dict | None) -> str:
         # Shared with the default reply, including if the seller later disables the custom rule.
+        # Проверки идут ДО claim: отказ/устаревшая оплата не должна оставлять маркер
+        # duplicate и блокировать повтор после исправления.
+        fresh = fresh if fresh is not None else await client.get_deal(deal_id)
+        chat_id = str(fresh.get("chat_id") or "")
+        recipient = str(fresh.get("buyer_id") or "")
+        if (fresh.get("id") != deal_id or fresh.get("direction") != "OUT"
+                or fresh.get("status") != "PAID" or normalize_buyer_id(recipient) != buyer_id
+                or buyer_id == normalize_buyer_id(rule["seller_id"]) or not chat_id
+                or requires_manual_delivery(fresh)):
+            return "stale"
+        paid_raw = fresh.get("paid_at") or fresh.get("completed_at")
+        if not paid_raw:
+            return "stale"
+        paid_at = datetime.fromisoformat(str(paid_raw))
+        enabled_at = datetime.fromisoformat(rule["updated_at"])
+        now = datetime.fromisoformat(ctx.scope.now_iso())
+        if not (paid_at >= enabled_at and now - BUYER_PAID_EVENT_MAX_AGE <= paid_at <= now + timedelta(seconds=1)):
+            return "stale"
+        chat = await client.get_chat(chat_id)
+        if (chat.get("id") != chat_id or chat.get("texting_allowed") is not True
+                or not is_direct_chat(chat, recipient, rule["seller_id"])):
+            await asyncio.to_thread(ctx.scope.log, "paid_reply", "denied", "buyer_chat_unverified")
+            return "chat_unverified"
+        text = rule["text"]
+        if review_playerok_text(text, kind="message")["blocking"]:
+            await asyncio.to_thread(ctx.scope.log, "paid_reply", "denied", "buyer_text_policy")
+            return "blocked_policy"
+        if await asyncio.to_thread(ctx.scope.buyer_paid_reply, buyer_id) != rule:
+            return "rule_changed"
         if not await asyncio.to_thread(ctx.scope.claim_event, "paid_reply", deal_id):
             return "duplicate"
-        try:
-            fresh = fresh if fresh is not None else await client.get_deal(deal_id)
-            chat_id = str(fresh.get("chat_id") or "")
-            recipient = str(fresh.get("buyer_id") or "")
-            if (fresh.get("id") != deal_id or fresh.get("direction") != "OUT"
-                    or fresh.get("status") != "PAID" or normalize_buyer_id(recipient) != buyer_id
-                    or buyer_id == normalize_buyer_id(rule["seller_id"]) or not chat_id
-                    or requires_manual_delivery(fresh)):
-                return "stale"
-            paid_at = datetime.fromisoformat(str(fresh.get("paid_at") or fresh.get("created_at") or ""))
-            enabled_at = datetime.fromisoformat(rule["updated_at"])
-            now = datetime.fromisoformat(ctx.scope.now_iso())
-            if not (paid_at > enabled_at and now - BUYER_PAID_EVENT_MAX_AGE <= paid_at <= now + timedelta(seconds=1)):
-                return "stale"
-            chat = await client.get_chat(chat_id)
-            if (chat.get("id") != chat_id or chat.get("texting_allowed") is not True
-                    or not is_direct_chat(chat, recipient, rule["seller_id"])):
-                await asyncio.to_thread(ctx.scope.log, "paid_reply", "denied", "buyer_chat_unverified")
-                return "chat_unverified"
-            text = rule["text"]
-            if review_playerok_text(text, kind="message")["blocking"]:
-                await asyncio.to_thread(ctx.scope.log, "paid_reply", "denied", "buyer_text_policy")
-                return "blocked_policy"
-            if await asyncio.to_thread(ctx.scope.buyer_paid_reply, buyer_id) != rule:
-                return "rule_changed"
-        except Exception as error:  # noqa: BLE001
-            await asyncio.to_thread(ctx.scope.log, "paid_reply", "fail", f"buyer_reply;{type(error).__name__}")
-            return "error"
+        # Правило могло измениться между проверкой и отправкой — тогда повторим позже.
+        if await asyncio.to_thread(ctx.scope.buyer_paid_reply, buyer_id) != rule:
+            await asyncio.to_thread(ctx.scope.release_event, "paid_reply", deal_id)
+            return "rule_changed"
         return await self._send_paid_text(ctx, client, deal_id, chat_id, text)
 
     @staticmethod
