@@ -1304,7 +1304,7 @@ def create_app(config: Config, service) -> web.Application:
                 filename = str(part.filename or "")[:180]
                 if not filename.lower().endswith(".xlsx"):
                     raise ValueError("xlsx_required")
-                payload = await part.read(decode=False)
+                payload = bytes(await part.read(decode=False))
                 if len(payload) > 5 * 1024 * 1024:
                     raise ValueError("upload_too_large")
         if mode not in {"create", "recreate"} or not payload:
