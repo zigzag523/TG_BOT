@@ -204,14 +204,21 @@ class TestMiniAppListingTemplateOptions(unittest.IsolatedAsyncioTestCase):
         service._api = AsyncMock(return_value=(None, 1, client))
 
         payload = await service.miniapp_listing_template(
-            777, "create", "game", "cat", "obt", [], {"region-id": "Europe"},
+            777, "create", "game", "cat", "obt", [], {"region-id": "secret-login:secret-password"},
         )
         workbook = openpyxl.load_workbook(BytesIO(payload), data_only=True)
         setup = {key: value for key, value in workbook["_PA_SETUP"].iter_rows(
             min_row=2, max_col=2, values_only=True) if key}
         fields = json.loads(setup["data_fields_json"])
         self.assertEqual(fields[0]["id"], "region-id")
-        self.assertEqual(fields[0]["value"], "Europe")
+        # The template is handed out via a capability URL fetched without initData:
+        # seller-entered ITEM_DATA values must never be embedded in the file.
+        self.assertEqual(fields[0]["value"], "")
+        self.assertNotIn("secret-login", json.dumps(setup))
+        self.assertNotIn("secret-password", json.dumps(setup))
+        for sheet in workbook.worksheets:
+            for row in sheet.iter_rows(values_only=True):
+                self.assertNotIn("secret-login:secret-password", row)
 
         with self.assertRaisesRegex(ValueError, "Регион аккаунта"):
             await service.miniapp_listing_template(777, "create", "game", "cat", "obt", [], {})

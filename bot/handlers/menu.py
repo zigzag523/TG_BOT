@@ -71,9 +71,9 @@ HELP_TOPICS: dict[str, tuple[str, str]] = {
                    "«📜 Журнал событий» выводит только тип действия и результат — без технических деталей и секретов. "
                    "Сводка локальная и не заменяет проверку актуального статуса на Playerok."),
     "fix": ("🛠 Если что-то не работает",
-            "• Статистика пустая — подождите загрузку истории (сверху будет отметка) и обновите экран.\n"
+            "• Статистика пустая — дождитесь загрузки истории (сверху будет отметка). Если она загружена частично, показатели могут быть неполными, пока синхронизация не завершится.\n"
             "• Ошибка 429 — Playerok ограничил частоту запросов, подождите минуту.\n"
-            "• «Доступ отклонён» — войдите заново: «🔗 Подключение» → «Подключить».\n"
+            "• «Доступ отклонён» — если старый API-ключ отозван/изменён, удалите его в Playerok (Settings → API), затем подключите новый: «🔗 Подключение» → «Подключить». Старый ключ в боте заменится.\n"
             "• Кнопка устарела — откройте меню заново командой /start."),
 }
 
@@ -246,6 +246,8 @@ RUN: dict[tuple[str, str], Run] = {
     ("auto", "delivery"): lambda s, t, a: s.customer_delivery_list(t),
     ("auto", "tasks"): lambda s, t, a: s.automation_list(t),
     ("conn", "status"): lambda s, t, a: asyncio.to_thread(s.connect_status, t),
+    ("team", "accept"): lambda s, t, a: asyncio.to_thread(s.team_invite_respond, t, a, True),
+    ("team", "decline"): lambda s, t, a: asyncio.to_thread(s.team_invite_respond, t, a, False),
     ("acc", "list"): lambda s, t, a: asyncio.to_thread(s.accounts, t),
     ("acc", "switch"): lambda s, t, a: asyncio.to_thread(s.account_switch, t, a),
     ("acc", "off"): lambda s, t, a: asyncio.to_thread(s.account_off_ask, t, a),

@@ -22,7 +22,8 @@ export function renderHome() {
       ${metric("Ожидают подтверждения", sales ? number(sales.waiting_count) : (data.stats_visible ? "Недоступно" : "Отключено"), "kpi-violet")}
       ${metric("В заморозке", sales && sales.frozen_balance != null ? money(sales.frozen_balance) : (data.stats_visible ? "Недоступно" : "Отключено"), "kpi-green")}
     </div>
-    ${sales && data.sales_sync_state !== "done" ? `<div class="section-note note-spaced">История сделок ещё загружается. Накопительные показатели могут быть неполными.</div>` : ""}
+    ${sales && data.sales_sync_state === "partial" ? `<div class="section-note note-spaced">История сделок загружена частично: накопительные показатели могут быть неполными.</div>`
+      : sales && data.sales_sync_state !== "done" ? `<div class="section-note note-spaced">История сделок ещё загружается. Накопительные показатели могут быть неполными.</div>` : ""}
     ${sales?.balance_at ? `<div class="section-note note-spaced">Баланс обновлён: ${esc(timestamp(sales.balance_at))}. Если Playerok временно недоступен, показывается последний сохранённый снимок.</div>` : sales && sales.frozen_balance == null ? `<div class="section-note note-spaced">Снимок баланса ещё не получен. Сумма не подменяется расчётом по активным сделкам.</div>` : ""}
     <div class="home-grid">
       <div>

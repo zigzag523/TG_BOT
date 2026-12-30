@@ -22,6 +22,7 @@ from .models import (  # noqa: F401  реэкспорт прежнего API dat
 
 from .repositories.account_settings import RepositoryAccountMixin
 from .repositories.delivery_queue import RepositoryDeliveryMixin
+from .repositories.maintenance import RepositoryMaintenanceMixin
 from .repositories.owner_panel import RepositoryOwnerMixin
 from .repositories.plugins import RepositoryPluginsMixin
 from .repositories.scope_catalog import ScopeCatalogMixin
@@ -74,6 +75,7 @@ class Repository(
     RepositoryUsersMixin,
     RepositoryOwnerMixin,
     RepositoryDeliveryMixin,
+    RepositoryMaintenanceMixin,
     RepositoryAccountMixin,
     RepositoryPluginsMixin,
 ):

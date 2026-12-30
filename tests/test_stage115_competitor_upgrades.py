@@ -19,6 +19,8 @@ class TestStage115TeamAndReviewStorage(Base):
 
         owner_ctx.scope.team_member_add(771001, "operator")
         owner_ctx.scope.team_member_add(771002, "analyst")
+        self.accept_team_invite(771001, owner_user_id)
+        self.accept_team_invite(771002, owner_user_id)
         operator = self.perms.authorize(771001, Feature.EDIT_ITEMS)
         analyst = self.perms.authorize(771002, Feature.SALES_STATS)
 

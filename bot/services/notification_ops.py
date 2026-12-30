@@ -246,7 +246,7 @@ class NotificationOpsMixin:
                    "digest_hour", "digest_minute", "timezone"}
         if not set(payload).issubset(allowed):
             raise ValueError("invalid_notification_settings")
-        ctx = await asyncio.to_thread(self._ctx, telegram_id)
+        ctx = await asyncio.to_thread(self._team_operator_ctx, telegram_id)
         patch: dict = {}
         mode_specs = {
             "sales": (Feature.NEW_SALES, "notify_sales", "notify_sales_silent"),
@@ -308,6 +308,7 @@ class NotificationOpsMixin:
             value = payload["timezone"]
             if not isinstance(value, str) or value not in self.TZ_CHOICES:
                 raise ValueError("invalid_timezone")
+            await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)
             patch["stats_timezone"] = value
 
         if not patch:
@@ -441,7 +442,8 @@ class NotificationOpsMixin:
     async def digest_set(self, telegram_id: int, arg: str = "") -> Reply:
         """/digest [on [HH:MM]|off|now]. Время — локальное из /timezone."""
         try:
-            ctx = self.perms.authorize_basic(telegram_id)
+            ctx = await asyncio.to_thread(self._team_operator_ctx, telegram_id)
+            await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
         parts = (arg or "").lower().split()

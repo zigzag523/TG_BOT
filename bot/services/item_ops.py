@@ -20,7 +20,7 @@ from bot.formatting import fmt_money as _fmt_money
 from bot.replies import GENERIC_ERROR, Reply
 from bot.safe_value import safe_metric_int as _safe_metric_int
 from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
-from core.connections import (ClientAuthError, ClientForbidden, ClientNotSent, ClientRateLimited,
+from core.connections import (ClientAuthError, ClientError, ClientForbidden, ClientNotSent, ClientRateLimited,
                               ClientTransientError, ClientValidationError)
 from core.permissions import AccessDenied, Feature
 from modules.customer_delivery import norm_name
@@ -115,6 +115,72 @@ class ItemOpsMixin:
         finally:
             self._relist_running.discard(tid)
             self._relist_stop.discard(tid)
+    ITEMS_CURSOR_TTL_SECONDS = 120
+
+    def _items_cursor_cache(self) -> dict:
+        cache = getattr(self, "_items_cursors", None)
+        if cache is None:
+            cache = {}
+            self._items_cursors = cache
+        return cache
+
+    def _items_cursor_key(self, ctx, connection_id: int, status: str, page_size: int) -> tuple:
+        return (int(ctx.user_id), int(connection_id), str(status), int(page_size))
+
+    def _items_cached_cursor(self, key: tuple, page: int):
+        cache = self._items_cursor_cache()
+        entry = cache.get(key)
+        if not entry:
+            return None
+        if entry["expires"] <= time.monotonic():
+            cache.pop(key, None)
+            return None
+        return entry["cursors"].get(int(page))
+
+    def _items_remember_cursor(self, key: tuple, page: int, next_cursor, has_next: bool) -> None:
+        cache = self._items_cursor_cache()
+        entry = cache.get(key)
+        now = time.monotonic()
+        if not entry or entry["expires"] <= now:
+            entry = {"expires": now + self.ITEMS_CURSOR_TTL_SECONDS, "cursors": {1: None}}
+            cache[key] = entry
+        else:
+            entry["expires"] = now + self.ITEMS_CURSOR_TTL_SECONDS
+        if has_next and next_cursor:
+            entry["cursors"][int(page) + 1] = next_cursor
+        else:
+            for stale in [p for p in entry["cursors"] if p > int(page)]:
+                entry["cursors"].pop(stale, None)
+        if len(cache) > 500:
+            oldest = min(cache, key=lambda k: cache[k]["expires"])
+            cache.pop(oldest, None)
+
+    async def _items_fetch_page(self, client, ctx, connection_id: int, status: str, number: int,
+                                page_size: int, api_status: str | None) -> dict:
+        """Читает страницу N, используя кэш курсоров; холодный прыжок идёт с первой страницы."""
+        key = self._items_cursor_key(ctx, connection_id, status, page_size)
+        cursor = self._items_cached_cursor(key, number)
+        data: dict | None = None
+        if cursor is not None:
+            try:
+                data = await client.list_my_items(api_status, cursor, page_size)
+                self._items_remember_cursor(key, number, data.get("end_cursor"), bool(data.get("has_next")))
+                return data
+            except ClientError:
+                self._items_cursor_cache().pop(key, None)
+                cursor = None
+        cursor = None
+        for page_no in range(1, number + 1):
+            data = await client.list_my_items(api_status, cursor, page_size)
+            self._items_remember_cursor(key, page_no, data.get("end_cursor"), bool(data.get("has_next")))
+            if page_no < number:
+                next_cursor = data.get("end_cursor")
+                if not data.get("has_next") or not next_cursor or next_cursor == cursor:
+                    # Страниц меньше запрошенной: возвращаем последнюю доступную.
+                    return {**data, "page": page_no}
+                cursor = next_cursor
+        return data or {"items": [], "has_next": False, "end_cursor": None, "total": None}
+
     async def miniapp_items(self, telegram_id: int, *, status: str = "ALL", page: int = 1) -> dict:
         """Read-only paginated own-items data for Mini App. Search is applied client-side to this page."""
         status = str(status or "ALL").strip().upper()
@@ -122,17 +188,11 @@ class ItemOpsMixin:
             raise ValueError("invalid_item_status")
         number = max(1, min(int(page), ITEMS_MAX_PAGE))
         ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
-        cursor = None
-        data: dict | None = None
-        for index in range(number):
-            data = await client.list_my_items(None if status == "ALL" else status, cursor, 24)
-            if index + 1 < number:
-                next_cursor = data.get("end_cursor")
-                if not data.get("has_next") or not next_cursor or next_cursor == cursor:
-                    number = index + 1
-                    break
-                cursor = next_cursor
-        assert data is not None
+        data = await self._items_fetch_page(
+            client, ctx, _connection_id, status, number, 24,
+            None if status == "ALL" else status,
+        )
+        number = int(data.get("page") or number)
         raw_items = data.get("items") or []
         await asyncio.to_thread(ctx.scope.items_cache_upsert, raw_items)
         ids = [str(item.get("id") or "") for item in raw_items if item.get("id")]
@@ -482,15 +542,15 @@ class ItemOpsMixin:
             number = 1
         try:
             ctx, _cid, client = await self._api(telegram_id, Feature.ITEMS_LIST)
-            cursor, data = None, None
-            for n in range(number):
-                data = await client.list_my_items(None if status == "ALL" else status, cursor, ITEMS_PAGE)
-                if n + 1 < number:
-                    nxt = data["end_cursor"]
-                    if not data["has_next"] or not nxt or nxt == cursor:
-                        return Reply(f"Страниц меньше {number}. Последняя: {n + 1}.",
-                                     ((f"◀ Страница {n + 1}", f"items_{status}_{n + 1}"),))
-                    cursor = nxt
+            data = await self._items_fetch_page(
+                client, ctx, _cid, status, number, ITEMS_PAGE,
+                None if status == "ALL" else status,
+            )
+            if int(data.get("page") or number) < number:
+                last_page = int(data.get("page") or number)
+                return Reply(f"Страниц меньше {number}. Последняя: {last_page}.",
+                             ((f"◀ Страница {last_page}", f"items_{status}_{last_page}"),))
+            number = int(data.get("page") or number)
         except Exception as error:   # noqa: BLE001
             return await self._api_error(telegram_id, error)
         # Сохраняем только публичную метаинформацию собственных карточек для CRM/избранного.

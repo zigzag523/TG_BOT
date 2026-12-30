@@ -30,6 +30,8 @@ IDENTITY_KEY = web.AppKey("telegram_identity", object)
 JOBS_KEY = web.AppKey("jobs", object)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 JOB_TTL_SECONDS = 3600
+# Верхняя граница одного HTTP-запроса Mini App: долгие операции должны уходить в job.
+MINIAPP_REQUEST_TIMEOUT_SECONDS = 60.0
 # POST is used to enqueue this read-only report; it does not mutate Playerok listings/deals.
 READ_ONLY_POST_PATHS = frozenset({"/api/analytics/jobs"})
 
@@ -60,6 +62,7 @@ class MiniAppJobManager:
         self._jobs: dict[str, dict] = {}
         self._idempotency: dict[tuple[int, str, str], str] = {}
         self._tasks: set[asyncio.Task] = set()
+        self._last_store_prune = 0.0
 
     def _remove(self, job_id: str) -> None:
         job = self._jobs.pop(job_id, None)
@@ -70,7 +73,9 @@ class MiniAppJobManager:
         for job_id, job in list(self._jobs.items()):
             if job["status"] != "running" and now - job["created_mono"] > JOB_TTL_SECONDS:
                 self._remove(job_id)
-        if self.store is not None:
+        # Очистка SQLite-истории не чаще раза в минуту, чтобы не блокировать loop на каждом старте.
+        if self.store is not None and now - self._last_store_prune >= 60.0:
+            self._last_store_prune = now
             try:
                 self.store.prune(keep_seconds=JOB_TTL_SECONDS)
             except Exception as error:  # noqa: BLE001 — очистка истории не должна ломать новые задания
@@ -110,22 +115,22 @@ class MiniAppJobManager:
             if existing is not None:
                 return {"job_id": existing_id, "status": existing["status"], "reused": True}
         for job_id, job in self._jobs.items():
-            if job["telegram_id"] == telegram_id and job["action"] == action and job["status"] == "running":
+            if (not idempotency_key and job["telegram_id"] == telegram_id and
+                    job["action"] == action and job["status"] == "running"):
                 return {"job_id": job_id, "status": "running", "reused": True}
         # Устойчивое хранилище: повтор запроса после рестарта возвращает существующее задание,
-        # а не запускает торговую мутацию второй раз.
+        # а не запускает торговую мутацию второй раз. Разные idempotency_key не схлопываются.
         if self.store is not None:
             stored = None
             if idempotency_key:
                 stored = self.store.find_by_idempotency(telegram_id, action, idempotency_key)
-            if stored is None:
+            else:
                 stored = self.store.find_running(telegram_id, action)
             if stored is not None:
                 return {"job_id": stored["job_id"], "status": stored["status"], "reused": True}
 
         if self.store is not None:
-            active_global = self.store.count_running()
-            active_user = self.store.count_running(telegram_id)
+            active_global, active_user = self.store.count_running_pair(telegram_id)
         else:
             active_global = sum(job["status"] == "running" for job in self._jobs.values())
             active_user = sum(job["telegram_id"] == telegram_id and job["status"] == "running"
@@ -160,7 +165,21 @@ class MiniAppJobManager:
         task.add_done_callback(self._tasks.discard)
         return {"job_id": job_id, "status": "running", "reused": False}
 
+    async def _heartbeat(self, job_id: str) -> None:
+        while True:
+            await asyncio.sleep(60)
+            if self.store is None:
+                return
+            try:
+                await asyncio.to_thread(self.store.touch, job_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 — heartbeat не должен ронять задание
+                log.warning("miniapp_job_heartbeat_failed exception=%s", type(error).__name__)
+
     async def _execute(self, job_id: str, runner, timeout_seconds: float | None = None) -> None:
+        heartbeat = (asyncio.create_task(self._heartbeat(job_id), name=f"miniapp-heartbeat:{job_id[:8]}")
+                     if self.store is not None else None)
         try:
             if timeout_seconds is None:
                 result = await runner()
@@ -196,6 +215,10 @@ class MiniAppJobManager:
                 job["result"] = {"message": "Операция не завершена. Проверьте состояние товара в Playerok и журнал операций.",
                                   "error": type(error).__name__}
                 self._persist(job_id, "failed", job["result"], error_code=type(error).__name__)
+        finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
 
     def _persist(self, job_id: str, status: str, result: dict | None, *, error_code: str | None = None) -> None:
         """Сохраняет конечное состояние; сбой записи не должен терять ответ пользователю."""
@@ -341,7 +364,16 @@ def create_app(config: Config, service) -> web.Application:
 
     async def _dispatch(request: web.Request, handler) -> web.StreamResponse:
         try:
-            return await handler(request)
+            try:
+                async with asyncio.timeout(MINIAPP_REQUEST_TIMEOUT_SECONDS):
+                    return await handler(request)
+            except TimeoutError:
+                log.warning("miniapp_request_timeout path=%s", request.path)
+                return web.json_response(
+                    {"error": "request_timeout",
+                     "message": "Операция заняла слишком много времени. Повторите позже."},
+                    status=504,
+                )
         except AccessDenied as error:
             return web.json_response({"error": "access_denied", "message": str(error)}, status=403)
         except PermissionError as error:
@@ -787,21 +819,34 @@ def create_app(config: Config, service) -> web.Application:
             idempotency_key=request_id,
         ), status=202)
 
+    async def item_promotion_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"priority_status_id"}:
+            raise ValueError("invalid_promotion_preview")
+        status_id = body.get("priority_status_id")
+        if not isinstance(status_id, str) or not status_id or len(status_id) > 128:
+            raise ValueError("invalid_promotion_preview")
+        return web.json_response(await service.miniapp_promotion_preview(
+            current.telegram_id, request.match_info.get("item_id", ""), status_id
+        ))
+
     async def item_promotion_purchase(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if set(body) != {"priority_status_id", "request_id"}:
+        if set(body) != {"confirmation_token", "request_id"}:
             raise ValueError("invalid_promotion_purchase")
-        status_id = body.get("priority_status_id")
+        token = body.get("confirmation_token")
         request_id = body.get("request_id")
-        if (not isinstance(status_id, str) or not status_id or len(status_id) > 128
+        if (not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)
                 or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100):
             raise ValueError("invalid_promotion_purchase")
         return web.json_response(jobs.start(
             current.telegram_id, "promotion_purchase",
             lambda: service.miniapp_promotion_purchase(
-                current.telegram_id, request.match_info.get("item_id", ""), status_id, request_id
+                current.telegram_id, request.match_info.get("item_id", ""), token, request_id
             ),
             idempotency_key=request_id
         ), status=202)
@@ -843,7 +888,9 @@ def create_app(config: Config, service) -> web.Application:
             current.telegram_id, request.match_info.get("chat_id", ""), image_bytes,
             image_mime, values.get("text", ""), values["request_id"],
         )
-        return web.json_response(result, status=202)
+        # 403 — явный отказ Playerok: отправки не было, клиент показывает причину.
+        status = 403 if result.get("status") == "refused" else 202
+        return web.json_response(result, status=status)
 
     async def chats(request: web.Request) -> web.Response:
         current = identity(request)
@@ -871,10 +918,13 @@ def create_app(config: Config, service) -> web.Application:
         if set(body) != {"text", "request_id"} or not isinstance(body.get("text"), str) \
                 or not isinstance(body.get("request_id"), str):
             raise ValueError("invalid_chat_message")
-        return web.json_response(await service.miniapp_chat_send(
+        result = await service.miniapp_chat_send(
             current.telegram_id, request.match_info.get("chat_id", ""),
             body["text"], body["request_id"], **recipient,
-        ), status=202)
+        )
+        # 403 — явный отказ Playerok: сообщения не было, клиент показывает причину.
+        status = 403 if result.get("status") == "refused" else 202
+        return web.json_response(result, status=status)
 
     async def chat_mark_read(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -1028,6 +1078,22 @@ def create_app(config: Config, service) -> web.Application:
     async def team_state(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(service.miniapp_team(current.telegram_id))
+
+    async def team_invites(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(service.miniapp_team_invites(current.telegram_id))
+
+    async def team_invite_respond(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        token = str(request.match_info.get("token", "")).strip()
+        if len(token) != 32 or any(ch not in "0123456789abcdef" for ch in token):
+            raise ValueError("invalid_team_invite_token")
+        body = await json_body(request)
+        if set(body) != {"accept"} or not isinstance(body.get("accept"), bool):
+            raise ValueError("invalid_team_invite_response")
+        return web.json_response(service.miniapp_team_invite_respond(
+            current.telegram_id, token, body["accept"]))
 
     async def team_add(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -1304,7 +1370,7 @@ def create_app(config: Config, service) -> web.Application:
                 filename = str(part.filename or "")[:180]
                 if not filename.lower().endswith(".xlsx"):
                     raise ValueError("xlsx_required")
-                payload = await part.read(decode=False)
+                payload = bytes(await part.read(decode=False))
                 if len(payload) > 5 * 1024 * 1024:
                     raise ValueError("upload_too_large")
         if mode not in {"create", "recreate"} or not payload:
@@ -1619,19 +1685,32 @@ def create_app(config: Config, service) -> web.Application:
             raise ValueError("invalid_kosell_quote") from None
         return web.json_response(await service.miniapp_plugin_kosell_quote(current.telegram_id, product_id, hours))
 
+    async def plugin_kosell_rent_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"product_id", "hours", "currency"}:
+            raise ValueError("invalid_kosell_rent_preview")
+        if (isinstance(body["product_id"], bool) or not isinstance(body["product_id"], int)
+                or isinstance(body["hours"], bool) or not isinstance(body["hours"], int)
+                or body["currency"] not in {"RUB", "USD"}):
+            raise ValueError("invalid_kosell_rent_preview")
+        return web.json_response(await service.miniapp_plugin_kosell_rent_preview(
+            current.telegram_id, body["product_id"], body["hours"], body["currency"]))
+
     async def plugin_kosell_rent(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if set(body) != {"product_id", "hours", "currency", "request_id"}:
+        if set(body) != {"confirmation_token", "request_id"}:
             raise ValueError("invalid_kosell_rent")
-        if (isinstance(body["product_id"], bool) or not isinstance(body["product_id"], int)
-                or isinstance(body["hours"], bool) or not isinstance(body["hours"], int)
-                or body["currency"] not in {"RUB", "USD"} or not is_uuid(body["request_id"])):
+        if (not isinstance(body["confirmation_token"], str)
+                or not re.fullmatch(r"[a-f0-9]{32}", body["confirmation_token"])
+                or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_rent")
         return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_rent",
-            lambda: service.miniapp_plugin_kosell_rent(current.telegram_id, body["product_id"], body["hours"],
-                                                       body["currency"], body["request_id"]),
+            lambda: service.miniapp_plugin_kosell_rent(current.telegram_id, body["confirmation_token"],
+                                                       body["request_id"]),
             idempotency_key=body["request_id"]), status=202)
 
     async def plugin_kosell_fulfillment_retry(request: web.Request) -> web.Response:
@@ -1818,20 +1897,32 @@ def create_app(config: Config, service) -> web.Application:
         return web.json_response(await service.miniapp_plugin_kosell_extend_quote(
             current.telegram_id, valid_rental_uid(request), hours))
 
+    async def plugin_kosell_extend_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"hours", "currency"}:
+            raise ValueError("invalid_kosell_extend_preview")
+        if (isinstance(body["hours"], bool) or not isinstance(body["hours"], int)
+                or body["currency"] not in {"RUB", "USD"}):
+            raise ValueError("invalid_kosell_extend_preview")
+        return web.json_response(await service.miniapp_plugin_kosell_extend_preview(
+            current.telegram_id, valid_rental_uid(request), body["hours"], body["currency"]))
+
     async def plugin_kosell_extend(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if set(body) != {"hours", "currency", "request_id"}:
+        if set(body) != {"confirmation_token", "request_id"}:
             raise ValueError("invalid_kosell_extend")
-        if (isinstance(body["hours"], bool) or not isinstance(body["hours"], int)
-                or body["currency"] not in {"RUB", "USD"} or not isinstance(body["request_id"], str)
+        if (not isinstance(body["confirmation_token"], str)
+                or not re.fullmatch(r"[a-f0-9]{32}", body["confirmation_token"])
                 or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_extend")
         rental_uid = valid_rental_uid(request)
         return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_extend",
-            lambda: service.miniapp_plugin_kosell_extend(current.telegram_id, rental_uid, body["hours"],
-                                                          body["currency"], body["request_id"]),
+            lambda: service.miniapp_plugin_kosell_extend(current.telegram_id, body["confirmation_token"],
+                                                          body["request_id"]),
             idempotency_key=body["request_id"]), status=202)
 
     async def plugin_kosell_terminate(request: web.Request) -> web.Response:
@@ -1857,11 +1948,13 @@ def create_app(config: Config, service) -> web.Application:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if set(body) != {"request_id"} or not isinstance(body.get("request_id"), str) or not is_uuid(body["request_id"]):
+        if (set(body) != {"request_id", "confirm"} or body.get("confirm") is not True
+                or not isinstance(body.get("request_id"), str) or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_rotate_password")
         rental_uid = valid_rental_uid(request)
         return web.json_response(jobs.start(current.telegram_id, "kosell_rotate_password",
-            lambda: service.miniapp_plugin_kosell_rotate_password(current.telegram_id, rental_uid, body["request_id"]),
+            lambda: service.miniapp_plugin_kosell_rotate_password(
+                current.telegram_id, rental_uid, body["request_id"], confirm=True),
             idempotency_key=body["request_id"]), status=202)
 
     async def plugin_kosell_full_logout_status(request: web.Request) -> web.Response:
@@ -2182,6 +2275,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/deals/{deal_id}/problem-templates", deal_problem_templates)
     app.router.add_post("/api/deals/{deal_id}/problem", deal_problem_report)
     app.router.add_get("/api/items/{item_id}/promotion-options", item_promotion_options)
+    app.router.add_post("/api/items/{item_id}/promotion/preview", item_promotion_preview)
     app.router.add_post("/api/items/{item_id}/promotion/purchase", item_promotion_purchase)
     app.router.add_get("/api/chats", chats)
     app.router.add_get("/api/chats/{chat_id}", chat_detail)
@@ -2201,6 +2295,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/accounts/key", account_key)
     app.router.add_post("/api/accounts/active", account_switch)
     app.router.add_get("/api/team", team_state)
+    app.router.add_get("/api/team/invites", team_invites)
+    app.router.add_post("/api/team/invites/{token}", team_invite_respond)
     app.router.add_post("/api/team", team_add)
     app.router.add_delete("/api/team/{member_id}", team_remove)
     app.router.add_get("/api/delivery", delivery_state)
@@ -2257,6 +2353,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/plugins/kosell/balance", plugin_kosell_balance)
     app.router.add_get("/api/plugins/kosell/catalog", plugin_kosell_catalog)
     app.router.add_get("/api/plugins/kosell/quote", plugin_kosell_quote)
+    app.router.add_post("/api/plugins/kosell/rent/preview", plugin_kosell_rent_preview)
     app.router.add_post("/api/plugins/kosell/rent", plugin_kosell_rent)
     app.router.add_post("/api/plugins/kosell/fulfillments/{deal_id}/retry", plugin_kosell_fulfillment_retry)
     app.router.add_get("/api/plugins/kosell/offline/status", plugin_kosell_offline_status)
@@ -2277,6 +2374,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/plugins/kosell/{rental_uid}/delivery", plugin_kosell_delivery)
     app.router.add_get("/api/plugins/kosell/{rental_uid}/credentials", plugin_kosell_credentials)
     app.router.add_get("/api/plugins/kosell/{rental_uid}/extend-quote", plugin_kosell_extend_quote)
+    app.router.add_post("/api/plugins/kosell/{rental_uid}/extend/preview", plugin_kosell_extend_preview)
     app.router.add_post("/api/plugins/kosell/{rental_uid}/extend", plugin_kosell_extend)
     app.router.add_post("/api/plugins/kosell/{rental_uid}/terminate", plugin_kosell_terminate)
     app.router.add_post("/api/plugins/kosell/{rental_uid}/guard", plugin_kosell_guard)
@@ -2309,7 +2407,7 @@ async def start_server(config: Config, service, *, force: bool = False) -> web.A
     """Start the private HTTP origin when a public URL or managed tunnel is configured."""
     if not config.mini_app_url and not force:
         return None
-    runner = web.AppRunner(create_app(config, service), access_log=None)
+    runner = web.AppRunner(create_app(config, service), access_log=None, handler_cancellation=True)
     await runner.setup()
     try:
         site = web.TCPSite(runner, host=config.mini_app_host, port=config.mini_app_port)
