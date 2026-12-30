@@ -129,8 +129,15 @@ class PermissionService:
         return feature in {Feature.ITEMS_LIST, Feature.SALES_STATS, Feature.OPERATIONS_HEALTH}
 
     def team_role_for(self, telegram_id: int) -> str | None:
+        """Role lookup consistent with _resolve_identity's personal-account precedence."""
         if self._is_owner(telegram_id):
             return None
+        personal = self.repo.find_user_by_telegram_id(telegram_id)
+        if personal is not None:
+            if personal.status != "active":
+                return None
+            if self.repo.user_has_personal_account(personal.id):
+                return None
         membership = self.repo.find_team_member_by_telegram_id(telegram_id)
         return str(membership["role"]) if membership else None
 

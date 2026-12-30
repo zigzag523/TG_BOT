@@ -56,4 +56,4 @@ class Base(unittest.TestCase):
             invites = [row for row in invites if int(row["owner_user_id"]) == int(owner_user_id)]
         if not invites:
             raise AssertionError("Ожидающее приглашение не найдено")
-        return self.repo.respond_team_invite(int(member_telegram_id), int(invites[0]["id"]), True)
+        return self.repo.respond_team_invite(int(member_telegram_id), str(invites[0]["invite_token"]), True)

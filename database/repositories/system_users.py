@@ -86,10 +86,11 @@ class RepositoryUsersMixin:
             return dict(row) if row else None
 
     def pending_team_invites(self, telegram_id: int) -> list[dict]:
-        """Pending invitations addressed to this Telegram account."""
+        """Pending invitations addressed to this Telegram account, with one-time tokens."""
         with self.db.tx(write=False) as c:
             rows = c.execute(
                 "SELECT tm.id,tm.owner_user_id,tm.member_telegram_id,tm.role,tm.consent_status,"
+                "tm.invite_token,tm.invite_version,"
                 "tm.created_at,u.telegram_id AS owner_telegram_id,u.status AS owner_status "
                 "FROM team_members tm JOIN users u ON u.id=tm.owner_user_id "
                 "WHERE tm.member_telegram_id=? AND tm.consent_status='pending' "
@@ -98,19 +99,23 @@ class RepositoryUsersMixin:
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def respond_team_invite(self, telegram_id: int, invite_id: int, accept: bool) -> dict | None:
+    def respond_team_invite(self, telegram_id: int, invite_token: str, accept: bool) -> dict | None:
         """Accept or decline an invitation only from the invited Telegram account.
 
-        The caller must already have verified ``telegram_id`` via Telegram initData/update.
-        Existing personal seller accounts are refused at accept time as well as at invite
-        time, so an invitation can never rebind or shadow their account.
+        ``invite_token`` is an immutable one-time capability for one invitation attempt.
+        Re-inviting rotates the token (and version), and the UPDATE is additionally bound
+        to the current owner and role read from the same pending row, so an old button
+        cannot accept a changed owner/role even under a race.
         """
+        token = str(invite_token or "").strip()
+        if len(token) != 32 or any(ch not in "0123456789abcdef" for ch in token):
+            return None
         now = self.now_iso()
         with self.db.tx() as c:
             row = c.execute(
-                "SELECT id,owner_user_id,member_telegram_id,role,consent_status "
-                "FROM team_members WHERE id=? AND member_telegram_id=? AND consent_status='pending'",
-                (int(invite_id), int(telegram_id)),
+                "SELECT id,owner_user_id,member_telegram_id,role,consent_status,invite_version "
+                "FROM team_members WHERE invite_token=? AND member_telegram_id=? AND consent_status='pending'",
+                (token, int(telegram_id)),
             ).fetchone()
             if row is None:
                 return None
@@ -120,16 +125,18 @@ class RepositoryUsersMixin:
                     raise ValueError("У этого Telegram ID уже есть собственный аккаунт продавца.")
             status = "accepted" if accept else "declined"
             changed = c.execute(
-                "UPDATE team_members SET consent_status=?, accepted_at=?, updated_at=? "
-                "WHERE id=? AND member_telegram_id=? AND consent_status='pending'",
-                (status, now if accept else None, now, int(invite_id), int(telegram_id)),
+                "UPDATE team_members SET consent_status=?, accepted_at=?, updated_at=?, invite_token=NULL "
+                "WHERE id=? AND member_telegram_id=? AND invite_token=? AND consent_status='pending' "
+                "AND owner_user_id=? AND role=?",
+                (status, now if accept else None, now, int(row["id"]), int(telegram_id), token,
+                 int(row["owner_user_id"]), str(row["role"])),
             ).rowcount
             if changed != 1:
                 return None
             updated = c.execute(
-                "SELECT id,owner_user_id,member_telegram_id,role,consent_status,accepted_at,updated_at "
-                "FROM team_members WHERE id=?",
-                (int(invite_id),),
+                "SELECT id,owner_user_id,member_telegram_id,role,consent_status,invite_version,"
+                "accepted_at,updated_at FROM team_members WHERE id=?",
+                (int(row["id"]),),
             ).fetchone()
             return dict(updated) if updated else None
 

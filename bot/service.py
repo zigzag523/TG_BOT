@@ -1170,33 +1170,33 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         """Invitations addressed to this Telegram account (content is server-derived)."""
         return self.repo.pending_team_invites(int(telegram_id))
 
-    def team_invite_respond(self, telegram_id: int, invite_id: int, accept: bool) -> Reply:
-        """Accept/decline only an invitation addressed to the caller's Telegram ID."""
+    def team_invite_respond(self, telegram_id: int, invite_token: str, accept: bool) -> Reply:
+        """Accept/decline only the current invitation token addressed to this Telegram ID."""
+        token = str(invite_token or "").strip()
+        if len(token) != 32 or any(ch not in "0123456789abcdef" for ch in token):
+            return Reply("🚫 Приглашение устарело или уже обработано. Откройте меню заново.")
         try:
-            invite_id = int(invite_id)
-            if invite_id <= 0:
-                raise ValueError
-            result = self.repo.respond_team_invite(int(telegram_id), invite_id, bool(accept))
+            result = self.repo.respond_team_invite(int(telegram_id), token, bool(accept))
         except (TypeError, ValueError) as error:
-            return Reply(f"🚫 {error}" if str(error) else "Некорректное приглашение.")
+            return Reply(f"🚫 {error}" if str(error) else "🚫 Некорректное приглашение.")
         if result is None:
-            return Reply("Приглашение не найдено, уже обработано или относится к другому Telegram ID.")
+            return Reply("🚫 Приглашение устарело: владелец или роль изменились, либо оно уже обработано. Откройте меню заново.")
         if accept:
             try:
                 self.repo.log(result["owner_user_id"], "team_invite_accept", "ok",
-                              f"member={int(telegram_id)};role={result['role']}")
+                              f"member={int(telegram_id)};role={result['role']};version={result.get('invite_version')}")
             except Exception as error:  # noqa: BLE001 — аудит не должен отменять согласие
                 log.warning("team_invite_accept_log: %s", type(error).__name__)
             return Reply("✅ Приглашение принято. Откройте меню заново, чтобы войти в магазин команды.")
         return Reply("Приглашение отклонено. Доступ не выдан.")
 
     def miniapp_team_invites(self, telegram_id: int) -> dict:
-        """Pending invitations for the signed Mini App user."""
+        """Pending invitations for the signed Mini App user (with one-time tokens)."""
         self.users.register(int(telegram_id))
         return {"invites": self.team_pending_invites(telegram_id)}
 
-    def miniapp_team_invite_respond(self, telegram_id: int, invite_id: int, accept: bool) -> dict:
-        reply = self.team_invite_respond(telegram_id, invite_id, accept)
+    def miniapp_team_invite_respond(self, telegram_id: int, invite_token: str, accept: bool) -> dict:
+        reply = self.team_invite_respond(telegram_id, invite_token, accept)
         if reply.text.startswith("🚫"):
             raise ValueError(reply.text.lstrip("🚫 ").strip() or "invalid_invite")
         return {"accepted": bool(accept), "message": reply.text}
@@ -1271,8 +1271,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             lines = ["", "✉️ Входящие приглашения в команду:"]
             for invite in invites[:5]:
                 lines.append(f"• магазин TG {invite['owner_telegram_id']} · роль {invite['role']}")
-                menu.append((f"✅ Принять приглашение #{invite['id']}", f"m:team:accept:{invite['id']}"))
-                menu.append((f"❌ Отклонить #{invite['id']}", f"m:team:decline:{invite['id']}"))
+                menu.append((f"✅ Принять приглашение #{invite['id']}", f"m:team:accept:{invite['invite_token']}"))
+                menu.append((f"❌ Отклонить #{invite['id']}", f"m:team:decline:{invite['invite_token']}"))
             lines.append("Доступ появится только после вашего согласия.")
             text += "\n".join(lines)
         return Reply(text, tuple(menu))

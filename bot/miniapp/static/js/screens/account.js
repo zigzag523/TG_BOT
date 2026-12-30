@@ -101,7 +101,7 @@ export async function loadTeam() {
     }
     try {
       const invites = (await api("/api/team/invites")).invites || [];
-      box.innerHTML = `<p class="muted">Входящие приглашения в команду. Доступ появится только после вашего подтверждения.</p>${invites.length ? invites.map((item) => `<div class="metric-row"><div><div class="metric-name">Магазин TG ${esc(item.owner_telegram_id)}</div><div class="muted">${item.role === "analyst" ? "Аналитик · только просмотр" : "Оператор · действия магазина"}</div></div><span><button class="btn" data-team-accept="${number(item.id)}">Принять</button> <button class="btn btn-quiet" data-team-decline="${number(item.id)}">Отклонить</button></span></div>`).join("") : `<div class="empty-state">Приглашений нет.</div>`}`;
+      box.innerHTML = `<p class="muted">Входящие приглашения в команду. Доступ появится только после вашего подтверждения.</p>${invites.length ? invites.map((item) => `<div class="metric-row"><div><div class="metric-name">Магазин TG ${esc(item.owner_telegram_id)}</div><div class="muted">${item.role === "analyst" ? "Аналитик · только просмотр" : "Оператор · действия магазина"}</div></div><span><button class="btn" data-team-accept="${esc(item.invite_token)}">Принять</button> <button class="btn btn-quiet" data-team-decline="${esc(item.invite_token)}">Отклонить</button></span></div>`).join("") : `<div class="empty-state">Приглашений нет.</div>`}`;
       const respond = async (id, accept) => {
         try { const result = await api(`/api/team/invites/${id}`, { method: "POST", body: { accept } }); toast(result.message || "Готово."); await runAppAction("bootstrap"); }
         catch (error) { toast(error.message); }

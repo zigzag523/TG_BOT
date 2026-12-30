@@ -1049,15 +1049,14 @@ def create_app(config: Config, service) -> web.Application:
     async def team_invite_respond(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
-        try:
-            invite_id = int(request.match_info["invite_id"])
-        except (TypeError, ValueError):
-            raise ValueError("invalid_team_invite_id") from None
+        token = str(request.match_info.get("token", "")).strip()
+        if len(token) != 32 or any(ch not in "0123456789abcdef" for ch in token):
+            raise ValueError("invalid_team_invite_token")
         body = await json_body(request)
         if set(body) != {"accept"} or not isinstance(body.get("accept"), bool):
             raise ValueError("invalid_team_invite_response")
         return web.json_response(service.miniapp_team_invite_respond(
-            current.telegram_id, invite_id, body["accept"]))
+            current.telegram_id, token, body["accept"]))
 
     async def team_add(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -2260,7 +2259,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/accounts/active", account_switch)
     app.router.add_get("/api/team", team_state)
     app.router.add_get("/api/team/invites", team_invites)
-    app.router.add_post("/api/team/invites/{invite_id}", team_invite_respond)
+    app.router.add_post("/api/team/invites/{token}", team_invite_respond)
     app.router.add_post("/api/team", team_add)
     app.router.add_delete("/api/team/{member_id}", team_remove)
     app.router.add_get("/api/delivery", delivery_state)

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 
 from ..models import Subscription
@@ -67,17 +68,22 @@ class ScopeSettingsMixin:
     def team_members_list(self) -> list[dict]:
         with self._db.tx(write=False) as c:
             return [dict(row) for row in c.execute(
-                "SELECT id,member_telegram_id,role,consent_status,accepted_at,created_at,updated_at "
+                "SELECT id,member_telegram_id,role,consent_status,invite_version,accepted_at,created_at,updated_at "
                 "FROM team_members WHERE owner_user_id=? ORDER BY created_at DESC,id DESC", (self.user_id,)
             )]
 
     def team_member_add(self, member_telegram_id: int, role: str) -> dict | None:
-        """Create or refresh a pending invitation; access starts only after consent."""
+        """Create or refresh a pending invitation; access starts only after consent.
+
+        Every invite attempt receives a new one-time token (owner/role changes rotate it),
+        so an old button cannot accept a later invitation.
+        """
         if isinstance(member_telegram_id, bool) or int(member_telegram_id) <= 0:
             raise ValueError("Некорректный Telegram ID сотрудника.")
         if role not in {"operator", "analyst"}:
             raise ValueError("Недопустимая роль сотрудника.")
         now = self._now()
+        invite_token = secrets.token_hex(16)
         with self._db.tx() as c:
             owner = c.execute("SELECT telegram_id, id AS user_id FROM users WHERE id=?", (self.user_id,)).fetchone()
             if owner is None or int(owner["telegram_id"]) == int(member_telegram_id):
@@ -94,11 +100,12 @@ class ScopeSettingsMixin:
                 if int(existing["owner_user_id"]) != self.user_id and existing["consent_status"] == "accepted":
                     return None
                 # Same owner re-invites (or an unaccepted invitation from another shop is
-                # replaced): consent is reset, so no previous acceptance is inherited.
+                # replaced): consent is reset and the old invitation token is invalidated.
                 changed = c.execute(
                     "UPDATE team_members SET owner_user_id=?,member_telegram_id=?,role=?,"
-                    "consent_status='pending',accepted_at=NULL,created_at=?,updated_at=? WHERE id=?",
-                    (self.user_id, int(member_telegram_id), role, now, now, int(existing["id"])),
+                    "consent_status='pending',accepted_at=NULL,invite_token=?,"
+                    "invite_version=invite_version+1,created_at=?,updated_at=? WHERE id=?",
+                    (self.user_id, int(member_telegram_id), role, invite_token, now, now, int(existing["id"])),
                 ).rowcount
                 if changed != 1:
                     return None
@@ -106,13 +113,15 @@ class ScopeSettingsMixin:
                 try:
                     c.execute(
                         "INSERT INTO team_members(owner_user_id,member_telegram_id,role,"
-                        "consent_status,accepted_at,created_at,updated_at) VALUES (?,?,?,'pending',NULL,?,?)",
-                        (self.user_id, int(member_telegram_id), role, now, now),
+                        "consent_status,accepted_at,invite_token,invite_version,created_at,updated_at) "
+                        "VALUES (?,?,?,'pending',NULL,?,1,?,?)",
+                        (self.user_id, int(member_telegram_id), role, invite_token, now, now),
                     )
                 except sqlite3.IntegrityError:
                     return None
             row = c.execute(
-                "SELECT id,member_telegram_id,role,consent_status,accepted_at,created_at,updated_at "
+                "SELECT id,member_telegram_id,role,consent_status,invite_token,invite_version,"
+                "accepted_at,created_at,updated_at "
                 "FROM team_members WHERE owner_user_id=? AND member_telegram_id=? AND consent_status='pending'",
                 (self.user_id, int(member_telegram_id)),
             ).fetchone()
