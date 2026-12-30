@@ -4,6 +4,7 @@
  */
 import { api, beginRead, date, esc, metric, money, number, pageHeader, showError, state, statusName, timestamp, view } from "../core.js?v=144";
 import { enhancePeriodSelect } from "../studio.js?v=144";
+import { bindInteractiveBars, renderInteractiveBars } from "../chart.js?v=146";
 import { downloadFinanceCsv } from "./operations.js?v=144";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
@@ -66,13 +67,15 @@ export async function loadAnalytics() {
       const dealsLabel = item.deals == null ? "сделки —" : `${number(item.deals)} ${item.deals_source === "local_history" ? "локально найденных продаж" : "сделок"}`;
       return `<div class="metric-row"><div class="analytics-item-copy"><div class="metric-name">${String(index + 1).padStart(2, "0")} · ${esc(item.name)}</div><div class="muted">${esc(statusName(item.status))} · ${dealsLabel} · ${conversion} · ${esc(age)} · ${esc(dateLabel)} ${item.views_delta == null ? "" : `· просмотры ${item.views_delta >= 0 ? "+" : ""}${number(item.views_delta)}`}</div></div><div class="metric-value">${viewsLabel} <span class="muted">просм.</span></div></div>`;
     }).join("");
-    const chartItems = rankedItems.filter((item) => item.views != null).slice(0, 7);
-    const maxViews = Math.max(1, ...chartItems.map((item) => Number(item.views) || 0));
-    const chart = chartItems.map((item, index) => {
+    const chartItems = rankedItems.filter((item) => item.views != null && Number.isFinite(Number(item.views)) && Number(item.views) >= 0).slice(0, 7);
+    const chartRows = chartItems.map((item, index) => {
       const views = Math.max(0, Number(item.views) || 0);
-      const height = Math.max(3, Math.round(views / maxViews * 100));
-      return `<div class="chart-bar-wrap" title="${esc(item.name)}: ${number(views)} просмотров"><div class="chart-bar" style="height:${height}%"></div><div class="chart-label">${String(index + 1).padStart(2, "0")}</div></div>`;
-    }).join("");
+      const deals = item.deals == null ? "сделки неизвестны" : `${number(item.deals)} сделок`;
+      const conversion = item.conversion_percent == null ? "конверсия неизвестна" : `конверсия ${conversionFormat.format(item.conversion_percent)}%`;
+      return { label: String(index + 1).padStart(2, "0"), value: views,
+        detail: `${item.name || "Карточка"} · ${number(views)} просмотров · ${deals} · ${conversion}` };
+    });
+    const chart = renderInteractiveBars(chartRows);
     container.innerHTML = `
       <div class="section-head"><div class="section-title">Продажи и возвраты за всё время</div><div class="section-note">${historyNote}</div></div>
       <section class="panel studio-financial-hero">${data.all_time ? `<div class="kpi-grid">${metric("Выручка до возвратов", money(data.all_time.revenue), "kpi-cyan")}${metric("Подтверждено", number(data.all_time.sales_count))}${metric("Возвраты", `${number(data.all_time.refund_count)} · ${money(data.all_time.refund_amount)}`, "kpi-violet")}${metric("Неудачные сделки", `${number(data.all_time.cancellation_count)} · ${money(data.all_time.cancellation_amount)}`, "kpi-green")}</div>${data.all_time.settlement?.known_count ? `<div class="metric-row"><span class="metric-name">Комиссия Playerok (до возвратов)</span><strong>${money(data.all_time.settlement.fee)}</strong></div><div class="metric-row"><span class="metric-name">Начисления после комиссии (до возвратов)</span><strong>${money(data.all_time.settlement.net)}</strong></div>` : ""}${data.all_time.settlement?.unknown_count ? `<div class="muted">Комиссия и выручка ещё не сверены по ${number(data.all_time.settlement.unknown_count)} сделкам. Суммы могут быть неполными.</div>` : ""}<div class="metric-row"><span class="metric-name">Без цены · продажи / возвраты / неудачные сделки</span><strong>${number(data.all_time.missing_price)} / ${number(data.all_time.refund_missing_price)} / ${number(data.all_time.cancellation_missing_price)}</strong></div><div class="metric-row"><span class="metric-name">Оплачено, ожидает завершения</span><strong>${number(data.all_time.active_count)} · ${money(data.all_time.active_amount)}</strong></div>${data.all_time.net_profit == null ? "" : `<div class="metric-row"><span class="metric-name">Чистая прибыль за всё время</span><strong>${money(data.all_time.net_profit)}</strong></div>`}<div class="muted">${failedNote} ${number(data.all_time.missing_price)} продаж без цены · ${number(data.all_time.missing_cost || 0)} продаж без себестоимости. Без даты: ${number(data.all_time.sales_unknown_date_count || 0)} продаж, ${number(data.all_time.refund_unknown_date_count || 0)} возвратов, ${number(data.all_time.cancellation_unknown_date_count || 0)} неудачных сделок. Они учитываются в общем количестве, но не распределяются по периодам. Если цена отсутствовала в сохранённой сделке, она указана в счётчике «без цены» и не входит в денежную сумму. Данные из сохранённой истории сделок.</div>` : `<div class="empty-state">Финансовая сводка недоступна или скрыта в настройках статистики.</div>`}</section>
@@ -89,7 +92,7 @@ export async function loadAnalytics() {
       <div class="section-head"><div class="section-title">Рекомендации и прогноз</div><div class="section-note">Локальная аналитика</div></div>
       <section class="panel"><div id="seller-intelligence"><div class="loader"></div><div class="muted">Анализируем синхронизированные данные</div></div></section>
       <div class="section-head"><div class="section-title">Активность карточек</div><div class="section-note">Просмотры · топ ${chartItems.length}</div></div>
-      <section class="panel">${chart ? `<div class="chart-bars">${chart}</div>` : `<div class="empty-state">Пока нет данных для графика.</div>`}</section>
+      <section class="panel" id="card-activity-chart">${chart ? chart : `<div class="empty-state">Пока нет данных для графика.</div>`}</section>
       <div class="section-head"><div class="section-title">Рейтинг карточек</div><div class="section-note">По просмотрам</div></div>
       <section class="panel">${top || `<div class="empty-state">Нет карточек для анализа.</div>`}</section>
       <div class="section-head"><div class="section-title">Финансы за период</div><select id="finance-period" class="field select-field" style="max-width:130px"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option></select></div>
@@ -98,6 +101,7 @@ export async function loadAnalytics() {
       <section class="panel"><div id="accounts-analytics-content"><div class="muted">Загружаем сводку аккаунтов…</div></div></section>
       <div class="muted" style="margin:12px 3px">Данные формируются из локальной истории сделок. Прибыль включает только продажи с учтённой себестоимостью. Выручка не равна прибыли; синхронизированные данные могут быть неполными.</div>
       <div class="button-row" style="display:flex;gap:8px;margin-top:12px"><button id="refresh-analytics" class="btn">↻ Обновить аналитику</button><button id="export-finance" class="btn btn-quiet">↓ Скачать CSV</button></div>`;
+    bindInteractiveBars(document.getElementById("card-activity-chart"), chartRows);
     document.getElementById("refresh-analytics").addEventListener("click", loadAnalytics);
     document.getElementById("export-finance").addEventListener("click", downloadFinanceCsv);
     const periodSelect = document.getElementById("finance-period");

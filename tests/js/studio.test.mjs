@@ -129,3 +129,34 @@ test("hidden statistics never request or show a graph, while navigation survives
   assert.match(html,/data-go="account"/);
   assert.doesNotMatch(html,/data-go="wallet"/);
 });
+
+test("home tap selects the entire weekday and announces the real count", () => {
+  const mon = new NodeMock(), tue = new NodeMock(), caption = new NodeMock();
+  mon.dataset = {plotIndex:"0",plotLabel:"Понедельник",plotValue:"0"};
+  tue.dataset = {plotIndex:"1",plotLabel:"Вторник",plotValue:"12"};
+  const container = {querySelectorAll:()=>[mon,tue],querySelector:()=>caption};
+  home.bindHomeWeekdays(container);
+  mon.click();
+  assert.equal(caption.textContent,"Понедельник · 0 подтверждённых продаж");
+  assert.equal(mon.getAttribute("aria-pressed"),"true");
+  tue.click();
+  assert.equal(mon.getAttribute("aria-pressed"),"false");
+  assert.equal(tue.getAttribute("aria-pressed"),"true");
+  assert.equal(caption.textContent,"Вторник · 12 подтверждённых продаж");
+});
+
+test("bar charts show actual values by tap without rendering untrusted item names as markup", async () => {
+  const chart = await import("../../bot/miniapp/static/js/chart.js?v=146");
+  const rows = [{label:"01",value:12,detail:"<item> · 12 просмотров"},{label:"02",value:0,detail:"0 просмотров"}];
+  const html = chart.renderInteractiveBars(rows);
+  assert.match(html,/&lt;item&gt;/);
+  assert.doesNotMatch(html,/<item>/);
+  assert.equal((html.match(/data-chart-index=/g)||[]).length,2);
+  const a = new NodeMock(), b = new NodeMock(), detail = new NodeMock();
+  a.dataset.chartIndex="0"; b.dataset.chartIndex="1";
+  chart.bindInteractiveBars({querySelectorAll:()=>[a,b],querySelector:()=>detail},rows);
+  a.click(); assert.equal(detail.textContent,rows[0].detail);
+  b.click(); assert.equal(detail.textContent,rows[1].detail);
+  assert.equal(a.getAttribute("aria-pressed"),"false");
+  assert.equal(b.getAttribute("aria-pressed"),"true");
+});

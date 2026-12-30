@@ -147,8 +147,8 @@ export function renderHomeWeekdays(data) {
   const points = rows.map((row, i) => ({ x: (i + .5) * 100, y: 100 - (row.sales / max) * 84, count: row.sales, label: labels[i] }));
   const line = points.map((point, i) => `${i === 0 ? "M" : "L"} ${point.x} ${point.y}`).join(" ");
   const area = `${line} L ${points[6].x} 108 L ${points[0].x} 108 Z`;
-  const selected = points.findIndex((point) => point.count === max);
-  return `<div class="studio-plot-summary"><span>Подтверждений с датой: <strong>${number(total)}</strong></span><strong data-plot-caption aria-live="polite">${points[selected].label} · ${number(max)}</strong></div>
+  const fullDays = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
+  return `<div class="studio-plot-summary"><span>Подтверждений с датой: <strong>${number(total)}</strong></span><strong>Выберите день</strong></div>
     <div class="studio-plot">
       <svg class="studio-plot-svg" viewBox="0 0 700 110" preserveAspectRatio="none" aria-hidden="true">
         <defs><linearGradient id="studio-plot-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="currentColor" stop-opacity=".31"/><stop offset="1" stop-color="currentColor" stop-opacity=".01"/></linearGradient></defs>
@@ -156,9 +156,18 @@ export function renderHomeWeekdays(data) {
         <path fill="url(#studio-plot-fill)" d="${area}"/>
         <path class="studio-plot-line" d="${line}" vector-effect="non-scaling-stroke"/>
       </svg>
-      <div class="studio-plot-points">${points.map((point, i) => `<button type="button" class="studio-plot-point" data-plot-index="${i}" data-plot-value="${point.count}" data-plot-label="${point.label}" aria-label="${point.label}: ${number(point.count)} подтверждений" aria-pressed="${i === selected}" style="--point-y:${point.y / 110 * 100}%"><span class="studio-plot-dot" aria-hidden="true"></span><span class="studio-plot-day">${point.label}</span></button>`).join("")}</div>
+      <div class="studio-plot-points">${points.map((point, i) => `<button type="button" class="studio-plot-point" data-plot-index="${i}" data-plot-value="${point.count}" data-plot-label="${fullDays[i]}" aria-label="${point.label}: ${number(point.count)} подтверждений" aria-pressed="false" style="--point-y:${point.y / 110 * 100}%"><span class="studio-plot-dot" aria-hidden="true"></span><span class="studio-plot-day">${point.label}</span></button>`).join("")}</div>
     </div>
-    <p class="studio-plot-note">По дням недели · сделки без даты не входят в график.</p>`;
+    <div class="plot-detail studio-plot-detail" data-plot-caption aria-live="polite">Нажмите на точку или день недели, чтобы увидеть число продаж.</div><p class="studio-plot-note">По дням недели · сделки без даты не входят в график.</p>`;
+}
+
+export function bindHomeWeekdays(container) {
+  const points = Array.from(container.querySelectorAll("[data-plot-index]"));
+  const caption = container.querySelector("[data-plot-caption]");
+  points.forEach((point) => point.addEventListener("click", () => {
+    points.forEach((other) => other.setAttribute("aria-pressed", String(other === point)));
+    if (caption) caption.textContent = `${point.dataset.plotLabel} · ${number(point.dataset.plotValue)} подтверждённых продаж`;
+  }));
 }
 
 async function loadHomeWeekdays(container, select) {
@@ -175,11 +184,7 @@ async function loadHomeWeekdays(container, select) {
     const result = await api(`/api/seller-tools/heatmap?days=${encodeURIComponent(period)}`, { timeoutMs: 10000 });
     if (!container.isConnected || state.bootstrap !== bootstrap || container.dataset.request !== request) return;
     container.innerHTML = renderHomeWeekdays(result);
-    container.querySelectorAll("[data-plot-index]").forEach((point) => point.addEventListener("click", () => {
-      container.querySelectorAll("[data-plot-index]").forEach((other) => other.setAttribute("aria-pressed", String(other === point)));
-      const caption = container.querySelector("[data-plot-caption]");
-      if (caption) caption.textContent = `${point.dataset.plotLabel} · ${number(point.dataset.plotValue)}`;
-    }));
+    bindHomeWeekdays(container);
   } catch (error) {
     if (!container.isConnected || state.bootstrap !== bootstrap || container.dataset.request !== request) return;
     container.innerHTML = `<div class="studio-chart-empty"><span>${esc(error.message)}</span><button type="button" class="btn btn-quiet" data-plot-retry>Повторить</button></div>`;
