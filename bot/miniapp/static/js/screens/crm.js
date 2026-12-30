@@ -226,8 +226,10 @@ export async function openBuyerConversation(box, buyer, connection) {
           field.value = text = "";
           result.textContent = "Сообщение отправлено.";
         } else result.textContent = "Проверьте переписку в Playerok перед повтором.";
-      } catch {
-        result.textContent = "Отправка не подтверждена. Проверьте чат в Playerok. Черновик сохранён в форме.";
+      } catch (error) {
+        result.textContent = error && error.status === 403
+          ? `Playerok запретил отправку: ${error.message}`
+          : "Отправка не подтверждена. Проверьте чат в Playerok. Черновик сохранён в форме.";
       } finally {
         confirm.hidden = true;
         confirm.disabled = preview.disabled = field.disabled = false;
