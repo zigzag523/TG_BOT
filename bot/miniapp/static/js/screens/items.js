@@ -411,13 +411,19 @@ export function paintItems() {
       box.innerHTML = `<div class="success-panel">Актуальные варианты для «${esc(data.item_name || itemId)}» · цена товара ${money(data.item_price)}</div>${rows || `<div class="empty-state">Для этой карточки Playerok не вернул варианты.</div>`}<div class="muted">${esc(data.note || "Информация справочная.")}</div>`;
       box.querySelectorAll("[data-promotion-buy]").forEach((buyButton) => buyButton.addEventListener("click", async () => {
         const price = Number(buyButton.dataset.price);
-        if (!Number.isFinite(price) || price <= 0 || !window.confirm(`Купить продвижение за ${money(price)}? Средства будут списаны с кошелька Playerok.`)) return;
+        if (!Number.isFinite(price) || price <= 0) return;
         buyButton.disabled = true;
-        const requestId = (window.crypto && typeof window.crypto.randomUUID === "function")
-          ? window.crypto.randomUUID().replace(/-/g, "") : `${Date.now()}${Math.random().toString(16).slice(2)}`;
         try {
+          const preview = await api(`/api/items/${encodeURIComponent(itemId)}/promotion/preview`, {
+            method: "POST", body: { priority_status_id: buyButton.dataset.statusId }
+          });
+          const serverPrice = Number(preview.price);
+          if (!Number.isFinite(serverPrice) || serverPrice <= 0) throw new Error("Не удалось подтвердить цену продвижения.");
+          if (!window.confirm(`Купить продвижение за ${money(serverPrice)}? Средства будут списаны с кошелька Playerok.`)) { buyButton.disabled = false; return; }
+          const requestId = (window.crypto && typeof window.crypto.randomUUID === "function")
+            ? window.crypto.randomUUID().replace(/-/g, "") : `${Date.now()}${Math.random().toString(16).slice(2)}`;
           const job = await api(`/api/items/${encodeURIComponent(itemId)}/promotion/purchase`, {
-            method: "POST", body: { priority_status_id: buyButton.dataset.statusId, request_id: requestId }
+            method: "POST", body: { confirmation_token: preview.confirmation_token, request_id: requestId }
           });
           await pollJob(job.job_id, box, "Покупка продвижения");
           await loadItems();

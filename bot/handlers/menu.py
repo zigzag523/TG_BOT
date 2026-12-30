@@ -246,6 +246,8 @@ RUN: dict[tuple[str, str], Run] = {
     ("auto", "delivery"): lambda s, t, a: s.customer_delivery_list(t),
     ("auto", "tasks"): lambda s, t, a: s.automation_list(t),
     ("conn", "status"): lambda s, t, a: asyncio.to_thread(s.connect_status, t),
+    ("team", "accept"): lambda s, t, a: asyncio.to_thread(s.team_invite_respond, t, a, True),
+    ("team", "decline"): lambda s, t, a: asyncio.to_thread(s.team_invite_respond, t, a, False),
     ("acc", "list"): lambda s, t, a: asyncio.to_thread(s.accounts, t),
     ("acc", "switch"): lambda s, t, a: asyncio.to_thread(s.account_switch, t, a),
     ("acc", "off"): lambda s, t, a: asyncio.to_thread(s.account_off_ask, t, a),

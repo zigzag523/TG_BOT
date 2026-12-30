@@ -151,6 +151,37 @@ class EncryptedFileSecretStore:
             return len(files)
 
 
+def storage_hardening_warnings(config) -> list[str]:
+    """Non-destructive startup warnings when the key and encrypted store share a folder.
+
+    Existing installations keep working with the legacy ``PA_SECRET_ENCRYPTION_KEY`` in
+    ``.env``; operators are told how to move to a private key file without rotating or
+    rewriting existing secrets.
+    """
+    warnings: list[str] = []
+    db_parent = Path(config.db_path).expanduser().resolve().parent
+    store_path = Path(config.secret_store_path).expanduser().resolve()
+    key_file = getattr(config, "secret_encryption_key_file", None)
+    if key_file is None:
+        warnings.append(
+            "PA_SECRET_ENCRYPTION_KEY берётся из окружения/.env; для продакшена задайте "
+            "PA_SECRET_ENCRYPTION_KEY_FILE (0600) вне каталога проекта, базы и secret_store."
+        )
+    else:
+        key_path = Path(key_file).expanduser().resolve()
+        if key_path.parent == db_parent or key_path.is_relative_to(store_path):
+            warnings.append(
+                "PA_SECRET_ENCRYPTION_KEY_FILE находится в каталоге базы/проекта; "
+                "держите ключ отдельно от assistant.db и secret_store."
+            )
+    if store_path == db_parent or store_path.is_relative_to(db_parent):
+        warnings.append(
+            "Каталог secret_store находится рядом с базой/проектом; при копировании папки "
+            "или архива зашифрованные секреты уедут вместе с БД."
+        )
+    return warnings
+
+
 def create_secret_store(config) -> EncryptedFileSecretStore:
     if not config.secret_encryption_key:
         raise RuntimeError("Не задан PA_SECRET_ENCRYPTION_KEY.")

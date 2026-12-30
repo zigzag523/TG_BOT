@@ -34,7 +34,7 @@ from telegram_bootstrap import create_validated_bot
 from config import Config
 from core.connections import ClientAuthError, ConnectionManager
 from core.permissions import AccessDenied, Feature, PermissionService, UserContext
-from core.secret_store import create_secret_store
+from core.secret_store import create_secret_store, storage_hardening_warnings
 from core.subscriptions import LicenseService
 from core.users import UserService
 from database.engine import Database
@@ -96,6 +96,8 @@ async def main() -> None:
         sys.exit(f"Ошибка конфигурации ({type(error).__name__}). Нужны OWNER_TELEGRAM_ID и LICENSE_PEPPER; см. .env.example")
     if not config.telegram_bot_token:
         sys.exit("TG_BOT_TOKEN не задан.")
+    for warning in storage_hardening_warnings(config):
+        log.warning("Секреты: %s", warning)
     try:
         secret_store = create_secret_store(config)
     except (RuntimeError, ValueError) as error:

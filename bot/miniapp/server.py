@@ -787,21 +787,34 @@ def create_app(config: Config, service) -> web.Application:
             idempotency_key=request_id,
         ), status=202)
 
+    async def item_promotion_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"priority_status_id"}:
+            raise ValueError("invalid_promotion_preview")
+        status_id = body.get("priority_status_id")
+        if not isinstance(status_id, str) or not status_id or len(status_id) > 128:
+            raise ValueError("invalid_promotion_preview")
+        return web.json_response(await service.miniapp_promotion_preview(
+            current.telegram_id, request.match_info.get("item_id", ""), status_id
+        ))
+
     async def item_promotion_purchase(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if set(body) != {"priority_status_id", "request_id"}:
+        if set(body) != {"confirmation_token", "request_id"}:
             raise ValueError("invalid_promotion_purchase")
-        status_id = body.get("priority_status_id")
+        token = body.get("confirmation_token")
         request_id = body.get("request_id")
-        if (not isinstance(status_id, str) or not status_id or len(status_id) > 128
+        if (not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)
                 or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100):
             raise ValueError("invalid_promotion_purchase")
         return web.json_response(jobs.start(
             current.telegram_id, "promotion_purchase",
             lambda: service.miniapp_promotion_purchase(
-                current.telegram_id, request.match_info.get("item_id", ""), status_id, request_id
+                current.telegram_id, request.match_info.get("item_id", ""), token, request_id
             ),
             idempotency_key=request_id
         ), status=202)
@@ -1028,6 +1041,22 @@ def create_app(config: Config, service) -> web.Application:
     async def team_state(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(service.miniapp_team(current.telegram_id))
+
+    async def team_invites(request: web.Request) -> web.Response:
+        current = identity(request)
+        return web.json_response(service.miniapp_team_invites(current.telegram_id))
+
+    async def team_invite_respond(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        token = str(request.match_info.get("token", "")).strip()
+        if len(token) != 32 or any(ch not in "0123456789abcdef" for ch in token):
+            raise ValueError("invalid_team_invite_token")
+        body = await json_body(request)
+        if set(body) != {"accept"} or not isinstance(body.get("accept"), bool):
+            raise ValueError("invalid_team_invite_response")
+        return web.json_response(service.miniapp_team_invite_respond(
+            current.telegram_id, token, body["accept"]))
 
     async def team_add(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -1619,19 +1648,32 @@ def create_app(config: Config, service) -> web.Application:
             raise ValueError("invalid_kosell_quote") from None
         return web.json_response(await service.miniapp_plugin_kosell_quote(current.telegram_id, product_id, hours))
 
+    async def plugin_kosell_rent_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"product_id", "hours", "currency"}:
+            raise ValueError("invalid_kosell_rent_preview")
+        if (isinstance(body["product_id"], bool) or not isinstance(body["product_id"], int)
+                or isinstance(body["hours"], bool) or not isinstance(body["hours"], int)
+                or body["currency"] not in {"RUB", "USD"}):
+            raise ValueError("invalid_kosell_rent_preview")
+        return web.json_response(await service.miniapp_plugin_kosell_rent_preview(
+            current.telegram_id, body["product_id"], body["hours"], body["currency"]))
+
     async def plugin_kosell_rent(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if set(body) != {"product_id", "hours", "currency", "request_id"}:
+        if set(body) != {"confirmation_token", "request_id"}:
             raise ValueError("invalid_kosell_rent")
-        if (isinstance(body["product_id"], bool) or not isinstance(body["product_id"], int)
-                or isinstance(body["hours"], bool) or not isinstance(body["hours"], int)
-                or body["currency"] not in {"RUB", "USD"} or not is_uuid(body["request_id"])):
+        if (not isinstance(body["confirmation_token"], str)
+                or not re.fullmatch(r"[a-f0-9]{32}", body["confirmation_token"])
+                or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_rent")
         return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_rent",
-            lambda: service.miniapp_plugin_kosell_rent(current.telegram_id, body["product_id"], body["hours"],
-                                                       body["currency"], body["request_id"]),
+            lambda: service.miniapp_plugin_kosell_rent(current.telegram_id, body["confirmation_token"],
+                                                       body["request_id"]),
             idempotency_key=body["request_id"]), status=202)
 
     async def plugin_kosell_fulfillment_retry(request: web.Request) -> web.Response:
@@ -1818,20 +1860,32 @@ def create_app(config: Config, service) -> web.Application:
         return web.json_response(await service.miniapp_plugin_kosell_extend_quote(
             current.telegram_id, valid_rental_uid(request), hours))
 
+    async def plugin_kosell_extend_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request)
+        if set(body) != {"hours", "currency"}:
+            raise ValueError("invalid_kosell_extend_preview")
+        if (isinstance(body["hours"], bool) or not isinstance(body["hours"], int)
+                or body["currency"] not in {"RUB", "USD"}):
+            raise ValueError("invalid_kosell_extend_preview")
+        return web.json_response(await service.miniapp_plugin_kosell_extend_preview(
+            current.telegram_id, valid_rental_uid(request), body["hours"], body["currency"]))
+
     async def plugin_kosell_extend(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if set(body) != {"hours", "currency", "request_id"}:
+        if set(body) != {"confirmation_token", "request_id"}:
             raise ValueError("invalid_kosell_extend")
-        if (isinstance(body["hours"], bool) or not isinstance(body["hours"], int)
-                or body["currency"] not in {"RUB", "USD"} or not isinstance(body["request_id"], str)
+        if (not isinstance(body["confirmation_token"], str)
+                or not re.fullmatch(r"[a-f0-9]{32}", body["confirmation_token"])
                 or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_extend")
         rental_uid = valid_rental_uid(request)
         return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_extend",
-            lambda: service.miniapp_plugin_kosell_extend(current.telegram_id, rental_uid, body["hours"],
-                                                          body["currency"], body["request_id"]),
+            lambda: service.miniapp_plugin_kosell_extend(current.telegram_id, body["confirmation_token"],
+                                                          body["request_id"]),
             idempotency_key=body["request_id"]), status=202)
 
     async def plugin_kosell_terminate(request: web.Request) -> web.Response:
@@ -1857,11 +1911,13 @@ def create_app(config: Config, service) -> web.Application:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if set(body) != {"request_id"} or not isinstance(body.get("request_id"), str) or not is_uuid(body["request_id"]):
+        if (set(body) != {"request_id", "confirm"} or body.get("confirm") is not True
+                or not isinstance(body.get("request_id"), str) or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_rotate_password")
         rental_uid = valid_rental_uid(request)
         return web.json_response(jobs.start(current.telegram_id, "kosell_rotate_password",
-            lambda: service.miniapp_plugin_kosell_rotate_password(current.telegram_id, rental_uid, body["request_id"]),
+            lambda: service.miniapp_plugin_kosell_rotate_password(
+                current.telegram_id, rental_uid, body["request_id"], confirm=True),
             idempotency_key=body["request_id"]), status=202)
 
     async def plugin_kosell_full_logout_status(request: web.Request) -> web.Response:
@@ -2182,6 +2238,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/deals/{deal_id}/problem-templates", deal_problem_templates)
     app.router.add_post("/api/deals/{deal_id}/problem", deal_problem_report)
     app.router.add_get("/api/items/{item_id}/promotion-options", item_promotion_options)
+    app.router.add_post("/api/items/{item_id}/promotion/preview", item_promotion_preview)
     app.router.add_post("/api/items/{item_id}/promotion/purchase", item_promotion_purchase)
     app.router.add_get("/api/chats", chats)
     app.router.add_get("/api/chats/{chat_id}", chat_detail)
@@ -2201,6 +2258,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/accounts/key", account_key)
     app.router.add_post("/api/accounts/active", account_switch)
     app.router.add_get("/api/team", team_state)
+    app.router.add_get("/api/team/invites", team_invites)
+    app.router.add_post("/api/team/invites/{token}", team_invite_respond)
     app.router.add_post("/api/team", team_add)
     app.router.add_delete("/api/team/{member_id}", team_remove)
     app.router.add_get("/api/delivery", delivery_state)
@@ -2257,6 +2316,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/plugins/kosell/balance", plugin_kosell_balance)
     app.router.add_get("/api/plugins/kosell/catalog", plugin_kosell_catalog)
     app.router.add_get("/api/plugins/kosell/quote", plugin_kosell_quote)
+    app.router.add_post("/api/plugins/kosell/rent/preview", plugin_kosell_rent_preview)
     app.router.add_post("/api/plugins/kosell/rent", plugin_kosell_rent)
     app.router.add_post("/api/plugins/kosell/fulfillments/{deal_id}/retry", plugin_kosell_fulfillment_retry)
     app.router.add_get("/api/plugins/kosell/offline/status", plugin_kosell_offline_status)
@@ -2277,6 +2337,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/plugins/kosell/{rental_uid}/delivery", plugin_kosell_delivery)
     app.router.add_get("/api/plugins/kosell/{rental_uid}/credentials", plugin_kosell_credentials)
     app.router.add_get("/api/plugins/kosell/{rental_uid}/extend-quote", plugin_kosell_extend_quote)
+    app.router.add_post("/api/plugins/kosell/{rental_uid}/extend/preview", plugin_kosell_extend_preview)
     app.router.add_post("/api/plugins/kosell/{rental_uid}/extend", plugin_kosell_extend)
     app.router.add_post("/api/plugins/kosell/{rental_uid}/terminate", plugin_kosell_terminate)
     app.router.add_post("/api/plugins/kosell/{rental_uid}/guard", plugin_kosell_guard)
