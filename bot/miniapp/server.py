@@ -888,7 +888,9 @@ def create_app(config: Config, service) -> web.Application:
             current.telegram_id, request.match_info.get("chat_id", ""), image_bytes,
             image_mime, values.get("text", ""), values["request_id"],
         )
-        return web.json_response(result, status=202)
+        # 403 — явный отказ Playerok: отправки не было, клиент показывает причину.
+        status = 403 if result.get("status") == "refused" else 202
+        return web.json_response(result, status=status)
 
     async def chats(request: web.Request) -> web.Response:
         current = identity(request)
@@ -916,10 +918,13 @@ def create_app(config: Config, service) -> web.Application:
         if set(body) != {"text", "request_id"} or not isinstance(body.get("text"), str) \
                 or not isinstance(body.get("request_id"), str):
             raise ValueError("invalid_chat_message")
-        return web.json_response(await service.miniapp_chat_send(
+        result = await service.miniapp_chat_send(
             current.telegram_id, request.match_info.get("chat_id", ""),
             body["text"], body["request_id"], **recipient,
-        ), status=202)
+        )
+        # 403 — явный отказ Playerok: сообщения не было, клиент показывает причину.
+        status = 403 if result.get("status") == "refused" else 202
+        return web.json_response(result, status=status)
 
     async def chat_mark_read(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -1365,7 +1370,7 @@ def create_app(config: Config, service) -> web.Application:
                 filename = str(part.filename or "")[:180]
                 if not filename.lower().endswith(".xlsx"):
                     raise ValueError("xlsx_required")
-                payload = await part.read(decode=False)
+                payload = bytes(await part.read(decode=False))
                 if len(payload) > 5 * 1024 * 1024:
                     raise ValueError("upload_too_large")
         if mode not in {"create", "recreate"} or not payload:
