@@ -13,6 +13,8 @@ from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
 from bot.replies import Reply
 from core.connections import ClientAuthError, ClientError, ClientForbidden, ClientRateLimited, ConnectionNotFound
 from core.permissions import Feature
+from modules.auto_replies import MAX_REPLY
+from modules.chat_resolver import is_direct_chat
 from database.repository import iso
 from modules.playerok_compliance import review_text as review_playerok_text
 
@@ -288,17 +290,33 @@ class BuyerOpsMixin:
         if (not history or not connection or connection.status != "active"
                 or not connection.playerok_account_id or buyer_id == connection.playerok_account_id):
             raise PermissionError()
-        return ctx.user_id, connection.playerok_account_id, history
+        return ctx, connection.playerok_account_id, history
 
-    @staticmethod
-    def _direct_chat(chat, buyer_id, seller_id):
-        users = chat.get("user_ids") or []
-        return len(users) == 2 and set(users) == {buyer_id, seller_id}
+    async def miniapp_buyer_paid_reply(self, telegram_id: int, buyer_id: str, connection_id: int,
+                                      payload: dict | None = None) -> dict:
+        ctx, seller, _ = await self._crm_recipient(telegram_id, buyer_id, connection_id)
+        auto_ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.AUTOREPLY)
+        if (auto_ctx.user_id, auto_ctx.scope.connection_id) != (ctx.user_id, connection_id):
+            raise PermissionError()
+        if payload is not None:
+            text, enabled = payload.get("text"), payload.get("enabled")
+            if (set(payload) != {"connection_id", "text", "enabled"} or not isinstance(text, str)
+                    or len(text) > MAX_REPLY or "\x00" in text or type(enabled) is not bool):
+                raise ValueError("invalid_buyer_paid_reply")
+            text = text.strip()
+            if enabled and not text:
+                raise ValueError("buyer_paid_reply_text_required")
+            if enabled and review_playerok_text(text, kind="message")["blocking"]:
+                raise ValueError("buyer_paid_reply_policy")
+            await asyncio.to_thread(ctx.scope.save_buyer_paid_reply, seller, buyer_id, text, enabled)
+            await asyncio.to_thread(ctx.scope.log, "buyer_paid_reply_settings", "ok", f"enabled={enabled}")
+        rule = await asyncio.to_thread(ctx.scope.buyer_paid_reply, buyer_id)
+        return {"text": rule["text"], "enabled": bool(rule["enabled"])} if rule else {"text": "", "enabled": False}
 
     async def miniapp_buyer_conversation(self, telegram_id: int, buyer_id: str, connection_id: int) -> dict:
-        owner, seller, history = await self._crm_recipient(telegram_id, buyer_id, connection_id)
+        owner_ctx, seller, history = await self._crm_recipient(telegram_id, buyer_id, connection_id)
         ctx, cid, client = await self._api(telegram_id, Feature.NEW_MESSAGES)
-        if (ctx.user_id, cid) != (owner, connection_id):
+        if (ctx.user_id, cid) != (owner_ctx.user_id, connection_id):
             raise PermissionError()
         deal_id = history[0]["playerok_deal_id"]
         result = {"history": [{k: row[k] for k in ("item_name", "status", "occurred_at")} for row in history]}
@@ -310,7 +328,7 @@ class BuyerOpsMixin:
             if not chat_id:
                 page = await client.list_chats(first=20)
                 matches = [row["id"] for row in page["items"] if row.get("id")
-                           and self._direct_chat(row, buyer_id, seller)]
+                           and is_direct_chat(row, buyer_id, seller)]
                 if len(matches) != 1:
                     return result
                 chat_id = matches[0]
@@ -318,7 +336,7 @@ class BuyerOpsMixin:
         except (ClientError, TimeoutError):
             # Retain local history, never try another recipient after a failed lookup.
             return result
-        if chat.get("id") != chat_id or not self._direct_chat(chat, buyer_id, seller):
+        if chat.get("id") != chat_id or not is_direct_chat(chat, buyer_id, seller):
             return result
         result.update(chat_id=chat_id, texting_allowed=chat.get("texting_allowed") is True,
                       messages=[{"buyer": row["sender_id"] == buyer_id, "text": str(row["text"])[:2000]}
@@ -347,9 +365,9 @@ class BuyerOpsMixin:
         if chat.get("texting_allowed") is False:
             raise PermissionError("Playerok запретил отправку сообщений в этот чат.")
         if buyer_id is not None or connection_id is not None:
-            owner, seller, _ = await self._crm_recipient(telegram_id, buyer_id, connection_id)
-            if ((ctx.user_id, _connection_id) != (owner, connection_id)
-                    or chat.get("texting_allowed") is not True or not self._direct_chat(chat, buyer_id, seller)):
+            owner_ctx, seller, _ = await self._crm_recipient(telegram_id, buyer_id, connection_id)
+            if ((ctx.user_id, _connection_id) != (owner_ctx.user_id, connection_id)
+                    or chat.get("texting_allowed") is not True or not is_direct_chat(chat, buyer_id, seller)):
                 raise PermissionError()
         claimed = await asyncio.to_thread(ctx.scope.claim_event, "miniapp_chat_send", request_id)
         if not claimed:

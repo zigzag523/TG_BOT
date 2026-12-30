@@ -31,7 +31,8 @@ class ProfitModule(Protocol):
 
 class AutoRepliesModule(Protocol):
     async def handle_incoming(self, ctx: UserContext, client: PlayerokWritePort, message: dict[str, Any]) -> bool: ...
-    async def handle_paid(self, ctx: UserContext, client: PlayerokWritePort, deal: dict[str, Any]) -> str: ...
+    async def handle_paid(self, ctx: UserContext, client: PlayerokWritePort, deal: dict[str, Any],
+                          *, new_order: bool = False) -> str: ...
 
 
 class AutoDeliveryModule(Protocol):

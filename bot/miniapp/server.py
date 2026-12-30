@@ -408,6 +408,9 @@ def create_app(config: Config, service) -> web.Application:
             )
         except (ValueError, TypeError, QuantityItemError) as error:
             messages = {
+                "invalid_buyer_paid_reply": "Введите текст автоответа длиной до 1500 символов.",
+                "buyer_paid_reply_text_required": "Введите текст, чтобы включить автоответ.",
+                "buyer_paid_reply_policy": "Уберите внешние контакты, ссылки и предложения оплаты вне Playerok.",
                 "invalid_link": "Выберите свой товар и укажите ID или ссылку https://playerok.com/products/…",
                 "invalid_competitor": "Нужна активная публичная карточка другого продавца.",
                 "stale_preview": "Данные изменились или время истекло. Повторите проверку.",
@@ -714,6 +717,15 @@ def create_app(config: Config, service) -> web.Application:
         cid = int(request.query.get("connection_id", ""))
         return web.json_response(await service.miniapp_buyer_conversation(
             current.telegram_id, request.match_info["buyer_id"], cid))
+
+    async def buyer_paid_reply(request: web.Request) -> web.Response:
+        if request.method == "PATCH":
+            check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request) if request.method == "PATCH" else None
+        connection_id = body.get("connection_id") if body is not None else int(request.query.get("connection_id", ""))
+        return web.json_response(await service.miniapp_buyer_paid_reply(
+            current.telegram_id, request.match_info["buyer_id"], connection_id, body))
 
     async def buyer_profile(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -2161,6 +2173,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_delete("/api/auto-replies/{index}", auto_reply_rule_remove)
     app.router.add_get("/api/buyers", buyers)
     app.router.add_get("/api/buyers/{buyer_id}/conversation", buyer_conversation)
+    app.router.add_get("/api/buyers/{buyer_id}/paid-reply", buyer_paid_reply)
+    app.router.add_patch("/api/buyers/{buyer_id}/paid-reply", buyer_paid_reply)
     app.router.add_patch("/api/buyers/{buyer_id}", buyer_profile)
     app.router.add_get("/api/seller/account", seller_account)
     app.router.add_get("/api/seller/reviews", seller_reviews)

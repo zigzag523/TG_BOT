@@ -638,7 +638,8 @@ class ListenerManager:
                             paid_ctx = None
                         if paid_ctx is not None:
                             try:
-                                await self.auto_replies.handle_paid(paid_ctx, client, deal)
+                                # CRM overrides require a deal first recorded by this live callback.
+                                await self.auto_replies.handle_paid(paid_ctx, client, deal, new_order=result == "new")
                             except asyncio.CancelledError:
                                 raise
                             except Exception as error:  # noqa: BLE001

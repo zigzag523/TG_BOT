@@ -47,6 +47,7 @@ export async function loadBuyerCRM(append = false) {
         <textarea class="field" data-buyer-note rows="2" maxlength="500" placeholder="Заметка о покупателе">${esc(buyer.note || "")}</textarea>
         <div class="action-row"><button class="btn" data-buyer-save="${esc(buyer.buyer_id)}">Сохранить карточку</button>${state.bootstrap.dashboard.features.includes("new_messages") ? `<button class="btn btn-quiet" data-open-buyer-chat="${esc(buyer.buyer_id)}">История и ответ</button>` : ""}</div>
         <div data-conversation></div>
+        ${state.bootstrap.dashboard.features.includes("autoreply") ? `<div class="action-row"><button class="btn btn-quiet" data-open-buyer-paid-reply>Автоответ после оплаты</button></div><div data-buyer-paid-reply></div>` : ""}
       </article>`;
     }).join("");
     box.innerHTML = `<section class="panel"><div class="section-title">Покупатели: ваша база клиентов</div><p class="muted">Список собирается из покупателей в сделках текущего аккаунта. VIP, «Обычный» и «Внимание» — ваши группы для сортировки, теги и заметка видны только вам, а «Чёрный список» — личная метка, которая не блокирует покупателя на Playerok. Загружено ${number(state.buyers.length)} из ${number(state.buyersTotal)}; кнопка «Показать ещё 50» добавит следующую страницу. Рекомендация — подсказка по локальной истории.</p><div class="muted">Уникальных покупателей: ${number(state.buyers.length)} из ${number(state.buyersTotal)} · Сделок в истории: ${number(data.coverage?.deals_total)} · С найденным покупателем: ${number(data.coverage?.with_buyer)} · Без ID покупателя: ${number(data.coverage?.without_buyer)} · восстановлено ID за этот запрос: ${number(data.backfilled)}</div><div class="toolbar" style="margin-top:12px"><input id="buyer-search" class="field" type="search" maxlength="100" placeholder="Поиск по имени, нику, ID или заметке" value="${esc(state.buyerSearch)}"><select id="buyer-segment-filter" class="field select-field"><option value="all">Все сегменты</option><option value="vip">VIP</option><option value="regular">Обычные</option><option value="watch">Внимание</option><option value="blocked">Чёрный список</option></select><select id="buyer-sort" class="field select-field"><option value="spent">Сумма покупок</option><option value="sales">Количество покупок</option><option value="recent">Последняя активность</option><option value="average">Средний чек</option></select></div><div class="muted" id="buyer-filter-count"></div></section><div id="buyer-cards">${cards || `<div class="empty-state">Покупатели отображаются по уникальному Playerok ID. Старые сделки без ID учитываются отдельно в покрытии базы. Приватные контакты сюда не попадают.</div>`}</div>${state.buyerHasMore ? `<button id="buyers-more" class="btn btn-quiet">Показать ещё 50 покупателей</button>` : ""}<button id="buyers-refresh" class="btn btn-quiet">↻ Обновить покупателей</button>`;
@@ -110,8 +111,75 @@ export async function loadBuyerCRM(append = false) {
         .finally(() => { button.disabled = false; });
     }));
     document.getElementById("buyers-refresh").addEventListener("click", () => loadBuyerCRM(false));
+    box.querySelectorAll("[data-open-buyer-paid-reply]").forEach((button) => button.addEventListener("click", async () => {
+      const card = button.closest("[data-buyer-card]");
+      const panel = card.querySelector("[data-buyer-paid-reply]");
+      const field = panel.querySelector("textarea");
+      if (field) { field.focus(); return; }
+      button.disabled = true;
+      try {
+        await openBuyerPaidReply(panel, card.dataset.buyerCard, data.connection_id);
+      } finally {
+        button.disabled = false;
+      }
+    }));
     document.getElementById("buyers-more")?.addEventListener("click", (event) => { event.currentTarget.disabled = true; loadBuyerCRM(true); });
   } catch (error) { showError(box, error.message); }
+}
+
+async function openBuyerPaidReply(box, buyer, connection) {
+  const url = `/api/buyers/${encodeURIComponent(buyer)}/paid-reply`;
+  box.textContent = "Загружаем автоответ…";
+  try {
+    const rule = await api(`${url}?connection_id=${encodeURIComponent(connection)}`);
+    box.innerHTML = `
+      <p class="muted">Только для этого покупателя в текущем аккаунте. После новой оплаты личный текст заменит общий автоответ. Если выключить личный ответ, снова действуют общие настройки.</p>
+      <label class="item-select"><input type="checkbox"> Включить личный автоответ</label>
+      <textarea class="field" aria-label="Текст личного автоответа" rows="3" maxlength="1500" placeholder="Текст сообщения после оплаты"></textarea>
+      <div class="action-row"><button class="btn btn-quiet" data-preview>Предпросмотр</button><button class="btn" data-save>Сохранить автоответ</button></div>
+      <div data-preview-text class="preview-copy" style="white-space:pre-wrap" aria-live="polite" hidden></div>
+      <p data-status class="muted" role="status"></p>`;
+    const field = box.querySelector("textarea");
+    const enabled = box.querySelector("input");
+    const preview = box.querySelector("[data-preview-text]");
+    const status = box.querySelector("[data-status]");
+    const save = box.querySelector("[data-save]");
+    field.value = rule.text;
+    enabled.checked = rule.enabled;
+    const showSaved = () => {
+      status.textContent = enabled.checked ? "Личный автоответ включён." : "Действуют общие настройки автоответа.";
+    };
+    showSaved();
+    const edit = () => {
+      preview.hidden = true;
+      status.textContent = "Есть несохранённые изменения.";
+    };
+    field.addEventListener("input", edit);
+    enabled.addEventListener("change", edit);
+    box.querySelector("[data-preview]").addEventListener("click", () => {
+      preview.textContent = field.value.trim() || "Введите текст автоответа.";
+      preview.hidden = false;
+    });
+    save.addEventListener("click", async () => {
+      save.disabled = enabled.disabled = field.disabled = true;
+      try {
+        const saved = await api(url, {
+          method: "PATCH",
+          body: { connection_id: connection, text: field.value.trim(), enabled: enabled.checked },
+        });
+        field.value = saved.text;
+        enabled.checked = saved.enabled;
+        preview.hidden = true;
+        showSaved();
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        save.disabled = enabled.disabled = field.disabled = false;
+      }
+    });
+  } catch (error) {
+    box.textContent = error.message;
+  }
 }
 
 export async function openBuyerConversation(box, buyer, connection) {

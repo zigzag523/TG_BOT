@@ -363,6 +363,28 @@ class ScopeDealsMixin:
             ).fetchone()
         return self._buyer_profile_row(row) if row else None
 
+    def buyer_paid_reply(self, buyer_id: str) -> dict | None:
+        with self._db.tx(write=False) as c:
+            row = c.execute(
+                "SELECT r.text,r.enabled,r.updated_at,r.seller_id FROM buyer_paid_replies r "
+                "JOIN playerok_connections pc ON pc.id=r.connection_id AND pc.user_id=r.user_id "
+                "AND pc.playerok_account_id=r.seller_id AND pc.connection_status='active' "
+                "WHERE r.user_id=? AND r.connection_id=? AND r.buyer_id=?",
+                (self.user_id, self.connection_id, buyer_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def save_buyer_paid_reply(self, seller_id: str, buyer_id: str, text: str, enabled: bool) -> None:
+        with self._db.tx() as c:
+            c.execute(
+                "INSERT INTO buyer_paid_replies(user_id,connection_id,seller_id,buyer_id,text,enabled,updated_at) "
+                "VALUES (?,?,?,?,?,?,?) ON CONFLICT(user_id,connection_id,seller_id,buyer_id) "
+                "DO UPDATE SET text=excluded.text,enabled=excluded.enabled,updated_at=excluded.updated_at "
+                "WHERE buyer_paid_replies.text<>excluded.text OR buyer_paid_replies.enabled<>excluded.enabled",
+                (self.user_id, self.connection_id, seller_id, buyer_id, text, enabled,
+                 self._repo.clock().isoformat()),
+            )
+
     def buyer_profile_save(self, buyer_id: str, segment: str, tags: list[str], note: str) -> dict | None:
         buyer = normalize_buyer_id(buyer_id) or ""
         segment = str(segment or "regular").strip().lower()
