@@ -39,7 +39,9 @@ class ScopeDealsMixin:
         buyer = normalize_buyer_id(buyer_id)
         ts = self._now()
         paid_source = _normalise_event_time(paid_at) if category in ("active", "success") else None
-        paid = paid_source or (ts if category in ("active", "success") and not historical else None)
+        # Без доказанного timestamp оплаты не подставляем время импорта/создания:
+        # такой оплата неизвестна и не попадает в дедлайны/доход.
+        paid = paid_source
         paid_verified = bool(paid_source)
         success = _normalise_event_time(success_at) if category == "success" else None
         if category == "success" and not historical and success is None:

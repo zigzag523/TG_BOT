@@ -38,9 +38,14 @@ def ingest_deal(scope: UserScope, deal: dict, *, historical: bool = False) -> st
     """Исходящие сделки -> БД; у истории неизвестное время возврата не подменяется временем импорта."""
     if deal.get("direction") != "OUT":
         return "ignored"
+    # Оплата: только явный paid_at; для PAID без него берём завершение сделки
+    # (completedAt), но не created_at — иначе дедлайн считается от даты создания.
+    paid_at = deal.get("paid_at")
+    if paid_at is None and deal.get("status") == "PAID":
+        paid_at = deal.get("completed_at")
     result = scope.record_deal(
         deal.get("id"), deal.get("status"), deal.get("item_name", ""), deal.get("item_price"),
-        item_id=deal.get("item_id"), success_at=deal.get("completed_at"), paid_at=deal.get("paid_at") or deal.get("created_at"),
+        item_id=deal.get("item_id"), success_at=deal.get("completed_at"), paid_at=paid_at,
         refund_at=deal.get("refund_at"), cancel_at=deal.get("cancel_at"), historical=historical,
         buyer_id=deal.get("buyer_id"),
     )
