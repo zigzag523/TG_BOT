@@ -122,6 +122,8 @@ class ConnectionManager:
         try:
             if hasattr(candidate, "priority"):
                 candidate.priority = ctx.plan.rank if ctx.plan else 0
+            if hasattr(candidate, "lane"):
+                candidate.lane = ctx.user_id
             account_id = await asyncio.wait_for(candidate.whoami(), timeout)
             if not account_id:
                 raise ClientTransientError()
@@ -218,6 +220,8 @@ class ConnectionManager:
                     client = await asyncio.wait_for(self.factory.create(secret), timeout)
                     if hasattr(client, "priority"):       # приоритет очереди запросов = ранг тарифа (запросов не больше)
                         client.priority = ctx.plan.rank if ctx.plan else 0
+                    if hasattr(client, "lane"):
+                        client.lane = ctx.user_id        # честная round-robin очередь между продавцами
 
                     account_id = await asyncio.wait_for(client.whoami(), timeout)
                     if conn.playerok_account_id and str(conn.playerok_account_id) != str(account_id):
