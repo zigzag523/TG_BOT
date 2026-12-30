@@ -55,6 +55,7 @@ from modules.pricing import PricingService
 from modules.automation import AutomationRunner
 from modules.event_workflows import EventWorkflowRunner
 from core.scheduler import PeriodicScheduler
+from core.bg_recovery import recover_connections
 from modules.notifications import EventNotifier
 from modules.relist import RelistService
 from modules.recovery import RecoveryService
@@ -253,35 +254,12 @@ async def main() -> None:
             ctx = ctx or c
         return ctx.for_connection(connection_id) if ctx is not None and connection_id is not None else ctx
 
-    async def recovery_once(*, startup: bool = False) -> int:
+    async def recovery_once(*, startup: bool = False, deadline_seconds: float | None = None) -> int:
         """Восстанавливает незавершённые операции отдельно в каждом доступном UserScope."""
-        recovered = 0
-        recovery_features = (Feature.EDIT_ITEMS, Feature.RELIST_EXPIRED,
-                             Feature.RECREATE_ITEMS, Feature.AUTO_DELIVERY)
-        for connection_id, _user_id, telegram_id in repo.list_retryable_connections():
-            ctx = None
-            for feature in recovery_features:
-                try:
-                    ctx = perms.authorize(telegram_id, feature, audit=False).for_connection(connection_id)
-                    break
-                except AccessDenied:
-                    continue
-            if ctx is None or not any(feature in ctx.enabled_features for feature in recovery_features):
-                continue
-            try:
-                client = await manager.get_client(ctx, connection_id)
-                report = await recovery.recover(ctx, client, startup=startup)
-                if report.get("status") == "busy":
-                    continue
-                recovered += 1
-                if report.get("errors"):
-                    log.warning("operation recovery partial user_id=%s connection_id=%s errors=%d",
-                                ctx.user_id, connection_id, len(report["errors"]))
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # noqa: BLE001
-                log.warning("operation recovery failed connection_id=%s: %s", connection_id, type(error).__name__)
-        return recovered
+        return await recover_connections(
+            repo, perms, manager, recovery, startup=startup,
+            concurrency=2, deadline_seconds=deadline_seconds,
+        )
 
     async def automation_once() -> None:
         for connection_id, _user_id, telegram_id in repo.list_retryable_connections():
@@ -503,8 +481,11 @@ async def main() -> None:
     scheduler.add("deal_deadlines", 300, deal_deadlines_once, run_immediately=True)
     scheduler.add("buyer_silence_reminders", 60, buyer_reminders_once)
     scheduler.add("seller_radar", 180, seller_radar_once, run_immediately=True)
-    startup_recovered = await recovery_once(startup=True)
-    log.info("Восстановление после старта проверило подключений: %d", startup_recovered)
+    # Восстановление после старта идёт в фоне: медленный/недоступный Playerok
+    # не должен задерживать polling и ответы Telegram/Mini App.
+    startup_recovery_task: asyncio.Task | None = asyncio.create_task(
+        recovery_once(startup=True, deadline_seconds=60.0), name="startup-recovery",
+    )
     log.info("Слушателей запущено: %d", await listeners.start_all())
     scheduler.start()
     log.info("Старт. Версия: %s; владелец: %s; демо-режим: %s", BOT_VERSION, config.owner_telegram_id, config.mock_mode)
@@ -569,6 +550,9 @@ async def main() -> None:
             ),
         )
     finally:
+        if startup_recovery_task is not None and not startup_recovery_task.done():
+            startup_recovery_task.cancel()
+            await asyncio.gather(startup_recovery_task, return_exceptions=True)
         if miniapp_ready_task is not None:
             miniapp_ready_task.cancel()
             await asyncio.gather(miniapp_ready_task, return_exceptions=True)
