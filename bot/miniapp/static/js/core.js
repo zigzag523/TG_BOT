@@ -32,9 +32,9 @@ if (tg) {
   try {
     tg.ready();
     tg.expand();
-    tg.setHeaderColor("#0b1220");
-    tg.setBackgroundColor("#0b1220");
-    if (typeof tg.setBottomBarColor === "function") tg.setBottomBarColor("#0b1220");
+    tg.setHeaderColor("#080b14");
+    tg.setBackgroundColor("#080b14");
+    if (typeof tg.setBottomBarColor === "function") tg.setBottomBarColor("#080b14");
   } catch (_) { /* Older Telegram clients may not expose every cosmetic method. */ }
 }
 
@@ -240,7 +240,7 @@ export function closeMoreMenu() {
 
 export function setActiveNav(name) {
   state.active = name;
-  const primary = ["home", "items", "operations", "analytics", "crm"];
+  const primary = ["home", "items", "crm", "analytics"];
   document.querySelectorAll("[data-view]").forEach((button) => {
     const active = button.dataset.view === name;
     button.classList.toggle("active", active);

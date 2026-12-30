@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#0b1220">
+  <meta name="theme-color" content="#080b14">
   <meta name="description" content="Рабочее пространство продавца Playerok">
   <title>Playerok Assistant · Рабочее пространство продавца</title>
   <link rel="preconnect" href="https://telegram.org">
-  <link rel="stylesheet" href="/static/styles.css?v=146">
+  <link rel="stylesheet" href="/static/styles.css?v=147">
   <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
-  <script type="module" src="/static/app.js?v=141"></script>
+  <script type="module" src="/static/app.js?v=142"></script>
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -75,24 +75,27 @@
 
     <nav class="bottom-nav" aria-label="Основная навигация">
       <button class="nav-item active" type="button" data-view="home" aria-current="page"><span class="nav-icon" aria-hidden="true">⌂</span><span>Обзор</span></button>
-      <button class="nav-item" type="button" data-view="items"><span class="nav-icon" aria-hidden="true">▦</span><span>Товары</span></button>
-      <button class="nav-item" type="button" data-view="operations"><span class="nav-icon" aria-hidden="true">⌘</span><span>Авто</span></button>
-      <button class="nav-item" type="button" data-view="crm"><span class="nav-icon" aria-hidden="true">◷</span><span>Клиенты</span></button>
+      <button class="nav-item" type="button" data-view="items"><span class="nav-icon" aria-hidden="true">▦</span><span>Мои товары</span></button>
+      <button class="nav-item" type="button" data-view="crm"><span class="nav-icon" aria-hidden="true">◷</span><span>Клиенты и чаты</span></button>
       <button class="nav-item" type="button" data-view="analytics"><span class="nav-icon" aria-hidden="true">▤</span><span>Аналитика</span></button>
       <button class="nav-item nav-more" type="button" data-more-toggle aria-expanded="false" aria-haspopup="dialog" aria-controls="more-menu"><span class="nav-icon" aria-hidden="true">•••</span><span>Ещё</span></button>
     </nav>
 
     <div id="more-backdrop" class="more-backdrop" aria-hidden="true"></div>
-    <section id="more-menu" class="more-menu" role="dialog" aria-label="Дополнительные разделы" aria-hidden="true">
+    <section id="more-menu" class="more-menu" role="dialog" aria-label="Все разделы" aria-hidden="true">
       <div class="more-menu-handle" aria-hidden="true"></div>
       <div class="more-menu-header">
-        <div><strong id="more-menu-title">Другие разделы</strong><span>Дополнительные инструменты магазина</span></div>
+        <div><strong id="more-menu-title">Все разделы</strong><span>Инструменты, финансы и подключения</span></div>
         <button type="button" class="more-close" data-more-close aria-label="Закрыть меню">×</button>
       </div>
+      <div class="more-caption">Работа</div>
+      <button class="more-link" type="button" data-view="operations"><span class="more-link-icon" aria-hidden="true">⌘</span><span><strong>Автоматизации</strong><small>Состояние операций, цены и очередь задач</small></span></button>
       <button class="more-link" type="button" data-view="delivery"><span class="more-link-icon" aria-hidden="true">⇧</span><span><strong>Автовыдача</strong><small>Шаблоны и склад товаров</small></span></button>
       <button class="more-link" type="button" data-view="tools"><span class="more-link-icon" aria-hidden="true">⚖</span><span><strong>Помощники продавца</strong><small>Сроки, калькуляторы и проверка текста</small></span></button>
+      <div class="more-caption">Деньги и рынок</div>
       <button class="more-link" type="button" data-view="wallet" data-wallet-link hidden><span class="more-link-icon" aria-hidden="true">₽</span><span><strong>Кошелёк</strong><small>Пополнения, списания и комиссии</small></span></button>
       <button class="more-link" type="button" data-view="competitors"><span class="more-link-icon" aria-hidden="true">↗</span><span><strong>Конкуренты</strong><small>Мониторинг цен и рекомендации</small></span></button>
+      <div class="more-caption">Подключения</div>
       <button class="more-link" type="button" data-view="plugins"><span class="more-link-icon" aria-hidden="true">⌬</span><span><strong>Поставщики и плагины</strong><small>Внешние каталоги и интеграции</small></span></button>
       <button class="more-link" type="button" data-view="account"><span class="more-link-icon" aria-hidden="true">◉</span><span><strong>Аккаунт и настройки</strong><small>Подключения, тариф и уведомления</small></span></button>
     </section>
