@@ -231,7 +231,7 @@ async def main() -> None:
     async def owner_delivery_once() -> None:
         nonlocal owner_delivery_access_error
         try:
-            ctx = perms.authorize_basic(config.owner_telegram_id)
+            ctx = await asyncio.to_thread(perms.authorize_basic, config.owner_telegram_id)
         except AccessDenied as error:
             # Не превращаем ожидаемый отказ по статусу аккаунта в traceback scheduler.
             # Логируем только смену причины, а blocked по-прежнему запрещает задачу.
@@ -243,8 +243,8 @@ async def main() -> None:
         if ctx.scope.list_connections():
             await delivery.retry_due(ctx, await manager.get_client(ctx))
 
-    def bg_ctx(telegram_id: int, *features: Feature, connection_id: int | None = None) -> UserContext | None:
-        """Фоновая проверка: отказ по тарифу/фиче — штатный пропуск без лога и ERROR."""
+    def bg_ctx_sync(telegram_id: int, *features: Feature, connection_id: int | None = None) -> UserContext | None:
+        """Синхронная часть фоновой проверки; в event loop вызывается через asyncio.to_thread."""
         ctx: UserContext | None = None
         for feature in features:
             try:
@@ -253,6 +253,10 @@ async def main() -> None:
                 return None
             ctx = ctx or c
         return ctx.for_connection(connection_id) if ctx is not None and connection_id is not None else ctx
+
+    async def bg_ctx(telegram_id: int, *features: Feature, connection_id: int | None = None) -> UserContext | None:
+        """Фоновая проверка без блокировки event loop: отказ по тарифу — штатный пропуск."""
+        return await asyncio.to_thread(bg_ctx_sync, telegram_id, *features, connection_id=connection_id)
 
     async def recovery_once(*, startup: bool = False, deadline_seconds: float | None = None) -> int:
         """Восстанавливает незавершённые операции отдельно в каждом доступном UserScope."""
@@ -264,7 +268,7 @@ async def main() -> None:
     async def automation_once() -> None:
         for connection_id, _user_id, telegram_id in repo.list_retryable_connections():
             try:
-                ctx = bg_ctx(telegram_id, Feature.AUTOMATION_REPEAT, Feature.RELIST_EXPIRED, connection_id=connection_id)
+                ctx = await bg_ctx(telegram_id, Feature.AUTOMATION_REPEAT, Feature.RELIST_EXPIRED, connection_id=connection_id)
                 if ctx is None:
                     continue
                 client = await manager.get_client(ctx, connection_id)
@@ -277,7 +281,7 @@ async def main() -> None:
     async def workflow_actions_once() -> None:
         for connection_id, _user_id, telegram_id in repo.list_retryable_connections():
             try:
-                ctx = bg_ctx(telegram_id, Feature.AUTOMATION_REPEAT, connection_id=connection_id)
+                ctx = await bg_ctx(telegram_id, Feature.AUTOMATION_REPEAT, connection_id=connection_id)
                 if ctx is not None:
                     await event_workflows.run_due_actions(ctx)
             except asyncio.CancelledError:
@@ -288,7 +292,7 @@ async def main() -> None:
     async def pricing_once() -> None:
         for connection_id, _user_id, telegram_id in repo.list_retryable_connections():
             try:
-                ctx = bg_ctx(telegram_id, Feature.EDIT_ITEMS, connection_id=connection_id)
+                ctx = await bg_ctx(telegram_id, Feature.EDIT_ITEMS, connection_id=connection_id)
                 if ctx is None:
                     continue
                 await pricing.run_due(ctx, await manager.get_client(ctx, connection_id))
@@ -300,7 +304,7 @@ async def main() -> None:
     async def recreate_auto_once() -> None:
         for connection_id, _user_id, telegram_id in repo.list_retryable_connections():
             try:
-                ctx = bg_ctx(telegram_id, Feature.RECREATE_ITEMS, Feature.AUTOMATION_REPEAT, connection_id=connection_id)
+                ctx = await bg_ctx(telegram_id, Feature.RECREATE_ITEMS, Feature.AUTOMATION_REPEAT, connection_id=connection_id)
                 if ctx is not None and await recreate_schedule.is_active(ctx):   # клиент Playerok создаём только при наличии задачи
                     await recreate_schedule.run_due(ctx, await manager.get_client(ctx, connection_id))
             except asyncio.CancelledError:
@@ -312,7 +316,7 @@ async def main() -> None:
         from modules.statistics import _timezone_for
         for connection_id, _user_id, telegram_id in repo.list_retryable_connections():
             try:
-                ctx = bg_ctx(telegram_id, Feature.EXCEL_IMPORT_LISTING, connection_id=connection_id)
+                ctx = await bg_ctx(telegram_id, Feature.EXCEL_IMPORT_LISTING, connection_id=connection_id)
                 if ctx is None or not await listing_schedule.has_active(ctx, connection_id):
                     continue
                 tz, _tz_name = _timezone_for(ctx.scope)
@@ -339,7 +343,7 @@ async def main() -> None:
         from datetime import timezone
         for connection_id, _user_id, telegram_id in repo.list_retryable_connections():
             try:
-                ctx = bg_ctx(telegram_id, Feature.NEW_SALES, connection_id=connection_id)
+                ctx = await bg_ctx(telegram_id, Feature.NEW_SALES, connection_id=connection_id)
                 if ctx is None:
                     continue
                 settings = await asyncio.to_thread(ctx.scope.get_settings)
@@ -382,7 +386,7 @@ async def main() -> None:
         """Одно напоминание покупателю после настроенного продавцом интервала ожидания."""
         for connection_id, _user_id, telegram_id in repo.list_retryable_connections():
             try:
-                ctx = bg_ctx(telegram_id, Feature.AUTOREPLY, connection_id=connection_id)
+                ctx = await bg_ctx(telegram_id, Feature.AUTOREPLY, connection_id=connection_id)
                 if ctx is None:
                     continue
                 settings = await asyncio.to_thread(ctx.scope.get_settings)
@@ -414,7 +418,7 @@ async def main() -> None:
     async def digest_once() -> None:
         for connection_id, _user_id, telegram_id in repo.list_retryable_connections():
             try:
-                ctx = perms.authorize_basic(telegram_id).for_connection(connection_id)
+                ctx = (await asyncio.to_thread(perms.authorize_basic, telegram_id)).for_connection(connection_id)
                 await digest.send_if_due(ctx, lambda c=ctx, cid=connection_id: manager.get_client(c, cid))
             except asyncio.CancelledError:
                 raise
@@ -438,7 +442,7 @@ async def main() -> None:
         """Периодически сканирует локальные инциденты и отправляет только новые уведомления."""
         for connection_id, _user_id, telegram_id in repo.list_retryable_connections():
             try:
-                ctx = bg_ctx(telegram_id, Feature.OPERATIONS_HEALTH, connection_id=connection_id)
+                ctx = await bg_ctx(telegram_id, Feature.OPERATIONS_HEALTH, connection_id=connection_id)
                 if ctx is None:
                     continue
                 from modules.operations_health import OperationsHealthService

@@ -105,7 +105,7 @@ class ListenerManager:
     async def ensure_running(self, ctx: UserContext) -> bool:
         """Запускает слушатель, если он не работает (упал/не стартовал); вызывается при открытии статистики."""
         rows = [c for c in await asyncio.to_thread(ctx.scope.list_connections) if c.status in ("pending", "active", "error")]
-        if not rows or not self.perms.has_access(ctx.user_id):
+        if not rows or not await asyncio.to_thread(self.perms.has_access, ctx.user_id):
             return False
         for row in rows:                              # слушатель нужен каждому аккаунту, а не только активному
             await self.start(ctx, row.id)
@@ -155,12 +155,13 @@ class ListenerManager:
     async def start_all(self) -> int:
         """При запуске бота: слушатели для всех подключений с действующим доступом."""
         started = 0
-        for connection_id, user_id, telegram_id in self.repo.list_retryable_connections():
+        rows = await asyncio.to_thread(self.repo.list_retryable_connections)
+        for connection_id, user_id, telegram_id in rows:
             try:
-                ctx = self.perms.authorize_basic(telegram_id)
+                ctx = await asyncio.to_thread(self.perms.authorize_basic, telegram_id)
             except Exception:   # noqa: BLE001 — заблокирован/удалён
                 continue
-            if self.perms.has_access(user_id) and await self.start(ctx, connection_id):
+            if await asyncio.to_thread(self.perms.has_access, user_id) and await self.start(ctx, connection_id):
                 started += 1
         return started
 
@@ -183,8 +184,10 @@ class ListenerManager:
 
     async def sweep(self) -> list[int]:
         """Останавливает слушатели тех, у кого закончилась подписка или кто заблокирован."""
-        stopped = [(cid, entry[2].user_id) for cid, entry in list(self._tasks.items())
-                   if not self.perms.has_access(entry[2].user_id)]
+        stopped = []
+        for cid, entry in list(self._tasks.items()):
+            if not await asyncio.to_thread(self.perms.has_access, entry[2].user_id):
+                stopped.append((cid, entry[2].user_id))
         for connection_id, _user_id in stopped:
             await self.stop_connection(connection_id)
         return [user_id for _cid, user_id in stopped]
@@ -687,7 +690,7 @@ class ListenerManager:
 
     async def _run(self, ctx: UserContext, connection_id: int) -> None:
         delay = FIRST_DELAY
-        while self.perms.has_access(ctx.user_id):
+        while await asyncio.to_thread(self.perms.has_access, ctx.user_id):
             started = self._clock()
             try:
                 client = await self.connections.get_client(ctx, connection_id)

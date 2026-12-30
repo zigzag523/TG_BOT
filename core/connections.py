@@ -336,7 +336,7 @@ class ConnectionManager:
         """Закрывает клиентов тех, у кого закончилась подписка или кто заблокирован."""
         closed: list[int] = []
         for connection_id, (user_id, _client) in list(self._clients.items()):
-            if not perms.has_access(user_id):
+            if not await asyncio.to_thread(perms.has_access, user_id):
                 async with self._lock(connection_id):
                     await self._drop(connection_id)
                 closed.append(user_id)
