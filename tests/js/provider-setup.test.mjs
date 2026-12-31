@@ -4,7 +4,7 @@ globalThis.document = { getElementById: () => ({}) };
 globalThis.window = { Telegram: { WebApp: { initData: "mock" } },
   localStorage: { getItem: () => null, setItem() {} }, setTimeout, clearTimeout };
 const { state } = await import("../../bot/miniapp/static/js/core.js?v=202");
-const { partnerControls, partnerSetupStatus, bindPartners } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=208");
+const { partnerControls, partnerSetupStatus, bindPartners } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=217");
 test("supplier setup distinguishes stored credentials, unverified catalog, stale snapshot and success", async () => {
   const now = Date.now();
   const game = "PUBG Mobile";

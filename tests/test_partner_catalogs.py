@@ -4,11 +4,13 @@ import hmac
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
 from bot.services.plugin_ops import PluginOpsMixin
+from modules.comparison_refresh import _source
+from modules.partner_catalogs import _cache_key, _row, scoped_key, snapshot
 from modules.provider_comparison import compare_cached_provider_catalogs
 from tests.base import Base, OWNER
 
@@ -114,6 +116,88 @@ class PartnerCatalogTests(Base):
             return calls, None, card
         group, = result["groups"]
         return calls, group, next(row for row in group["offers"] if row["provider"] == name)
+
+    def test_partner_snapshots_per_game_keep_shared_cooldown(self):
+        scope = self.service._plugin_ctx(OWNER).scope
+        provider = "ogpixelpay"
+        key = scoped_key(scope, provider)
+        scope.save_plugin_connection(key, "a" * 32)
+        connection = scope.get_plugin_connection(key)
+        latest_key = _cache_key(key, connection)
+        first, second = self.game, "Mobile Legends"
+        first_row = _row("uc60", first, "60 UC", "0.98", "USD", True, "GLOBAL", "mobile",
+                         "direct_topup", preview=True)
+        second_row = _row("dia86", second, "86 Diamonds", "1.2", "USD", True, "GLOBAL", "mobile",
+                          "direct_topup", preview=True)
+        # Start from a legacy single-game store; migrating must preserve its timestamp.
+        first_payload = {"game": first, "rows": [first_row]}
+        scope.save_provider_catalog_cache(latest_key, first_payload)
+
+        def age_latest():
+            with self.db.tx() as c:
+                c.execute("UPDATE provider_catalog_cache SET last_attempt_at='2020-01-01T00:00:00+00:00' "
+                          "WHERE provider_key=?", (latest_key,))
+
+        def refresh(game):
+            return asyncio.run(self.service.miniapp_comparison_catalog(OWNER, {
+                "provider": provider, "game": game, "action": "refresh", "shop": "0",
+            }))
+
+        legacy = snapshot(scope, key, first)[1]
+        self.assertEqual(legacy["payload"], first_payload)
+        reader = AsyncMock(side_effect=[[second_row], ValueError("mock unavailable")])
+        with patch.dict("modules.partner_catalogs._READERS", {provider: reader}):
+            with self.assertRaisesRegex(ValueError, "минут"):
+                refresh(second)
+            reader.assert_not_awaited()
+            age_latest()
+            self.assertEqual(refresh(second), {"count": 1})
+            before = snapshot(scope, key, first)[1]
+            self.assertEqual(before["last_success_at"], legacy["last_success_at"])
+            self.assertEqual(before["payload"], first_payload)
+            for game in (second, first):
+                result = self.service.miniapp_plugin_provider_comparison(OWNER, game)
+                self.assertTrue(result["stats"]["OGPixelPay"]["loaded"])
+                self.assertEqual(result["stats"]["OGPixelPay"]["snapshot_game"], game)
+            self.assertEqual(reader.await_count, 1)
+            ctx = self.service._plugin_ctx(OWNER)
+            self.assertEqual(asyncio.run(_source(self.service, OWNER, ctx, provider,
+                                                {"game": first}, {})), "cached")
+            self.assertEqual(reader.await_count, 1)
+            with self.assertRaisesRegex(ValueError, "минут"):
+                refresh(first)
+            age_latest()
+            with self.assertRaisesRegex(ValueError, "Каталог недоступен"):
+                refresh(second)
+            self.assertEqual(snapshot(scope, key, first)[1], before)
+            failed = snapshot(scope, key, second)[1]
+            self.assertEqual(failed["sync_status"], "error")
+            self.assertEqual(failed["payload"]["rows"], [second_row])
+            self.assertEqual(reader.await_count, 2)
+
+        ctx = self.service._plugin_ctx(OWNER).for_connection(99)
+        other_key = scoped_key(ctx.scope, provider)
+        ctx.scope.save_plugin_connection(other_key, "a" * 32)
+        self.assertEqual(snapshot(ctx.scope, other_key, first)[1], {})
+        scope.save_plugin_connection(key, "b" * 32)
+        self.assertEqual(snapshot(scope, key, first)[1], {})
+        self.assertEqual(snapshot(scope, key, second)[1], {})
+
+    def test_gamesdrop_expired_quote_not_reported_cached(self):
+        ctx = self.service._plugin_ctx(OWNER)
+        provider = "gamesdrop"
+        key = scoped_key(ctx.scope, provider)
+        ctx.scope.save_plugin_connection(key, "a" * 32)
+        cache_key = _cache_key(key, ctx.scope.get_plugin_connection(key))
+        with patch("modules.comparison_refresh.manage_catalog", new_callable=AsyncMock) as reader:
+            for expires, status in ((self.now - timedelta(seconds=1), "limited"),
+                                    (self.now + timedelta(seconds=45), "cached")):
+                ctx.scope.save_provider_catalog_cache(cache_key, {
+                    "game": self.game, "rows": [{"expires": expires.isoformat(), "preview": False}],
+                })
+                self.assertEqual(asyncio.run(_source(self.service, OWNER, ctx, provider,
+                                                    {"game": self.game}, {})), status)
+            reader.assert_not_awaited()
 
     def test_ogpixelpay_debit_without_delivery_is_preview(self):
         calls, group, offer = self.exercise("ogpixelpay", "OGPixelPay", [
