@@ -122,9 +122,8 @@ class TestMiniAppStage79Builder(unittest.IsolatedAsyncioTestCase):
 
 
 class TestMiniAppStage79Persistence(Base):
-    def test_confirm_persists_rule_through_listing_schedule_and_secret_store(self):
+    def test_confirm_cannot_persist_rule_or_secret(self):
         import asyncio
-        import json
 
         self.give(A, Plan.ULTRA)
         connection_id = self.connect_test_account(A, "stage79-account")
@@ -162,14 +161,7 @@ class TestMiniAppStage79Persistence(Base):
             "obtaining_id": "method-1", "price": 275, "quantity": 2,
             "description": "Created from Mini App", "publish": False,
         }))
-        saved = asyncio.run(service.miniapp_listing_confirm(A, preview["confirmation_token"]))
-        self.assertTrue(saved["created"])
-        tasks = self.repo.scope(ctx.user_id, connection_id).list_tasks()
-        task = next(task for task in tasks if task.task_type == "listing_rule")
-        self.assertEqual(task.settings["rule_key"], "panel-rule")
-        self.assertNotIn("Created from Mini App", str(task.settings))
-        self.assertNotIn("category-1", str(task.settings))
-        self.assertEqual(len(secrets_store.values), 1)
-        stored = json.loads(next(iter(secrets_store.values.values()))[1])
-        self.assertEqual(stored["name"], "Panel item {n:02}")
-
+        with self.assertRaisesRegex(PermissionError, "вручную"):
+            asyncio.run(service.miniapp_listing_confirm(A, preview["confirmation_token"]))
+        self.assertEqual(self.repo.scope(ctx.user_id, connection_id).list_tasks(), [])
+        self.assertEqual(secrets_store.values, {})

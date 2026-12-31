@@ -3,8 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 
-from core.permissions import Feature
-from core.connections import ClientRateLimited
+from core.permissions import AccessDenied, Feature
 from database.models import Plan
 from modules.auto_confirm import AutoConfirm
 from modules.auto_replies import AutoReplies
@@ -104,88 +103,32 @@ class TestPriority1(Base):
         Base.setUp(self)
         self.give(A, Plan.ULTRA)
 
-    def test_recreate_deletes_old_only_after_approved_and_match(self):
-        async def go():
-            ctx, c = self.perms.authorize(A, Feature.RECREATE_ITEMS), Client()
-            rep = await RecreateService(nosleep).run(ctx, c, [dict(ROW)])
-            self.assertEqual(rep["done"], ["old"])
-            self.assertEqual(c.calls, ["create", "publish", "remove"])
-            self.assertIn('"Old"', ctx.scope.recreate_get("old")["backup_json"])
-        asyncio.run(go())
+    def test_recreate_blocks_before_preflight_and_backup_even_after_moderation(self):
+        from unittest.mock import AsyncMock
+        ctx = self.perms.authorize(A, Feature.RECREATE_ITEMS)
+        service = RecreateService(nosleep)
+        client = AsyncMock()
+        for status in (None, "created", "published", "approved"):
+            with self.subTest(status=status):
+                if status:
+                    ctx.scope.recreate_begin("old", "{}")
+                    ctx.scope.recreate_update("old", status, "new")
+                before = ctx.scope.recreate_get("old")
+                with self.assertRaisesRegex(AccessDenied, "вручную"):
+                    asyncio.run(service.run(ctx, client, [dict(ROW)]))
+                with self.assertRaisesRegex(AccessDenied, "вручную"):
+                    asyncio.run(service.run_older_items(ctx, client, ["old"]))
+                self.assertIn("вручную", asyncio.run(service.recreate_one(ctx, client, dict(ROW))))
+                self.assertIn("вручную", asyncio.run(service._continue(ctx, client, "old", "new", status, {})))
+                self.assertEqual(ctx.scope.recreate_get("old"), before)
+                self.assertEqual(client.mock_calls, [])
 
-    def test_recreate_keeps_old_if_not_approved_or_mismatch(self):
-        async def go():
-            ctx = self.perms.authorize(A, Feature.RECREATE_ITEMS)
-            c = Client(approve=False)
-            rep = await RecreateService(nosleep).run(ctx, c, [dict(ROW)])
-            self.assertTrue(rep["failed"]) and self.assertNotIn("remove", c.calls)
-            self.assertEqual(ctx.scope.recreate_get("old")["status"], "published")
-            c.items["new"]["status"] = "APPROVED"                        # модерация прошла; повтор продолжает без дубля
-            rep = await RecreateService(nosleep).run(ctx, c, [dict(ROW)])
-            self.assertEqual((rep["done"], c.calls.count("create")), (["old"], 1))
-            ctx2, c2 = self.perms.authorize(A, Feature.RECREATE_ITEMS), Client(new_name="X")
-            c2.items["old2"] = dict(c2.items["old"], id="old2")
-            rep = await RecreateService(nosleep).run(ctx2, c2, [dict(ROW, old_item_id="old2")])
-            self.assertTrue(rep["failed"]) and self.assertNotIn("remove", c2.calls)
-        asyncio.run(go())
-
-    def test_auto_recreate_only_after_age_and_full_verification(self):
-        async def go():
-            ctx = self.perms.authorize(A, Feature.RECREATE_ITEMS)
-            c = OldCardClient()
-            now = datetime(2026, 12, 4, tzinfo=timezone.utc)
-            service = RecreateService(nosleep, clock=lambda: now)
-            candidates, checked, truncated = await service.find_older_than_15_days(c, 1)
-            self.assertEqual((len(candidates), checked, truncated), (1, 1, False))
-            rep = await service.run_older_items(ctx, c, ["old"])
-            self.assertEqual(rep["done"], ["old"])
-            self.assertEqual(c.calls, ["create_recreated", "publish", "remove"])
-            backup = ctx.scope.recreate_get("old")["backup_json"]
-            self.assertNotIn("private-login", backup)
-            self.assertNotIn("private-password", backup)
-        asyncio.run(go())
-
-    def test_auto_recreate_keeps_old_when_copy_content_differs(self):
-        async def go():
-            ctx = self.perms.authorize(A, Feature.RECREATE_ITEMS)
-            c = OldCardClient()
-            c.mismatch_copy = True
-            rep = await RecreateService(nosleep).run_older_items(ctx, c, ["old"])
-            self.assertTrue(rep["failed"])
-            self.assertEqual(c.items["old"]["status"], "APPROVED")
-            self.assertNotIn("remove", c.calls)
-        asyncio.run(go())
-
-    def test_auto_recreate_resumes_same_draft_after_publish_rate_limit(self):
-        class RateLimitedOnce(OldCardClient):
-            def __init__(self):
-                super().__init__()
-                self.publish_attempts = 0
-
-            async def publish_item(self, item_id, status_id):
-                self.publish_attempts += 1
-                self.calls.append("publish")
-                if self.publish_attempts == 1:
-                    raise ClientRateLimited(retry_after=1)
-                self.items[item_id]["status"] = "APPROVED"
-
-        async def go():
-            ctx = self.perms.authorize(A, Feature.RECREATE_ITEMS)
-            client = RateLimitedOnce()
-            service = RecreateService(nosleep)
-            first = await service.run_older_items(ctx, client, ["old"])
-            saved = ctx.scope.recreate_get("old")
-            self.assertTrue(first["failed"])
-            self.assertEqual(saved["status"], "created")
-            self.assertEqual(saved["new_item_id"], "new")
-            self.assertEqual(client.calls.count("create_recreated"), 1)
-            second = await service.run_older_items(ctx, client, ["old"])
-            self.assertEqual(second["done"], ["old"])
-            self.assertEqual(client.calls.count("create_recreated"), 1)
-            self.assertEqual(client.calls.count("publish"), 2)
-            self.assertNotIn("old", client.items)
-
-        asyncio.run(go())
+    def test_read_only_age_scan_remains_available(self):
+        client = OldCardClient()
+        service = RecreateService(nosleep, clock=lambda: datetime(2026, 12, 4, tzinfo=timezone.utc))
+        candidates, checked, truncated = asyncio.run(service.find_older_than_15_days(client, 1))
+        self.assertEqual((len(candidates), checked, truncated), (1, 1, False))
+        self.assertEqual(client.calls, [])
 
     def test_paid_reply_once_and_only_when_paid(self):
         async def go():
