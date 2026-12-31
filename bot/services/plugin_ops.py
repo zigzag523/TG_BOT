@@ -136,12 +136,13 @@ class PluginOpsMixin:
         return await self.plugin_manager.g2bulk_catalog(self._plugin_ctx(telegram_id), force_refresh=force_refresh)
     async def miniapp_comparison_catalog(self, telegram_id: int, body: dict) -> dict:
         ctx = self._plugin_ctx(telegram_id)
-        if not isinstance(body, dict) or set(body) - {"provider", "game", "action", "token", "shop"}:
+        if not isinstance(body, dict) or set(body) - {"provider", "game", "action", "token", "shop", "api_secret"}:
             raise ValueError("Некорректный запрос каталога.")
         if body.get("shop") != str(ctx.scope.connection_id or 0):
             raise ValueError("Магазин изменился. Обновите сравнение.")
         return await manage_catalog(ctx, self.plugin_manager.secrets, body.get("provider"),
-                                    body.get("game"), body.get("action"), body.get("token", ""))
+                                    body.get("game"), body.get("action"), body.get("token", ""),
+                                    body.get("api_secret", ""))
 
     def miniapp_plugin_provider_comparison(self, telegram_id: int, game: str,
                                            g2bulk_currency: str | None = None) -> dict:

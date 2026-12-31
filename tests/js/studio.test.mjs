@@ -471,3 +471,24 @@ test("new supplier expenses survive returning to the comparison screen", async (
   assert.equal(prefs.fees.gamesdrop, 3);
   assert.equal(core.providerComparePrefs.fees.ogpixelpay, 6.5);
 });
+
+test("supplier comparison shows expired USDT quotes without ranking or USD conversion", async () => {
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=199");
+  const game = "PUBG Mobile";
+  const data = core.state.providerComparisonData;
+  const offer = { title: "60 UC", currency: "USDT", price: "0.96", provider: "Game TopUp Distribution",
+    basis: "quote", expires_at: "2020-01-01T00:00:00Z", preview: true, stock_known: true, available: true };
+  try {
+    core.state.providerComparisonData = { game, partners: { gtd: offer.provider, steamru: "Steam.ru" }, stats: {},
+      groups: [{ nominal: "60 UC", offers: [offer, { ...offer, provider: "Steam.ru", price: "1",
+        currency: "USD", basis: "fixed", stock_known: false }] }] };
+    renderSupplierComparison();
+    const html = byId("provider-comparison-result").innerHTML;
+    assert.match(html, /0,96 USDT/);
+    assert.match(html, /срок истёк/);
+    assert.match(html, /Цена фиксированного пакета/);
+    assert.doesNotMatch(html, /compare-offer-best/);
+  } finally {
+    core.state.providerComparisonData = data;
+  }
+});

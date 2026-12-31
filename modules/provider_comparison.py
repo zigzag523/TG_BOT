@@ -222,7 +222,7 @@ def normalize_variant(value: Any) -> str | None:
     return None
 
 
-def _price_and_currency(row: dict[str, Any], default_currency: str | None) -> tuple[Decimal | None, str | None]:
+def _price_and_currency(row: dict[str, Any], default_currency: str | None, *, allow_usdt=False) -> tuple[Decimal | None, str | None]:
     raw = row.get("price")
     currency = row.get("currency") or default_currency
     if isinstance(raw, dict):
@@ -240,7 +240,9 @@ def _price_and_currency(row: dict[str, Any], default_currency: str | None) -> tu
     except (InvalidOperation, TypeError, ValueError):
         return None, str(currency or "").upper() or None
     currency = str(currency or "").upper()
-    if not price.is_finite() or price <= 0 or price.adjusted() > 12 or currency not in {"USD", "RUB"}:
+    if not price.is_finite() or price <= 0 or price.adjusted() > 12:
+        return None, currency or None
+    if currency not in {"USD", "RUB"} and not (allow_usdt and currency == "USDT"):
         return None, currency or None
     return price, currency
 
@@ -320,7 +322,7 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
         if len(diagnostic.setdefault("unparsed_samples", [])) < 12:
             diagnostic["unparsed_samples"].append(str(title or source_id or "—")[:120])
         return
-    price, currency = _price_and_currency(price_row, default_currency)
+    price, currency = _price_and_currency(price_row, default_currency, allow_usdt=provider == PARTNERS["gtd"])
     if price is None or currency is None:
         diagnostic["invalid_price"] += 1
         if not currency:
@@ -602,7 +604,7 @@ def _partner_offers(candidates, diag, provider, cache, game):
                     preview = True
             except (TypeError, ValueError, OverflowError):
                 preview = True
-        offer.update(partner=True, preview=bool(preview), category=row["game"],
+        offer.update(partner=True, preview=bool(preview), category=row["game"], basis=row.get("basis"),
                      updated_at=observed or "", expires_at=expires or "")
 
 
@@ -1001,7 +1003,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         stats[provider]["recognized_nominals"] = [row["nominal"] for row in provider_rows[:12]]
         unpaired = [row for row in provider_rows if (provider, row["source_id"]) not in paired_sources]
         stats[provider]["unpaired_candidates"] = len(unpaired)
-        unmatched[provider] = [{"price": row["price"], "currency": row["currency"], "title": row["title"], "nominal": row["nominal"],
+        unmatched[provider] = [{"basis": row.get("basis"), "expires_at": row.get("expires_at"),
+                                "cache_loaded_at": row.get("cache_loaded_at"), "price": row["price"], "currency": row["currency"], "title": row["title"], "nominal": row["nominal"],
                                 "reason": "Нет подтверждённой пары или не проверены условия цены.",
                                 "region": row["region"], "delivery": row["delivery"]}
                                for row in unpaired[:8]]
