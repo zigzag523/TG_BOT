@@ -21,8 +21,7 @@ export function renderOperations() {
     ${canRecreate ? `<section class="panel section-spaced"><div class="section-title">Замена старой карточки</div><p class="muted">Сначала проверим, доступно ли безопасное копирование. Если Playerok скрыл данные для выдачи, используйте собственные исходные значения через Excel. Старая карточка не удаляется до проверки новой. Действуют правила площадки о дубликатах.</p><div class="action-row"><button id="recreate-preview" class="btn">Проверить возможность замены</button><button id="recreate-manual" class="btn btn-quiet">Замена из Excel</button></div><div id="recreate-box" class="operation-result"></div></section>` : ""}
     ${canAutomation ? `<section class="panel section-spaced"><div class="section-title">Автоматизации</div><div class="muted">Управление задачами, которые уже поддерживаются планировщиком.</div><div id="automation-list" class="operation-result"><div class="loader"></div></div>
       <div id="automation-create-area" class="automation-create"></div><div class="section-head"><div class="section-title">История сценариев</div><button id="workflow-history-refresh" class="btn btn-quiet">Обновить</button></div><div id="workflow-history" class="operation-result"><div class="loader"></div></div></section>` : `<section class="panel section-spaced"><div class="muted">Повторные автоматизации недоступны на текущем тарифе или выключены владельцем.</div></section>`}
-    ${canListingRules ? `<details class="panel section-spaced"><summary class="section-title">Дополнительно · расписание новых карточек</summary><p class="muted">Не перевыставляет старые товары. Сохраняет шаблон нового товара и запускает его создание по расписанию. Подходит только если вам действительно нужны разные новые карточки и это разрешено правилами Playerok. Для проверки сначала используйте черновики. Не создавайте дубликаты.</p>
-      <div class="builder-flow"><span>1 · Расписание</span><span class="builder-arrow">→</span><span>2 · Создать товары</span><span class="builder-arrow">→</span><span>3 · Черновик / публикация</span></div>
+    ${canListingRules ? `<details class="panel section-spaced"><summary class="section-title">Шаблоны и прежние правила</summary><p class="muted">Правила Playerok запрещают автоматическое создание карточек, включая черновики. Прежние расписания не выполняются. Проверьте карточки вручную на playerok.com.</p>
       <div id="listing-rule-list" class="operation-result"><div class="loader"></div></div>
       <div id="listing-rule-builder" class="automation-create"></div></details>` : ""}
     ${canEdit ? `<section class="panel section-spaced"><div class="section-title">Смены цен · защита от конфликтов</div><p class="muted">Это список запросов на изменение цены, а не дополнительная комиссия. Бот выполняет их по очереди, перед записью заново читает цену на Playerok и отменяет устаревшее изменение, если цена уже была изменена вручную. Здесь видны ожидание, результат и ошибки.</p><div id="price-queue" class="operation-result"><div class="loader"></div></div></section>` : ""}`;
@@ -152,13 +151,13 @@ export async function loadListingRules() {
     const rows = (data.items || []).map((rule) => `
       <div class="automation-row"><div class="automation-main"><strong>${esc(rule.key)} · ${esc(rule.name)}</strong>
         <div class="muted">${number(rule.per_run)} шт. · ${money(rule.price)} · ${rule.publish ? "Публикация" : "Черновики"}${rule.interval_minutes ? ` · каждые ${number(rule.interval_minutes)} мин` : " · один запуск"}</div>
-        <div class="muted">${esc(rule.state_label || rule.state)}${rule.next_run_at ? ` · следующий запуск: ${date(rule.next_run_at)}` : ""}${rule.runs_completed ? ` · запусков: ${number(rule.runs_completed)}` : ""}</div>
+        <div class="muted">Последнее состояние · ${esc(rule.state_label || rule.state)}${rule.runs_completed ? ` · запусков: ${number(rule.runs_completed)}` : ""}</div>
         ${rule.last_error ? `<div class="muted">${esc(rule.last_error)}</div>` : ""}</div>
-        <div class="automation-actions"><button class="btn btn-quiet" data-listing-toggle="${rule.id}" data-enabled="${rule.enabled ? "1" : "0"}" ${!rule.enabled && !rule.repeat_allowed ? "disabled" : ""}>${rule.enabled ? "Пауза" : rule.repeat_allowed ? "Возобновить" : "Нет доступа"}</button><button class="btn btn-danger" data-listing-delete="${rule.id}">Удалить</button></div></div>`).join("");
-    list.innerHTML = rows || `<div class="empty-state">Правил пока нет. Создайте первое ниже.</div>`;
+        <div class="automation-actions"><button class="btn btn-quiet" data-listing-toggle="${rule.id}" ${rule.enabled ? "" : "disabled"}>${rule.enabled ? "Отключить" : "Отключено"}</button><button class="btn btn-danger" data-listing-delete="${rule.id}">Удалить</button></div></div>`).join("");
+    list.innerHTML = rows || `<div class="empty-state">Сохранённых правил нет.</div>`;
     list.querySelectorAll("[data-listing-toggle]").forEach((button) => button.addEventListener("click", async () => {
       button.disabled = true;
-      const action = button.dataset.enabled === "1" ? "pause" : "resume";
+      const action = "pause";
       try { const result = await api(`/api/listing-rules/${button.dataset.listingToggle}`, { method: "PATCH", body: { action } }); toast(result.message || "Правило обновлено."); await loadListingRules(); }
       catch (error) { toast(error.message); button.disabled = false; }
     }));
@@ -174,18 +173,15 @@ export async function loadListingRules() {
 
 export function renderListingRuleBuilder(container) {
   container.innerHTML = `
-    <div class="section-title" style="margin:15px 0 9px">Новое правило создания карточек</div>
-    <p class="muted">Правило — это сохранённый план, по которому бот может создавать новые карточки один раз или повторно. Метка — короткий уникальный ключ (например, pubg-daily); повторное сохранение с той же меткой обновит этот план. В названии используйте {n:03} для номера товара, {total} для общего числа, {run} для номера запуска. Пример: «UC пакет {n:03}».</p>
+    <div class="section-title" style="margin:15px 0 9px">Предпросмотр шаблона</div>
+    <p class="muted">Проверьте категорию и примеры названий без сохранения правила. В названии используйте {n:03} для номера товара, {total} для общего числа, {run} для номера запуска. Пример: «UC пакет {n:03}».</p>
     <div class="toolbar"><input id="rule-key" class="field" maxlength="32" placeholder="Метка правила, например keys-30" aria-label="Метка правила"><input id="rule-name" class="field" maxlength="200" placeholder="Название, например Ключ {n:03}" aria-label="Шаблон названия"></div>
     <div class="bulk-form"><label>Найти игру Playerok<input id="rule-game-search" class="field" maxlength="100" placeholder="Начните вводить название игры"></label><button id="rule-game-search-btn" class="btn btn-quiet">Найти игру</button><select id="rule-game" class="field select-field"><option value="">Сначала найдите и выберите игру</option></select></div>
     <div class="bulk-form"><label>Категория<select id="rule-category" class="field select-field" disabled><option value="">Сначала выберите игру</option></select></label><label>Способ получения<select id="rule-obtaining" class="field select-field" disabled><option value="">Сначала выберите категорию</option></select></label></div>
     <div id="rule-catalog-hint" class="muted">Выбор по названиям. Служебные ID подставляются автоматически и не требуют ручного ввода.</div>
-    <div class="toolbar"><input id="rule-price" class="field" type="number" min="1" max="1000000000000" step="1" placeholder="Цена, ₽" aria-label="Цена"><input id="rule-quantity" class="field" type="number" min="1" max="50" step="1" value="1" aria-label="Количество за запуск"></div>
+    <div class="toolbar"><input id="rule-price" class="field" type="number" min="1" max="1000000000000" step="1" placeholder="Цена, ₽" aria-label="Цена"><input id="rule-quantity" class="field" type="number" min="1" max="50" step="1" value="1" aria-label="Количество примеров"></div>
     <textarea id="rule-description" class="field" rows="3" maxlength="5000" placeholder="Описание. Подстановки: {n}, {total}, {run}, {date}, {time}." aria-label="Описание"></textarea>
-    <div class="toolbar"><select id="rule-cadence" class="field"><option value="once">Один запуск</option><option value="repeat">Повторять по интервалу</option></select><input id="rule-interval" class="field" type="number" min="15" max="10080" step="1" value="60" aria-label="Интервал в минутах"></div>
-    <div class="toolbar"><input id="rule-max-runs" class="field" type="number" min="1" max="1000" step="1" placeholder="Макс. запусков (необязательно)" aria-label="Максимум запусков"><select id="rule-publish" class="field"><option value="draft">Создавать черновики</option><option value="publish">Публиковать карточки</option></select></div>
-    <button id="rule-preview" class="btn">Проверить правило</button><div id="rule-preview-result" class="operation-result"></div>
-    <p class="muted">Черновик — карточка будет создана, но не опубликована. Публикация размещает товар на Playerok и расходует доступный лимит. «Повторять» создаёт новые карточки с заданным интервалом; ограничьте число запусков, чтобы случайно не наполнить каталог дублями. Перед записью всегда показывается пример названий.</p>`;
+    <button id="rule-preview" class="btn">Проверить шаблон</button><div id="rule-preview-result" class="operation-result"></div>`;
   const gameSearch = container.querySelector("#rule-game-search");
   const gameSelect = container.querySelector("#rule-game");
   const categorySelect = container.querySelector("#rule-category");
@@ -238,46 +234,22 @@ export function renderListingRuleBuilder(container) {
       catalogHint.textContent = (data.items || []).length ? `Способов получения: ${(data.items || []).length}. ID выбраны автоматически.` : "Для этой категории Playerok не вернул способы получения.";
     } catch (error) { if (!current()) return; obtainingSelect.innerHTML = `<option value="">Не удалось загрузить</option>`; catalogHint.textContent = error.message; }
   });
-  const cadence = container.querySelector("#rule-cadence");
-  const interval = container.querySelector("#rule-interval");
-  const maxRuns = container.querySelector("#rule-max-runs");
-  const updateCadence = () => { const repeat = cadence.value === "repeat"; interval.disabled = !repeat; maxRuns.disabled = !repeat; };
-  cadence.addEventListener("change", updateCadence); updateCadence();
   container.querySelector("#rule-preview").addEventListener("click", async (event) => {
     const button = event.currentTarget; const resultBox = container.querySelector("#rule-preview-result");
     const value = (id) => container.querySelector(`#${id}`).value.trim();
-    const repeated = cadence.value === "repeat";
     const payload = {
       key: value("rule-key"), name: value("rule-name"), category_id: value("rule-category"),
       obtaining_id: value("rule-obtaining"), price: Number(value("rule-price")),
       quantity: Number(value("rule-quantity")), description: value("rule-description"),
-      publish: value("rule-publish") === "publish",
-      interval_minutes: repeated ? Number(value("rule-interval")) : null,
-      max_runs: repeated && value("rule-max-runs") ? Number(value("rule-max-runs")) : null
     };
-    if (!Number.isSafeInteger(payload.price) || !Number.isSafeInteger(payload.quantity)
-        || (repeated && (!Number.isSafeInteger(payload.interval_minutes) || payload.interval_minutes < 15))) {
-      toast("Проверьте цену, количество и интервал."); return;
+    if (!Number.isSafeInteger(payload.price) || !Number.isSafeInteger(payload.quantity)) {
+      toast("Проверьте цену и количество."); return;
     }
     button.disabled = true; resultBox.innerHTML = `<div class="muted">Проверяем параметры и права доступа…</div>`;
     try {
       const preview = await api("/api/listing-rules/preview", { method: "POST", body: payload });
-      state.listingRulePreview = preview.confirmation_token;
       const samples = (preview.sample_names || []).map((name) => `<div class="metric-row"><span class="metric-name">${esc(name)}</span></div>`).join("");
-      resultBox.innerHTML = `<div class="success-panel"><strong>Правило проверено</strong><div>${esc(preview.schedule)} · ${number(preview.quantity)} шт. · ${money(preview.price)}</div><div>${esc(preview.message)}</div></div>${samples}<button id="rule-confirm" class="btn">${preview.will_update_existing ? "Подтвердить обновление" : "Подтвердить и сохранить"}</button><button id="rule-cancel-preview" class="btn btn-quiet">Отмена</button>`;
-      resultBox.querySelector("#rule-confirm").addEventListener("click", async (confirmButton) => {
-        confirmButton.currentTarget.disabled = true;
-        const confirmationToken = state.listingRulePreview;
-        state.listingRulePreview = null; // Never reuse a token after sending the confirmation request.
-        try {
-          const saved = await api("/api/listing-rules/confirm", { method: "POST", body: { confirmation_token: confirmationToken } });
-          resultBox.innerHTML = `<div class="success-panel">${esc(saved.message || "Правило сохранено.")}</div>`;
-          toast("Правило сохранено."); await loadListingRules();
-        } catch (error) {
-          resultBox.innerHTML = `<div class="error-panel">${esc(error.message)} Проверьте список правил перед повторной отправкой.</div>`;
-        }
-      });
-      resultBox.querySelector("#rule-cancel-preview").addEventListener("click", () => { state.listingRulePreview = null; resultBox.innerHTML = ""; });
+      resultBox.innerHTML = `<div class="success-panel"><strong>Предпросмотр шаблона</strong><div>${number(preview.quantity)} шт. · ${money(preview.price)}</div><div>${esc(preview.message)}</div></div>${samples}`;
     } catch (error) { resultBox.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
     finally { button.disabled = false; }
   });
@@ -457,7 +429,7 @@ export async function loadAutomations(features) {
           intervalWrap.innerHTML = `<input id="automation-interval" class="field" type="number" min="60" max="10080" step="1" value="360" aria-label="Интервал в минутах">`;
           const recreate = type === "recreate_auto";
           extra.innerHTML = recreate
-            ? `<input id="automation-limit" class="field" type="number" min="1" max="30" value="1" aria-label="Количество за запуск"><input id="automation-per-day" class="field" type="number" min="1" max="200" value="3" aria-label="Количество за сутки">`
+            ? `<input id="automation-limit" class="field" type="number" min="1" max="30" value="1" aria-label="Количество примеров"><input id="automation-per-day" class="field" type="number" min="1" max="200" value="3" aria-label="Количество за сутки">`
             : `<label class="field-label">Количество истёкших карточек за запуск<input id="automation-limit" class="field" type="number" min="1" max="20" value="20" aria-label="Количество истёкших карточек за запуск"></label>`;
           hint.textContent = recreate
             ? "Авто-пересоздание доступно только после успешного ручного пересоздания и проверки результата."

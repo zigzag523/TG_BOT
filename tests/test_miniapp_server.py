@@ -16,6 +16,7 @@ from openpyxl import load_workbook
 
 from bot.miniapp.server import MiniAppJobManager, create_app
 from config import Config
+from core.listing_safety import ListingPolicyError
 from modules.excel import build_import_template_workbook
 
 
@@ -397,11 +398,11 @@ class FakeService:
 
     async def miniapp_listing_preview(self, telegram_id: int, payload: dict):
         self.calls.append(("listing_preview", telegram_id, payload))
-        return {"confirmation_token": "a-long-enough-listing-preview-token", "sample_names": ["Example"]}
+        return {"can_confirm": False, "sample_names": ["Example"]}
 
     async def miniapp_listing_confirm(self, telegram_id: int, confirmation_token: str):
         self.calls.append(("listing_confirm", telegram_id, confirmation_token))
-        return {"created": True}
+        raise ListingPolicyError()
 
     async def miniapp_change_listing_rule(self, telegram_id: int, task_id: int, action: str):
         self.calls.append(("listing_change", telegram_id, task_id, action))
@@ -432,8 +433,8 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
         self.assertIn("styles.css?v=150", body)
-        self.assertIn('type="module" src="/static/app.js?v=180"', body)
-        self.assertIn("app.js?v=180", body)
+        self.assertIn('type="module" src="/static/app.js?v=181"', body)
+        self.assertIn("app.js?v=181", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
 
@@ -448,7 +449,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn("export const state", body)
         entry = await (await self.client.get("/static/app.js")).text()
         operations = await (await self.client.get("/static/js/screens/operations.js")).text()
-        self.assertIn("screens/operations.js?v=148", entry)
+        self.assertIn("screens/operations.js?v=149", entry)
         self.assertIn("workflow-preview.js?v=1", operations)
 
     async def test_workspace_navigation_covers_every_rendered_section(self):
@@ -1234,7 +1235,8 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.calls[-1], ("listing_preview", 777, payload))
         confirm = await self.client.post("/api/listing-rules/confirm", headers=write_headers,
                                          json={"confirmation_token": "a-long-enough-listing-preview-token"})
-        self.assertEqual(confirm.status, 201)
+        self.assertEqual(confirm.status, 403)
+        self.assertIn("вручную", (await confirm.json())["message"])
         self.assertEqual(self.service.calls[-1], ("listing_confirm", 777, "a-long-enough-listing-preview-token"))
 
     async def test_listing_rule_change_rejects_invalid_action_and_requires_origin(self):

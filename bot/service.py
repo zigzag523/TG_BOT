@@ -201,7 +201,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self.relist = relist         # RelistService | None
         self.auto_replies = auto_replies or AutoReplies()
         self.customer_delivery = customer_delivery
-        self.auto_confirm = auto_confirm or AutoConfirm()
+        self.auto_confirm = auto_confirm or AutoConfirm(customer_delivery)
         self.automation = automation
         self.recreate = recreate or RecreateService()
         self.pricing = pricing or PricingService(repo)

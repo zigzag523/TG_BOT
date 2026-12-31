@@ -912,7 +912,7 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         self.assertIn("Копируемый товар", result.text)
         self.assertIn("copy-001", result.text)
 
-    async def test_telegram_bulk_copy_creates_multiple_drafts_without_excel(self):
+    async def test_telegram_bulk_copy_denies_remote_drafts(self):
         from database.models import Plan
         self.give(A, Plan.ULTRA)
         item_id = "1234567890ab"
@@ -942,12 +942,11 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         self.assertIn("ПРОВЕРЬТЕ НАСТРОЙКИ", confirmation.text)
         self.assertIn("Опция «Оставлять при продаже»: выключено", confirmation.text)
         result = await self.svc.listing_bulk_confirm(A)
-        self.assertIn("Массовое копирование настроено", result.text)
-        self.assertEqual(self.client.create_calls, 3)
-        self.assertEqual(len(self.client.created_items), 3)
-        self.assertEqual({item["name"] for item in self.client.created_items.values()}, {"Копируемый товар"})
+        self.assertIn("вручную", result.text)
+        self.assertEqual(self.client.create_calls, 0)
+        self.assertFalse(self.client.created_items)
 
-    async def test_telegram_bulk_copy_with_interval_keeps_source_title_unchanged(self):
+    async def test_telegram_bulk_copy_with_interval_denies_schedule(self):
         from database.models import Plan
         self.give(A, Plan.ULTRA)
         item_id = "copy-title-123"
@@ -974,10 +973,9 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         await self.svc.listing_bulk_interval(A, "30")
         await self.svc.listing_bulk_publish(A, "0")
         result = await self.svc.listing_bulk_confirm(A)
-        self.assertIn("Массовое копирование настроено", result.text)
-        self.assertEqual(self.client.create_calls, 3)
-        self.assertEqual({item["name"] for item in self.client.created_items.values()},
-                         {"ГАЛОЧКИ TELEGRAM — ПОДРОБНЫЙ ГАЙД"})
+        self.assertIn("вручную", result.text)
+        self.assertEqual(self.client.create_calls, 0)
+        self.assertFalse(self.client.created_items)
 
     async def test_telegram_bulk_copy_exposes_keep_in_sale_choice_before_confirmation(self):
         from database.models import Plan
@@ -1012,7 +1010,7 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         self.assertIn("Опция «Оставлять при продаже»: включено", confirmation.text)
         self.assertIn("bulk_confirm", [callback for _label, callback in confirmation.menu][0])
 
-    async def test_telegram_bulk_confirmation_doubletap_starts_only_one_batch(self):
+    async def test_telegram_bulk_confirmation_doubletap_starts_no_batch(self):
         from database.models import Plan
         self.give(A, Plan.ULTRA)
         item_id = "1234567890ab"
@@ -1038,21 +1036,11 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         await self.svc.listing_bulk_interval(A, "0")
         await self.svc.listing_bulk_publish(A, "0")
 
-        started, release = asyncio.Event(), asyncio.Event()
-        original_run_due = self.svc.listing_schedule.run_due
-        async def delayed_run_due(*args, **kwargs):
-            started.set()
-            await release.wait()
-            return await original_run_due(*args, **kwargs)
-        self.svc.listing_schedule.run_due = delayed_run_due
-        first = asyncio.create_task(self.svc.listing_bulk_confirm(A))
-        await started.wait()
-        second = await self.svc.listing_bulk_confirm(A)
-        self.assertIn("уже запускается", second.text)
-        release.set()
-        result = await first
-        self.assertIn("Массовое копирование настроено", result.text)
-        self.assertEqual(self.client.create_calls, 3)
+        first, second = await asyncio.gather(self.svc.listing_bulk_confirm(A), self.svc.listing_bulk_confirm(A))
+        self.assertTrue(any("вручную" in r.text for r in (first, second)))
+        self.assertFalse(any("настроено" in r.text for r in (first, second)))
+        self.assertEqual(self.client.create_calls, 0)
+        self.assertFalse(self.scope(A).list_tasks())
 
     async def test_card_analytics_reports_views_and_previous_snapshot_delta(self):
         from database.models import Plan

@@ -16,7 +16,6 @@ log = logging.getLogger(__name__)
 RECOVERY_FEATURES: tuple[Feature, ...] = (
     Feature.EDIT_ITEMS,
     Feature.RELIST_EXPIRED,
-    Feature.RECREATE_ITEMS,
     Feature.AUTO_DELIVERY,
 )
 
@@ -41,7 +40,7 @@ async def recover_connections(
     rows = await asyncio.to_thread(repo.list_retryable_connections)
     if not rows:
         return 0
-    allowed_features = tuple(features)
+    allowed_features = tuple(f for f in features if f != Feature.RECREATE_ITEMS)
     semaphore = asyncio.Semaphore(max(1, int(concurrency)))
     recovered = 0
     lock = asyncio.Lock()

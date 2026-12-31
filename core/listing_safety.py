@@ -25,3 +25,16 @@ def is_quantity_item(item: dict | None) -> bool:
 def require_standard_item(item: dict) -> None:
     if is_quantity_item(item):
         raise QuantityItemError()
+
+
+# https://playerok.com/terms-of-sale — a remote draft also creates a listing.
+LISTING_POLICY_NOTICE = (
+    "Правила Playerok запрещают программное создание (включая черновики), "
+    "пересоздание и удаление карточек. Проверьте карточки "
+    "вручную на playerok.com."
+)
+
+
+class ListingPolicyError(PermissionError):
+    def __init__(self):
+        super().__init__(LISTING_POLICY_NOTICE)

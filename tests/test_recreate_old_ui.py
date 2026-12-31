@@ -68,31 +68,21 @@ class TestRecreateOldPreviewAndConfirm(ServiceBase):
 
 
 class TestNotSentIsSafe(ServiceBase):
-    def test_not_sent_skips_item_and_allows_retry(self):
-        import asyncio as aio
-        from core.connections import ClientNotSent
+    def test_block_before_downloading_photos_or_claiming(self):
+        from unittest.mock import AsyncMock
         from modules.recreate import RecreateService
         self.give(B, Plan.ULTRA)
-        scope = self.scope(B)
-
-        class Client:
-            async def get_recreate_snapshot(self, item_id):
-                return {"status": "APPROVED", "approval_date": "2020-01-01T00:00:00Z", "blockers": [], "id": item_id,
-                        "name": "n", "price": 10, "description": "d"}
-
-            async def create_recreated_item(self, snapshot):
-                raise ClientNotSent("Не удалось безопасно скачать фото 1.")
-
-        from tests.base import B as _B  # noqa: F401
         ctx = self.svc.perms.authorize(B, Feature.RECREATE_ITEMS)
-        state, detail = aio.run(RecreateService()._recreate_old_one(ctx, Client(), "item1"))
-        self.assertEqual(state, "skipped")
-        self.assertIn("скачать фото", detail)
-        self.assertEqual(scope.recreate_get("item1")["status"], "failed")   # recreate_begin разрешит повтор
+        client = AsyncMock()
+        state, detail = asyncio.run(RecreateService()._recreate_old_one(ctx, client, "item1"))
+        self.assertEqual(state, "blocked")
+        self.assertIn("вручную", detail)
+        self.assertIsNone(ctx.scope.recreate_get("item1"))
+        self.assertEqual(client.mock_calls, [])
 
 
 class TestRecreateMissingOriginal(ServiceBase):
-    def test_missing_original_is_handled_after_copy_is_verified(self):
+    def test_approved_copy_does_not_trigger_original_lookup_or_cleanup(self):
         import asyncio
         import json
         from core.connections import ClientItemNotFound
@@ -113,28 +103,16 @@ class TestRecreateMissingOriginal(ServiceBase):
         self.assertEqual(mode, "new")
         ctx.scope.recreate_update(old_id, "approved", new_id)
 
-        class Client:
-            async def get_item(self, item_id):
-                if item_id == new_id:
-                    return {"id": new_id, "status": "APPROVED"}
-                raise ClientItemNotFound("original card no longer exists")
-
-            async def get_recreate_snapshot(self, item_id):
-                return {**old_snapshot, "id": item_id}
-
-            async def remove_item(self, item_id, expected_status=None):
-                return False
-
-        result, detail = asyncio.run(
-            RecreateService(sleep=lambda _seconds: asyncio.sleep(0))._continue_old(
-                ctx, Client(), old_id, new_id, "approved", old_snapshot
-            )
-        )
-        self.assertEqual(result, "failed")
-        self.assertIn("DELETED", detail)
-        saved = ctx.scope.recreate_get(old_id)
-        self.assertEqual(saved["status"], "approved")
-        self.assertIn("remove_not_verified:DELETED", saved["error"])
+        from unittest.mock import AsyncMock
+        client = AsyncMock()
+        client.get_item.side_effect = ClientItemNotFound("original card no longer exists")
+        before = ctx.scope.recreate_get(old_id)
+        result, detail = asyncio.run(RecreateService()._continue_old(
+            ctx, client, old_id, new_id, "approved", old_snapshot))
+        self.assertEqual(result, "blocked")
+        self.assertIn("вручную", detail)
+        self.assertEqual(client.mock_calls, [])
+        self.assertEqual(ctx.scope.recreate_get(old_id), before)
 
 
 class TestRecreateAckDialog(ServiceBase):

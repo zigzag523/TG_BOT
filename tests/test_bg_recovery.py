@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from core.bg_recovery import recover_connections
-from core.permissions import AccessDenied
+from core.permissions import AccessDenied, Feature
 
 
 class _Perms:
@@ -58,6 +58,12 @@ class _Recovery:
 
 
 class BackgroundRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recreation_alone_does_not_acquire_client(self):
+        manager, recovery = _Manager(), _Recovery()
+        count = await recover_connections(_Repo([(1, 1, 1001)]), _Perms(), manager, recovery,
+                                          startup=True, features=(Feature.RECREATE_ITEMS,))
+        self.assertEqual((count, manager.started, recovery.calls), (0, 0, []))
+
     async def test_deadline_cancels_remaining_connections_and_bounds_parallelism(self):
         rows = [(i, i, 1000 + i) for i in range(6)]
         manager = _Manager(delay=1.0)

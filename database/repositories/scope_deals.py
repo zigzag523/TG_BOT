@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from typing import Any
+from collections.abc import Callable
 import json
 
 from ..models import Deal
@@ -13,6 +14,7 @@ from core.deal_safety import explicit_payment_time
 from sales_stats import ALLOWED_TRANSITIONS
 from sales_stats import classify_status
 
+from .delivery_proof import select_auto_confirm_candidates
 from .support import (
     _deal,
     _normalise_event_time,
@@ -28,7 +30,7 @@ class ScopeDealsMixin:
                     paid_at: Any = None, refund_at: Any = None, cancel_at: Any = None,
                     historical: bool = False, buyer_id: str | None = None,
                     transaction_fee: Any = None, amount_basis: str | None = None,
-                    confirmed_at: Any = None) -> str:
+                    confirmed_at: Any = None, *, guard: Callable[[], bool] | None = None) -> str:
         """Записывает сделку; historical=True запрещает подменять неизвестные даты временем импорта."""
         category = classify_status(status)
         deal_key = str(playerok_deal_id or "").strip()
@@ -67,6 +69,8 @@ class ScopeDealsMixin:
             if category == "cancelled" and cancel is None:
                 cancel = ts
         with self._db.tx() as c:
+            if guard is not None and not guard():
+                return "binding_changed"
             row = c.execute(
                 "SELECT id, status, category, item_id, item_name, price, transaction_fee, amount_basis, "
                 "paid_at, paid_at_verified, paid_at_source, success_at, refund_at, cancel_at, buyer_id "
@@ -241,23 +245,11 @@ class ScopeDealsMixin:
 
     def list_auto_confirm_candidates(self, limit: int = 20) -> list[Deal]:
         """Только активные сделки текущего пользователя/аккаунта, которые можно сверить на SENT."""
+        if self.connection_id is None:
+            return []
         bounded = max(1, min(int(limit), 100))
         with self._db.tx(write=False) as c:
-            rows = c.execute(
-                "SELECT * FROM deals WHERE user_id=? AND (? IS NULL OR connection_id=?) "
-                "AND category='active' AND (status='SENT' OR (status='PAID' AND ("
-                "EXISTS (SELECT 1 FROM customer_deliveries cd WHERE cd.user_id=deals.user_id "
-                "AND cd.connection_id IS deals.connection_id AND cd.playerok_deal_id=deals.playerok_deal_id "
-                "AND cd.status='sent') OR EXISTS (SELECT 1 FROM processed_events pe "
-                "WHERE pe.user_id=deals.user_id AND pe.event_type='auto_confirm_delivery_verified' "
-                "AND pe.event_id=CASE WHEN deals.connection_id IS NULL THEN deals.playerok_deal_id "
-                "ELSE CAST(deals.connection_id AS TEXT)||':'||deals.playerok_deal_id END)))) "
-                "AND NOT EXISTS (SELECT 1 FROM processed_events pe WHERE pe.user_id=deals.user_id "
-                "AND pe.event_type='auto_confirm_unknown' AND pe.event_id=CASE WHEN deals.connection_id IS NULL "
-                "THEN deals.playerok_deal_id ELSE CAST(deals.connection_id AS TEXT)||':'||deals.playerok_deal_id END) "
-                "ORDER BY updated_at DESC,id DESC LIMIT ?",
-                (self.user_id, *self._cxp, bounded),
-            ).fetchall()
+            rows = select_auto_confirm_candidates(c, self.user_id, self.connection_id, bounded)
         return [_deal(row) for row in rows]
 
     def deals_missing_buyer_ids(self, limit: int = 12) -> list[dict]:
