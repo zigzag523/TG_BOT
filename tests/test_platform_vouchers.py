@@ -14,7 +14,8 @@ class PlatformVoucherTests(Base):
         self.now = datetime.now(timezone.utc)
         ctx = self.perms.authorize(OWNER, Feature.PLUGINS)
         brands = {"Steam": "Steam Wallet", "PSN": "PlayStation Network",
-                  "Xbox": "Xbox Gift Card", "Nintendo eShop": "Nintendo eShop"}
+                  "Xbox": "Xbox Gift Card", "Nintendo eShop": "Nintendo eShop",
+                  "Apple iTunes": "App Store & iTunes", "Google Play": "Google Play"}
         categories, offers, products = {}, {}, []
         rsc = ReSellCodesClient("rsc_live_" + "0" * 48)
         for game, label in brands.items():
@@ -31,7 +32,8 @@ class PlatformVoucherTests(Base):
                 data=asyncio.run(rsc.category_offers(key, family="gift_cards")))
             rsc._get.assert_awaited_once_with(f"/gift-cards/categories/{key}/cards")
             products.append(dict(id=game, category_title=label + " United States",
-                                 title="10$ PSN USA" if game == "PSN" else "USD 10.00",
+                                 title={"PSN": "10$ PSN USA", "Apple iTunes": "Itunes 10$ US GiftCard",
+                                        "Google Play": "10 USD Google Play USA"}.get(game, "USD 10.00"),
                                  unit_price=9.15, face_value=10, stock=-1))
         ctx.scope.save_provider_catalog_cache("resellcodes_rest", dict(categories_by_game=categories,
                                                                       offers_by_category=offers))
@@ -45,7 +47,10 @@ class PlatformVoucherTests(Base):
                                  unit_price=1, stock=5, **extra))
         products.extend([dict(id="unknown", category_title="PSN US", title="10 USD", price=1, stock=2),
                          dict(id="pass", category_title="Xbox Game Pass US", title="10 USD", unit_price=1, stock=1),
-                         dict(id="login", category_title="Steam Wallet Top Up US", title="10 USD", unit_price=1, stock=1)])
+                         dict(id="login", category_title="Steam Wallet Top Up US", title="10 USD", unit_price=1, stock=1),
+                         dict(id="music", category_title="Apple Music US", title="10 USD", unit_price=1, stock=1),
+                         dict(id="icloud", category_title="App Store iCloud+ US", title="10 USD", unit_price=1, stock=1),
+                         dict(id="play-pass", category_title="Google Play Pass US", title="10 USD", unit_price=1, stock=1)])
         g2 = G2BulkClient()
         g2._get = AsyncMock(side_effect=lambda path: {"/v1/games": {"games": []},
                             "/v1/category": {"categories": []}, "/v1/products": {"products": products}}[path])
