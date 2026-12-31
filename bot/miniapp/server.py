@@ -1074,6 +1074,22 @@ def create_app(config: Config, service) -> web.Application:
             result = await service.miniapp_seller_calendar(current.telegram_id, connection_id)
         return web.json_response(result)
 
+    async def sku_review_journal(request: web.Request) -> web.Response:
+        current = identity(request)
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_connection_id")
+        try:
+            connection_id = int(request.query["connection_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_connection_id") from None
+        if request.method == "POST":
+            check_write_origin(request)
+            payload = await json_body(request)
+            result = await service.miniapp_sku_journal_set(current.telegram_id, connection_id, payload)
+        else:
+            result = await service.miniapp_sku_journal(current.telegram_id, connection_id)
+        return web.json_response(result)
+
     async def seller_transactions(request: web.Request) -> web.Response:
         current = identity(request)
         cursor = request.query.get("cursor")
@@ -2670,6 +2686,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/seller/review-quality", seller_review_quality)
     app.router.add_get("/api/seller/calendar", seller_calendar)
     app.router.add_post("/api/seller/calendar", seller_calendar)
+    app.router.add_get("/api/seller/sku-review-journal", sku_review_journal)
+    app.router.add_post("/api/seller/sku-review-journal", sku_review_journal)
     app.router.add_get("/api/seller/transactions", seller_transactions)
     app.router.add_get("/api/deals/{deal_id}/problem-templates", deal_problem_templates)
     app.router.add_post("/api/deals/{deal_id}/problem", deal_problem_report)

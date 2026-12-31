@@ -3,7 +3,7 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { api, beginRead, apiUpload, makeRequestId, date, esc, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js?v=144";
-import { bindMultiStoreInbox, multiStoreInboxCard } from "../multi-store-inbox.js?v=1";
+import { bindMultiStoreInbox, multiStoreInboxCard } from "../multi-store-inbox.js?v=2";
 
 export function renderCrm() {
   const features = new Set(state.bootstrap.dashboard.features || []);

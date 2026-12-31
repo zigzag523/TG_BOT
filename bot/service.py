@@ -1026,6 +1026,59 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 rows, self.repo.clock().astimezone(timezone.utc).date())}
         return await asyncio.to_thread(save)
 
+    def _sku_journal_context(self, telegram_id: int, connection_id: int):
+        ctx, binding = self._calendar_context(telegram_id, connection_id)
+        catalog = self.perms.authorize(telegram_id, Feature.ITEMS_LIST, audit=False)
+        if (catalog.user_id, catalog.telegram_id, catalog.team_role, catalog.scope.user_id,
+                catalog.scope.connection_id, catalog.plan, catalog.is_owner) != (
+                ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.scope.user_id,
+                ctx.scope.connection_id, ctx.plan, ctx.is_owner):
+            raise PermissionError()
+        shop = ctx.scope.get_connection(connection_id)
+        if (shop is None or shop.status != "active" or shop.playerok_account_id != binding["account_id"]
+                or shop.credentials_ref != binding["credentials_ref"]):
+            raise PermissionError()
+        binding["connection_updated_at"] = shop.updated_at
+        return ctx, binding
+
+    def _sku_journal_stamp(self, binding):
+        payload = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()
+        key = hmac.new(self.config.license_pepper.encode(), b"tg-bot-sku-review-journal-v1", hashlib.sha256).digest()
+        return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+    async def miniapp_sku_journal(self, telegram_id: int, connection_id: int) -> dict:
+        def snapshot():
+            ctx, binding = self._sku_journal_context(telegram_id, connection_id)
+            rows = ctx.scope.sku_journal_rows(binding)
+            _, current = self._sku_journal_context(telegram_id, connection_id)
+            if current != binding:
+                raise PermissionError()
+            ctx.scope.sku_journal_validate_binding(binding)
+            return {"connection_id":connection_id,"snapshot_stamp":self._sku_journal_stamp(binding),
+                    "today_utc":self.repo.clock().astimezone(timezone.utc).date().isoformat(),
+                    "coverage":"local_observations_unknown","slots":rows}
+        return await asyncio.to_thread(snapshot)
+
+    async def miniapp_sku_journal_set(self, telegram_id: int, connection_id: int, payload: dict) -> dict:
+        if (not isinstance(payload, dict) or set(payload)!={"slot","revision","operation","entry","snapshot_stamp"}
+                or not isinstance(payload["snapshot_stamp"],str)
+                or not re.fullmatch(r"[0-9a-f]{64}",payload["snapshot_stamp"])):
+            raise ValueError("invalid_sku_review_entry")
+        def save():
+            ctx,binding=self._sku_journal_context(telegram_id,connection_id)
+            stamp=self._sku_journal_stamp(binding)
+            if not hmac.compare_digest(stamp,payload["snapshot_stamp"]):
+                raise PermissionError()
+            rows=ctx.scope.sku_journal_set(binding,payload["slot"],payload["revision"],payload["operation"],payload["entry"])
+            _,current=self._sku_journal_context(telegram_id,connection_id)
+            if current!=binding:
+                raise PermissionError()
+            ctx.scope.sku_journal_validate_binding(binding)
+            return {"connection_id":connection_id,"snapshot_stamp":stamp,
+                    "today_utc":self.repo.clock().astimezone(timezone.utc).date().isoformat(),
+                    "coverage":"local_observations_unknown","slots":rows}
+        return await asyncio.to_thread(save)
+
     async def miniapp_seller_reviews(self, telegram_id: int, cursor: str | None = None) -> dict:
         if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 512):
             raise ValueError("invalid_review_cursor")

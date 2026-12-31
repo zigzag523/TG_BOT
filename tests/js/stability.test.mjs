@@ -811,7 +811,7 @@ test("cost package clipboard never writes from stale store or detached field",as
   assert.equal(copied.length,1);
 });
 
-const multiInbox=await import("../../bot/miniapp/static/js/multi-store-inbox.js?v=1");
+const multiInbox=await import("../../bot/miniapp/static/js/multi-store-inbox.js?v=2");
 test("multi store inbox displays same chat ID separately, unknown counts and partial errors",()=>{
   const id="00000000-0000-0000-0000-000000000001";
   const labels=new Map([[1,"<Аккаунт 1>"],[2,"Аккаунт 2"],[3,"Аккаунт 3"]]);
@@ -825,7 +825,7 @@ test("multi store inbox displays same chat ID separately, unknown counts and par
   assert.match(html,/&lt;Аккаунт 1&gt;/);assert.match(html,/Непрочитанные: 0/);
   assert.match(html,/Непрочитанные: неизвестно/);assert.match(html,/Истекло время чтения/);
   assert.match(html,/Есть следующая страница/);assert.match(html,/Наличие следующей страницы неизвестно/);
-  assert.doesNotMatch(html,/data-chat-open|<button|<a /);
+  assert.doesNotMatch(html,/data-chat-open|<button|<a |Оплачено/);assert.match(html,/Статусы сделок не загружаются/);
   const filtered=multiInbox.multiInboxMarkup(data,labels,true);
   assert.doesNotMatch(filtered,new RegExp(id));assert.match(filtered,/Неизвестные счётчики исключены/);
   assert.equal(multiInbox.multiStoreInboxCard({multi_store_inbox_available:false,connections:[]}),"");

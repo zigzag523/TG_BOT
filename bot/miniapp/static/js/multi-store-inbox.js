@@ -3,7 +3,6 @@ import { api, beginRead, esc, number, showError, state, timestamp } from "./core
 
 const states={unavailable:"Нет проверенного активного сеанса",timeout:"Истекло время чтения",
   rate_limited:"Ограничение запросов Playerok",denied:"Playerok не предоставил доступ",error:"Страница не распознана"};
-const dealLabels={PAID:"Оплачено",SENT:"Отправлено",CONFIRMED:"Подтверждено",ROLLED_BACK:"Возвращено",CANCELLED:"Отменено",FAILED:"Не выполнено"};
 const chatsId=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 function sortTime(row){const t=Date.parse(row.last_message_at);return Number.isFinite(t)?t:-Infinity;}
 function storeOptions(data) {
@@ -39,7 +38,7 @@ export function multiInboxMarkup(data,labels,onlyUnread=false) {
     ${onlyUnread?"<p class='muted'>Неизвестные счётчики исключены из этого фильтра, не приравнены к нулю.</p>":""}
     ${selected.length?selected.map(row=>`<div class="crm-card"><strong>${row.label}</strong><div class="muted">Чат: ${esc(row.id)}</div>
       <div>${row.unread==null?"Непрочитанные: неизвестно":"Непрочитанные: "+number(row.unread)} · последнее сообщение: ${row.last_message_at?esc(timestamp(row.last_message_at)):"неизвестно"}</div>
-      <div class="muted">Наблюдаемые статусы сделок продавца: ${(Array.isArray(row.observed_deal_statuses)?row.observed_deal_statuses:[]).filter(v=>dealLabels[v]).map(v=>esc(dealLabels[v])).join(", ")||"нет известных"}</div></div>`).join(""):'<p class="muted">Нет строк для отображения по выбранным страницам и фильтру.</p>'}`;
+      <div class="muted">Статусы сделок не загружаются в этом ограниченном обзоре.</div></div>`).join(""):'<p class="muted">Нет строк для отображения по выбранным страницам и фильтру.</p>'}`;
 }
 
 export function bindMultiStoreInbox(data) {

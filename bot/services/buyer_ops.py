@@ -192,7 +192,7 @@ class BuyerOpsMixin:
                     raise AccessDenied("inbox_store_unverified","Выберите собственные подтверждённые магазины.")
                 rows.append(row)
             stamp=(ctx.user_id,ctx.telegram_id,ctx.plan,ctx.enabled_features,tuple(
-                (row.id,row.playerok_account_id,row.credentials_ref) for row in rows))
+                (row.id,row.playerok_account_id,row.credentials_ref,row.updated_at) for row in rows))
             return ctx,{row.id:row for row in rows},stamp
 
         ctx,shops,original=await asyncio.to_thread(binding)
@@ -230,10 +230,7 @@ class BuyerOpsMixin:
                     last=last if iso(parsed)==last and last<=received_at else None
                 except (TypeError,ValueError,OverflowError):
                     last=None
-                statuses=row.get("observed_deal_statuses")
-                allowed={"PAID","SENT","CONFIRMED","ROLLED_BACK","CANCELLED","FAILED"}
-                statuses=sorted(set(v for v in statuses if isinstance(v,str) and v in allowed)) if isinstance(statuses,list) and len(statuses)<=16 else []
-                safe.append({"id":iid,"unread":unread,"last_message_at":last,"observed_deal_statuses":statuses})
+                safe.append({"id":iid,"unread":unread,"last_message_at":last})
             more=page.get("has_next")
             return {"connection_id":cid,"status":"observed","items":safe,"loaded_count":loaded,
                     "excluded_count":excluded,"has_next":more if type(more) is bool else None,

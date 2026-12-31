@@ -49,12 +49,13 @@ class TestSdkObservation(IsolatedAsyncioTestCase):
         self.assertEqual(calls[0]["variables"]["pagination"],{"first":20})
         self.assertNotIn("text",calls[0]["query"])
         self.assertNotIn("username",calls[0]["query"])
+        self.assertNotIn("deals",calls[0]["query"],"unbounded nested deal list must not be fetched")
         self.assertEqual(result["loaded_count"],6)
         self.assertEqual(result["excluded_count"],3)
         self.assertTrue(result["has_next"])
-        self.assertEqual(result["items"],[{"id":uuid(1),"unread":0,"last_message_at":"2026-12-30T12:00:00Z",
-                    "observed_deal_statuses":["PAID"]},{"id":uuid(2),"unread":None,"last_message_at":None,"observed_deal_statuses":[]},
-                   {"id":uuid(5),"unread":None,"last_message_at":None,"observed_deal_statuses":[]}])
+        self.assertEqual(result["items"],[{"id":uuid(1),"unread":0,"last_message_at":"2026-12-30T12:00:00Z"},
+                   {"id":uuid(2),"unread":None,"last_message_at":None},
+                   {"id":uuid(5),"unread":None,"last_message_at":None}])
         for private in ("buyer-private","secret",uuid(91),uuid(92),"seller"):
             self.assertNotIn(private,repr(result))
 
@@ -123,6 +124,7 @@ class TestMultiStoreInbox(Base,IsolatedAsyncioTestCase):
         self.assertEqual([row["items"][0]["unread"] for row in result["stores"]],[3,None])
         self.assertEqual(self.scope(A).connection_id,self.a2)
         self.assertNotIn("secret mocked",repr(result))
+        self.assertNotIn("observed_deal_statuses",repr(result))
         self.assertEqual([self.c1.calls,self.c2.calls,self.cb.calls],[[20],[20],[]])
 
     async def test_foreign_duplicate_bad_selector_and_staff_no_reads(self):
@@ -150,6 +152,17 @@ class TestMultiStoreInbox(Base,IsolatedAsyncioTestCase):
             await self.c1.entered.wait()
             scoped=self.scope(A).bind(self.a1);row=scoped.get_connection(self.a1)
             scoped.replace_connection_credentials_ref(self.a1,row.credentials_ref,"changed-ref",verified_id=row.playerok_account_id)
+            self.c1.release.set()
+            with self.assertRaises(AccessDenied):await pending
+
+    async def test_connection_generation_change_same_account_ref_denies_result(self):
+        self.c1.release=asyncio.Event()
+        pending=asyncio.create_task(self.read())
+        async with asyncio.timeout(3):
+            await self.c1.entered.wait()
+            self.now+=timedelta(seconds=2)
+            scoped=self.scope(A).bind(self.a1)
+            self.assertTrue(scoped.set_connection_status(self.a1,"active","a1"))
             self.c1.release.set()
             with self.assertRaises(AccessDenied):await pending
 

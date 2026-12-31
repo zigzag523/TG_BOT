@@ -38,13 +38,12 @@ _CHAT_OBSERVATION_PAGE = """
 query Chats($pagination: Pagination, $filter: ChatFilter) {
     chats(pagination: $pagination, filter: $filter) {
         edges { node { id participants { id } unreadMessagesCounter
-                       lastMessage { createdAt } deals { id status direction } } }
+                       lastMessage { createdAt } } }
         pageInfo { hasNextPage }
     }
 }
 """
 _CHAT_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
-_CHAT_OBSERVED_STATUSES = frozenset({"PAID","SENT","CONFIRMED","ROLLED_BACK","CANCELLED","FAILED"})
 
 
 _RECREATE_EXTRAS_QUERY = """
@@ -2325,14 +2324,9 @@ class PlayerokClient:
                 unread=None
             last=node.get("lastMessage")
             timestamp=self._chat_observation_time(last.get("createdAt")) if isinstance(last,dict) else None
-            statuses=set()
-            deals=node.get("deals")
-            if isinstance(deals,list) and len(deals)<=100:
-                statuses={d["status"] for d in deals if isinstance(d,dict) and d.get("direction")=="OUT"
-                          and isinstance(d.get("status"),str) and d["status"] in _CHAT_OBSERVED_STATUSES}
-            # No participant IDs, deal IDs, text, credentials, or action links.
-            items.append({"id":chat_id,"unread":unread,"last_message_at":timestamp,
-                          "observed_deal_statuses":sorted(statuses)})
+            # Do not request or project nested deal history: the child list has
+            # no proven bound. Ignore any extra response fields defensively.
+            items.append({"id":chat_id,"unread":unread,"last_message_at":timestamp})
         return {"items":items,"loaded_count":len(edges),"excluded_count":len(edges)-len(items),
                 "has_next":more,"coverage":"first_page_only"}
 
