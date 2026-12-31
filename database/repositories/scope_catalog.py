@@ -103,6 +103,33 @@ class ScopeCatalogMixin:
                     break
         return matches
 
+    def items_cache_search_snapshot(self, query: str, *, limit: int = 50) -> dict:
+        """Bounded, read-only search of the exact store's synchronized cache."""
+        if self.connection_id is None:
+            raise ValueError("connection_required")
+        needle = " ".join(query.split()).casefold()
+        if not 2 <= len(needle) <= 128 or type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("invalid_catalog_query")
+        statuses = ("APPROVED", "EXPIRED", "DRAFT", "SOLD")
+        with self._db.tx(write=False) as c:
+            # SQLite NOCASE does not fold Cyrillic; keep the existing Unicode behavior.
+            c.create_function("catalog_casefold", 1, lambda v: str(v or "").casefold(), deterministic=True)
+            rows = c.execute(
+                "SELECT item_id AS id,name,status,price,synced_at FROM items_cache "
+                "WHERE user_id=? AND connection_id=? AND status IN (?,?,?,?) "
+                "AND (catalog_casefold(item_id)=? OR instr(catalog_casefold(name),?)>0) "
+                "ORDER BY (catalog_casefold(item_id)=?) DESC,catalog_casefold(name),item_id LIMIT ?",
+                (self.user_id, self.connection_id, *statuses, needle, needle, needle, limit + 1),
+            ).fetchall()
+            counts = c.execute(
+                "SELECT COUNT(*) AS count,MAX(synced_at) AS newest FROM items_cache "
+                "WHERE user_id=? AND connection_id=? AND status IN (?,?,?,?)",
+                (self.user_id, self.connection_id, *statuses),
+            ).fetchone()
+        return {"items": [dict(row) for row in rows[:limit]], "truncated": len(rows) > limit,
+                "cached_count": counts["count"], "newest_row_at": counts["newest"],
+                "statuses": list(statuses), "limit": limit}
+
     def items_cache_upsert(self, rows: list[dict]) -> None:
         if not rows:
             return

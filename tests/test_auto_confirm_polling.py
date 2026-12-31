@@ -42,7 +42,10 @@ class AutoConfirmPollingTests(ServiceBase, unittest.IsolatedAsyncioTestCase):
         original = listener_module.AUTO_CONFIRM_RECOVERY_EVERY
         listener_module.AUTO_CONFIRM_RECOVERY_EVERY = 0.01
         try:
-            lm = ListenerManager(self.repo, SimpleNamespace(), self.perms,
+            connections = SimpleNamespace(
+                is_current_client=lambda ctx, client: ctx.scope.connection_id == self.cid and client is self.client,
+            )
+            lm = ListenerManager(self.repo, connections, self.perms,
                                  auto_confirm=AutoConfirm(), plugin_manager=_NoPlugins())
             task = asyncio.create_task(lm._auto_confirm_recovery_loop(self.ctx, self.client, self.cid))
             await asyncio.sleep(0.01 * iterations + 0.01)

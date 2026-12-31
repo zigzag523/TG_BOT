@@ -4,14 +4,50 @@
  */
 import { api, beginRead, date, downloadListingTemplate, esc, makeRequestId, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, toast, uploadListingWorkbook, view } from "../core.js?v=144";
 
-function productMark(item) {
-  const initials = esc(String(item.name || "Т").trim().slice(0, 2).toLocaleUpperCase("ru-RU"));
+import { isLowData } from "../display-prefs.js?v=1";
+
+function productPhotoUrl(item) {
   const url = item.photo_url;
   const safe = typeof url === "string" && url.length <= 2048 &&
     /^https:\/\/(?:[a-z0-9-]+\.)*playerok\.com\/[^\s\\<>"'\x00-\x1f\x7f]+$/i.test(url);
-  return `<span class="studio-product-mark" aria-hidden="true" style="position:relative;overflow:hidden">${initials}${safe
-    ? `<img data-item-photo loading="lazy" decoding="async" alt="" referrerpolicy="no-referrer" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:var(--surface)" src="${esc(url)}">`
-    : ""}</span>`;
+  return safe ? url : null;
+}
+function productPhoto(url) {
+  return `<img data-item-photo loading="lazy" decoding="async" alt="" referrerpolicy="no-referrer" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:var(--surface)" src="${esc(url)}">`;
+}
+function watchPhoto(image) {
+  image.addEventListener("error", () => image.remove(), { once: true });
+  if (image.complete && !image.naturalWidth) image.remove();
+}
+export function productMark(item) {
+  const initials = esc(String(item.name || "Т").trim().slice(0, 2).toLocaleUpperCase("ru-RU"));
+  const url = productPhotoUrl(item);
+  return `<span class="studio-product-mark" aria-hidden="true" style="position:relative;overflow:hidden">${initials}${url && !isLowData() ? productPhoto(url) : ""}</span>`;
+}
+
+export function renderCachedSearch(data) {
+  const rows = Array.isArray(data.items) ? data.items : [];
+  return `<p class="muted">В кэше: ${number(data.cached_count)} · Последняя полная синхронизация: ${data.last_full_sync_at ? esc(date(data.last_full_sync_at)) : "неизвестно"}.
+    Кэш может быть неполным или устаревшим даже после полной синхронизации. Учитываются активные, истёкшие, черновики и проданные; другие статусы не входят в поиск. Отсутствие результата не означает отсутствие товара на Playerok.</p>
+    ${data.truncated ? '<p class="muted">Первые 50 результатов. Уточните запрос.</p>' : ""}
+    ${rows.length ? rows.map(item => `<article class="crm-card"><strong>${esc(item.name)}</strong><div class="muted">${esc(item.id)} · ${esc(statusName(item.status))} · ${item.price == null ? "Цена неизвестна" : esc(money(item.price))}</div><div class="muted">Сохранено: ${esc(date(item.synced_at))}</div></article>`).join("") : '<p class="muted">Нет совпадений в сохранённых данных.</p>'}`;
+}
+
+export async function loadCachedItems() {
+    const box = document.getElementById("cached-search-results");
+    const query = document.getElementById("cached-search-query").value.trim();
+    const connectionId = (state.bootstrap?.dashboard?.connections || []).find(row => row.active)?.id;
+    const current = beginRead(box);
+    if (!connectionId || query.length < 2 || query.length > 128) {
+      box.textContent = "Выберите магазин и введите от 2 до 128 символов.";
+      return;
+    }
+    box.textContent = "Ищем в локальном кэше…";
+    try {
+      const data = await api(`/api/items/cached-search?connection_id=${encodeURIComponent(connectionId)}&q=${encodeURIComponent(query)}`);
+      if (!current() || data.connection_id !== connectionId) return;
+      box.innerHTML = renderCachedSearch(data);
+    } catch (error) { if (current()) showError(box, error.message); }
 }
 
 export function renderItems() {
@@ -20,6 +56,7 @@ export function renderItems() {
   view.innerHTML = `
     ${pageHeader("Каталог", "Мои товары", "Поиск, цены и управление карточками.")}
     <div class="toolbar studio-items-toolbar"><input id="item-search" class="field" type="search" placeholder="Поиск на текущей странице…" value="${esc(state.itemQuery)}" aria-label="Поиск по карточкам"><select id="item-status" class="field select-field" aria-label="Фильтр статуса"><option value="ALL">Все статусы</option><option value="APPROVED">Активные</option><option value="DRAFT">Черновики</option><option value="EXPIRED">Истёкшие</option><option value="SOLD">Проданные</option><option value="PENDING_APPROVAL">На проверке</option><option value="PENDING_MODERATION">Модерация</option><option value="DECLINED">Отклонённые</option><option value="BLOCKED">Заблокированные</option></select><select id="item-folder-filter" class="field select-field" aria-label="Фильтр папки"><option value="">Все папки</option></select><label class="muted" style="display:flex;align-items:center;gap:7px;white-space:nowrap"><input id="item-favorites-only" type="checkbox" ${state.itemFavoritesOnly ? "checked" : ""}> Избранное</label></div>
+    <details class="panel section-spaced" id="cached-search"><summary class="section-title">Синхронизированные товары · только просмотр</summary><p class="muted">Поиск сохранённых названий и ID по всему локальному кэшу, без обращения к Playerok. Текущая страница и выбор карточек не меняются.</p><form id="cached-search-form" class="toolbar"><input id="cached-search-query" class="field" type="search" minlength="2" maxlength="128" required placeholder="Название или точный ID" aria-label="Поиск по синхронизированным товарам"><button class="btn btn-quiet" type="submit">Найти</button></form><div id="cached-search-results" aria-live="polite"></div></details>
     ${listingModes ? `<details class="panel section-spaced studio-import"><summary class="section-title">Excel · создание и пересоздание</summary><p class="muted"><strong>Выберите, в какую игру и категорию создавать товары:</strong> найдите игру, затем категорию и способ получения по понятным названиям. Их технические ID бот подставит в шаблон сам — вручную искать и копировать ID не нужно.</p><div class="bulk-form"><label>Поиск игры Playerok<input id="listing-game-search" class="field" maxlength="100" placeholder="Например, PUBG Mobile"></label><button id="listing-game-search-btn" class="btn btn-quiet">Найти игру</button></div><div class="bulk-form"><label>Игра<select id="listing-game" class="field select-field" disabled><option value="">Сначала найдите игру</option></select></label><label>Категория<select id="listing-category" class="field select-field" disabled><option value="">Сначала выберите игру</option></select></label><label>Способ получения<select id="listing-obtaining" class="field select-field" disabled><option value="">Сначала выберите категорию</option></select></label></div><div id="listing-option-fields"></div><div id="listing-data-fields"></div><p class="muted"><strong>Что делать с файлом:</strong> скачайте его → откройте лист «Импорт» → одна строка = один товар → заполните название, цену и описание → загрузите файл обратно. Категория, способ получения, параметры и описания обязательных полей сохраняются в шаблоне; ID спрятаны в служебной вкладке. Значения данных товара вводите только в скачанный Excel для каждой строки. Листы «Инструкция», «Пример строки» и «Примеры JSON» только для пояснения.</p><div class="toolbar"><select id="listing-upload-mode" class="field select-field">${listingModes}</select><input id="listing-workbook" class="field" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></div><div class="action-row"><button id="listing-template" class="btn btn-quiet" disabled>Скачать готовый шаблон</button><button id="listing-upload" class="btn">Проверить заполненный файл</button></div><p class="muted">Загрузка сначала показывает предпросмотр. Создание черновиков или пересоздание старых карточек начинается только после отдельного подтверждения.</p><div id="listing-upload-result" class="operation-result"></div></details>` : ""}
     <div id="items-results"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем каталог</div></section></div>`;
   const select = document.getElementById("item-status");
@@ -33,6 +70,8 @@ export function renderItems() {
   document.getElementById("item-folder-filter").addEventListener("change", (event) => {
     state.itemFolderFilter = event.currentTarget.value; paintItems();
   });
+  const cachedForm = document.getElementById("cached-search-form");
+  cachedForm.addEventListener("submit", event => { event.preventDefault(); void loadCachedItems(); });
   const listingMode = document.getElementById("listing-upload-mode");
   if (listingMode) {
     const gameSearch = document.getElementById("listing-game-search");
@@ -271,6 +310,7 @@ export function paintItems() {
     <article class="product-card">
       ${canSelect ? `<label class="item-select"><input type="checkbox" data-select-item="${esc(item.id)}" ${state.selectedItemIds.has(item.id) ? "checked" : ""} ${!state.selectedItemIds.has(item.id) && state.selectedItemIds.size >= 50 ? "disabled" : ""}> Выбрать для массового действия</label>` : ""}
       <div class="product-title-row">${productMark(item)}<div class="product-title">${esc(item.name)}</div><div class="product-price">${money(item.price)}</div></div>
+      ${isLowData() && productPhotoUrl(item) ? `<div><button type="button" class="btn btn-quiet" data-show-item-photo="${esc(item.id)}">Показать фото</button></div>` : ""}
       <div class="product-meta"><span class="tag ${statusClass(item.status)}">${esc(statusName(item.status))}</span><span>◉ ${item.views == null ? "Просмотры: нет данных" : `${number(item.views)} просмотров`}</span><span>↗ ${item.deals == null ? "Сделки: нет данных" : `${number(item.deals)} сделок`}</span>${item.favorite ? "<span class='tag good'>Избранное</span>" : ""}</div>
       <details class="studio-card-details"><summary>Детали и управление товаром</summary><div class="product-foot"><span>ID: ${esc(item.id)}</span><span>Создан: ${date(item.created_at)}</span></div>
       <div class="product-foot"><span>Опубликован: ${date(item.published_at)}</span><span>${esc(item.folder || "Без папки")}</span></div>
@@ -303,10 +343,17 @@ export function paintItems() {
     ${cards ? `<div class="product-list">${cards}</div>` : `<div class="empty-state"><div class="empty-icon">▦</div>${needle ? "На текущей странице совпадений нет. Переключите страницу или очистите поиск." : "На этой странице карточек нет."}</div>`}
     <div class="pager"><button id="prev-page" class="btn btn-quiet" ${!state.itemsMeta || !state.itemsMeta.has_previous ? "disabled" : ""}>← Назад</button><span class="muted">Страница ${state.itemsMeta ? state.itemsMeta.page : state.itemPage}</span><button id="next-page" class="btn" ${!state.itemsMeta || !state.itemsMeta.has_next ? "disabled" : ""}>Далее →</button></div>
     <div class="muted" style="margin:10px 3px 0">Зачем очередь цен: она выполняет изменения по одному и защищает от конфликтов. Перед записью бот перечитывает цену на Playerok; если вы уже поменяли её вручную, устаревший запрос отменится, а не затрёт новое значение. Это не платная услуга и не комиссия. Статус — раздел «Автоматизации → Смены цен».</div>`;
-  container.querySelectorAll("[data-item-photo]").forEach((image) => {
-    image.addEventListener("error", () => image.remove(), { once: true });
-    if (image.complete && !image.naturalWidth) image.remove();
-  });
+  container.querySelectorAll("[data-item-photo]").forEach(watchPhoto);
+  container.querySelectorAll("[data-show-item-photo]").forEach(button => button.addEventListener("click", () => {
+    const item = items.find(row => String(row.id) === button.dataset.showItemPhoto);
+    const mark = button.closest(".product-card")?.querySelector(".studio-product-mark");
+    const url = item && productPhotoUrl(item);
+    if (!mark || !url || !mark.isConnected || mark.querySelector("[data-item-photo]")) return;
+    mark.insertAdjacentHTML("beforeend", productPhoto(url));
+    const image = mark.querySelector("[data-item-photo]");
+    if (image) watchPhoto(image);
+    button.hidden = true;
+  }));
   document.getElementById("prev-page").addEventListener("click", () => { state.itemPage = Math.max(1, state.itemPage - 1); loadItems(); });
   document.getElementById("next-page").addEventListener("click", () => { state.itemPage += 1; loadItems(); });
   document.getElementById("refresh-items").addEventListener("click", () => loadItems());

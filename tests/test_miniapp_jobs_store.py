@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -113,8 +114,8 @@ class MiniAppJobStoreTests(Base):
                 await release.wait()
                 return {"message": "ok"}
 
-            first = manager.start(A, "promotion_purchase", runner, idempotency_key="req-A")
-            second = manager.start(A, "promotion_purchase", runner, idempotency_key="req-B")
+            first = manager.start(A, "promotion_purchase", runner, idempotency_key="req-A", request_hash=hashlib.sha256(b"req-A").hexdigest())
+            second = manager.start(A, "promotion_purchase", runner, idempotency_key="req-B", request_hash=hashlib.sha256(b"req-B").hexdigest())
             release.set()
             await asyncio.sleep(0.02)
             await manager.close()
@@ -173,8 +174,8 @@ class MiniAppJobManagerPersistenceTests(Base):
             return {"message": "Готово"}
 
         async def scenario():
-            first = self.manager.start(A, "relist", slow, idempotency_key="token-1")
-            second = self.manager.start(A, "relist", slow, idempotency_key="token-1")
+            first = self.manager.start(A, "relist", slow, idempotency_key="token-1", request_hash=hashlib.sha256(b"token-1").hexdigest())
+            second = self.manager.start(A, "relist", slow, idempotency_key="token-1", request_hash=hashlib.sha256(b"token-1").hexdigest())
             self.assertEqual(first["job_id"], second["job_id"])
             self.assertTrue(second["reused"])
             await asyncio.sleep(0.3)
@@ -192,11 +193,12 @@ class MiniAppJobManagerPersistenceTests(Base):
             asyncio.run(restarted.close())
 
     def test_repeat_after_crash_is_not_started_automatically(self):
-        self.store.create("crashed", A, "relist", idempotency_key="token-9")
+        self.store.create("crashed", A, "relist", idempotency_key="token-9",
+                          request_hash=hashlib.sha256(b"token-9").hexdigest())
         self.store.interrupt_running()
         restarted = MiniAppJobManager(store=self.store)
         try:
-            result = restarted.start(A, "relist", lambda: asyncio.sleep(0), idempotency_key="token-9")
+            result = restarted.start(A, "relist", lambda: asyncio.sleep(0), idempotency_key="token-9", request_hash=hashlib.sha256(b"token-9").hexdigest())
             self.assertTrue(result["reused"])
             self.assertEqual(result["job_id"], "crashed")
             self.assertEqual(result["status"], "interrupted")
