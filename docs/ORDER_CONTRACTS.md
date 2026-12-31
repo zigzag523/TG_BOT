@@ -8,9 +8,18 @@ UI, checkout, wallet, provider credentials or persistence is involved.
 
 **Fixture only.** This module does not implement or register the shared
 [SupplierPort](https://github.com/zigzag523/TG_BOT/issues/43#issuecomment-8260689631).
-The base lacks the shared DTOs. Native currency ceilings do not establish a confirmed
-RUB quote in kopecks. No fixture state authorizes SUCCESS, REFUNDED or fallback in
-the procurement sandbox. Both create and poll accept integer quantity 1 only.
+Checked against [contracts.py at d026944](https://github.com/zigzag523/TG_BOT/blob/d026944bfc8b5e8354b1929e384cbfb023c63340/modules/procurement_sandbox/contracts.py).
+Keep these four fixtures out of the supplier registry. An Item lacks the complete
+Product identity, explicit base, fee and markup in RUB kopecks, availability,
+confirmation, orderability, version and quote times required by eligible(). Even a
+RUB unit price cannot establish those fields. Do not infer zero fees, invent a
+conversion or derive a confirmed Offer from a provider response.
+
+For a fixture-only SKU the shared account has no Offer (quote returns None).
+Do not submit, including through MockSupplier's default SUCCESS path. An absent
+attempt stays UNKNOWN. Provider Result is local evidence only and cannot
+authorize SUCCESS, REFUNDED, DECLINED or fallback in the procurement sandbox.
+Both create and poll accept integer quantity 1 only.
 
 Item is an exact trusted catalog selection. Supply required field names from the
 provider schema, never infer them from buyer input. Order carries the independently
