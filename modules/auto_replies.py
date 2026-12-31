@@ -6,7 +6,7 @@ import hashlib
 from datetime import datetime, timedelta
 from typing import Any
 
-from core.deal_safety import requires_manual_delivery
+from core.deal_safety import explicit_payment_time, requires_manual_delivery
 from core.identifiers import normalize_buyer_id
 from core.permissions import Feature, UserContext
 from playerok.ports import PlayerokWritePort
@@ -405,10 +405,9 @@ class AutoReplies:
                 or buyer_id == normalize_buyer_id(rule["seller_id"]) or not chat_id
                 or requires_manual_delivery(fresh)):
             return "stale"
-        paid_raw = fresh.get("paid_at") or fresh.get("completed_at")
-        if not paid_raw:
+        paid_at = explicit_payment_time(fresh)
+        if paid_at is None:
             return "stale"
-        paid_at = datetime.fromisoformat(str(paid_raw))
         enabled_at = datetime.fromisoformat(rule["updated_at"])
         now = datetime.fromisoformat(ctx.scope.now_iso())
         if not (paid_at >= enabled_at and now - BUYER_PAID_EVENT_MAX_AGE <= paid_at <= now + timedelta(seconds=1)):
