@@ -51,7 +51,7 @@ globalThis.window = {
   matchMedia: () => ({ matches: true }), setTimeout, clearTimeout,
 };
 const studio = await import("../../bot/miniapp/static/js/studio.js?v=191");
-const home = await import("../../bot/miniapp/static/js/screens/home.js?v=193");
+const home = await import("../../bot/miniapp/static/js/screens/home.js?v=195");
 const core = await import("../../bot/miniapp/static/js/core.js?v=191");
 
 test("theme toggles locally and updates Telegram chrome; no secret state", () => {
@@ -158,7 +158,8 @@ test("hidden statistics never request or show a graph, while navigation survives
   const html=core.view.innerHTML;
   assert.match(html,/Отключено/);
   assert.doesNotMatch(html,/studio-home-period|studio-home-chart/);
-  assert.match(html,/data-go="delivery"/);
+  assert.match(html,/data-go="plugins"/);
+  assert.doesNotMatch(html,/data-go="delivery"/);
   assert.match(html,/data-go="account"/);
   assert.doesNotMatch(html,/data-go="wallet"/);
 });
@@ -184,9 +185,10 @@ test("daily shortcuts and attention precede metrics; secondary graph is lazy", a
     const html = core.view.innerHTML;
     const daily = html.slice(html.indexOf('id="daily-shortcuts"'),html.indexOf('id="home-attention"'));
     assert.match(daily,/data-go="tools"/);
-    assert.match(daily,/data-go="delivery"/);
+    assert.match(daily,/data-go="plugins"[\s\S]*?Поставщики и плагины/);
+    assert.equal((html.match(/data-go="plugins"/g)||[]).length,1);
     assert.match(daily,/data-go="analytics"/);
-    assert.doesNotMatch(daily,/data-go="plugins"|data-go="competitors"|data-go="account"/);
+    assert.doesNotMatch(daily,/data-go="delivery"|data-go="competitors"|data-go="account"/);
     assert.ok(html.indexOf('id="daily-shortcuts"') < html.indexOf('class="panel studio-hero"'));
     assert.match(html,/Сделки ждут подтверждения[\s\S]*?data-go="tools"/);
     assert.match(html,/<details class="panel studio-other-actions" id="home-chart-details">/);

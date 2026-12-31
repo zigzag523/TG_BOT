@@ -143,7 +143,7 @@ export function renderFunnel(snapshot, sales = null, syncState = null) {
 function renderQuickActions(data, primary = true) {
   const daily = [
     { view: "tools", icon: "clock", title: "Заказы", note: "Сроки и очередь" },
-    { view: "delivery", icon: "zap", title: "Автовыдача", note: "Шаблоны и склад" },
+    { view: "plugins", icon: "layers", title: "Поставщики и плагины", note: "Интеграции" },
     { view: "analytics", icon: "chart", title: "Аналитика", note: "Продажи и прибыль" },
   ];
   // Wallet remains permission/capability-gated; no new access is granted.
@@ -151,7 +151,6 @@ function renderQuickActions(data, primary = true) {
     { view: "operations", icon: "settings", title: "Автоматизации", note: "Состояние и правила" },
     ...(data.wallet_history_available ? [{ view: "wallet", icon: "wallet", title: "Кошелёк", note: "Движение средств" }] : []),
     { view: "competitors", icon: "target", title: "Конкуренты", note: "Мониторинг цен" },
-    { view: "plugins", icon: "layers", title: "Поставщики и плагины", note: "Интеграции" },
     { view: "account", icon: "settings", title: "Аккаунт и настройки", note: "Подключения и тариф" },
   ];
   return (primary ? daily : other).map((action) => `<button class="quick-action studio-shortcut" type="button" data-go="${action.view}"><span class="symbol" aria-hidden="true">${studioIcon(action.icon)}</span><span class="studio-shortcut-label"><strong>${esc(action.title)}</strong><small>${esc(action.note)}</small></span></button>`).join("");
