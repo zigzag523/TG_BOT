@@ -18,8 +18,8 @@ globalThis.document={getElementById:el,querySelector:sel=>sel===".topbar"?{offse
 globalThis.window={Telegram:{WebApp:{initData:"fixture",ready(){},expand(){}}},localStorage:{getItem(){return null;}},
   matchMedia:()=>({matches:mobile}),setTimeout,clearTimeout};
 const core=await import("../../bot/miniapp/static/js/core.js?v=202");
-const {loadChatInbox,openChat}=await import("../../bot/miniapp/static/js/screens/crm.js?v=196");
-const {syncExpiryField,loadDelivery}=await import("../../bot/miniapp/static/js/screens/delivery.js?v=191");
+const {loadChatInbox,openChat}=await import("../../bot/miniapp/static/js/screens/crm.js?v=203");
+const {syncExpiryField,loadDelivery}=await import("../../bot/miniapp/static/js/screens/delivery.js?v=203");
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const reset=()=>{nodes.clear();calls=[];moves=[];chatButtons=[];mobile=true;core.state.selectedChat="";core.state.chats=[];};
 const response=data=>({ok:true,status:200,json:async()=>data});

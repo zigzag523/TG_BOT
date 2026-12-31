@@ -50,8 +50,8 @@ globalThis.window = {
   localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key,value) },
   matchMedia: () => ({ matches: true }), setTimeout, clearTimeout,
 };
-const studio = await import("../../bot/miniapp/static/js/studio.js?v=191");
-const home = await import("../../bot/miniapp/static/js/screens/home.js?v=198");
+const studio = await import("../../bot/miniapp/static/js/studio.js?v=203");
+const home = await import("../../bot/miniapp/static/js/screens/home.js?v=203");
 const core = await import("../../bot/miniapp/static/js/core.js?v=202");
 
 test("theme toggles locally and updates Telegram chrome; no secret state", () => {
@@ -254,7 +254,7 @@ test("home tap selects the entire weekday and announces the real count", () => {
 });
 
 test("bar charts show actual values by tap without rendering untrusted item names as markup", async () => {
-  const chart = await import("../../bot/miniapp/static/js/chart.js?v=191");
+  const chart = await import("../../bot/miniapp/static/js/chart.js?v=203");
   const rows = [{label:"01",value:12,detail:"<item> · 12 просмотров"},{label:"02",value:0,detail:"0 просмотров"}];
   const html = chart.renderInteractiveBars(rows);
   assert.match(html,/&lt;item&gt;/);
@@ -295,7 +295,7 @@ test("generic choices keep actual select authority, reject removed options and p
 });
 
 test("review pagination deduplicates across pages, filters unpublished reviews and halts cursor loops", async () => {
-  const { reviewPageProgress } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=193");
+  const { reviewPageProgress } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=203");
   const session={items:[],seen:new Set(),total:null};
   reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"hidden",status:"PENDING",rating:1}],has_next:true,end_cursor:"a"},null);
   reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"b",rating:3}],has_next:true,end_cursor:"b"},"a");
@@ -307,7 +307,7 @@ test("review pagination deduplicates across pages, filters unpublished reviews a
 });
 
 test("profit breakdown distinguishes actual commission, net credit and withdrawal estimate",async()=>{
-  const {renderProfitBreakdown}=await import("../../bot/miniapp/static/js/screens/analytics.js?v=199");
+  const {renderProfitBreakdown}=await import("../../bot/miniapp/static/js/screens/analytics.js?v=203");
   const html=renderProfitBreakdown({net_count:2,sales_count:3,actual_fee_count:2,
     revenue_for_net:2000,commission:300,revenue_net:1700,cost_for_net:900,net_profit:800,
     estimated_withdraw_fee:170,withdraw_fee_percent:10,profit_after_withdrawal_estimate:630,missing_cost:1});

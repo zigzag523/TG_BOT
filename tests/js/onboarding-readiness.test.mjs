@@ -29,7 +29,7 @@ globalThis.window = {Telegram:{WebApp:{initData:"signed-fixture",ready(){},expan
 let calls=[];
 globalThis.fetch = async(path,opts)=>{calls.push({path,opts});return {ok:false,status:403,json:async()=>({message:"fixture denied"})};};
 const core = await import("../../bot/miniapp/static/js/core.js?v=202");
-const {renderAccount} = await import("../../bot/miniapp/static/js/screens/account.js?v=191");
+const {renderAccount} = await import("../../bot/miniapp/static/js/screens/account.js?v=203");
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const ready = {version:1,connection_id:1,connection:"recorded",catalog_access:"allowed",first_snapshot:"observed"};
 function dashboard(projection=ready,connections=[{id:1,active:true,status:"active",label:"Store 1"}]) {
