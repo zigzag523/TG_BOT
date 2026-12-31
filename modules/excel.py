@@ -1064,7 +1064,7 @@ def parse_items_edit_workbook(payload: bytes, *, integrity_key: str | bytes,
 
 def build_deals_workbook(rows: list[dict], settings: dict, start: str, end: str, period_label: str) -> bytes:
     """Финансовый Excel по сделкам: суммы, себестоимость, комиссия и прибыль с фильтром статуса."""
-    from modules.profit import commission_rate
+    from modules.profit import sale_amounts
 
     openpyxl = _workbook_module()
     wb = openpyxl.Workbook()
@@ -1072,36 +1072,37 @@ def build_deals_workbook(rows: list[dict], settings: dict, start: str, end: str,
     ws.title = "Сделки"
     headers = ("ID сделки", "ID товара", "Название", "Статус сделки", "Оплачено", "Подтверждено",
                "Возврат", "Отменено", "Сумма, ₽", "Себестоимость, ₽", "Комиссия, %",
-               "Комиссия, ₽", "Прибыль до комиссии, ₽", "Прибыль после комиссии, ₽")
+               "Комиссия, ₽", "Прибыль до комиссии, ₽", "Прибыль после комиссии, ₽", "Зачислено, ₽")
     ws.append(list(headers))
     totals = {"confirmed_amount": 0.0, "pending_amount": 0.0, "refund_amount": 0.0, "failed_amount": 0.0,
               "cost": 0.0, "commission": 0.0, "gross": 0.0, "net": 0.0,
-              "cost_known": 0, "commission_known": 0, "profit_known": 0}
+              "cost_known": 0, "commission_known": 0, "profit_known": 0, "net_known": 0, "gross_missing": 0}
     for source in rows:
-        item_id = str(source.get("item_id") or "")
         price = float(source["price"]) if source.get("price") is not None else None
         cost = float(source["cost_price"]) if source.get("cost_price") is not None else None
         is_confirmed = (str(source.get("status") or "").upper() == "CONFIRMED" or
                         str(source.get("category") or "").lower() == "success")
-        verified_fee = source.get("transaction_fee") if is_confirmed else None
-        if verified_fee is not None and price is not None:
-            fee = float(verified_fee)
-            rate = fee / price * 100 if price else None
-        else:
-            rate = commission_rate(settings, item_id) if is_confirmed else None
-            fee = price * rate / 100 if is_confirmed and price is not None and rate is not None else None
-        gross = price - cost if is_confirmed and price is not None and cost is not None else None
-        net = price - cost - fee if gross is not None and fee is not None else None
+        fee = rate = gross = net = credit = None
+        if is_confirmed:
+            amount, actual_fee, credit = sale_amounts(source)
+            if amount is None:
+                totals["gross_missing"] += 1
+            price = float(amount) if amount is not None else None
+            fee = float(actual_fee) if actual_fee is not None else None
+            rate = fee / price * 100 if price and fee is not None else None
+            if cost is not None:
+                gross = price - cost if price is not None else None
+                net = float(credit - Decimal(str(cost))) if credit is not None else None
         row_no = ws.max_row + 1
         for col, key in ((1, "playerok_deal_id"), (2, "item_id"), (3, "item_name"), (4, "status"),
                          (5, "paid_at"), (6, "success_at"), (7, "refund_at"), (8, "cancel_at")):
             _write_literal(ws.cell(row_no, col), source.get(key, ""))
-        for col, value in ((9, price), (10, cost), (11, rate), (12, fee), (13, gross), (14, net)):
+        for col, value in ((9, price), (10, cost), (11, rate), (12, fee), (13, gross), (14, net), (15, credit)):
             ws.cell(row_no, col, value)
             ws.cell(row_no, col).number_format = '#,##0.00;[Red]-#,##0.00;–'
         deal_status = str(source.get("status") or "").upper()
         if price is not None:
-            if deal_status == "CONFIRMED":
+            if is_confirmed:
                 totals["confirmed_amount"] += price
             elif deal_status in {"PAID", "SENT"}:
                 totals["pending_amount"] += price
@@ -1120,16 +1121,17 @@ def build_deals_workbook(rows: list[dict], settings: dict, start: str, end: str,
             totals["profit_known"] += 1
         if net is not None:
             totals["net"] += net
+            totals["net_known"] += 1
     _style_header(ws)
     _format_sheet(ws)
-    ws.auto_filter.ref = f"A1:N{max(2, ws.max_row)}"
+    ws.auto_filter.ref = f"A1:O{max(2, ws.max_row)}"
     ws.freeze_panes = "A2"
     for col, width in {"A": 30, "B": 30, "C": 44, "D": 22, "E": 22, "F": 22, "G": 22,
-                       "H": 22, "I": 17, "J": 20, "K": 16, "L": 18, "M": 22, "N": 24}.items():
+                       "H": 22, "I": 17, "J": 20, "K": 16, "L": 18, "M": 22, "N": 24, "O": 18}.items():
         ws.column_dimensions[col].width = width
     if ws.max_row > 1:
         from openpyxl.worksheet.table import Table, TableStyleInfo
-        table = Table(displayName="PlayerokDeals", ref=f"A1:N{ws.max_row}")
+        table = Table(displayName="PlayerokDeals", ref=f"A1:O{ws.max_row}")
         table.tableStyleInfo = TableStyleInfo(name="TableStyleMedium2", showRowStripes=True, showColumnStripes=False)
         ws.add_table(table)
 
@@ -1137,14 +1139,18 @@ def build_deals_workbook(rows: list[dict], settings: dict, start: str, end: str,
     summary.append(["Показатель", "Значение"])
     summary_rows = [
         ("Период", period_label), ("Начало (UTC)", start), ("Конец (UTC, не включительно)", end),
-        ("Количество сделок", len(rows)), ("Подтверждённые продажи, ₽", totals["confirmed_amount"]),
+        ("Количество сделок", len(rows)),
+        ("Подтверждённые продажи, ₽", None if totals["gross_missing"] else totals["confirmed_amount"]),
         ("Оплачено, ждёт подтверждения, ₽", totals["pending_amount"]), ("Возвраты, ₽", totals["refund_amount"]),
         ("Неудачные сделки, ₽", totals["failed_amount"]),
         ("Себестоимость указана в подтверждённых продажах, шт.", totals["cost_known"]),
         ("Учтённая себестоимость подтверждённых продаж, ₽", totals["cost"]),
-        ("Комиссия рассчитана, шт.", totals["commission_known"]), ("Учтённая комиссия, ₽", totals["commission"]),
-        ("Прибыль до комиссии, ₽", totals["gross"]), ("Прибыль после комиссии, ₽", totals["net"]),
-        ("Важно", "Пустая прибыль означает, что не хватает себестоимости и/или ставки комиссии."),
+        ("Комиссия известна, шт.", totals["commission_known"]),
+        ("Учтённая комиссия, ₽", totals["commission"] if totals["commission_known"] else None),
+        ("Прибыль до комиссии, ₽", totals["gross"] if totals["profit_known"] else None),
+        ("Прибыль после комиссии, ₽", totals["net"] if totals["net_known"] else None),
+        ("Продажи с известной прибылью после комиссии, шт.", totals["net_known"]),
+        ("Важно", "Итоги прибыли включают только известные значения. Для чистой прибыли нужны зачисление и себестоимость."),
     ]
     for row in summary_rows:
         summary.append(list(row))

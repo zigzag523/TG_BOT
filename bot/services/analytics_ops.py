@@ -250,7 +250,7 @@ class AnalyticsOpsMixin:
         if profit_ctx is not None:
             summary = await asyncio.to_thread(profit_ctx.scope.period_profit_summary, start_iso, end_iso)
             profit = {
-                "gross_profit": round(float(summary["gross_profit"]), 2),
+                "gross_profit": round(summary["gross_profit"], 2) if summary["gross_profit"] is not None else None,
                 "missing_cost": int(summary["missing_cost"]),
                 "costed_count": int(summary["costed_count"]),
             }
@@ -264,7 +264,7 @@ class AnalyticsOpsMixin:
                 net = net_summary(all_rows, all_settings)
                 breakdown = profit_net_breakdown(net, all_settings)
                 all_time.update({
-                    "gross_profit": round(float(all_summary["gross_profit"]), 2),
+                    "gross_profit": round(all_summary["gross_profit"], 2) if all_summary["gross_profit"] is not None else None,
                     **breakdown,
                     "missing_cost": int(all_summary["missing_cost"]),
                     "costed_count": int(all_summary["costed_count"]),
@@ -389,11 +389,13 @@ class AnalyticsOpsMixin:
             )
             profit_settings = await asyncio.to_thread(profit_ctx.scope.get_settings)
             net = net_summary(profit_rows, profit_settings)
+            if sales is not None and summary["revenue"] is None:
+                sales["revenue"] = None
             profit = {
                 "sales_count": int(summary["sales_count"]),
-                "revenue": round(float(summary["revenue"]), 2),
+                "revenue": round(summary["revenue"], 2) if summary["revenue"] is not None else None,
                 "recorded_cost": round(float(summary["recorded_cost"]), 2),
-                "gross_profit": round(float(summary["gross_profit"]), 2),
+                "gross_profit": round(summary["gross_profit"], 2) if summary["gross_profit"] is not None else None,
                 "costed_count": int(summary["costed_count"]),
                 "missing_cost": int(summary["missing_cost"]),
                 "missing_price": int(summary["missing_price"]),

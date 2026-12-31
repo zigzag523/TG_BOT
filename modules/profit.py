@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal
+from typing import NamedTuple
 
 from database.repository import UserScope, iso
 from modules.statistics import _timezone_for
@@ -24,29 +26,64 @@ def commission_rate(settings: dict, item_id: str | None) -> int | None:
     return int(default) if default in COMMISSION_RATES else None
 
 
-def net_summary(rows: list[dict], settings: dict) -> dict:
-    """Чистая прибыль = цена × (1 − комиссия) − себестоимость; только там, где известны все три величины."""
-    out = {"commission": 0.0, "net_profit": 0.0, "net_count": 0, "no_commission": 0, "revenue_net": 0.0, "actual_fee_count": 0, "estimated_fee_count": 0, "cost_for_net": 0.0, "revenue_for_net": 0.0}
+class SaleAmounts(NamedTuple):
+    gross: Decimal | None
+    fee: Decimal | None
+    credit: Decimal | None
+
+
+def sale_amounts(row: dict) -> SaleAmounts:
+    """Decode stored amounts without guessing the basis or applying today's rates."""
+    if row.get("price") is None:
+        return SaleAmounts(None, None, None)
+    price = Decimal(str(row["price"]))
+    if row.get("transaction_fee") is not None:  # Also covers verified pre-055 pairs.
+        fee = Decimal(str(row["transaction_fee"]))
+        return SaleAmounts(price, fee, price - fee)
+    if row.get("amount_basis") == "net":
+        return SaleAmounts(None, None, price)
+    if row.get("amount_basis") == "gross":
+        return SaleAmounts(price, None, None)
+    return SaleAmounts(None, None, None)
+
+
+def net_summary(rows: list[dict], settings: dict, *, estimate_fees: bool = False) -> dict:
+    """Costed credits only. Estimates are opt-in for hypothetical gross prices."""
+    cost = credit = fees = gross = Decimal(0)
+    actual = estimated = net_only = unknown = 0
     for row in rows:
         if row["cost_price"] is None:
             continue
-        fee = row.get("transaction_fee")
+        price, fee, received = sale_amounts(row)
+        if received is None and estimate_fees and price is not None:
+            rate = commission_rate(settings, row.get("item_id"))
+            if rate is not None:
+                fee = price * rate / 100
+                received = price - fee
+                estimated += 1
+        elif fee is not None:
+            actual += 1
+        if received is None:
+            unknown += 1
+            continue
         if fee is None:
-            rate = commission_rate(settings, row["item_id"])
-            if rate is None:
-                out["no_commission"] += 1
-                continue
-            fee = row["price"] * rate / 100
-            out["estimated_fee_count"] += 1
+            net_only += 1
         else:
-            out["actual_fee_count"] += 1
-        out["cost_for_net"] += row["cost_price"]
-        out["revenue_for_net"] += row["price"]
-        out["commission"] += fee
-        out["net_profit"] += row["price"] - fee - row["cost_price"]
-        out["revenue_net"] += row["price"] - fee      # сумма, которая реально приходит на баланс и выводится
-        out["net_count"] += 1
-    return out
+            fees += fee
+            gross += price
+        credit += received
+        cost += Decimal(str(row["cost_price"]))
+    count = actual + estimated + net_only
+    # Gross and fee totals must cover the same sales as the reported credit.
+    return {
+        "commission": float(fees) if count and not net_only else None,
+        "revenue_for_net": float(gross) if count and not net_only else None,
+        "net_profit": float(credit - cost) if count else None,
+        "revenue_net": float(credit) if count else None,
+        "cost_for_net": float(cost) if count else None,
+        "net_count": count, "no_commission": unknown, "net_only_count": net_only,
+        "actual_fee_count": actual, "estimated_fee_count": estimated,
+    }
 
 
 def profit_net_breakdown(net: dict, settings: dict) -> dict:
@@ -56,13 +93,14 @@ def profit_net_breakdown(net: dict, settings: dict) -> dict:
     valid_rate = isinstance(rate, (int, float)) and not isinstance(rate, bool) and 0 <= rate < 100
     withdrawal = net["revenue_net"] * rate / 100 if count and valid_rate else None
     return {
-        "commission": round(net["commission"], 2),
+        "commission": round(net["commission"], 2) if net["commission"] is not None else None,
+        "net_only_count": net["net_only_count"],
         "net_profit": round(net["net_profit"], 2) if count else None,
         "net_count": count,
         "no_commission": int(net["no_commission"]),
         "actual_fee_count": int(net["actual_fee_count"]),
         "estimated_fee_count": int(net["estimated_fee_count"]),
-        "revenue_for_net": round(net["revenue_for_net"], 2) if count else None,
+        "revenue_for_net": round(net["revenue_for_net"], 2) if net["revenue_for_net"] is not None else None,
         "cost_for_net": round(net["cost_for_net"], 2) if count else None,
         "revenue_net": round(net["revenue_net"], 2) if count else None,
         "withdraw_fee_percent": rate if valid_rate else None,
@@ -90,18 +128,24 @@ def build_profit_report(scope: UserScope, kind: str, now: datetime) -> str:
         f"💰 Финансовый отчёт {KIND_TITLES[kind]}",
         f"Период: {start:%d.%m.%Y %H:%M} — {end:%d.%m.%Y %H:%M} ({tz_name})",
         "",
-        f"✅ Подтверждённые продажи: {totals['sales_count']} на {_money(totals['revenue'])}",
+        f"✅ Подтверждённые продажи: {totals['sales_count']}" +
+        (f" на {_money(totals['revenue'])}" if totals["revenue"] is not None else " (общая сумма до комиссии неизвестна)"),
         f"📦 Себестоимость указана: {totals['costed_count']} из {totals['sales_count']} "
         f"(всего {_money(totals['recorded_cost'])})",
-        f"📈 Валовая прибыль по учтённым сделкам: {_money(totals['gross_profit'])}",
     ]
+    if totals["gross_profit"] is not None:
+        lines.append(f"📈 Валовая прибыль по учтённым сделкам: {_money(totals['gross_profit'])}")
     if net["net_count"]:
-        lines.append(f"💸 Комиссия Playerok: {_money(net['commission'])} (по {net['net_count']} сделкам)")
+        if net["net_only_count"]:
+            lines.append(f"💸 Известно только зачисление, без размера комиссии: {net['net_only_count']}")
+        else:
+            lines.append(f"💸 Комиссия Playerok: {_money(net['commission'])} (по {net['net_count']} сделкам)")
+        lines.append(f"Зачислено по {net['net_count']} сделкам: {_money(net['revenue_net'])}")
         lines.append(f"✅ Чистая прибыль: {_money(net['net_profit'])}")
         if isinstance(wd_fee, (int, float)) and 0 < wd_fee < 100:
             lines.append(f"🏦 После комиссии вывода {wd_fee:g}% (оценка): ≈{_money(net['net_profit'] - net['revenue_net'] * wd_fee / 100)}")
     if net["no_commission"]:
-        lines.append(f"⚠️ Без комиссии: {net['no_commission']} — чистая прибыль не рассчитана. Задайте: /commission")
+        lines.append(f"⚠️ Без подтверждённого зачисления: {net['no_commission']} — чистая прибыль не рассчитана.")
     if totals["missing_cost"]:
         lines.append(f"⚠️ Без себестоимости: {totals['missing_cost']} — прибыль по ним не рассчитана")
     if totals["missing_price"]:
@@ -110,7 +154,7 @@ def build_profit_report(scope: UserScope, kind: str, now: datetime) -> str:
         f"↩️ Возвраты за период: {refunds[0]} на {_money(refunds[1])}",
         f"🚫 Неудачные/отменённые: {cancelled[0]} на {_money(cancelled[1])}",
         "",
-        "Важно: это валовая прибыль по подтверждённым продажам с указанной себестоимостью. "
+        "Прибыль учитывает только подтверждённые продажи с известной себестоимостью. "
         "Возвраты показаны отдельно и автоматически не вычитаются: возврат товара и восстановление его себестоимости нужно учитывать отдельно.",
         "Себестоимость: «🧾 Продажи и себестоимость» → нажмите продажу → введите число.",
     ]
