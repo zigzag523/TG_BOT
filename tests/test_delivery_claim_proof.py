@@ -158,3 +158,87 @@ class DeliveryProofTests(StockFixture):
             read.assert_called_once()
         self.assertEqual(self.current()["status"], "unknown")
         self.assert_held()
+
+    def limit_static(self, left=1):
+        self.ctx.scope.update_settings({"stock_auto_pause": True})
+        self.ctx.scope.set_customer_delivery_stock("*", left)
+
+    def test_last_static_unit_sends_once_then_pauses(self):
+        self.limit_static()
+        self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "sent")
+        template = self.ctx.scope.get_customer_delivery_item("*")
+        self.assertEqual((template["stock_left"], template["enabled"]), (0, 0))
+        following = dict(self.deal, id="next")
+        self.client.get_deal.return_value = following
+        self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, following)), "not_configured")
+        self.assertIsNone(self.repo.get_customer_delivery(self.uid, "next", self.cid))
+        self.client.send_message.assert_awaited_once_with("chat", "dummy-template")
+
+    def test_static_pause_waits_for_earlier_reservation_and_recovery(self):
+        self.limit_static(2)
+        self.reserve("order")
+        later = dict(self.deal, id="later")
+        self.client.get_deal.return_value = later
+        self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, later)), "sent")
+        self.assertTrue(self.ctx.scope.get_customer_delivery_item("*")["enabled"])
+        self.client.get_deal.return_value = self.deal
+        self.assertEqual(self.restart()["sent"], 1)
+        self.assertFalse(self.ctx.scope.get_customer_delivery_item("*")["enabled"])
+        self.assertEqual(self.client.send_message.await_count, 2)
+
+    def test_manual_pause_between_reservation_and_claim_holds_last_unit(self):
+        self.limit_static()
+        claim = self.repo.claim_customer_delivery
+
+        def pause(*args):
+            self.ctx.scope.toggle_customer_delivery_item("*", False)
+            return claim(*args)
+
+        with patch.object(self.repo, "claim_customer_delivery", side_effect=pause), patch.object(self.store, "get") as read:
+            self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
+            read.assert_not_called()
+        self.assertEqual(self.current()["attempts"], 0)
+        self.assert_held()
+
+    def test_unbound_or_disabled_cannot_consume_static_limit(self):
+        self.limit_static()
+        self.ctx.scope.disable_connection_and_take_credentials_ref(self.cid)
+        for ctx in (self.ctx.for_connection(None), self.ctx):
+            asyncio.run(self.delivery.handle(ctx, self.client, self.deal))
+            self.assertIsNone(self.current())
+            self.assertEqual(self.ctx.scope.get_customer_delivery_item("*")["stock_left"], 1)
+        self.client.send_message.assert_not_awaited()
+
+    def test_unknown_static_last_send_not_retried(self):
+        self.limit_static()
+        self.client.send_message.side_effect = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal))
+        self.assertEqual(self.current()["status"], "unknown")
+        self.assertEqual(self.restart()["sent"], 0)
+        self.client.send_message.assert_awaited_once()
+
+    def test_replacement_after_reservation_cannot_send_or_pause_new_template(self):
+        self.limit_static()
+        claim = self.repo.claim_customer_delivery
+
+        def replace_template(*args):
+            self.ctx.scope.set_customer_delivery_item("*", "replacement-ref")
+            return claim(*args)
+
+        with patch.object(self.repo, "claim_customer_delivery", side_effect=replace_template), patch.object(self.store, "get") as read:
+            self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
+            read.assert_not_called()
+        self.assertTrue(self.ctx.scope.get_customer_delivery_item("*")["enabled"])
+        self.assert_held()
+
+    def test_replenished_static_template_is_not_paused_by_late_completion(self):
+        self.limit_static()
+
+        async def replenish(*args):
+            self.ctx.scope.set_customer_delivery_stock("*", 3)
+
+        self.client.send_message.side_effect = replenish
+        self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "sent")
+        template = self.ctx.scope.get_customer_delivery_item("*")
+        self.assertEqual((template["stock_left"], template["enabled"]), (3, 1))

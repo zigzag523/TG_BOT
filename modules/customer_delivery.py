@@ -300,10 +300,17 @@ class CustomerDelivery:
             if cancelled is not None:
                 raise cancelled
             raise TimeoutError("Customer delivery finalization still pending")
-        return write.result()
+        committed = write.result()
+        # The limit already blocks new reservations at zero. Keep the enabled
+        # template as proof until the current delivery has a durable outcome.
+        if committed and record.get("limited_template"):
+            await self._after_consume(ctx, record["limited_template"], expected_ref=record["secret_ref"])
+        return committed
 
     async def handle(self, ctx: UserContext, client: PlayerokWritePort, deal: dict[str, Any]) -> str:
         self._require(ctx)
+        if ctx.scope.connection_id is None or ctx.scope.user_id != ctx.user_id:
+            return "needs_review"
         if deal.get("direction") != "OUT" or deal.get("status") not in ("PAID", "SENT"):
             return "skipped"
         deal_id, item_id, chat_id = (str(deal.get(k) or "") for k in ("id", "item_id", "chat_id"))
@@ -339,7 +346,7 @@ class CustomerDelivery:
                               f"⛔ Лимит выдач ({'общий шаблон' if stock_key == DEFAULT_TEMPLATE else 'товар ' + item_id}) исчерпан. Сделка {deal_id} оплачена, но выдача НЕ выполнена. "
                               "Выдайте вручную или увеличьте лимит: /client_delivery_limit ID_ТОВАРА N")
             return "no_stock"
-        if created:
+        if created and template.get("stock_mode") == "pool":
             await self._after_consume(ctx, stock_key)
         if not created:
             # The queue snapshot is intentionally immutable: no changing payload after a deal starts.
@@ -358,7 +365,7 @@ class CustomerDelivery:
                     and current.get("connection_id") == ctx.scope.connection_id
                     and current.get("status") in ("sent", "sending", "unknown", "abandoned")):
                 return str(current["status"])
-            return "already_claimed"
+            return "needs_review"
         if (record["item_id"] != item_id or record["chat_id"] != chat_id
                 or not await asyncio.to_thread(self.repo.customer_delivery_claim_current, record)):
             return "needs_review"
@@ -380,9 +387,10 @@ class CustomerDelivery:
         await asyncio.to_thread(ctx.scope.log, "customer_delivery", "ok", f"deal={deal_id};item={item_id}")
         return "sent"
 
-    async def _after_consume(self, ctx: UserContext, item_id: str) -> None:
+    async def _after_consume(self, ctx: UserContext, item_id: str, *, expected_ref: str | None = None) -> None:
         template = await asyncio.to_thread(ctx.scope.get_customer_delivery_item, item_id)
-        if not template:
+        if not template or (expected_ref is not None and (
+                template["secret_ref"] != expected_ref or template["stock_mode"] != "static")):
             return
         settings = await asyncio.to_thread(ctx.scope.get_settings)
         alert_at = settings.get("stock_alert_at", DEFAULT_ALERT_AT)
@@ -401,7 +409,11 @@ class CustomerDelivery:
         if left is None:
             return
         if left == 0 and settings.get("stock_auto_pause") is True and bool(template.get("enabled")):
-            paused = await asyncio.to_thread(ctx.scope.toggle_customer_delivery_item, item_id, False)
+            if template.get("stock_mode") == "pool":
+                paused = await asyncio.to_thread(ctx.scope.toggle_customer_delivery_item, item_id, False)
+            else:
+                paused = await asyncio.to_thread(ctx.scope.pause_exhausted_static_template, item_id,
+                                                 template["secret_ref"])
             if paused:
                 await asyncio.to_thread(
                     ctx.scope.log, "customer_delivery_auto_pause", "ok", f"item_id={item_id}"

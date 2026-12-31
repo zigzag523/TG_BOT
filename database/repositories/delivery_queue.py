@@ -64,6 +64,13 @@ class RepositoryDeliveryMixin:
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (user_id, connection_id, str(deal_id), str(item_id), str(chat_id), selected_secret_ref, now, now),
             )
+            # Validate the actual reserved source before committing the decrement.
+            # A failed check rolls back both the queue insert and the reservation.
+            if (require_current_template or (stock and stock["stock_left"] is not None)) and not c.execute(
+                "SELECT 1 FROM customer_deliveries d WHERE d.id=? AND d.user_id=? AND d.connection_id=? AND "
+                + SOURCE_PROVEN, (cur.lastrowid, user_id, connection_id),
+            ).fetchone():
+                raise DeliveryTemplateChanged(delivery_key)
             return int(cur.lastrowid), True
 
     def claim_customer_delivery(self, delivery_id: int, user_id: int, max_attempts: int = 5,
@@ -79,7 +86,11 @@ class RepositoryDeliveryMixin:
             ).rowcount != 1:
                 return None
             updated = c.execute(
-                "SELECT d.*,p.playerok_account_id AS claim_account FROM customer_deliveries d "
+                "SELECT d.*,p.playerok_account_id AS claim_account, "
+                "(SELECT t.item_id FROM customer_delivery_items t WHERE t.user_id=d.user_id "
+                "AND t.connection_id=d.connection_id AND t.secret_ref=d.secret_ref "
+                "AND t.stock_mode='static' AND t.stock_left IS NOT NULL) AS limited_template "
+                "FROM customer_deliveries d "
                 "JOIN playerok_connections p ON p.user_id=d.user_id AND p.id=d.connection_id "
                 "WHERE d.id=? AND d.user_id=? AND d.connection_id=?",
                 (delivery_id, user_id, connection_id),
