@@ -324,34 +324,64 @@ class BuyerOpsMixin:
 
     async def miniapp_buyer_conversation(self, telegram_id: int, buyer_id: str, connection_id: int) -> dict:
         owner_ctx, seller, history = await self._crm_recipient(telegram_id, buyer_id, connection_id)
-        ctx, cid, client = await self._api(telegram_id, Feature.NEW_MESSAGES)
-        if (ctx.user_id, cid) != (owner_ctx.user_id, connection_id):
+        shop = await asyncio.to_thread(owner_ctx.scope.get_connection, connection_id)
+        if not shop or shop.status != "active" or shop.playerok_account_id != seller:
             raise PermissionError()
+
+        def identity(context):
+            return (context.user_id, context.telegram_id, context.team_role,
+                    context.scope.connection_id)
+
+        expected = identity(owner_ctx)
+
+        def check_current():
+            # Re-authorize both features and compare the exact active store and
+            # opaque credential reference, without reading secret material.
+            for feature in (Feature.NEW_SALES, Feature.NEW_MESSAGES):
+                current = self.perms.authorize(telegram_id, feature, audit=False)
+                if identity(current) != expected or current.scope.user_id != owner_ctx.user_id:
+                    raise PermissionError()
+            active = current.scope.get_connection(connection_id)
+            if (not active or active.status != "active" or active.playerok_account_id != seller
+                    or active.credentials_ref != shop.credentials_ref):
+                raise PermissionError()
+
+        async def checked_result():
+            await asyncio.to_thread(check_current)
+            return result
+
+        await asyncio.to_thread(check_current)
+        ctx, cid, client = await self._api(telegram_id, Feature.NEW_MESSAGES)
+        if identity(ctx) != expected or cid != connection_id:
+            raise PermissionError()
+        await asyncio.to_thread(check_current)
         deal_id = history[0]["playerok_deal_id"]
         result = {"history": [{k: row[k] for k in ("item_name", "status", "occurred_at")} for row in history]}
         try:
             deal = await client.get_deal(deal_id)
             if deal.get("id") != deal_id or deal.get("buyer_id") != buyer_id or deal.get("direction") != "OUT":
-                return result
+                return await checked_result()
+            await asyncio.to_thread(check_current)
             chat_id = deal.get("chat_id")
             if not chat_id:
                 page = await client.list_chats(first=20)
                 matches = [row["id"] for row in page["items"] if row.get("id")
                            and is_direct_chat(row, buyer_id, seller)]
                 if len(matches) != 1:
-                    return result
+                    return await checked_result()
+                await asyncio.to_thread(check_current)
                 chat_id = matches[0]
             chat = await client.get_chat(chat_id)
         except (ClientError, TimeoutError):
-            # Retain local history, never try another recipient after a failed lookup.
-            return result
+            # Retain local history only while the original recipient scope still holds.
+            return await checked_result()
         if chat.get("id") != chat_id or not is_direct_chat(chat, buyer_id, seller):
-            return result
+            return await checked_result()
         result.update(chat_id=chat_id, texting_allowed=chat.get("texting_allowed") is True,
                       messages=[{"buyer": row["sender_id"] == buyer_id, "text": str(row["text"])[:2000]}
                                 for row in (chat.get("messages") or [])[-20:]
                                 if row.get("text") and row.get("sender_id") in (seller, buyer_id)])
-        return result
+        return await checked_result()
 
     async def miniapp_chat_send(self, telegram_id: int, chat_id: str, text: str, request_id: str, *,
                                 buyer_id: str | None = None, connection_id: int | None = None) -> dict:
