@@ -650,13 +650,8 @@ class ScopeDealsMixin:
 
     def apply_item_costs(self, costs: dict, default: float | None = None, *,
                          selected_only: bool = False) -> int:
-        """Explicit historical correction, never an automatic ingest/report operation.
-
-        Existing manual costs are immutable here; a selected item correction may
-        replace its prior automatic default. A generic default can only fill
-        uncosted rows in an explicit legacy correction, never revalue a record.
-        Interactive item edits pass selected_only and must never apply unrelated
-        catalog or generic preferences to historical sales.
+        """Only explicit selected corrections may replace a shop default snapshot.
+        Manual and item-specific costs stay fixed. Reads and ingest never call this method.
         """
         if selected_only and self.connection_id is None:
             raise ValueError("Выберите аккаунт Playerok для изменения себестоимости товара.")
@@ -674,7 +669,12 @@ class ScopeDealsMixin:
                 "FROM deals d LEFT JOIN profit_records p ON p.user_id = d.user_id AND p.deal_id = d.id "
                 "WHERE d.user_id = ? AND (? IS NULL OR d.connection_id = ?) "
                 "AND d.success_at IS NOT NULL AND d.price IS NOT NULL "
-                "AND (p.deal_id IS NULL OR p.is_default = 1)", (self.user_id, *self._cxp)).fetchall()
+                "AND (p.deal_id IS NULL OR p.is_default = 1) "
+                "AND (p.cost_version_id IS NULL OR (? AND EXISTS (SELECT 1 FROM item_cost_versions v "
+                "JOIN playerok_connections a ON a.user_id=v.user_id AND a.id=v.connection_id "
+                "WHERE v.id=p.cost_version_id AND v.connection_id=d.connection_id AND v.user_id=d.user_id "
+                "AND a.connection_status='active' AND a.playerok_account_id=v.account_id)))",
+                (self.user_id, *self._cxp, selected_only)).fetchall()
             for r in rows:
                 item_cost = effective_costs.get(str(r["item_id"])) if r["item_id"] is not None else None
                 if valid(item_cost):
@@ -687,7 +687,8 @@ class ScopeDealsMixin:
                     continue                                                  # уже актуально
                 c.execute("INSERT INTO profit_records(user_id, deal_id, cost_price, profit, is_default) VALUES (?,?,?,?,?) "
                           "ON CONFLICT(deal_id) DO UPDATE SET cost_price=excluded.cost_price, profit=excluded.profit, "
-                          "is_default=excluded.is_default WHERE profit_records.user_id = excluded.user_id "
+                          "is_default=excluded.is_default, cost_version_id=NULL, cost_event_at=NULL "
+                          "WHERE profit_records.user_id = excluded.user_id "
                           "AND profit_records.is_default = 1",
                           (self.user_id, r["id"], cost, r["price"] - cost, is_def))
                 done += 1

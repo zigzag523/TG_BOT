@@ -77,20 +77,41 @@ class ScopeProfitMixin:
         )
         self._append_cost_version(c, item, rub)
 
-    def _append_cost_version(self, c, item, rub):
+    def set_shop_sale_cost(self, telegram_id: int, expected_account: str, rub: float | None) -> None:
+        """Owner opt-in only. Never trust the first-shop fallback from active_connection_id."""
+        if not self.connection_id or not expected_account or (rub is not None and
+                (type(rub) not in (int, float) or not 0 <= rub <= 1e9)):
+            raise ValueError("invalid_shop_cost")
+        with self._db.tx() as c:
+            row = c.execute(
+                "SELECT s.settings_json FROM users u JOIN user_settings s ON s.user_id=u.id "
+                "JOIN playerok_connections p ON p.user_id=u.id "
+                "WHERE u.id=? AND u.telegram_id=? AND u.status='active' AND p.id=? AND p.playerok_account_id=?",
+                (self.user_id, telegram_id, self.connection_id, expected_account),
+            ).fetchone()
+            selected = json.loads(row["settings_json"]).get("active_connection_id") if row else None
+            if type(selected) is not int or selected != self.connection_id:
+                raise ValueError("stale_shop")
+            self._append_cost_version(c, "", rub, general=True)
+
+    def _append_cost_version(self, c, item, rub, *, general=False):
         if item.startswith("catalog:"):  # Template key, not a sold listing.
             return
+        if not general and not item.strip():
+            raise ValueError("invalid_cost_item")
         effective = self._repo.clock().astimezone(timezone.utc).isoformat(timespec="microseconds")
-        c.execute(
-            "INSERT INTO item_cost_versions(user_id,connection_id,account_id,item_id,effective_at,cost_price_rub) "
-            "SELECT user_id,id,playerok_account_id,?,?,? FROM playerok_connections "
-            "WHERE user_id=? AND id=? AND playerok_account_id<>''",
-            (item, effective, rub, self.user_id, self.connection_id),
+        written = c.execute(
+            "INSERT INTO item_cost_versions(user_id,connection_id,account_id,item_id,effective_at,cost_price_rub,is_general) "
+            "SELECT user_id,id,playerok_account_id,?,?,?,? FROM playerok_connections "
+            "WHERE user_id=? AND id=? AND connection_status='active' AND trim(playerok_account_id)<>''",
+            (item, effective, rub, int(general), self.user_id, self.connection_id),
         )
+        if written.rowcount != 1:
+            raise ValueError("inactive_shop")
 
     def _capture_sale_cost(self, c, deal_id, item_id, confirmed_at):
         """Called only on first live confirmation, in the deal write transaction."""
-        if not self.connection_id or not item_id or not confirmed_at:
+        if not self.connection_id or not str(item_id or "").strip() or not confirmed_at:
             return
         try:
             event = (confirmed_at if isinstance(confirmed_at, datetime) else
@@ -104,21 +125,26 @@ class ScopeProfitMixin:
         # attach the cost of a different listing to an existing PAID deal.
         c.execute(
             """
-            INSERT INTO profit_records(user_id, deal_id, cost_price, profit, cost_version_id, cost_event_at)
-            SELECT d.user_id, d.id, v.cost_price_rub, d.price-v.cost_price_rub, v.id, ?
+            INSERT INTO profit_records(user_id, deal_id, cost_price, profit, cost_version_id, cost_event_at, is_default)
+            SELECT d.user_id, d.id, v.cost_price_rub, d.price-v.cost_price_rub, v.id, ?, v.is_general
             FROM deals d JOIN playerok_connections p ON p.user_id=d.user_id AND p.id=d.connection_id
-            JOIN item_cost_versions v ON v.id=(
-                SELECT id FROM item_cost_versions
-                WHERE user_id=d.user_id AND connection_id=d.connection_id
-                  AND account_id=p.playerok_account_id AND item_id=d.item_id AND effective_at<=?
-                ORDER BY effective_at DESC, id DESC LIMIT 1
+            -- Select IDs before testing cost. An explicit item clear blocks the shop fallback.
+            JOIN item_cost_versions v ON v.id=COALESCE(
+                (SELECT id FROM item_cost_versions
+                 WHERE user_id=d.user_id AND connection_id=d.connection_id AND account_id=p.playerok_account_id
+                   AND item_id=d.item_id AND is_general=0 AND effective_at<=?
+                 ORDER BY effective_at DESC, id DESC LIMIT 1),
+                (SELECT id FROM item_cost_versions
+                 WHERE user_id=d.user_id AND connection_id=d.connection_id AND account_id=p.playerok_account_id
+                   AND item_id='' AND is_general=1 AND effective_at<=?
+                 ORDER BY effective_at DESC, id DESC LIMIT 1)
             )
             WHERE d.user_id=? AND d.connection_id=? AND d.id=? AND d.item_id=?
               AND p.connection_status='active' AND d.category='success'
               AND d.price IS NOT NULL AND v.cost_price_rub IS NOT NULL
             ON CONFLICT(deal_id) DO NOTHING
             """,
-            (stamp, stamp, self.user_id, self.connection_id, deal_id, item_id),
+            (stamp, stamp, stamp, self.user_id, self.connection_id, deal_id, item_id),
         )
 
     def apply_cost_preview(self, rows: list[dict]) -> None:

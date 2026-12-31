@@ -1041,6 +1041,9 @@ async def stats_toggle(message: Message, command: CommandObject, service: BotSer
 async def cost_default(message: Message, command: CommandObject, service: BotService) -> None:
     if message.from_user:
         if not command.args:
-            await answer_text(message, "Формат: /cost_default ЧИСЛО (общая себестоимость) или /cost_default off")
+            await answer_text(message, "Защитная цена для всех магазинов: /cost_default 150 или /cost_default off.\n"
+                              "Для новых продаж выберите магазин в /accounts, затем /cost_default sales 150 "
+                              "или /cost_default sales off. Себестоимость товара имеет приоритет. "
+                              "Если она удалена, сумма останется неизвестной.")
             return
         await _send(message, await asyncio.to_thread(service.set_default_cost, message.from_user.id, command.args))
