@@ -96,7 +96,9 @@ export function bindEventCalendar(root, {api, beginRead, getConnectionId, esc}) 
   }
   open.addEventListener("click",async()=>{
     if (writing) return;
-    const cid=getConnectionId(), read=beginRead(panel), current=()=>read()&&getConnectionId()===cid;
+    const cid=getConnectionId();
+    const read=beginRead(panel);
+    const current=()=>read()&&getConnectionId()===cid;
     if (!Number.isSafeInteger(cid)||cid<=0) {panel.textContent="Выберите магазин.";return;}
     panel.textContent="Читаем локальный календарь…";
     try {

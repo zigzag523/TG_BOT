@@ -9,7 +9,7 @@ import { enhancePeriodSelect } from "../studio.js?v=147";
 import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=3";
 import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=1";
 import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=1";
-import { bindEventCalendar, eventCalendarMarkup } from "../event-calendar.js?v=1";
+import { bindEventCalendar, eventCalendarMarkup } from "../event-calendar.js?v=2";
 
 // Exact kopecks, not binary floating point. Blank is unknown, never zero.
 function scenarioMoney(value, negative = false) {
