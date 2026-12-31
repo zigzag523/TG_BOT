@@ -235,8 +235,8 @@ class FakeService:
         self.calls.append(("sales_heatmap", telegram_id, days))
         return {"days": days, "sales_count": 0, "hours": [], "weekdays": []}
 
-    async def miniapp_seller_intelligence(self, telegram_id: int):
-        self.calls.append(("seller_intelligence", telegram_id))
+    async def miniapp_seller_intelligence(self, telegram_id: int, connection_id: int):
+        self.calls.append(("seller_intelligence", telegram_id, connection_id))
         return {"forecast": {"available": False}, "insights": [], "engine": "rules_v1"}
 
     async def miniapp_bulk_preview(self, telegram_id: int, item_ids: list[str], field: str, value: str):
@@ -432,8 +432,8 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
         self.assertIn("styles.css?v=150", body)
-        self.assertIn('type="module" src="/static/app.js?v=168"', body)
-        self.assertIn("app.js?v=168", body)
+        self.assertIn('type="module" src="/static/app.js?v=170"', body)
+        self.assertIn("app.js?v=170", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
 
@@ -981,10 +981,13 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(invalid.status, 400)
 
     async def test_seller_intelligence_uses_verified_identity(self):
-        response = await self.client.get("/api/seller-intelligence?telegram_id=999", headers={
-            "Authorization": "tma " + signed_init_data()})
+        headers = {"Authorization": "tma " + signed_init_data()}
+        response = await self.client.get("/api/seller-intelligence?connection_id=4", headers=headers)
         self.assertEqual(response.status, 200)
-        self.assertEqual(self.service.calls[-1], ("seller_intelligence", 777))
+        self.assertEqual(self.service.calls[-1], ("seller_intelligence", 777, 4))
+        for query in ("", "?telegram_id=999&connection_id=4", "?connection_id=4&connection_id=8", "?connection_id=0"):
+            invalid = await self.client.get("/api/seller-intelligence" + query, headers=headers)
+            self.assertEqual(invalid.status, 400)
 
     async def test_link_and_cost_preview_require_signed_actor_and_origin(self):
         from unittest.mock import AsyncMock

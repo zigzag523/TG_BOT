@@ -175,6 +175,43 @@ class ScopeCustomerDeliveryMixin:
             ).fetchall()
             return {"pools": [dict(row) for row in rows], "unverified": self._stock_unverified(c)}
 
+    def business_risk_paid_pools(self, account_id: str) -> dict:
+        """Exact enabled pool + observed PAID without local delivery row; no quantities inferred."""
+        if self.connection_id is None or not account_id or account_id != account_id.strip():
+            raise PermissionError()
+        with self._db.tx(write=False) as c:
+            shop = c.execute(
+                "SELECT 1 FROM playerok_connections WHERE user_id=? AND id=? "
+                "AND connection_status='active' AND playerok_account_id=?",
+                (self.user_id, self.connection_id, account_id),
+            ).fetchone()
+            if shop is None:
+                raise PermissionError()
+            # Unattributed or otherwise unverified stock history cannot prove
+            # a zero verified inventory observation. Do not expose its count.
+            if self._stock_unverified(c):
+                return {"status": "unverified_history", "groups": [], "truncated": False}
+            rows = c.execute(
+                "SELECT d.item_id,COUNT(*) AS observed_paid "
+                "FROM deals d JOIN customer_delivery_items t "
+                "ON t.user_id=d.user_id AND t.connection_id=d.connection_id AND t.item_id=d.item_id "
+                "WHERE d.user_id=? AND d.connection_id=? AND d.category='active' AND d.status='PAID' "
+                "AND length(d.item_id) BETWEEN 1 AND 128 AND d.item_id=trim(d.item_id) AND d.playerok_deal_id<>'' "
+                "AND d.playerok_deal_id=trim(d.playerok_deal_id) "
+                "AND t.enabled=1 AND t.stock_mode='pool' AND t.item_id<>'*' AND substr(t.item_id,1,5)<>'name:' "
+                "AND NOT EXISTS (SELECT 1 FROM customer_deliveries r WHERE r.user_id=d.user_id "
+                "AND (r.connection_id=d.connection_id OR r.connection_id IS NULL) "
+                "AND r.playerok_deal_id=d.playerok_deal_id) "
+                "AND NOT EXISTS (SELECT 1 FROM customer_stock_coverage v WHERE v.user_id=t.user_id "
+                "AND v.connection_id=t.connection_id AND v.template_item_id=t.item_id "
+                "AND v.account_id=? AND v.verified AND v.status='available') "
+                "GROUP BY d.item_id ORDER BY observed_paid DESC,d.item_id LIMIT 21",
+                (self.user_id, self.connection_id, account_id),
+            ).fetchall()
+        return {"status": "observed", "groups": [
+                    {"item_id": row["item_id"], "observed_paid": int(row["observed_paid"]), "verified_available": 0}
+                    for row in rows[:20]], "truncated": len(rows) > 20}
+
     def delivery_stock_preview(self) -> dict[str, list[dict]]:
         """Newest 50 available IDs per template, using the scoped stock index."""
         grouped: dict[str, list[dict]] = {}
