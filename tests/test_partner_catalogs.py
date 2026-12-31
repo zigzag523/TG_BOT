@@ -225,6 +225,51 @@ class PartnerCatalogTests(Base):
         self.assertEqual((offer["price"], offer["delivery"], offer["region"]), ("0.95", "direct_topup", None))
         self.assertFalse(group["confirmed"])
 
+    def test_shop2topup_empty_refresh(self):
+        scope = self.scope(OWNER)
+        key = scoped_key(scope, "shop2topup")
+        scope.save_plugin_connection(key, "a" * 32)
+        body = dict(provider="shop2topup", game=self.game, action="refresh", shop="0")
+        product = dict(item_id=42, category_id=12, category_name=self.game, name="60 UC", product_type="topup")
+        replies = {
+            "subcategory/42/price": dict(item_id=42, item_name="60 UC", currency="USD", unit_price="0.95"),
+            "categories": [dict(id=12, name=self.game, region_note=None)],
+            "category/12/requirements": [],
+        }
+
+        def respond(request):
+            self.assertEqual(request.method, "GET")
+            return httpx.Response(200, json={"success": True, "data": replies[request.url.path.split("/catalog/")[1]]})
+
+        def refresh(items):
+            replies["subcategories"] = items
+            with self.db.tx() as db:
+                db.execute("UPDATE provider_catalog_cache SET last_attempt_at='2020-01-01T00:00:00+00:00'")
+            return asyncio.run(self.service.miniapp_comparison_catalog(OWNER, body))
+
+        client = httpx.AsyncClient
+        with patch("modules.partner_catalogs.httpx.AsyncClient",
+                   side_effect=lambda **kw: client(transport=httpx.MockTransport(respond), **kw)):
+            self.assertEqual(refresh([product]), {"count": 1})
+            before = snapshot(scope, key, self.game)[1]
+            for invalid in ([None], [{}], [dict(product, category_name=" ")], [dict(product, item_id=False)]):
+                with self.assertRaises(ValueError):
+                    refresh(invalid)
+                stale = snapshot(scope, key, self.game)[1]
+                self.assertEqual(stale["sync_status"], "error")
+                self.assertEqual(stale["payload"], before["payload"])
+                self.assertEqual(stale["last_success_at"], before["last_success_at"])
+            for empty in ([], [dict(product, category_name="Free Fire", name="100 Diamonds")]):
+                self.assertEqual(refresh([product]), {"count": 1})
+                self.assertEqual(refresh(empty), {"count": 0})
+                for game in (self.game, None):
+                    fresh = snapshot(scope, key, game)[1]
+                    self.assertEqual(fresh["sync_status"], "ok")
+                    self.assertEqual(fresh["payload"], {"game": self.game, "rows": []})
+                comparison = self.service.miniapp_plugin_provider_comparison(OWNER, self.game)
+                self.assertFalse(comparison["groups"])
+                self.assertFalse(comparison["unmatched"]["SHOP2TOPUP"])
+
     def test_shop2topup_category_refresh_and_partial_failure(self):
         scope = self.scope(OWNER)
         key = scoped_key(scope, "shop2topup")

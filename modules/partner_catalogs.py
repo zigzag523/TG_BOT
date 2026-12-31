@@ -242,7 +242,9 @@ async def _shop2topup(client, game, prior_rows=()):
     requested = {}
     inconsistent = False
     for item in products:
-        if not isinstance(item, dict) or normalize_game(item.get("category_name")) != game:
+        if (not isinstance(item, dict) or not isinstance(item.get("category_name"), str)
+                or not item["category_name"].strip()):
+            inconsistent = True
             continue
         identifier = item.get("item_id")
         name = item.get("name")
@@ -250,6 +252,8 @@ async def _shop2topup(client, game, prior_rows=()):
                 or not isinstance(name, str) or not name.strip()
                 or ("id" in item and (type(item["id"]) is not int or item["id"] != identifier))):
             inconsistent = True
+            continue
+        if normalize_game(item["category_name"]) != game:
             continue
         if identifier in requested:
             if requested[identifier] != item:
@@ -292,9 +296,12 @@ async def _shop2topup(client, game, prior_rows=()):
                          category_id=category_id, region_note=None, required_fields=None, preview=True))
     if inconsistent and (not rows or has_snapshot):
         raise ValueError("quote_mismatch")
+    if not rows:
+        # No matching SKU in a valid list. Failed or inconsistent reads raised above.
+        return []
     expects_metadata = any(row.get("category_id") is not None for row in (*prior_rows, *rows))
     complete = await _shop_enrich(client, rows)
-    if has_snapshot and (not rows or (expects_metadata and not complete)):
+    if has_snapshot and expects_metadata and not complete:
         # Let manage_catalog mark the existing game snapshot stale without retiming it.
         raise ValueError("incomplete_shop2topup_snapshot")
     return rows
