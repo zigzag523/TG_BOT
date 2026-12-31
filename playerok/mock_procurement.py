@@ -8,10 +8,15 @@ from functools import partial
 
 from core.connections import ConnectionManager
 from core.permissions import Feature, PermissionService, UserContext
-from database.repositories.procurement_sandbox import Balance, SandboxStore, SupplierReceipts
+from database.procurement_sandbox import Balance, SandboxStore, SupplierReceipts
 from modules import procurement_sandbox as flow
 from modules.procurement_sandbox.contracts import MockSupplier, Rule, SupplierPort, identifier, money
 from playerok.mock import MockPlayerokClient, MockPlayerokStore
+from playerok.mock_ui import IsolatedMockClient
+
+
+def is_mock_client(client) -> bool:
+    return type(client) in (MockPlayerokClient, IsolatedMockClient)
 
 
 class MockProcurement:
@@ -30,7 +35,7 @@ class MockProcurement:
     def _run(self, ctx: UserContext, client: MockPlayerokClient, action, *args):
         repo = self.perms.repo
         with repo.db.tx() as c:
-            if (self.perms.config.mock_mode is not True or type(client) is not MockPlayerokClient
+            if (self.perms.config.mock_mode is not True or not is_mock_client(client)
                     or client.user_id != ctx.user_id or type(client.store) is not MockPlayerokStore
                     or client.store.db is not repo.db or ctx.team_role is not None
                     or ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id is None):
@@ -99,6 +104,8 @@ class MockProcurement:
 
     async def reconcile(self, ctx, client, deal: str) -> str:
         """Only status for the persisted supplier and attempt, even after a restart."""
+        if not identifier(deal):
+            return "ignored"
         order = await asyncio.to_thread(self._run, ctx, client, SandboxStore.order, deal)
         if not order or order["result"] != "UNKNOWN":
             return "ignored"

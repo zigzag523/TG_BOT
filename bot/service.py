@@ -39,7 +39,7 @@ from core.subscriptions import ActivationLocked, LicenseService
 from core.users import UserService
 from database.models import Plan
 from database.repository import account_label
-from database.repositories.shared_catalog import SQLiteSharedCatalog
+from database.shared_catalog import SQLiteSharedCatalog
 from modules.shared_catalog import SharedCatalog
 from modules.statistics import build_report
 from modules.review_quality import observed_quality

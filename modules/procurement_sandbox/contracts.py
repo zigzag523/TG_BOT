@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from typing import Protocol, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from database.repositories.procurement_sandbox import SupplierReceipts
+    from database.procurement_sandbox import SupplierReceipts
 
 
 @dataclass(frozen=True)
@@ -57,7 +57,8 @@ class SupplierPort(Protocol):
 class MockSupplier:
     """One shared, in-process test account. A missing attempt is always UNKNOWN."""
 
-    def __init__(self, offers: dict[str, Offer], outcome: str = "SUCCESS"):
+    def __init__(self, offers: dict[str, Offer], outcome: str = "SUCCESS", *, defer_confirmation=False):
+        self.defer_confirmation = defer_confirmation
         self.offers = dict(offers)
         self.outcome = outcome
         self.orders: dict[str, Result] = {}
@@ -75,6 +76,9 @@ class MockSupplier:
             if self.receipts is not None:
                 state = await asyncio.to_thread(self.receipts.remember, attempt_id, state)
             self.orders[attempt_id] = Result(state)
+        # Deterministic sandbox simulation: a response was lost after acceptance.
+        if self.defer_confirmation and self.orders[attempt_id].state == "SUCCESS":
+            return Result("UNKNOWN")
         return self.orders[attempt_id]
 
     async def status(self, attempt_id: str) -> Result:

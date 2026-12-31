@@ -67,7 +67,7 @@ def preview(ctx: UserContext, body: dict, now: int) -> dict:
     offers = _fixtures(name, now)
     ranked = _ranked(rule, offers, now)
     best = select_offer(rule, ranked, now=now, ceiling=ceiling, policy=policy)
-    snapshot = [ctx.user_id, cid, name, ceiling, policy, [asdict(o) for o in ranked]]
+    snapshot = [ctx.user_id, cid, connection.playerok_account_id, name, ceiling, policy, [asdict(o) for o in ranked]]
     version = hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
     rows = [dict(provider=o.provider, total=o.total, base=o.base, fee=o.fee, markup=o.markup,
                  expires_at=min(o.observed_at + TTL, o.expires_at), within_limit=o.total <= ceiling)

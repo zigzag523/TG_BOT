@@ -713,8 +713,8 @@ class ListenerManager:
         """Explicit offline dispatch. None leaves the normal listener path unchanged."""
         if self.procurement_sandbox is None or self.perms.config.mock_mode is not True:
             return None
-        from playerok.mock import MockPlayerokClient
-        if type(client) is not MockPlayerokClient:
+        from playerok.mock_procurement import is_mock_client
+        if not is_mock_client(client):
             return None
         if not await self._is_event_source(ctx, client, ctx.scope.connection_id):
             return "ignored"
