@@ -28,7 +28,8 @@ def _valid_time(value) -> bool:
 
 def direct_rub_cost(row: dict) -> str | None:
     """Only exact two-decimal direct RUB defaults; no conversion/rounding."""
-    if row.get("source_currency") != "RUB" or row.get("fx_rate") is not None:
+    if (type(row.get("provenance_verified")) is not int or row["provenance_verified"]!=1
+            or row.get("source_currency") != "RUB" or row.get("fx_rate") is not None):
         return None
     try:
         if type(row.get("cost_price_rub")) not in (int, float) or type(row.get("source_amount")) not in (int, float):

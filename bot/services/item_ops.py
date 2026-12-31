@@ -364,7 +364,11 @@ class ItemOpsMixin:
             selection = ctx.scope.competitor_comparison_binding() if ctx.team_role is None else None
             if selection is None or ctx.scope.connection_id != connection_id or selection[0] != connection_id:
                 raise AccessDenied("cost_package_scope_changed", "Выберите проверенный собственный магазин.")
-            return ctx, (ctx.user_id,ctx.telegram_id,ctx.plan,selection)
+            row=ctx.scope.get_connection(connection_id)
+            if (row is None or row.status!="active" or row.playerok_account_id!=selection[1]
+                    or row.credentials_ref!=selection[2]):
+                raise AccessDenied("cost_package_scope_changed", "Выберите проверенный собственный магазин.")
+            return ctx, (ctx.user_id,ctx.telegram_id,ctx.plan,selection,row.updated_at)
 
         def read():
             ctx, original = binding()

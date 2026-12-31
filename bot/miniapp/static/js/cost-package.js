@@ -5,7 +5,7 @@ export function costPackageCard(data) {
   const store=data?.connections?.find(row=>row.active);
   if (data?.support_snapshot_available!==true || !(data.features||[]).includes("profit") || store?.status!=="active") return "";
   return `<section class="panel"><details><summary class="section-title">Перенос себестоимости</summary>
-    <p class="muted">Только сохранённые значения в рублях и точные ID товаров. Без ключей, сделок, клиентов, названий и склада. До 200 локальных записей; валютные пересчёты и несовпадающая точность пропускаются. Пакет никуда не отправляется автоматически.</p>
+    <p class="muted">Только сохранённые значения в рублях и точные ID товаров. Без ключей, сделок, клиентов, названий и склада. До 200 локальных записей; валютные пересчёты, неподтверждённая принадлежность версии и несовпадающая точность пропускаются. Пакет никуда не отправляется автоматически.</p>
     <button type="button" class="btn btn-quiet" id="cost-package-export">Подготовить JSON</button>
     <div id="cost-package-result" aria-live="polite"></div>
     <label>Вставьте JSON-пакет для проверки<textarea id="cost-package-input" class="field" rows="5" maxlength="32768" autocomplete="off" spellcheck="false"></textarea></label>
@@ -15,7 +15,7 @@ export function costPackageCard(data) {
 }
 
 export function previewMarkup(items) {
-  const labels={not_in_cache:"нет ID в локальном кэше",unknown_cost:"локальная сумма неизвестна/пересчитана",
+  const labels={not_in_cache:"нет сопоставимого локального наблюдения после подключения",unknown_cost:"локальная сумма неизвестна/нет подтверждённой версии",
     no_local_default:"нет сохранённого значения",same:"совпадает",different:"отличается"};
   return `<p class="muted">Сверены локальные записи, не актуальное подтверждение принадлежности. Изменений нет.</p>
     ${items.length?items.map(row=>`<div class="crm-card"><strong>${esc(row.item_id)}</strong>
@@ -44,8 +44,9 @@ export function bindCostPackage(data) {
       field.value=JSON.stringify(result.package,null,2);
       document.getElementById("cost-package-copy").addEventListener("click",async()=>{
         const msg=document.getElementById("cost-package-copy-status");
-        try{ await navigator.clipboard.writeText(field.value);if(sameStore() && msg?.isConnected) msg.textContent="Скопировано."; }
-        catch(_){field.focus();field.select();if(msg) msg.textContent="Скопируйте выделенный текст вручную.";}
+        if(!current()||!sameStore()||field.isConnected===false) return;
+        try{ await window.navigator.clipboard.writeText(field.value);if(current()&&sameStore()&&msg?.isConnected) msg.textContent="Скопировано."; }
+        catch(_){if(current()&&sameStore()&&field.isConnected!==false){field.focus();field.select();if(msg) msg.textContent="Скопируйте выделенный текст вручную.";}}
       });
     } catch(error){if(current()&&sameStore())showError(output,error.message);}
     finally{if(current()&&sameStore())exportButton.disabled=false;}

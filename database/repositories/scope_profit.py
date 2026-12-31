@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 
-from .support import DealCostScopeChanged, DealNotFound, redact
+from .support import DealCostScopeChanged, DealNotFound, redact, parse_iso, iso
 
 class ScopeProfitMixin:
     """Прибыль, себестоимость и кеш каталога."""
@@ -376,12 +376,22 @@ class ScopeProfitMixin:
                 self._write_item_cost(c, row["id"], value, value, "RUB", None)
 
     def cost_package_rows(self, limit: int = 201) -> list[dict]:
+        """Current direct defaults with exact latest-version account evidence."""
         if self.connection_id is None or type(limit) is not int or not 1 <= limit <= 201:
             raise ValueError("invalid_cost_package")
         with self._db.tx(write=False) as c:
             return [dict(row) for row in c.execute(
-                "SELECT item_id,cost_price_rub,source_amount,source_currency,fx_rate "
-                "FROM playerok_item_cost_defaults WHERE user_id=? AND connection_id=? ORDER BY item_id LIMIT ?",
+                "WITH selected AS (SELECT * FROM playerok_item_cost_defaults "
+                " WHERE user_id=? AND connection_id=? ORDER BY item_id LIMIT ?),"
+                " latest AS (SELECT v.item_id,MAX(v.id) AS version_id FROM item_cost_versions v"
+                " JOIN selected d ON d.user_id=v.user_id AND d.connection_id=v.connection_id AND d.item_id=v.item_id"
+                " WHERE v.is_general=0 GROUP BY v.item_id)"
+                " SELECT d.item_id,d.cost_price_rub,d.source_amount,d.source_currency,d.fx_rate,"
+                " CASE WHEN v.account_id=p.playerok_account_id AND v.cost_price_rub IS NOT NULL"
+                " AND v.cost_price_rub=d.cost_price_rub THEN 1 ELSE 0 END AS provenance_verified"
+                " FROM selected d JOIN playerok_connections p ON p.user_id=d.user_id AND p.id=d.connection_id"
+                " LEFT JOIN latest l ON l.item_id=d.item_id LEFT JOIN item_cost_versions v ON v.id=l.version_id"
+                " ORDER BY d.item_id",
                 (self.user_id,self.connection_id,limit),
             )]
 
@@ -394,12 +404,34 @@ class ScopeProfitMixin:
             return set(), {}
         params=(self.user_id,self.connection_id,json.dumps(item_ids))
         with self._db.tx(write=False) as c:
-            ids={row["item_id"] for row in c.execute(
-                "SELECT item_id FROM items_cache WHERE user_id=? AND connection_id=? "
-                "AND item_id IN (SELECT value FROM json_each(?))",params)}
+            # Legacy cached cards lack account provenance. Only a canonical,
+            # strictly post-binding timestamp can be considered a local hint;
+            # same-second, unknown, stale-prior-account rows reveal no match.
+            cached=c.execute(
+                "SELECT i.item_id,i.synced_at,p.updated_at AS binding_at FROM items_cache i"
+                " JOIN playerok_connections p ON p.user_id=i.user_id AND p.id=i.connection_id"
+                " WHERE i.user_id=? AND i.connection_id=? AND i.item_id IN (SELECT value FROM json_each(?))",
+                params).fetchall()
             defaults={row["item_id"]:dict(row) for row in c.execute(
-                "SELECT item_id,cost_price_rub,source_amount,source_currency,fx_rate FROM playerok_item_cost_defaults "
-                "WHERE user_id=? AND connection_id=? AND item_id IN (SELECT value FROM json_each(?))",params)}
+                "WITH selected AS (SELECT * FROM playerok_item_cost_defaults WHERE user_id=? AND connection_id=?"
+                " AND item_id IN (SELECT value FROM json_each(?))),"
+                " latest AS (SELECT v.item_id,MAX(v.id) AS version_id FROM item_cost_versions v"
+                " JOIN selected d ON d.user_id=v.user_id AND d.connection_id=v.connection_id AND d.item_id=v.item_id"
+                " WHERE v.is_general=0 GROUP BY v.item_id)"
+                " SELECT d.item_id,d.cost_price_rub,d.source_amount,d.source_currency,d.fx_rate,"
+                " CASE WHEN v.account_id=p.playerok_account_id AND v.cost_price_rub IS NOT NULL"
+                " AND v.cost_price_rub=d.cost_price_rub THEN 1 ELSE 0 END AS provenance_verified"
+                " FROM selected d JOIN playerok_connections p ON p.user_id=d.user_id AND p.id=d.connection_id"
+                " LEFT JOIN latest l ON l.item_id=d.item_id LEFT JOIN item_cost_versions v ON v.id=l.version_id",params)}
+        ids=set()
+        now=self._repo.clock()
+        for row in cached:
+            try:
+                seen,bound=parse_iso(row["synced_at"]),parse_iso(row["binding_at"])
+                if iso(seen)==row["synced_at"] and iso(bound)==row["binding_at"] and bound<seen<=now:
+                    ids.add(row["item_id"])
+            except (TypeError,ValueError,OverflowError):
+                pass
         return ids, defaults
 
     def catalog_item_cost_defaults(self) -> dict[str, float]:

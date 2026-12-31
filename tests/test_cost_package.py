@@ -39,6 +39,7 @@ class TestCostPackage(Base):
         self.s1.set_catalog_item_cost_default(item(4),0,0,"RUB")
         self.s2.set_catalog_item_cost_default(item(1),999,999,"RUB")
         self.sb.set_catalog_item_cost_default(item(1),888,888,"RUB")
+        self.now+=timedelta(seconds=1)
         self.s1.items_cache_upsert([{"id":item(n),"name":"private name","status":"APPROVED"} for n in (1,2,4,5)])
 
     def read(self,actor=A,cid=None,text=None):
@@ -92,10 +93,52 @@ class TestCostPackage(Base):
             with self.assertRaises(ValueError):parse_cost_package(json.dumps(package))
         with self.assertRaises(ValueError):parse_cost_package('{"version":1,"version":1}')
         with self.assertRaises(ValueError):parse_cost_package("x"*32769)
-        rows=[{"item_id":item(i),"cost_price_rub":1.0,"source_amount":1.0,"source_currency":"RUB","fx_rate":None} for i in range(201)]
+        rows=[{"item_id":item(i),"cost_price_rub":1.0,"source_amount":1.0,"source_currency":"RUB","fx_rate":None,"provenance_verified":1} for i in range(201)]
         result=build_cost_package(rows,self.repo.now_iso())
         self.assertTrue(result["truncated"]);self.assertEqual(result["exported"],200)
         self.assertEqual(len(parse_cost_package(json.dumps(result["package"]))),200)
+
+    def test_prior_account_defaults_and_legacy_without_version_are_not_exported(self):
+        self.assertEqual(self.read()["exported"],2)
+        with self.db.tx() as c:
+            c.execute("DELETE FROM item_cost_versions WHERE user_id=? AND connection_id=? AND item_id=?",
+                      (self.s1.user_id,self.a1,item(4)))
+        result=self.read()
+        self.assertEqual(result["package"]["items"],[{"item_id":item(1),"cost_rub":"12.20"}])
+        self.assertEqual(result["omitted"],4)
+        self.now+=timedelta(seconds=1)
+        self.s1.set_connection_status(self.a1,"active","different-account")
+        result=self.read();self.assertEqual(result["exported"],0);self.assertEqual(result["omitted"],5)
+        proposed=json.dumps(self.package([{"item_id":item(1),"cost_rub":"13.00"}]))
+        dry=self.read(text=proposed)["items"][0]
+        self.assertEqual(dry["status"],"not_in_cache");self.assertIsNone(dry["current_cost_rub"])
+        # Same-second sync still cannot establish account provenance.
+        self.s1.items_cache_upsert([{"id":item(1),"name":"new","status":"APPROVED"}])
+        self.assertEqual(self.read(text=proposed)["items"][0]["status"],"not_in_cache")
+        self.now+=timedelta(seconds=1)
+        self.s1.items_cache_upsert([{"id":item(1),"name":"new","status":"APPROVED"}])
+        dry=self.read(text=proposed)["items"][0]
+        self.assertEqual(dry["status"],"unknown_cost");self.assertIsNone(dry["current_cost_rub"])
+        self.s1.set_catalog_item_cost_default(item(1),13,13,"RUB")
+        self.assertEqual(self.read()["package"]["items"],[{"item_id":item(1),"cost_rub":"13.00"}])
+        self.assertEqual(self.read(text=proposed)["items"][0]["status"],"same")
+        # An older version for the current account cannot override a later
+        # version for another account (or a cleared version).
+        with self.db.tx() as c:
+            c.execute("INSERT INTO item_cost_versions(user_id,connection_id,account_id,item_id,effective_at,cost_price_rub,is_general) VALUES(?,?,?,?,?,?,0)",
+                      (self.s1.user_id,self.a1,"different-prior",item(1),self.repo.now_iso(),13))
+        self.assertEqual(self.read()["exported"],0)
+        self.assertEqual(self.read(text=proposed)["items"][0]["status"],"unknown_cost")
+        self.s1.set_catalog_item_cost_default(item(1),13,13,"RUB")
+        with self.db.tx() as c:
+            c.execute("UPDATE playerok_item_cost_defaults SET cost_price_rub=14,source_amount=14 WHERE user_id=? AND connection_id=? AND item_id=?",
+                      (self.s1.user_id,self.a1,item(1)))
+        self.assertEqual(self.read()["exported"],0)
+        self.s1.set_catalog_item_cost_default(item(1),13,13,"RUB")
+        with self.db.tx() as c:
+            c.execute("INSERT INTO item_cost_versions(user_id,connection_id,account_id,item_id,effective_at,cost_price_rub,is_general) VALUES(?,?,?,?,?,NULL,0)",
+                      (self.s1.user_id,self.a1,"different-account",item(1),self.repo.now_iso()))
+        self.assertEqual(self.read()["exported"],0)
 
     def test_stale_or_ambiguous_selection_and_malformed_identity_denied(self):
         for selected in (None,99999,True):
