@@ -55,7 +55,7 @@ const reasons={own:"совпадает с вашей карточкой",disable
 export function peerPriceCard(groups, asOf) {
   if (!groups.length) return '<p class="muted">Нет доступных связок с собственными карточками или время снимка неизвестно.</p>';
   return `<details class="panel section-spaced"><summary class="section-title">Сравнить цены связанных карточек</summary>
-    <p class="muted">Только уже сохранённые наблюдения (до 60 строк), не весь рынок. Сравнение на момент загрузки: ${esc(timestamp(asOf))}. Допускаются сохранённые записи не старше 30 минут на тот момент. Цена могла измениться; единицы, регион, вариант и доступность товара автоматически не подтверждены.</p>
+    <p class="muted">Только уже сохранённые наблюдения (до 60 строк), не весь рынок. Сравнение на момент загрузки: ${esc(timestamp(asOf))}. Допускаются сохранённые записи не старше 30 минут на тот момент. Цена могла измениться; единицы, регион, вариант и доступность товара автоматически не подтверждены. Исключается только совпадение ID выбранной своей карточки: принадлежность других карточек продавцу не проверяется по полному каталогу.</p>
     <label>Моя карточка<select class="field select-field" id="peer-price-own">${groups.map((g,i)=>`<option value="${i}">${esc(g.label)} · ${g.rows.length} связок</option>`).join("")}</select></label>
     <div id="peer-price-rows"></div><label class="field-row"><input id="peer-price-confirm" type="checkbox"> Я проверил, что выбранные варианты, регионы и единицы сопоставимы.</label>
     <button type="button" class="btn btn-quiet" id="peer-price-calculate">Сравнить выбранные</button><div id="peer-price-result" aria-live="polite"></div></details>`;

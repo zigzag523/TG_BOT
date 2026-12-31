@@ -120,6 +120,33 @@ class ScopeCompetitorsMixin:
                     {"price": row["price"], "recorded_at": row["recorded_at"]})
         return grouped
 
+    def competitor_comparison_binding(self) -> tuple | None:
+        """Exact verified local comparison context (never return the reference to client)."""
+        cid = self.connection_id
+        if type(cid) is not int or cid <= 0:
+            return None
+        with self._db.tx(write=False) as c:
+            row = c.execute(
+                "SELECT pc.id,pc.connection_status,pc.playerok_account_id,pc.encrypted_credentials_reference,"
+                " (SELECT COUNT(*) FROM playerok_connections p WHERE p.user_id=pc.user_id "
+                " AND p.connection_status<>'disabled') AS candidates,"
+                " CASE WHEN json_valid(s.settings_json) THEN json_type(s.settings_json,'$.active_connection_id') END AS selection_type,"
+                " CASE WHEN json_valid(s.settings_json) THEN json_extract(s.settings_json,'$.active_connection_id') END AS selected"
+                " FROM playerok_connections pc LEFT JOIN user_settings s ON s.user_id=pc.user_id"
+                " WHERE pc.user_id=? AND pc.id=?", (self.user_id,cid)
+            ).fetchone()
+        if row is None or row["connection_status"] != "active":
+            return None
+        selection_type, selected = row["selection_type"], row["selected"]
+        if not ((selection_type in (None,"null") and row["candidates"] == 1)
+                or (selection_type == "integer" and type(selected) is int and selected == cid)):
+            return None
+        account, reference = row["playerok_account_id"], row["encrypted_credentials_reference"]
+        if (not isinstance(account,str) or not account.strip() or account != account.strip()
+                or not isinstance(reference,str) or not reference.strip() or reference != reference.strip()):
+            return None
+        return cid, account, reference, selection_type, selected
+
     def competitor_watches(self, limit: int = 50) -> list[dict]:
         with self._db.tx(write=False) as c:
             return [dict(r) for r in c.execute(

@@ -4,7 +4,7 @@
  */
 import { renderAccount } from "./js/screens/account.js?v=156";
 import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=151";
-import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?v=148";
+import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?v=149";
 import { api, applyBootstrap, closeMoreMenu, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, toggleMoreMenu, updateWorkspaceChrome, view } from "./js/core.js?v=144";
 import { renderCrm } from "./js/screens/crm.js?v=148";
 import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=146";

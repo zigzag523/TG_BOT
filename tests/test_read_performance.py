@@ -61,6 +61,7 @@ class TestReadPerformance(Base):
         other.set_customer_delivery_item("name:product-0", "fixture")
         asyncio.run(service.customer_delivery.add_stock(ctx.for_connection(other.connection_id), "name:product-0", ["private"]))
         other.competitor_watch_add("0", "other", 999)
+        self.scope_.set_active_connection(self.shop)
 
     async def measure(self, label, read):
         connect = self.db._connect
