@@ -33,7 +33,7 @@ MODULES = (
     ModuleSpec("edit_items", "Редактирование товаров", Feature.EDIT_ITEMS, Plan.PRO, "foundation", "Изменение названия, цены и описания одной собственной карточки"),
     ModuleSpec("reconciliation", "Сверка товаров", Feature.RECONCILE, Plan.PRO, "foundation", "Сопоставление товаров по ID, цене, названию и статусу"),
     ModuleSpec("profit", "Учёт прибыли", Feature.PROFIT, Plan.PRO, "foundation", "Себестоимость и валовая прибыль по подтверждённым сделкам"),
-    ModuleSpec("auto_confirm", "Автоподтверждение", Feature.AUTO_CONFIRM, Plan.PRO, "foundation", "Подтверждение после успешной выдачи товара: PAID → SENT → CONFIRMED; восстановление после пропущенных событий"),
+    ModuleSpec("auto_confirm", "Проверка статуса сделок", Feature.AUTO_CONFIRM, Plan.PRO, "foundation", "Проверка фактически наблюдаемых статусов сделок; автоматические переходы приостановлены до проверки прав"),
     ModuleSpec("auto_delivery", "Автовыдача цифровых товаров", Feature.AUTO_DELIVERY, Plan.ULTRA, "foundation", "Зашифрованные шаблоны и выдача покупателю; отдельно от лицензий сервиса"),
     ModuleSpec("bulk_manage", "Массовое управление", Feature.BULK_MANAGE, Plan.ULTRA, "foundation", "Пакетное изменение до 50 собственных карточек с предпросмотром"),
     ModuleSpec("automation", "Повторные автоматизации", Feature.AUTOMATION_REPEAT, Plan.ULTRA, "foundation", "Периодические задачи перевыставления EXPIRED через scheduler"),

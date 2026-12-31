@@ -5,6 +5,8 @@
 import { bindInteractiveBars, renderInteractiveBars } from "../chart.js?v=146";
 import { api, beginRead, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js?v=144";
 
+import { isLowData } from "../display-prefs.js?v=1";
+
 const MAX_WALLET_PAGES = 10;
 const periods = [[7, "7 дней"], [30, "30 дней"], [90, "90 дней"], [0, "Всё время"]];
 
@@ -130,7 +132,7 @@ export function renderWalletTransactions() {
     </div><div class="muted wallet-note">По дате создания, время устройства. ${days ? "Сегодня входит в период." : ""}
     ${days && undated ? `Без даты пропущено операций: ${number(undated)}.` : ""}</div>`;
   const coverage = state.sellerTransactionsLoaded && partial
-    ? `<div class="wallet-warning">История неполная. ${state.walletAutoLoading ? "Загружаем следующие страницы автоматически…" : state.sellerTransactionsHasNext ? "Можно продолжить загрузку." : "Учтены только доступные записи."}</div>` : "";
+    ? `<div class="wallet-warning">История неполная. ${state.walletAutoLoading && !isLowData() ? "Загружаем следующие страницы автоматически…" : state.sellerTransactionsHasNext ? "Можно продолжить загрузку." : "Учтены только доступные записи."}</div>` : "";
   const loading = state.sellerTransactionsLoading && !state.sellerTransactionsLoaded;
   const errorHtml = state.sellerTransactionsError
     ? `<div class="error-panel wallet-error">${esc(state.sellerTransactionsError)}${rows.length ? " Ранее загруженные операции оставлены на экране." : ""}<button type="button" class="btn btn-quiet" id="seller-transactions-retry">Повторить</button></div>` : "";
@@ -183,7 +185,7 @@ export async function loadWalletHistory(append = false) {
   state.walletAutoLoading = true;
   try {
     await loadSellerTransactions(append);
-    for (let n=1; n<MAX_WALLET_PAGES && mounted() && state.sellerTransactionsHasNext &&
+    for (let n=1; n<MAX_WALLET_PAGES && !isLowData() && mounted() && state.sellerTransactionsHasNext &&
          !state.sellerTransactionsError && !state.sellerTransactionsStale; n++) {
       await loadSellerTransactions(true);
     }
@@ -326,7 +328,8 @@ function paintSellerReviews(box, session, error = null) {
     ${session.syncStatus?.synced_at ? `<div class="muted">Последняя локальная синхронизация: ${esc(timestamp(session.syncStatus.synced_at))}</div>` : ""}
     <div class="kpi-grid">${metric("Загружено опубликованных", number(session.items.length))}${metric("Средняя оценка загруженных", session.average == null ? "—" : `${number(session.average)} / 5`)}</div>
     ${session.total != null ? `<div class="muted">Playerok сообщает записей: ${number(session.total)}. Показываем только опубликованные отзывы.</div>` : ""}
-    ${rows || `<div class="empty-state">Нет доступных опубликованных отзывов.</div>`}
+    ${more ? `<div class="muted">История отзывов неполная. Можно продолжить загрузку.</div>` : ""}
+    ${rows || `<div class="empty-state">${more ? "В загруженных записях нет опубликованных отзывов." : "Нет доступных опубликованных отзывов."}</div>`}
     ${error ? `<div class="error-panel">${esc(error.message)}${isTransientHttpError(error) ? " Повторите запрос позже." : ""}</div>` : ""}
     ${session.stalled ? '<div class="muted">Playerok не продвинул историю отзывов. Показаны доступные записи.</div>' : ""}
     ${more ? `<button id="seller-reviews-more" class="btn btn-quiet" ${session.loading ? "disabled" : ""}>${session.loading ? "Загружаем ещё…" : "Загрузить ещё"}</button>` : ""}
@@ -355,9 +358,9 @@ export async function loadSellerReviews(append = false) {
   try {
     // Preload at most one extra page on initial open. Subsequent automatic
     // loads begin only near the continuation control, within the same budget.
-    const maximum = append ? 1 : 2;
+    const maximum = append || isLowData() ? 1 : 2;
     for (let n=0; n<maximum; n++) {
-      if (n > 0) { if (!session.hasNext) break; session.autoRemaining--; }
+      if (n > 0) { if (!session.hasNext || isLowData()) break; session.autoRemaining--; }
       const cursor = session.cursor;
       const data = await api(`/api/seller/reviews${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
       if (!current() || reviewSessions.get(box) !== session) return;
@@ -376,9 +379,9 @@ export async function loadSellerReviews(append = false) {
   if (!current() || reviewSessions.get(box) !== session) return;
   paintSellerReviews(box,session,failed);
   const more = box.querySelector("#seller-reviews-more");
-  if (!failed && more && session.autoRemaining > 0 && typeof IntersectionObserver !== "undefined") {
+  if (!isLowData() && !failed && more && session.autoRemaining > 0 && typeof IntersectionObserver !== "undefined") {
     session.observer = new IntersectionObserver(entries => {
-      if (!box.isConnected || reviewSessions.get(box) !== session) { session.observer.disconnect(); return; }
+      if (isLowData() || !box.isConnected || reviewSessions.get(box) !== session) { session.observer.disconnect(); return; }
       if (!entries.some(entry=>entry.isIntersecting) || session.loading) return;
       session.observer.disconnect();
       session.autoRemaining--;
