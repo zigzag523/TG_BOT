@@ -62,6 +62,61 @@ class ProviderComparisonStage102Tests(Base):
             },
         })
 
+    def test_verified_item_pair_margin_and_single_refresh(self):
+        import json
+        import shutil
+        import subprocess
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import ANY, AsyncMock
+
+        from bot.services.plugin_ops import PluginOpsMixin
+        from core.permissions import AccessDenied
+
+        connection = self.connect_test_account(OWNER, "store-A")
+        self.ctx = self.perms.authorize(OWNER, Feature.PLUGINS)
+        self._save_re_sell()
+        self._save_fox()
+        item_id = "12345678-1234-1234-1234-123456789012"
+        item = dict(id=item_id, name="PUBG Mobile 60 UC", price=150, status="APPROVED")
+        self.ctx.scope.update_settings({"commission_by_item": {item_id: 20}, "withdraw_fee_percent": 5})
+        for provider in ("resellcodes_rest", "foxreload_rest"):
+            self.ctx.scope.save_plugin_connection(provider, "a" * 32)
+        client = SimpleNamespace(get_item=AsyncMock(return_value=item), verified_account_id=lambda: "store-A")
+        manager = SimpleNamespace(foxreload_category_products=AsyncMock(return_value={}))
+        service = PluginOpsMixin()
+        service.perms, service.plugin_manager = self.perms, manager
+        service._api = AsyncMock(return_value=(self.ctx, connection, client))
+        game = "PUBG Mobile"
+        data = service.miniapp_plugin_provider_comparison(OWNER, game)
+        body = dict(scope=data["item_scope"], item_id=item_id, game=game)
+        with self.assertRaises(AccessDenied):
+            asyncio.run(service.miniapp_supplier_item(OWNER, dict(body, scope="other")))
+        client.get_item.assert_not_awaited()
+        card = asyncio.run(service.miniapp_supplier_item(OWNER, body))
+        self.assertEqual((card["commission"], card["withdrawal"]), (20, 5))
+        group, = data["groups"]
+        fox = next(row for row in group["offers"] if row["provider"] == "FoxReload")
+        asyncio.run(service.miniapp_supplier_item(OWNER, dict(body, refresh=fox["link_ref"])))
+        manager.foxreload_category_products.assert_awaited_once_with(ANY, "fox-pubg-auto", force_refresh=True)
+        self.assertEqual(manager.foxreload_category_products.await_args.args[0].scope.connection_id, connection)
+        cache = self.ctx.scope.get_provider_catalog_cache("foxreload_rest")["payload"]
+        cache["products_by_category"]["fox-pubg-auto"]["data"]["products"][0]["price"] = "80"
+        self.ctx.scope.save_provider_catalog_cache("foxreload_rest", cache)
+        updated = service.miniapp_plugin_provider_comparison(OWNER, game)
+        self.assertIn(fox["link_ref"], [o["link_ref"] for o in updated["groups"][0]["offers"]])
+        self._save_fox("Europe")
+        self.assertFalse(service.miniapp_plugin_provider_comparison(OWNER, game)["groups"])
+        self.assertEqual(item["price"], 150)
+        client.verified_account_id = lambda: "store-B"
+        with self.assertRaises(ValueError):
+            asyncio.run(service.miniapp_supplier_item(OWNER, body))
+        if shutil.which("node"):
+            js = Path(__file__).with_name("supplier_item_scenario.mjs")
+            run = subprocess.run(["node", str(js)], input=json.dumps(dict(data=data, card=card, updated=updated)),
+                                 text=True, capture_output=True, timeout=15)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
     def test_denomination_normalization_handles_local_units_bonus_and_duration(self):
         self.assertEqual(parse_denomination("PUBG Mobile", "60 UC"), ("60", "uc"))
         self.assertEqual(parse_denomination("Free Fire", "100+10 Diamonds"), ("110", "diamond"))

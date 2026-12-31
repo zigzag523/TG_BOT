@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, esc, metric, money, number, pageHeader, pollJob, state, timestamp, toast, view } from "../core.js?v=191";
-import { bindPeerPrices } from "../peer-prices.js?v=191";
+import { api, beginRead, date, esc, metric, money, number, pageHeader, pollJob, state, timestamp, toast, view } from "../core.js?v=202";
+import { bindPeerPrices } from "../peer-prices.js?v=203";
 
 export function renderCompetitors() {
   const features = new Set(state.bootstrap.dashboard.features || []);

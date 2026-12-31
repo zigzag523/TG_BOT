@@ -50,9 +50,9 @@ globalThis.window = {
   localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key,value) },
   matchMedia: () => ({ matches: true }), setTimeout, clearTimeout,
 };
-const studio = await import("../../bot/miniapp/static/js/studio.js?v=191");
-const home = await import("../../bot/miniapp/static/js/screens/home.js?v=198");
-const core = await import("../../bot/miniapp/static/js/core.js?v=191");
+const studio = await import("../../bot/miniapp/static/js/studio.js?v=203");
+const home = await import("../../bot/miniapp/static/js/screens/home.js?v=203");
+const core = await import("../../bot/miniapp/static/js/core.js?v=202");
 
 test("theme toggles locally and updates Telegram chrome; no secret state", () => {
   studio.applyStudioTheme("light");
@@ -272,7 +272,7 @@ test("home tap selects the entire weekday and announces the real count", () => {
 });
 
 test("bar charts show actual values by tap without rendering untrusted item names as markup", async () => {
-  const chart = await import("../../bot/miniapp/static/js/chart.js?v=191");
+  const chart = await import("../../bot/miniapp/static/js/chart.js?v=203");
   const rows = [{label:"01",value:12,detail:"<item> · 12 просмотров"},{label:"02",value:0,detail:"0 просмотров"}];
   const html = chart.renderInteractiveBars(rows);
   assert.match(html,/&lt;item&gt;/);
@@ -313,7 +313,7 @@ test("generic choices keep actual select authority, reject removed options and p
 });
 
 test("review pagination deduplicates across pages, filters unpublished reviews and halts cursor loops", async () => {
-  const { reviewPageProgress } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=193");
+  const { reviewPageProgress } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=203");
   const session={items:[],seen:new Set(),total:null};
   reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"hidden",status:"PENDING",rating:1}],has_next:true,end_cursor:"a"},null);
   reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"b",rating:3}],has_next:true,end_cursor:"b"},"a");
@@ -325,7 +325,7 @@ test("review pagination deduplicates across pages, filters unpublished reviews a
 });
 
 test("profit breakdown distinguishes actual commission, net credit and withdrawal estimate",async()=>{
-  const {renderProfitBreakdown}=await import("../../bot/miniapp/static/js/screens/analytics.js?v=199");
+  const {renderProfitBreakdown}=await import("../../bot/miniapp/static/js/screens/analytics.js?v=203");
   const html=renderProfitBreakdown({net_count:2,sales_count:3,actual_fee_count:2,
     revenue_for_net:2000,commission:300,revenue_net:1700,cost_for_net:900,net_profit:800,
     estimated_withdraw_fee:170,withdraw_fee_percent:10,profit_after_withdrawal_estimate:630,missing_cost:1});
@@ -477,7 +477,7 @@ test("all local Mini App module imports agree on their cache version", async () 
 });
 
 test("new supplier expenses survive returning to the comparison screen", async () => {
-  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=199");
+  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=206");
   byId("provider-usd-rub-rate").value = "80";
   byId("provider-ogpixelpay-fee").value = "6.5";
   byId("provider-shop2topup-fixed").value = "12";
@@ -488,4 +488,103 @@ test("new supplier expenses survive returning to the comparison screen", async (
   assert.equal(prefs.fixed.shop2topup, 12);
   assert.equal(prefs.fees.gamesdrop, 3);
   assert.equal(core.providerComparePrefs.fees.ogpixelpay, 6.5);
+});
+
+test("supplier comparison shows expired USDT quotes without ranking or USD conversion", async () => {
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=206");
+  const game = "PUBG Mobile";
+  const data = core.state.providerComparisonData;
+  const offer = { title: "60 UC", currency: "USDT", price: "0.96", provider: "Game TopUp Distribution",
+    basis: "quote", expires_at: "2020-01-01T00:00:00Z", preview: true, stock_known: true, available: true };
+  try {
+    core.state.providerComparisonData = { game, partners: { gtd: offer.provider, steamru: "Steam.ru" }, stats: {},
+      groups: [{ nominal: "60 UC", offers: [offer, { ...offer, provider: "Steam.ru", price: "1",
+        currency: "USD", basis: "fixed", stock_known: false }] }] };
+    renderSupplierComparison();
+    const html = byId("provider-comparison-result").innerHTML;
+    assert.match(html, /0,96 USDT/);
+    assert.match(html, /срок истёк/);
+    assert.match(html, /Цена фиксированного пакета/);
+    assert.doesNotMatch(html, /compare-offer-best/);
+  } finally {
+    core.state.providerComparisonData = data;
+  }
+});
+
+test("supplier comparison preserves opaque Topix units, IDR and gift-card face currency", async () => {
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=206");
+  const previous = core.state.providerComparisonData;
+  const partners = { topix: "Topix", digiflazz: "Digiflazz", reloadly: "Reloadly" };
+  const offers = [
+    { provider: "Digiflazz", title: "60 UC", currency: "IDR", price: "14500", basis: "digiflazz" },
+    { provider: "Topix", title: "60 UC", currency: "USD", price: "1", basis: "topix" },
+  ];
+  try {
+    core.state.providerComparisonData = { game: "PUBG Mobile", partners, stats: {},
+      groups: [{ nominal: "60 UC", offers }], unmatched: {
+        Topix: [{ ...offers[1], title: "86" }],
+        Reloadly: [{ basis: "reloadly", title: "10 GBP", price: "17500", currency: "NGN", region: "GB",
+          delivery: "gift_card_code" }],
+      } };
+    renderSupplierComparison();
+    const html = byId("provider-comparison-result").innerHTML;
+    assert.match(html, / IDR/);
+    assert.match(html, /10 GBP/);
+    assert.match(html, / NGN/);
+    assert.match(html, />86<\/strong>/);
+    assert.doesNotMatch(html, /compare-offer-best/);
+  } finally {
+    core.state.providerComparisonData = previous;
+  }
+});
+
+test("supplier rates change the confirmed minimum and expire independently of fees and quotes", async () => {
+  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=206");
+  const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=202");
+  const old = core.state.providerComparisonData;
+  const now = Date.now();
+  const quote = { title: "60 UC", price: "1", stock_known: true, available: true,
+    cache_loaded_at: new Date(now).toISOString(), cache_fresh: true };
+  const usd = { ...quote, provider: "ReSellCodes", currency: "USD" };
+  const usdt = { ...quote, provider: "Game TopUp Distribution", currency: "USDT" };
+  const group = { nominal: "60 UC", identity_confirmed: true, confirmed: true, prices_fresh: true, offers: [usd, usdt] };
+  const render = () => {
+    renderSupplierComparison();
+    return byId("provider-comparison-result").innerHTML;
+  };
+  try {
+    core.state.providerComparisonData = { game: "PUBG Mobile", groups: [group], stats: {} };
+    byId("provider-gtd-fee").value = "10";
+    byId("provider-gtd-fixed").value = "2";
+    setRate("USD", 100, now);
+    setRate("IDR", 0.005, now);
+    saveProviderComparePrefs();
+    const missing = render();
+    assert.match(missing, /1 USDT/);
+    assert.match(missing, /Нужен курс USDT/);
+    assert.doesNotMatch(missing, /compare-offer-best/);
+    setRate("USDT", 80, now);
+    const prefs = core.readProviderComparePrefs();
+    assert.equal(readRates().USD.enteredAt, now);
+    assert.equal(supplierCost(usdt, prefs.fees.gtd, prefs.fixed.gtd, now, readRates()).comparablePrice, 90);
+    assert.equal(supplierCost({ ...quote, price: "16000", currency: "IDR" }).comparablePrice, 80);
+    assert.match(render(), /90,00 ₽<\/strong><span class="muted">Game TopUp Distribution/);
+    setRate("USDT", 95, now);
+    assert.match(render(), /100,00 ₽<\/strong><span class="muted">ReSellCodes/);
+    setRate("USDT", 80, now - 86400000);
+    saveProviderComparePrefs();
+    assert.equal(readRates().USDT.enteredAt, now - 86400000);
+    assert.doesNotMatch(render(), /compare-offer-best/);
+    setRate("USDT", 80, now);
+    usdt.expires_at = new Date(now - 1).toISOString();
+    assert.doesNotMatch(render(), /compare-offer-best/);
+    delete usdt.expires_at;
+    group.confirmed = false;
+    assert.doesNotMatch(render(), /compare-offer-best/);
+  } finally {
+    for (const code of ["USD", "USDT", "IDR"]) setRate(code, null);
+    core.state.providerComparisonData = { groups: [], stats: {} };
+    render();
+    core.state.providerComparisonData = old;
+  }
 });

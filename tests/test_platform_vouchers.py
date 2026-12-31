@@ -1,0 +1,70 @@
+"""One read-only scenario through both catalog adapters and the comparison entry point."""
+import asyncio
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock
+
+from core.permissions import Feature
+from modules.plugin_manager import G2BulkClient, ReSellCodesClient
+from modules.provider_comparison import compare_cached_provider_catalogs, normalize_game
+from tests.base import Base, OWNER
+
+
+class PlatformVoucherTests(Base):
+    def test_fixed_codes_by_country_and_face(self):
+        self.now = datetime.now(timezone.utc)
+        ctx = self.perms.authorize(OWNER, Feature.PLUGINS)
+        brands = {"Steam": "Steam Wallet", "PSN": "PlayStation Network",
+                  "Xbox": "Xbox Gift Card", "Nintendo eShop": "Nintendo eShop"}
+        categories, offers, products = {}, {}, []
+        rsc = ReSellCodesClient("rsc_live_" + "0" * 48)
+        for game, label in brands.items():
+            category = dict(category_id=game.replace(" ", "_"), name=f"{label} (US)")
+            rsc._get = AsyncMock(side_effect=lambda path, params: {"data": [category]})
+            rows = asyncio.run(rsc.categories_for_game(game, family="gift_cards"))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rsc._get.call_args.args, ("/gift-cards/categories",))
+            categories["gift_cards:" + game] = {"categories": rows}
+            rsc._get = AsyncMock(return_value={"offers": [
+                dict(card_id=game, name="10 USD", stock=3, price_usd="9.20")]})
+            key = category["category_id"]
+            offers["gift_cards:" + key] = dict(loaded_at=self.now.isoformat(),
+                data=asyncio.run(rsc.category_offers(key, family="gift_cards")))
+            rsc._get.assert_awaited_once_with(f"/gift-cards/categories/{key}/cards")
+            products.append(dict(id=game, category_title=label + " United States",
+                                 title="10$ PSN USA" if game == "PSN" else "USD 10.00",
+                                 unit_price=9.15, face_value=10, stock=-1))
+        ctx.scope.save_provider_catalog_cache("resellcodes_rest", dict(categories_by_game=categories,
+                                                                      offers_by_category=offers))
+        for index, (region, title, extra) in enumerate([
+                ("UK", "10 GBP", {}), ("UK", "10 USD", {}), ("US", "10 GBP", {}),
+                ("US", "$10", {}), ("", "10 USD", {}), ("US", "10 USD", {"region": "GB"}),
+                ("US", "10 USD", {"face_value": 20}), ("US", "10 USD", {"type": "variable"}),
+                ("US", "10 USD", {"deliveryType": "direct_topup"}), ("US", "Plus 10 USD", {}),
+                ("US", "Game Key 10 USD", {}), ("US", "10 USD", {"min_quantity": 5})]):
+            products.append(dict(id=str(index), category_title="PSN " + region, title=title,
+                                 unit_price=1, stock=5, **extra))
+        products.extend([dict(id="unknown", category_title="PSN US", title="10 USD", price=1, stock=2),
+                         dict(id="pass", category_title="Xbox Game Pass US", title="10 USD", unit_price=1, stock=1),
+                         dict(id="login", category_title="Steam Wallet Top Up US", title="10 USD", unit_price=1, stock=1)])
+        g2 = G2BulkClient()
+        g2._get = AsyncMock(side_effect=lambda path: {"/v1/games": {"games": []},
+                            "/v1/category": {"categories": []}, "/v1/products": {"products": products}}[path])
+        ctx.scope.save_provider_catalog_cache("g2bulk_public", asyncio.run(g2.game_catalog()))
+        for game in brands:
+            result = compare_cached_provider_catalogs(ctx, game, "RUB")
+            self.assertTrue(result["groups"], (game, result["unmatched"]))
+            group, = result["groups"]
+            self.assertTrue(group["confirmed"], group)
+            self.assertEqual((group["region"], group["nominal"], group["delivery"]),
+                             ("US", "10 USD", "gift_card_code"))
+            self.assertEqual([o["price"] for o in group["offers"]], ["9.15", "9.20"])
+            self.assertTrue(all(o.get("link_ref") for o in group["offers"]))
+            if game == "PSN":
+                unmatched = {o["source_id"]: o for o in result["unmatched"]["G2Bulk"]}
+                self.assertEqual(unmatched["unknown"]["currency"], "?")
+                self.assertEqual(unmatched["0"]["region"], "GB")
+                self.assertIn("3", unmatched)
+            else:
+                self.assertEqual(result["candidate_count"], 2)
+        for game in ("PUBG Mobile", "Mobile Legends", "Free Fire", "Roblox", "Genshin Impact"):
+            self.assertEqual(normalize_game(game), game)

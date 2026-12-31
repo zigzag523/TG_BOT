@@ -15,7 +15,9 @@ from decimal import Decimal, InvalidOperation
 
 from core.connections import ConnectionNotFound
 from core.permissions import Feature, UserContext
+from modules.comparison_refresh import refresh_prices
 from modules.partner_catalogs import manage_catalog
+from modules.supplier_item import comparison_item, item_scope
 from modules.provider_comparison import compare_cached_provider_catalogs
 
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
@@ -136,18 +138,28 @@ class PluginOpsMixin:
         return await self.plugin_manager.g2bulk_catalog(self._plugin_ctx(telegram_id), force_refresh=force_refresh)
     async def miniapp_comparison_catalog(self, telegram_id: int, body: dict) -> dict:
         ctx = self._plugin_ctx(telegram_id)
-        if not isinstance(body, dict) or set(body) - {"provider", "game", "action", "token", "shop"}:
+        if not isinstance(body, dict) or set(body) - {"provider", "game", "action", "token", "shop", "api_secret"}:
             raise ValueError("Некорректный запрос каталога.")
         if body.get("shop") != str(ctx.scope.connection_id or 0):
             raise ValueError("Магазин изменился. Обновите сравнение.")
         return await manage_catalog(ctx, self.plugin_manager.secrets, body.get("provider"),
-                                    body.get("game"), body.get("action"), body.get("token", ""))
+                                    body.get("game"), body.get("action"), body.get("token", ""),
+                                    body.get("api_secret", ""))
+
+    async def miniapp_refresh_prices(self, telegram_id: int, body: dict) -> dict:
+        return await refresh_prices(self, telegram_id, body)
 
     def miniapp_plugin_provider_comparison(self, telegram_id: int, game: str,
                                            g2bulk_currency: str | None = None) -> dict:
         """Compare cached catalogues using the authenticated user's scope."""
-        return compare_cached_provider_catalogs(self._plugin_ctx(telegram_id), game,
-                                                g2bulk_currency_override=g2bulk_currency)
+        ctx = self._plugin_ctx(telegram_id)
+        result = compare_cached_provider_catalogs(ctx, game, g2bulk_currency_override=g2bulk_currency)
+        result["item_scope"] = item_scope(ctx) if ctx.team_role is None else None
+        return result
+
+    async def miniapp_supplier_item(self, telegram_id: int, body: dict) -> dict:
+        return await comparison_item(self, telegram_id, body)
+
     async def miniapp_plugin_kosell_mappings(self, telegram_id: int) -> dict:
         ctx = self._plugin_ctx(telegram_id)
         self.perms.authorize(telegram_id, Feature.AUTO_DELIVERY)

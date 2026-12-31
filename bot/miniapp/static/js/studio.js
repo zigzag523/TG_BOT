@@ -1,5 +1,5 @@
 /** Presentation-only controls. Native select values and existing change handlers remain authoritative. */
-import { state, tg } from "./core.js?v=191";
+import { state, tg } from "./core.js?v=202";
 
 export function studioIcon(name) {
   // Only call with internal, constant symbol names.
