@@ -152,12 +152,18 @@ class GamesDropOfflineOrders:
                     and data.get("productName") == item.product and data.get("offerName") == item.variant
                     and data.get("currency") == order.currency and amount(data.get("price")) == attempt.price
                     and data.get("isReturnDataForCustomer") is True and data.get("selectedKeyFormat") == "text"
-                    and (not creating or data.get("paidWithBalance") is True)
                     and not data.get("fulfillmentItems"), "order_mismatch")
             if attempt.order_id is not None and attempt.order_id != data["orderId"]:
                 attempt.conflicted = True
                 return _UNKNOWN
             attempt.order_id = data["orderId"]
+            # A correlated explicit contradiction cannot be cured by a later
+            # omission or a matching debit in the history.
+            if "paidWithBalance" in data and data["paidWithBalance"] is not True:
+                attempt.conflicted = True
+                return _UNKNOWN
+            if creating and data.get("paidWithBalance") is not True:
+                return _UNKNOWN
             status = data.get("status")
             terminal = ("delivered" if status in ("COMPLETED", "DELIVERED") else "refunded" if status == "REFUND" else None)
             if attempt.observed_terminal is not None and terminal != attempt.observed_terminal:

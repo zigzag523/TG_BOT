@@ -154,3 +154,30 @@ class GamesDropOrders(unittest.TestCase):
         self.status.update(price=10.57, productOfferId=77882)
         self.assertEqual(self.adapter.status(self.order.operation_id).state, "unknown")
         self.assertEqual(self.count("/create-order"), 1)
+
+
+    def test_explicit_non_prepaid_status_holds_even_with_exact_ledger(self):
+        for lost in (False, True):
+            for terminal in ("COMPLETED", "REFUND"):
+                for contradictory in (False, None, 1, "true"):
+                    with self.subTest(lost=lost, terminal=terminal, value=contradictory):
+                        self.timeout = lost
+                        self.adapter = self.new_adapter()
+                        before = self.count("/create-order")
+                        self.adapter.submit(self.item, self.order)
+                        self.status = dict(self.created, status=terminal, createdAt="2026-12-31T20:30:00Z",
+                                           key="synthetic-code" if terminal == "COMPLETED" else None,
+                                           paidWithBalance=contradictory)
+                        self.rows = [self.debit] if terminal == "COMPLETED" else [self.debit, self.credit]
+                        self.assertEqual(self.adapter.status(self.order.operation_id).state, "unknown")
+                        del self.status["paidWithBalance"]
+                        self.assertEqual(self.adapter.submit(self.item, self.order).state, "unknown")
+                        self.assertEqual(self.count("/create-order"), before + 1)
+
+    def test_status_omission_can_be_resolved_by_exact_prepaid_ledger(self):
+        for lost in (False, True):
+            self.timeout = lost
+            self.adapter = self.new_adapter()
+            self.adapter.submit(self.item, self.order)
+            self.status.pop("paidWithBalance", None)
+            self.assertEqual(self.adapter.status(self.order.operation_id).state, "delivered")

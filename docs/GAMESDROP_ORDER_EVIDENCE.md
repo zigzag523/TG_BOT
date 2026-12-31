@@ -23,7 +23,9 @@ No credentials, live API, real purchase, registry, payment or real delivery.
   repeated/concurrent identical call reads status, never submits again.
 * `status(operation_id)` reads `POST /api/v1/offers/order-status` by original
   ID. Group, seller, exact quote amount/currency, product and order ID must match.
-  Contradictory pinned order IDs or terminal states hold the attempt. Creation
+  Contradictory pinned order IDs, terminal states or explicit non-true
+  prepaid flags hold the attempt permanently in this instance. An omitted
+  status flag is not a contradiction if exact ledger evidence exists. Creation
   alone never proves delivery. Text receipt must be present on a later final
   status; no code is returned to the application.
 * `GET /api/v1/balance/transactions` uses bounded reference search with exact
