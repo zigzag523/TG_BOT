@@ -314,10 +314,39 @@ export async function loadSellerAccount() {
   } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
+// Mirrors the existing deadline worker's two flags and normal notify() request.
+// This is a settings projection, not a delivery test or new routing policy.
+export function effectiveDeadlineRouting(sales, deadlines, verified) {
+  if (verified !== true || typeof deadlines !== "boolean") return "unknown";
+  if (!deadlines) return "disabled";
+  if (sales === "off") return "blocked_sales";
+  if (sales === "silent") return "eligible_normal_despite_silent";
+  if (sales === "sound") return "eligible_normal";
+  return "unknown";
+}
+
+function deadlineRoutingText(status) {
+  if (status === "disabled") return "Напоминания о сроках выключены своим переключателем.";
+  if (status === "blocked_sales") return "Внимание: напоминания о сроках включены, но текущий обработчик не отправляет их, если новые продажи выключены.";
+  if (status === "eligible_normal_despite_silent") return "Напоминания разрешены по настройкам. Режим продаж «Без звука» на них не распространяется: запрашивается обычная доставка Telegram.";
+  if (status === "eligible_normal") return "Напоминания разрешены по настройкам; запрашивается обычная доставка Telegram.";
+  return "Эффект настроек неизвестен.";
+}
+
+function notificationScopeMatches(data, bootstrap) {
+  const dashboard = bootstrap?.dashboard;
+  if (state.bootstrap !== bootstrap || !Array.isArray(dashboard?.connections)
+      || dashboard.active_connection_status === "not_available") return false;
+  const selected = dashboard.connections.filter(row => row?.active === true);
+  return selected.length === 1 && Number.isSafeInteger(selected[0].id) && selected[0].id > 0
+    && data.active_connection_id === selected[0].id;
+}
+
 export async function loadNotificationSettings() {
   const box = document.getElementById("notification-settings");
   if (!box) return;
   const current = beginRead(box);
+  const bootstrap = state.bootstrap;
   try {
     const data = await api("/api/notifications");
     if (!current()) return;
@@ -329,7 +358,7 @@ export async function loadNotificationSettings() {
           ${Object.entries(modeNames).map(([value, title]) => `<option value="${value}" ${mode === value ? "selected" : ""}>${title}</option>`).join("")}
         </select></label>`).join("");
     const radar = data.radar_available ? `<label class="metric-row"><span class="metric-name">Радар продавца: критические инциденты</span><input id="notify-radar" type="checkbox" ${data.radar_enabled ? "checked" : ""}></label>` : "";
-    const deadlines = data.deadlines_available ? `<label class="metric-row"><span class="metric-name">Напоминания о сроке выполнения заказа 24 часа</span><input id="notify-deadlines" type="checkbox" ${data.deadlines_enabled ? "checked" : ""}></label>` : "";
+    const deadlines = data.deadlines_available ? `<label class="metric-row"><span class="metric-name">Напоминания о сроке выполнения заказа 24 часа</span><input id="notify-deadlines" type="checkbox" ${data.deadlines_enabled ? "checked" : ""}></label>${data.deadlines_available === true ? '<p id="deadline-routing-preview" class="muted" role="status" aria-live="polite"></p>' : ""}` : "";
     const digest = data.digest_available ? `
       <label class="metric-row"><span class="metric-name">Ежедневный дайджест</span><input id="digest-enabled" type="checkbox" ${data.digest_enabled ? "checked" : ""}></label>
       <div class="toolbar"><label class="metric-name" for="digest-time">Время отправки</label><input id="digest-time" class="field" type="time" value="${String(data.digest_hour).padStart(2, "0")}:${String(data.digest_minute).padStart(2, "0")}"></div>` : "";
@@ -338,8 +367,43 @@ export async function loadNotificationSettings() {
       <div class="toolbar" style="margin-top:12px"><label class="metric-name" for="notification-timezone">Часовой пояс</label><select id="notification-timezone" class="field select-field">${timezones.map((zone) => `<option value="${zone}" ${data.timezone === zone ? "selected" : ""}>${zone}</option>`).join("")}</select></div>
       <div class="button-row" style="display:flex;gap:8px;margin-top:13px"><button id="save-notifications" class="btn">Сохранить настройки</button><button id="test-notification" class="btn btn-quiet">Тест</button></div>
       <p class="muted" style="margin-top:9px">Настройки применяются ко всем подключённым аккаунтам этого Telegram-пользователя. Дайджест формируется из доступных функций.</p>`;
+    const preview = document.getElementById("deadline-routing-preview");
+    const salesSelect = box.querySelector('[data-notification-mode="sales"]');
+    const deadlineCheckbox = document.getElementById("notify-deadlines");
+    const savedSales = data.modes?.sales, savedDeadlines = data.deadlines_enabled;
+    const validBaseline = data.deadlines_available === true && typeof savedDeadlines === "boolean"
+      && ["sound", "silent", "off"].includes(savedSales) && salesSelect && deadlineCheckbox;
+    let saveState = "";
+    const updateDeadlinePreview = () => {
+      if (!preview || !current()) return;
+      if (!validBaseline || !notificationScopeMatches(data, bootstrap)) {
+        preview.textContent = "Эффект настроек неизвестен. Проверьте текущий аккаунт и обновите настройки.";
+        return;
+      }
+      const draftSales = salesSelect.value, draftDeadlines = deadlineCheckbox.checked;
+      const saved = deadlineRoutingText(effectiveDeadlineRouting(savedSales, savedDeadlines, true));
+      const draft = deadlineRoutingText(effectiveDeadlineRouting(draftSales, draftDeadlines, true));
+      const changed = draftSales !== savedSales || draftDeadlines !== savedDeadlines;
+      const note = " Режим звука и факт доставки на устройстве не гарантируются.";
+      if (saveState === "unconfirmed") {
+        preview.textContent = "Сохранение не подтверждено. Текущий выбор: " + draft
+          + " Последние загруженные настройки: " + saved + note;
+      } else if (saveState === "pending") {
+        preview.textContent = "Сохранение в процессе. Текущий выбор пока не подтверждён: " + draft + note;
+      } else if (changed) {
+        preview.textContent = "Предпросмотр (не сохранено): " + draft
+          + " Последние загруженные настройки: " + saved + note;
+      } else {
+        preview.textContent = "По загруженным настройкам: " + saved + note;
+      }
+    };
+    salesSelect?.addEventListener("change", updateDeadlinePreview);
+    deadlineCheckbox?.addEventListener("change", updateDeadlinePreview);
+    updateDeadlinePreview();
     document.getElementById("save-notifications").addEventListener("click", async (event) => {
       const button = event.currentTarget; button.disabled = true;
+      saveState = "pending";
+      updateDeadlinePreview();
       const payload = {};
       box.querySelectorAll("[data-notification-mode]").forEach((select) => { payload[select.dataset.notificationMode] = select.value; });
       const radarInput = document.getElementById("notify-radar");
@@ -355,7 +419,11 @@ export async function loadNotificationSettings() {
       }
       payload.timezone = document.getElementById("notification-timezone").value;
       try { await api("/api/notifications", { method: "POST", body: payload }); toast("Настройки уведомлений сохранены."); await loadNotificationSettings(); }
-      catch (error) { toast(error.message); button.disabled = false; }
+      catch (error) {
+        saveState = "unconfirmed";
+        updateDeadlinePreview();
+        toast(error.message); button.disabled = false;
+      }
     });
     document.getElementById("test-notification").addEventListener("click", async (event) => {
       const button = event.currentTarget; button.disabled = true;

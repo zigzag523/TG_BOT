@@ -120,16 +120,31 @@ class ScopeCatalogMixin:
                     break
         return matches
 
-    def _catalog_record_comparison(self, c, item_id: str, as_of: datetime) -> dict:
-        """Compare two stored raw observations, never infer a marketplace event."""
-        rows = c.execute(
+    def _catalog_raw_observations(self, c, item_id: str, limit: int = 2):
+        """Shared grouped raw evidence; contradictory rows remain unknown."""
+        return c.execute(
             "SELECT collected_at,COUNT(*) AS n,COUNT(price) AS price_n,"
             " MIN(price) AS price_min,MAX(price) AS price_max,"
             " MIN(status) AS status_min,MAX(status) AS status_max"
             " FROM item_metric_snapshots WHERE user_id=? AND connection_id=? AND item_id=?"
-            " GROUP BY collected_at ORDER BY collected_at DESC LIMIT 2",
-            (self.user_id, self.connection_id, item_id),
+            " GROUP BY collected_at ORDER BY collected_at DESC LIMIT ?",
+            (self.user_id, self.connection_id, item_id, limit),
         ).fetchall()
+
+    @staticmethod
+    def _catalog_observation_values(row):
+        value = row["price_min"]
+        price = (value if row["n"] == row["price_n"] and value == row["price_max"]
+                 and type(value) in (int, float) and math.isfinite(value) and value >= 0 else None)
+        value = row["status_min"]
+        known = {"APPROVED", "EXPIRED", "DRAFT", "SOLD", "PENDING_APPROVAL",
+                 "PENDING_MODERATION", "DECLINED", "BLOCKED"}
+        status = value if value == row["status_max"] and value in known else None
+        return {"price": price, "status": status}
+
+    def _catalog_record_comparison(self, c, item_id: str, as_of: datetime) -> dict:
+        """Compare two stored raw observations, never infer a marketplace event."""
+        rows = self._catalog_raw_observations(c, item_id)
         result = {"item_id": item_id, "source": "local_raw_snapshots",
                   "state": "insufficient", "previous_at": None, "latest_at": None,
                   "price": {"state": "unknown"}, "status": {"state": "unknown"}}
@@ -142,19 +157,9 @@ class ScopeCatalogMixin:
             return result
         result.update(state="compared", previous_at=iso(oldest), latest_at=iso(newest))
 
-        def price(row):
-            value = row["price_min"]
-            return (value if row["n"] == row["price_n"] and value == row["price_max"]
-                    and type(value) in (int, float) and math.isfinite(value) and value >= 0 else None)
-
-        def status(row):
-            value = row["status_min"]
-            known = {"APPROVED", "EXPIRED", "DRAFT", "SOLD", "PENDING_APPROVAL",
-                     "PENDING_MODERATION", "DECLINED", "BLOCKED"}
-            return value if value == row["status_max"] and value in known else None
-
-        for field, fn in (("price", price), ("status", status)):
-            old, new = fn(previous), fn(latest)
+        old_values, new_values = self._catalog_observation_values(previous), self._catalog_observation_values(latest)
+        for field in ("price", "status"):
+            old, new = old_values[field], new_values[field]
             if old is not None and new is not None:
                 result[field] = {"state": "changed" if old != new else "same",
                                  "previous": old, "latest": new}
