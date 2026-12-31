@@ -38,7 +38,7 @@ globalThis.window = {Telegram:{WebApp:{initData:"signed-fixture",ready(){},expan
 let pending=[], history=[];
 globalThis.fetch = (path, opts) => new Promise(resolve => { const entry={path,opts,resolve};pending.push(entry);history.push(entry);});
 const core = await import("../../bot/miniapp/static/js/core.js?v=191");
-const items = await import("../../bot/miniapp/static/js/screens/items.js?v=193");
+const items = await import("../../bot/miniapp/static/js/screens/items.js?v=194");
 const views = await import("../../bot/miniapp/static/js/catalog-views.js?v=191");
 const flush = () => new Promise(resolve=>setImmediate(resolve));
 const reply = async (path,data,status=200) => {

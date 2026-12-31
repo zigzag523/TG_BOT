@@ -14,7 +14,7 @@ export function renderOperations() {
   const canListingRules = features.has("excel_import_listing");
   view.innerHTML = `
     ${pageHeader("Операции магазина", "Автоматизации", "Состояние очередей, фоновых заданий и журнала операций. Здесь видно, что требуется от вас, и что бот сделает дальше.")}
-    <details class="panel section-spaced studio-other-actions"><summary id="control-summary">Диагностика операций</summary>
+    <details class="panel section-spaced studio-other-actions"><summary id="control-summary">Состояние работы бота</summary>
       <button id="control-refresh" class="btn btn-quiet">Обновить</button>
       <div id="control-center-state" class="operation-result"></div></details>
     ${canAutomation ? `<section class="panel section-spaced"><div class="section-title">Автоматизации</div><div class="muted">Включайте, приостанавливайте и проверяйте существующие правила.</div><div id="automation-list" class="operation-result"><div class="loader"></div></div>
@@ -73,14 +73,16 @@ export async function loadControlCenter() {
   if (!box) return;
   const current = beginRead(box);
   if (refresh) refresh.disabled = true;
-  box.innerHTML = `<div class="loader"></div><div class="muted">Обновляем состояние очередей и диагностику…</div>`;
+  box.innerHTML = `<div class="loader"></div><div class="muted">Проверяем состояние работы бота…</div>`;
   try {
     const data = await api("/api/operations");
     if (!current()) return;
     renderControlCenter(box, data);
   } catch (error) {
     if (!current()) return;
-    box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`;
+    const summary = document.getElementById("control-summary");
+    if (summary) summary.textContent = "Состояние работы бота · проверка недоступна";
+    box.innerHTML = `<div class="muted">Не удалось обновить состояние. Попробуйте ещё раз.</div><details class="studio-card-details"><summary>Подробности ошибки</summary><p>${esc(error.message)}</p></details>`;
   } finally {
     if (refresh) refresh.disabled = false;
   }
@@ -94,25 +96,31 @@ export function renderControlCenter(box, data) {
   const jobs = Array.isArray(data.jobs) ? data.jobs : [];
   const warnings = Array.isArray(data.warnings) ? data.warnings : [];
   const runningJobs = jobs.filter((job) => job.status === "running");
-  const attention = Number(s.relist_attention || 0) + Number(s.recreate_attention || 0)
-    + Number(s.delivery_attention || 0) + Number(s.listing_attention || 0)
-    + Number(s.recovery_failed || 0) + Number(s.recovery_unknown || 0)
-    + Number(s.recovery_interrupted || 0);
+  const count = raw => typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+  const groups = [
+    {keys:["task_errors"], title:"Ошибки правил", next:"Откройте действующие правила ниже и проверьте последнюю ошибку."},
+    {keys:["price_failed"], title:"Ошибки изменения цен", next:"Проверьте очередь цен ниже, прежде чем повторять изменение."},
+    {keys:["delivery_attention"], title:"Выдачи, требующие проверки", next:"Проверьте сделку и переписку в «Автовыдаче». При неизвестном исходе не повторяйте выдачу."},
+    {keys:["relist_attention","recreate_attention","listing_attention"], title:"Карточки, требующие проверки", next:"Сверьте фактическое состояние карточек на Playerok вручную."},
+    {keys:["recovery_failed","recovery_unknown","recovery_interrupted"], title:"Незавершённые операции", next:"Сначала проверьте результат на Playerok, не запускайте повтор вслепую."},
+  ];
+  const problems = groups.map(group=>({...group, observed:group.keys.reduce((total,key)=>total+(count(s[key]) ?? 0),0)})).filter(group=>group.observed>0);
   const status = String(s.connection_status || "");
-  const alert = status.startsWith("🔴") || activeIncidents.length > 0 || attention > 0
-    || Number(s.price_failed || 0) > 0 || Number(s.task_errors || 0) > 0;
-  const incomplete = data.snapshot_available === false || warnings.length || !status.startsWith("🟢");
-  const health = alert ? "Требует внимания" : incomplete ? "Данные неполные" : "Нет активных предупреждений";
+  const connectionBroken = status.startsWith("🔴");
+  const alert = connectionBroken || activeIncidents.length > 0 || problems.length > 0;
+  const incomplete = data.snapshot_available !== true || warnings.length > 0 || !status.startsWith("🟢");
+  const health = alert ? "Требует внимания" : incomplete ? "Проверка пока неполная" : "Нет активных предупреждений";
   const summary = document.getElementById("control-summary");
-  if (summary) summary.textContent = alert ? "Диагностика операций · требует внимания" : "Диагностика операций";
+  if (summary) summary.textContent = `Состояние работы бота · ${health.toLocaleLowerCase("ru-RU")}`;
   if (data.snapshot_available === false) {
-    box.innerHTML = `<div class="muted">${warnings.map(esc).join(" ")} Состояние очередей неизвестно.</div>`;
+    box.innerHTML = `<p class="muted">Не удалось получить состояние операций. Проверьте подключение Playerok и нажмите «Обновить». Сохранённые правила не изменены.</p>
+      ${warnings.length ? `<details class="studio-card-details"><summary>Почему проверка недоступна</summary><p class="muted">${warnings.map(esc).join(" ")}</p></details>` : ""}`;
     return;
   }
   const severity = (value) => ({ critical: "Критично", high: "Важно", medium: "Проверить", info: "Информация" })[value] || "Проблема";
   const statusText = (value) => ({ active: "Активна", resolved: "Устранена" })[value] || value || "—";
   const resultText = (value) => ({ ok: "Выполнено", fail: "Ошибка", denied: "Доступ отклонён" })[value] || value || "—";
-  const incidentMarkup = incidents.slice(0, 12).map((item, index) => `
+  const incidentMarkup = [...activeIncidents, ...incidents.filter(item=>item.status !== "active")].slice(0, 12).map((item, index) => `
     <div class="automation-row"><div class="automation-main"><strong>${esc(item.title)}</strong>
       <div class="muted">${esc(severity(item.severity))} · ${esc(statusText(item.status))} · элементов: ${number(item.item_count)}</div>
       <div class="muted">Обнаружено: ${timestamp(item.first_seen_at)} · последнее наблюдение: ${timestamp(item.last_seen_at)}</div>
@@ -126,30 +134,35 @@ export function renderControlCenter(box, data) {
     <div class="metric-row"><div><div class="metric-name">${esc(job.action || "Операция")} · ${esc(String(job.job_id || "").slice(0, 8))}</div><div class="muted">${timestamp(Number(job.created_at) * 1000)}</div></div><div class="metric-value">${job.status === "running" ? "Выполняется" : job.status === "succeeded" ? "Выполнено" : job.status === "failed" ? "Ошибка" : "Не завершено"}</div></div>`).join("");
   box.innerHTML = `
     <div class="status-chip ${alert ? "danger" : incomplete ? "" : "success"}">${esc(health)}</div>
+    ${connectionBroken ? '<p class="muted">Подключение Playerok требует проверки. Откройте «Аккаунт и настройки» и проверьте ключ.</p>' : !status.startsWith("🟢") ? '<p class="muted">Подключение ещё не подтверждено. Проверьте магазин; состояние не считается поломкой без доказательств.</p>' : ""}
+    ${problems.map(group=>`<div class="metric-row"><div><strong>${esc(group.title)}</strong><div class="muted">${esc(group.next)}</div></div><strong>${number(group.observed)}</strong></div>`).join("")}
+    ${activeIncidents.length ? `<section class="section-spaced"><div class="section-title">Сигналы, требующие проверки</div>${activeIncidents.slice(0,6).map(item=>`<div class="metric-row"><span>${esc(item.title || "Проверьте операцию")}</span><span class="tag warn">${esc(severity(item.severity))}</span></div>`).join("")}</section>` : ""}
+    ${!alert && !incomplete ? '<p class="muted">В последней локальной проверке активных предупреждений нет. Это не гарантия состояния Playerok.</p>' : incomplete ? '<p class="muted">Часть сведений не получена; полная оценка недоступна. Подробности ниже.</p>' : ""}
+    <details class="studio-card-details" id="control-technical-details"><summary>Технические подробности и журнал</summary>
     ${warnings.length ? `<div class="muted" style="margin-top:8px">${warnings.map(esc).join(" ")}</div>` : ""}
     <div class="kpi-grid" style="margin-top:12px">
-      ${metric("Подключение", s.connection_status || "Не подключён")}
-      ${metric("Активные задачи", number(s.enabled_tasks || 0), "kpi-cyan")}
-      ${metric("Ожидают цену", number(s.price_pending || 0), "kpi-violet")}
-      ${metric("Неуспешные записи в журнале · 24 ч", number(s.failures_24h || 0), "kpi-violet")}
+      ${metric("Подключение", s.connection_status || "—")}
+      ${metric("Активные задачи", number(count(s.enabled_tasks)), "kpi-cyan")}
+      ${metric("Ожидают цену", number(count(s.price_pending)), "kpi-violet")}
+      ${metric("Неуспешные записи в журнале · 24 ч", number(count(s.failures_24h)), "kpi-violet")}
     </div>
     ${failureMarkup ? `<div class="section-head"><div class="section-title">Из чего складывается счётчик</div><div class="section-note">По типу операции</div></div>${failureMarkup}` : ""}
-    <div class="section-head"><div class="section-title">Состояние очередей</div><div class="section-note">${esc(s.connection_label || "Аккаунт не подключён")}</div></div>
-    <div class="metric-row"><span class="metric-name">Задачи · на паузе / с ошибками</span><span class="metric-value">${number(s.paused_tasks || 0)} / ${number(s.task_errors || 0)}</span></div>
-    <div class="metric-row"><span class="metric-name">Цены · ожидают / ошибки</span><span class="metric-value">${number(s.price_pending || 0)} / ${number(s.price_failed || 0)}</span></div>
-    <div class="metric-row"><span class="metric-name">Истёкшие · требуют проверки</span><span class="metric-value">${number(s.relist_attention || 0)}</span></div>
-    <div class="metric-row"><span class="metric-name">Пересоздание · требуют проверки</span><span class="metric-value">${number(s.recreate_attention || 0)}</span></div>
-    <div class="metric-row"><span class="metric-name">Автовыдача · требуют проверки</span><span class="metric-value">${number(s.delivery_attention || 0)}</span></div>
-    <div class="metric-row"><span class="metric-name">Публикация · неизвестный результат</span><span class="metric-value">${number(s.listing_attention || 0)}</span></div>
-    <div class="metric-row"><span class="metric-name">Мониторинг конкурентов</span><span class="metric-value">${number(s.competitor_watches || 0)}</span></div>
-    <div class="metric-row"><span class="metric-name">Восстановление · сбой, неизвестный исход, прервано</span><span class="metric-value">${number(s.recovery_failed || 0)} / ${number(s.recovery_unknown || 0)} / ${number(s.recovery_interrupted || 0)}</span></div>
+    <div class="section-head"><div class="section-title">Состояние очередей</div><div class="section-note">${esc(s.connection_label || "—")}</div></div>
+    <div class="metric-row"><span class="metric-name">Задачи · на паузе / с ошибками</span><span class="metric-value">${number(count(s.paused_tasks))} / ${number(count(s.task_errors))}</span></div>
+    <div class="metric-row"><span class="metric-name">Цены · ожидают / ошибки</span><span class="metric-value">${number(count(s.price_pending))} / ${number(count(s.price_failed))}</span></div>
+    <div class="metric-row"><span class="metric-name">Истёкшие · требуют проверки</span><span class="metric-value">${number(count(s.relist_attention))}</span></div>
+    <div class="metric-row"><span class="metric-name">Пересоздание · требуют проверки</span><span class="metric-value">${number(count(s.recreate_attention))}</span></div>
+    <div class="metric-row"><span class="metric-name">Автовыдача · требуют проверки</span><span class="metric-value">${number(count(s.delivery_attention))}</span></div>
+    <div class="metric-row"><span class="metric-name">Публикация · неизвестный результат</span><span class="metric-value">${number(count(s.listing_attention))}</span></div>
+    <div class="metric-row"><span class="metric-name">Мониторинг конкурентов</span><span class="metric-value">${number(count(s.competitor_watches))}</span></div>
+    <div class="metric-row"><span class="metric-name">Восстановление · сбой, неизвестный исход, прервано</span><span class="metric-value">${number(count(s.recovery_failed))} / ${number(count(s.recovery_unknown))} / ${number(count(s.recovery_interrupted))}</span></div>
     <div class="section-head"><div class="section-title">Радар продавца</div><div class="section-note">Активных проблем: ${number(activeIncidents.length)}</div></div>
-    ${incidentMarkup || (warnings.length ? "" : `<div class="empty-state">Активных инцидентов не обнаружено.</div>`)}
+    ${incidentMarkup || (warnings.length ? "" : `<div class="empty-state">В сохранённом списке нет активных инцидентов.</div>`)}
     <div class="section-head"><div class="section-title">Фоновые задания</div><div class="section-note">Активно: ${number(runningJobs.length)}</div></div>
     ${jobMarkup || `<div class="empty-state">Заданий Mini App в текущем процессе нет.</div>`}
     <div class="section-head"><div class="section-title">Последние события</div><div class="section-note">Без технических деталей и секретов</div></div>
     ${historyMarkup || `<div class="empty-state">Событий пока нет.</div>`}
-    <p class="muted">Обновлено: ${timestamp(data.generated_at)}. ${esc(data.note || "")} Счётчик неуспешных записей включает, например, отклонённые попытки входа и ошибки синхронизации каталогов; это не число активных поломок. Активные проблемы показаны отдельными очередями выше. Фоновые задания отображаются только пока работает текущий процесс; постоянный журнал операций хранится отдельно.</p>`;
+    <p class="muted">Обновлено: ${timestamp(data.generated_at)}. ${esc(data.note || "")} Счётчик неуспешных записей включает, например, отклонённые попытки входа и ошибки синхронизации каталогов; это не число активных поломок. — означает отсутствие подтверждённого показателя. Активные проблемы показаны выше. Фоновые задания отображаются только пока работает текущий процесс; постоянный журнал операций хранится отдельно.</p></details>`;
   box.querySelectorAll("[data-incident-toggle]").forEach((button) => button.addEventListener("click", () => {
     const detail = box.querySelector(`#incident-detail-${Number(button.dataset.incidentToggle)}`);
     if (!detail) return;

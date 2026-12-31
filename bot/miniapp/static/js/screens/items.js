@@ -361,7 +361,7 @@ export function paintItems() {
       </details>
       ${item.quantity_listing ? '<div class="muted">Цена за минимальный заказ. Измените её напрямую в Playerok.</div>' : canEditPrice && item.price != null ? `<div class="price-editor"><input class="field price-input" id="price-${esc(item.id)}" type="number" min="1" max="1000000000" step="1" value="${esc(item.price)}" aria-label="Новая цена"><button class="btn" data-price-save="${esc(item.id)}">Поставить цену</button></div>` : ""}
       ${state.bootstrap.dashboard.features.includes("profit") ? `<div class="price-editor"><input class="field" data-item-cost="${esc(item.id)}" type="number" min="0" max="1000000000000" step="0.01" value="${item.cost_price == null ? "" : esc(item.cost_price)}" placeholder="Себестоимость закупки, ₽"><button class="btn btn-quiet" data-cost-save="${esc(item.id)}">Сохранить себестоимость</button></div><div class="muted">Здесь укажите, сколько вам обошёлся именно этот товар (закупка/создание), а не цену продажи. Сумма действует с момента сохранения для новых продаж с подтверждённой датой. Пустое поле удаляет только настройку, а не историю.</div>` : ""}
-      <div class="action-row"><button class="btn btn-quiet" data-item-stats="${esc(item.id)}">Отзывы и рейтинг товара</button><button class="btn btn-quiet" data-card-review="${esc(item.id)}">Анализ текста карточки</button>${item.status === "APPROVED" ? `<button class="btn btn-quiet" data-promotion-options="${esc(item.id)}">Тарифы продвижения</button>` : ""}</div><div class="operation-result" data-item-stats-box="${esc(item.id)}"></div><div class="operation-result" data-card-review-box="${esc(item.id)}"></div><div class="operation-result" data-promotion-box="${esc(item.id)}"></div></details>
+      <div class="action-row"><button class="btn btn-quiet" data-item-stats="${esc(item.id)}">Отзывы и рейтинг товара</button><button class="btn btn-quiet" data-card-review="${esc(item.id)}">Анализ текста карточки</button>${item.status === "APPROVED" ? `<button class="btn btn-quiet" data-promotion-options="${esc(item.id)}">Стоимость поднятия</button>` : ""}</div><div class="operation-result" data-item-stats-box="${esc(item.id)}"></div><div class="operation-result" data-card-review-box="${esc(item.id)}"></div><div class="operation-result" data-promotion-box="${esc(item.id)}"></div></details>
     </article>`).join("");
   container.innerHTML = `
     <div class="section-head" style="margin-top:0"><div class="section-title">Каталог <span class="section-note">${state.items.length} загружено${totalText}</span></div><button id="refresh-items" class="btn btn-quiet">Обновить</button></div>
@@ -508,12 +508,13 @@ export function paintItems() {
     const itemId = button.dataset.promotionOptions;
     const box = container.querySelector(`[data-promotion-box="${CSS.escape(itemId)}"]`);
     if (!box) return;
-    button.disabled = true; box.innerHTML = `<div class="muted">Запрашиваем актуальные тарифы продвижения…</div>`;
+    button.disabled = true; box.innerHTML = '<div class="muted">Проверяем стоимость продвижения карточки…</div>';
+    const current = beginRead(box);
     try {
       const data = await api(`/api/items/${encodeURIComponent(itemId)}/promotion-options`);
-      const rows = (data.options || []).map((option) => `<div class="metric-row"><div><strong>${esc(option.name || option.type || "Статус")}</strong><div class="muted">${esc(option.type || "—")} · ${option.period_days == null ? "срок не указан" : `${number(option.period_days)} дн.`}</div>${option.min_item_price != null ? `<div class="muted">Цена товара: ${money(option.min_item_price)}–${money(option.max_item_price)}</div>` : ""}</div><div style="text-align:right"><strong>${option.is_free ? "Бесплатно" : money(option.price)}</strong></div></div>`).join("");
-      box.innerHTML = `<div class="success-panel">Актуальные варианты для «${esc(data.item_name || itemId)}» · цена товара ${money(data.item_price)}</div>${rows || `<div class="empty-state">Для этой карточки Playerok не вернул варианты.</div>`}<div class="muted">${esc(data.note || "Информация справочная.")}</div>`;
-    } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+      if (!current()) return;
+      box.innerHTML = renderPromotionQuote(data, itemId);
+    } catch (error) { if (current()) box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
     finally { button.disabled = false; }
   }));
   container.querySelectorAll("[data-price-save]").forEach((button) => button.addEventListener("click", async () => {
@@ -528,6 +529,42 @@ export function paintItems() {
     } catch (error) { toast(error.message); }
     finally { button.disabled = false; }
   }));
+}
+
+/** A quote panel, not a list of purchase products. Group display-equivalent
+ * entries while retaining every distinct price/period/price-range condition. */
+export function renderPromotionQuote(data, itemId) {
+  const opts = Array.isArray(data?.options) ? data.options : [];
+  const typeLabels = { DEFAULT: "Базовый статус", PREMIUM: "Premium", VIP: "VIP", CUSTOM: "Особый статус" };
+  const knownNumber = raw => (typeof raw === "number" || (typeof raw === "string" && raw.trim() !== ""))
+    && Number.isFinite(Number(raw)) && Number(raw) >= 0 ? Number(raw) : null;
+  const groups = new Map();
+  for (const option of opts) {
+    if (!option || typeof option !== "object") continue;
+    const type = String(option.type || "").trim().toUpperCase();
+    const name = String(option.name || "").trim();
+    const label = name || typeLabels[type] || "Статус продвижения";
+    const key = JSON.stringify([type, label]);
+    const price = knownNumber(option.price);
+    const free = option.is_free === true;
+    const period = knownNumber(option.period_days);
+    const min = knownNumber(option.min_item_price), max = knownNumber(option.max_item_price);
+    const quoteKey = JSON.stringify([free, free ? 0 : price, period, min, max]);
+    if (!groups.has(key)) groups.set(key, {label, quotes: new Map()});
+    const group = groups.get(key);
+    if (group.quotes.has(quoteKey)) continue;
+    const conditions = [];
+    if (period !== null && period > 0) conditions.push(`Срок: ${number(period)} дн.`);
+    if (min !== null && max !== null) conditions.push(`При цене товара ${money(min)}–${money(max)}`);
+    else if (min !== null) conditions.push(`При цене товара от ${money(min)}`);
+    else if (max !== null) conditions.push(`При цене товара до ${money(max)}`);
+    group.quotes.set(quoteKey, {price: free ? "Бесплатно" : price === null ? "Цена неизвестна" : money(price), conditions});
+  }
+  const rows = Array.from(groups.values()).map(group => `<section class="section-spaced promotion-quote"><div class="section-title">${esc(group.label)}</div>${Array.from(group.quotes.values()).map(quote =>
+    `<div class="metric-row"><span class="muted">${esc(quote.conditions.join(" · ") || "По данным Playerok")}</span><strong>${esc(quote.price)}</strong></div>`).join("")}</section>`).join("");
+  return `<div class="${rows ? "success-panel" : "muted"}">Стоимость поднятия · ${esc(data?.item_name || itemId)} · цена товара ${money(data?.item_price)}</div>
+    ${rows || '<div class="empty-state">Playerok не вернул стоимость для этой карточки.</div>'}
+    <p class="muted">${esc(data?.note || "Справочная стоимость, покупка недоступна.")}</p>`;
 }
 
 export async function createBulkPreview() {
