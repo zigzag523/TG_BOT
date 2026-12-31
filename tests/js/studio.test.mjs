@@ -208,6 +208,11 @@ test("profit breakdown distinguishes actual commission, net credit and withdrawa
   assert.match(html,/После вывода \(оценка\)/);
   assert.match(html,/Без себестоимости: 1/);
   assert.match(renderProfitBreakdown({net_count:0,missing_cost:3}),/Прибыль не рассчитана/);
+  const credit=renderProfitBreakdown({net_count:1,net_only_count:1,revenue_net:80,cost_for_net:30,
+    commission:null,revenue_for_net:null,net_profit:50});
+  assert.match(credit,/известно только зачисление/);
+  assert.match(credit,/50 ₽/);
+  assert.doesNotMatch(credit,/с известными ценой/);
 });
 
 test("dynamic select observer refreshes server-loaded options and disabled state", () => {

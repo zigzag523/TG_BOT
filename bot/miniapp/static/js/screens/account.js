@@ -4,6 +4,8 @@
  */
 import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js?v=144";
 
+import { bindLowDataToggle } from "../display-prefs.js?v=1";
+
 export function renderAccount() {
   const data = state.bootstrap.dashboard;
   const user = state.bootstrap.user;
@@ -15,6 +17,11 @@ export function renderAccount() {
       <div class="metric-row"><div class="metric-name">Подписка до</div><div class="metric-value">${date(data.subscription_expires_at)}</div></div>
       <div class="metric-row"><div class="metric-name">Часовой пояс</div><div class="metric-value">${esc(data.stats_timezone)}</div></div>
       <div class="metric-row"><div class="metric-name">Отчёты</div><div class="metric-value">${data.stats_visible ? "Включены" : "Отключены"}</div></div>
+    </section>
+    <section class="panel">
+      <div class="section-title">Отображение</div>
+      <label class="muted" style="display:flex;align-items:center;gap:8px;margin:8px 0"><input type="checkbox" id="low-data-toggle"> Экономить трафик</label>
+      <p class="muted">В этой сессии фото товаров и следующие страницы кошелька и отзывов загружаются только по запросу. Не меняет работу магазина и автоматизаций.</p>
     </section>
     <div class="section-head"><div class="section-title">Подключения Playerok</div><div class="section-note">${(data.connections || []).length} шт.</div></div>
     <section class="panel">${connectionRows(data.connections, true)}</section>
@@ -42,6 +49,7 @@ export function renderAccount() {
     <section class="panel"><div id="notification-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем настройки уведомлений…</div></div></section>
     <div class="section-head"><div class="section-title">Диагностика</div><div class="section-note">Без торговых изменений</div></div>
     <section class="panel"><div id="account-diagnostics"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Проверяем локальное состояние…</div></div></section>`;
+  bindLowDataToggle(document.getElementById("low-data-toggle"));
   bindConnectionSwitch();
   document.getElementById("save-key").addEventListener("click", async event => {
     const field = document.getElementById("playerok-key");

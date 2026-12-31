@@ -254,7 +254,7 @@ class TestExcelWorkbook(unittest.TestCase):
         import openpyxl
         rows = [
             {"playerok_deal_id": "sale", "item_id": "item-1", "item_name": "Продажа", "status": "CONFIRMED",
-             "price": 100, "cost_price": 40, "success_at": "2026-12-01T10:00:00Z"},
+             "price": 100, "cost_price": 40, "transaction_fee": 10, "success_at": "2026-12-01T10:00:00Z"},
             {"playerok_deal_id": "pending", "item_id": "item-2", "item_name": "Ожидание", "status": "PAID",
              "price": 200, "cost_price": 20, "paid_at": "2026-12-01T11:00:00Z"},
         ]
@@ -1293,7 +1293,8 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         import openpyxl
         self.give(A, Plan.PRO)
         scope = self.scope(A)
-        scope.record_deal("SALE", "CONFIRMED", "Продажа", 100, item_id="x", success_at="2026-12-01T10:00:00Z")
+        scope.record_deal("SALE", "CONFIRMED", "Продажа", 100, item_id="x", transaction_fee=10,
+                          success_at="2026-12-01T10:00:00Z")
         scope.record_deal("PENDING", "PAID", "Ожидание", 50, item_id="y", paid_at="2026-12-01T11:00:00Z")
         deal = scope.get_deal_by_playerok_id("SALE")
         scope.set_profit(deal.id, 40)

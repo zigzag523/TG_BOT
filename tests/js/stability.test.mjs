@@ -164,6 +164,89 @@ test("listing wizard discards old category responses and downloads without askin
  assert.equal(byId("listing-template").disabled,false);
 });
 
+const displayPrefs = await import("../../bot/miniapp/static/js/display-prefs.js?v=1");
+const tick = () => new Promise(resolve => setImmediate(resolve));
+function walletSetup() {
+  setup();
+  Object.assign(core.state,{sellerTransactions:[],sellerTransactionsCursor:null,sellerTransactionsHasNext:false,
+    sellerTransactionsLoading:false,sellerTransactionsLoaded:false,sellerTransactionsStale:false,
+    sellerTransactionsTotal:null,sellerTransactionsFilter:"all",walletAutoLoading:false,walletPartial:false,walletCursors:new Set()});
+}
+const walletPage=(id,next=null)=>({items:[{id,direction:"IN",status:"CONFIRMED",value:10}],
+  has_next:next!==null,end_cursor:next});
+const reviewPage=(id,next=null)=>({items:[{id,rating:5,status:"APPROVED"}],has_next:next!==null,end_cursor:next});
+
+test("economy is opt-in session state and produces no automatic image src",()=>{
+  assert.equal(displayPrefs.isLowData(),false);
+  const checkbox=new Element();
+  displayPrefs.bindLowDataToggle(checkbox);
+  const item={id:"a",name:"Album",photo_url:"https://cdn.playerok.com/p.png"};
+  assert.match(items.productMark(item),/src="https:/);
+  checkbox.checked=true; checkbox.dispatchEvent(new Event("change"));
+  assert.equal(displayPrefs.isLowData(),true);
+  assert.doesNotMatch(items.productMark(item),/<img/);
+  assert.match(items.productMark(item),/AL/);
+  checkbox.checked=false; checkbox.dispatchEvent(new Event("change"));
+  assert.doesNotMatch(items.productMark({...item,photo_url:"https://playerok.com.evil.example/p.png"}),/<img/);
+});
+
+test("economy wallet defaults to one page and manual continuation loads one more",async()=>{
+  walletSetup();displayPrefs.setLowData(true);
+  try {
+    const first=wallet.loadWalletHistory();resolve("/api/seller/transactions",walletPage("a","b"));await first;
+    assert.equal(pending.length,0);
+    assert.match(byId("seller-transactions-content").innerHTML,/История неполная/);
+    const more=wallet.loadWalletHistory(true);resolve("/api/seller/transactions?cursor=b",walletPage("b","c"));await more;
+    assert.equal(pending.length,0); assert.deepEqual(core.state.sellerTransactions.map(x=>x.id),["a","b"]);
+  } finally {displayPrefs.setLowData(false);}
+});
+
+test("normal wallet preloads and enabling economy stops after in-flight page",async()=>{
+  walletSetup();displayPrefs.setLowData(false);
+  try {
+    const all=wallet.loadWalletHistory();resolve("/api/seller/transactions",walletPage("a","b"));await tick();
+    assert.equal(pending[0].path,"/api/seller/transactions?cursor=b");
+    displayPrefs.setLowData(true);resolve("/api/seller/transactions?cursor=b",walletPage("b","c"));await all;
+    assert.equal(pending.length,0);assert.equal(core.state.sellerTransactionsHasNext,true);
+  } finally {displayPrefs.setLowData(false);}
+});
+
+test("economy reviews stop at one page even when observer exists; manual continuation works",async()=>{
+  setup();displayPrefs.setLowData(true);
+  let observers=0;globalThis.IntersectionObserver=class {constructor(){observers++;} observe(){} disconnect(){}};
+  try {
+    const first=wallet.loadSellerReviews();resolve("/api/seller/reviews",reviewPage("a","b"));await first;
+    assert.equal(pending.length,0);assert.equal(observers,0);
+    assert.match(byId("seller-reviews-content").innerHTML,/История отзывов неполная/);
+    const more=wallet.loadSellerReviews(true); resolve("/api/seller/reviews?cursor=b",reviewPage("b","c")); await more;
+    assert.equal(pending.length,0);assert.equal(observers,0);assert.deepEqual(core.state.sellerReviews.map(x=>x.id),["a","b"]);
+  } finally {delete globalThis.IntersectionObserver; displayPrefs.setLowData(false);}
+});
+
+test("three-page normal wallet makes three GETs; economy makes one by default",async()=>{
+  walletSetup();displayPrefs.setLowData(false);
+  const normal=wallet.loadWalletHistory();
+  resolve("/api/seller/transactions",walletPage("a","b"));await tick();
+  resolve("/api/seller/transactions?cursor=b",walletPage("b","c"));await tick();
+  resolve("/api/seller/transactions?cursor=c",walletPage("c"));await normal;
+  assert.equal(core.state.sellerTransactions.length,3);
+  walletSetup();displayPrefs.setLowData(true);
+  try {
+    const compact=wallet.loadWalletHistory();
+    resolve("/api/seller/transactions",walletPage("a","b"));await compact;
+    assert.equal(pending.length,0);assert.equal(core.state.sellerTransactions.length,1);
+  } finally {displayPrefs.setLowData(false);}
+});
+
+test("economy wallet discards late response on account change without another GET",async()=>{
+  walletSetup();displayPrefs.setLowData(true);
+  try {
+    const old=wallet.loadWalletHistory();
+    core.applyBootstrap({dashboard:{features:[],connections:[{id:2,active:true}]}});
+    resolve("/api/seller/transactions",walletPage("old","next"));await old;
+    assert.equal(pending.length,0);assert.deepEqual(core.state.sellerTransactions,[]);
+  } finally {displayPrefs.setLowData(false);}
+});
 
 test("cached search is read-only, local-only and escapes cached names",async()=>{
  setup();core.state.items=[{id:"live"}];core.state.selectedItemIds.add("live");
