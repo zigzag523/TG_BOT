@@ -37,6 +37,7 @@ from core.users import UserService
 from database.models import Plan
 from database.repository import account_label
 from modules.statistics import build_report
+from modules.review_quality import observed_quality
 from modules.profit import COMMISSION_RATES, build_costing_sales_list, build_profit_report
 from modules.provider_comparison import compare_cached_provider_catalogs
 from modules.excel import (ExcelInputError, MAX_ROWS as EXCEL_MAX_ROWS, build_import_template_workbook,
@@ -810,6 +811,40 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         rows = await asyncio.to_thread(ctx.scope.deadline_deals, 200)
         return build_deadline_snapshot(rows, now=self.repo.clock())
 
+
+    async def miniapp_review_quality(self, telegram_id: int, connection_id: int) -> dict:
+        """Owner-only, exact current shop, local review metadata only."""
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+
+        def current():
+            ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
+            if (ctx.team_role is not None or ctx.telegram_id != telegram_id
+                    or ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id != connection_id):
+                raise PermissionError()
+            shop = ctx.scope.get_connection(connection_id)
+            if (not shop or shop.id != connection_id or shop.user_id != ctx.user_id
+                    or shop.status != "active" or not shop.credentials_ref or not shop.credentials_ref.strip()
+                    or not shop.playerok_account_id or shop.playerok_account_id != shop.playerok_account_id.strip()
+                    or ctx.scope.get_settings().get("stats_visible", True) is False):
+                raise PermissionError()
+            return ctx, shop
+
+        def snapshot():
+            ctx, shop = current()
+            # Two equal calendar windows, excluding the incomplete current UTC day.
+            end = self.repo.clock().astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+            rows = ctx.scope.seller_review_quality_rows(shop.playerok_account_id)
+            data = observed_quality(rows, iso(end - timedelta(days=60)), iso(end - timedelta(days=30)), iso(end))
+            latest, current_shop = current()
+            if (latest.user_id, latest.telegram_id, latest.team_role, latest.scope.connection_id,
+                    current_shop.playerok_account_id, current_shop.credentials_ref) != (
+                    ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.scope.connection_id,
+                    shop.playerok_account_id, shop.credentials_ref):
+                raise PermissionError()
+            return {"connection_id": connection_id, "read_only": True, **data}
+
+        return await asyncio.to_thread(snapshot)
 
     async def miniapp_seller_reviews(self, telegram_id: int, cursor: str | None = None) -> dict:
         if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 512):

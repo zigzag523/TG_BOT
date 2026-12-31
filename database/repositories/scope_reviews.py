@@ -69,6 +69,28 @@ class ScopeReviewsMixin:
                           rating=round(row["average"], 2) if row["rated"] else None)
         return result
 
+    def seller_review_quality_rows(self, account_id: str) -> list[dict]:
+        """Bounded metadata only, no buyer/deal identities or review text."""
+        if self.connection_id is None or not account_id:
+            raise PermissionError()
+        with self._db.tx(write=False) as c:
+            if not c.execute(
+                "SELECT 1 FROM playerok_connections WHERE user_id=? AND id=? "
+                "AND connection_status='active' AND playerok_account_id=?",
+                (self.user_id, self.connection_id, account_id),
+            ).fetchone():
+                raise PermissionError()
+            # Bound work before loading any row data. A truncated history cannot
+            # produce comparable period metrics; no dashboard fanout/per-item reads.
+            rows = c.execute(
+                "SELECT r.created_at,r.rating,r.status,EXISTS (SELECT 1 FROM deals d "
+                "WHERE d.user_id=r.user_id AND d.connection_id=r.connection_id "
+                "AND d.playerok_deal_id=r.deal_id AND d.item_id IS NOT NULL AND trim(d.item_id)<>'') AS linked "
+                "FROM seller_reviews r WHERE r.user_id=? AND r.connection_id=? LIMIT 5001",
+                (self.user_id, self.connection_id),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def list_seller_reviews(self, limit: int = 20, offset: int = 0) -> list[dict]:
         bounded = max(1, min(int(limit), 100))
         start = max(0, min(int(offset), 1_000_000))
