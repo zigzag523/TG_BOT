@@ -1295,7 +1295,11 @@ def create_app(config: Config, service) -> web.Application:
 
     async def seller_intelligence(request: web.Request) -> web.Response:
         current = identity(request)
-        return web.json_response(await service.miniapp_seller_intelligence(current.telegram_id))
+        raw = request.query.get("connection_id", "")
+        if (set(request.query) != {"connection_id"} or len(request.query.getall("connection_id", [])) != 1
+                or not raw.isascii() or not raw.isdecimal() or not 1 <= len(raw) <= 16 or int(raw) <= 0):
+            raise ValueError("invalid_forecast_query")
+        return web.json_response(await service.miniapp_seller_intelligence(current.telegram_id, int(raw)))
 
     async def bulk_preview(request: web.Request) -> web.Response:
         check_write_origin(request)
