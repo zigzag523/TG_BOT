@@ -1,8 +1,12 @@
 """Operator-supplied TEST quotes. No credentials, recipient data or network clients."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict, dataclass
-from typing import Protocol
+from typing import Protocol, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from database.repositories.procurement_sandbox import SupplierReceipts
 
 
 @dataclass(frozen=True)
@@ -57,6 +61,7 @@ class MockSupplier:
         self.offers = dict(offers)
         self.outcome = outcome
         self.orders: dict[str, Result] = {}
+        self.receipts: SupplierReceipts | None = None
 
     async def quote(self, sku: str) -> Offer | None:
         return self.offers.get(sku)
@@ -65,10 +70,16 @@ class MockSupplier:
         # Exact quote including version and all costs, never an uncapped market order.
         if attempt_id not in self.orders:
             state = self.outcome if self.offers.get(offer.sku) == offer else "DECLINED"
+            if state not in ("SUCCESS", "DECLINED", "REFUNDED"):
+                state = "UNKNOWN"
+            if self.receipts is not None:
+                state = await asyncio.to_thread(self.receipts.remember, attempt_id, state)
             self.orders[attempt_id] = Result(state)
         return self.orders[attempt_id]
 
     async def status(self, attempt_id: str) -> Result:
+        if attempt_id not in self.orders and self.receipts is not None:
+            return Result(await asyncio.to_thread(self.receipts.lookup, attempt_id))
         return self.orders.get(attempt_id, Result("UNKNOWN"))
 
 
@@ -90,9 +101,12 @@ class Rule:
     daily_minor: int
     daily_count: int
     net_bps: int = 8000
+    source: str = "SHARED"
+    fallback: str = "STOP"
 
     def validate(self) -> None:
-        if (type(self.product) is not Product or not money(self.product.amount)
+        if (self.source != "SHARED" or self.fallback not in ("STOP", "NEXT")
+                or type(self.product) is not Product or not money(self.product.amount)
                 or not all(identifier(v) for k, v in asdict(self.product).items() if k != "amount")
                 or type(self.routes) is not tuple or not 1 <= len(self.routes) <= 32
                 or not all(type(r) is tuple and len(r) == 2 and all(map(identifier, r)) for r in self.routes)
