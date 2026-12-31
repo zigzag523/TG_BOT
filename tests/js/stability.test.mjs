@@ -12,8 +12,8 @@ globalThis.window={Telegram:{WebApp:{initData:"test",ready(){},expand(){},setHea
 let pending=[];
 globalThis.fetch=(path,opts)=>new Promise(resolve=>pending.push({path,opts,resolve}));
 const core=await import("../../bot/miniapp/static/js/core.js?v=191");
-const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=191");
-const items=await import("../../bot/miniapp/static/js/screens/items.js?v=193");
+const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
+const items=await import("../../bot/miniapp/static/js/screens/items.js?v=194");
 const wallet=await import("../../bot/miniapp/static/js/screens/wallet.js?v=193");
 const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=191");
 const response=data=>({ok:true,status:200,json:async()=>data});
@@ -328,7 +328,26 @@ test("cached search is read-only, local-only and escapes cached names",async()=>
  assert.deepEqual([...core.state.selectedItemIds],["live"]);
 });
 
-const operationsScreen=await import("../../bot/miniapp/static/js/screens/operations.js?v=191");
+const operationsScreen=await import("../../bot/miniapp/static/js/screens/operations.js?v=194");
+test("operation diagnostics presents actionable problems and defers raw counters",()=>{
+  setup();const box=byId("control-center-state");
+  operationsScreen.renderControlCenter(box,{snapshot_available:true,snapshot:{connection_status:"🟢 активно",delivery_attention:2,price_failed:1},incidents:[],warnings:[]});
+  const html=box.innerHTML, index=html.indexOf('id="control-technical-details"');
+  assert.ok(index>0);
+  const important=html.slice(0,index), technical=html.slice(index);
+  assert.match(important,/Требует внимания/);
+  assert.match(important,/Выдачи, требующие проверки/);
+  assert.match(important,/не повторяйте выдачу/);
+  assert.match(important,/Ошибки изменения цен/);
+  assert.doesNotMatch(important,/Фоновые задания|Неуспешные записи в журнале/);
+  assert.match(technical,/Фоновые задания/);
+  operationsScreen.renderControlCenter(box,{snapshot_available:false,warnings:["Сервис недоступен"]});
+  assert.match(box.innerHTML,/Проверьте подключение Playerok/);
+  assert.doesNotMatch(box.innerHTML,/Нет активных предупреждений|инцидентов не обнаружено/);
+  operationsScreen.renderControlCenter(box,{snapshot_available:true,snapshot:{connection_status:"🟡 ожидает подключения"}});
+  assert.match(box.innerHTML,/Проверка пока неполная/);
+  assert.doesNotMatch(box.innerHTML,/Требует внимания/);
+});
 test("automation tab exposes existing rules first; history and legacy rules load only on demand",async()=>{
   setup();core.state.bootstrap={dashboard:{features:["automation_repeat","edit_items","relist_expired","recreate_items","excel_import_listing"],connections:[{id:1,active:true,status:"active"}]}};
   operationsScreen.renderOperations();
@@ -484,7 +503,7 @@ test("scenario UI calculates locally and clears stale results when assumptions c
 });
 
 test("SKU economics is rendered as an explicitly incomplete covered subtotal", async () => {
-  const mod = await import("../../bot/miniapp/static/js/screens/analytics.js?v=191");
+  const mod = await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
   const html = mod.renderSkuEconomics({available:true,total_items:1,items:[{
     item_id:"i",name:"<script>name</script>",sales:3,refunds:1,known_contribution:100,
     covered_count:2,gross:null,fee:null,credit:null,cost:null,gross_count:1,
@@ -499,7 +518,7 @@ test("SKU economics is rendered as an explicitly incomplete covered subtotal", a
 
 test("SKU read uses exact selected store and ignores stale reads", async () => {
   setup();
-  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=191");
+  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
   const old=mod.loadSkuEconomics(7), next=mod.loadSkuEconomics(30);
   resolve("/api/finance/sku?days=30&connection_id=1",{connection_id:1,period_days:30,
     available:true,total_items:1,items:[{name:"new",item_id:"i",sales:1}]});
@@ -535,7 +554,7 @@ test("support snapshot checks current scope, previews exact text and only copies
 
 test("SKU previous-period comparison is explicit and does not invent unmatched zero", async () => {
   setup();
-  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=191");
+  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
   const promise=mod.loadSkuEconomics(30,true);
   resolve("/api/finance/sku?days=30&connection_id=1&compare=1",{
     connection_id:1,period_days:30,available:true,total_items:1,
@@ -573,7 +592,7 @@ test("deal evidence is explicit, exact-store and copies only after owner click",
 
 test("owner portfolio renders observed coverage, unknown stores and nothing actionable", async () => {
   setup();
-  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=191");
+  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
   core.state.bootstrap.dashboard.portfolio_coverage_available=true;
   const result=screen.loadAccountsAnalytics(30);
   const request=pending[0];
@@ -601,7 +620,7 @@ test("owner portfolio renders observed coverage, unknown stores and nothing acti
 
 test("owner portfolio stale period is discarded, team route is unchanged",async()=>{
   setup();
-  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=191");
+  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
   core.state.bootstrap.dashboard.portfolio_coverage_available=true;
   const old=screen.loadAccountsAnalytics(7),current=screen.loadAccountsAnalytics(30);
   const payload={version:1,source:"local_deals",coverage:"observed_only",currency:"RUB",
@@ -622,7 +641,7 @@ test("owner portfolio stale period is discarded, team route is unchanged",async(
 
 test("local finance and portfolio are accessible before opt-in catalog job finishes or fails",async()=>{
   setup();
-  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=191");
+  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
   core.state.bootstrap.dashboard.portfolio_coverage_available=true;
   core.state.bootstrap.dashboard.connections.push({id:2,status:"pending"});
   screen.renderAnalytics();
@@ -849,7 +868,7 @@ test("price comparison fails closed on unknown dates, malformed prices, missing 
 });
 
 test("recorded-sales scenario displays coverage and rolling error without confidence or actual revenue claim", async () => {
-  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=191");
+  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
   const html = screen.renderRecordedScenario({available:true, coverage:"observed_only", source:"local_success_records",
     sales_next_7_days:7, revenue_next_7_days:null, last_7_sales:7, previous_7_sales:3, change_percent:133.3,
     observed_days:10, history_days:28, confidence:"high", history_start:"2026-11-01", history_end:"2026-11-28",
@@ -865,7 +884,7 @@ test("recorded-sales scenario displays coverage and rolling error without confid
 
 test("seller intelligence request is pinned to the selected shop and rejects mismatched result", async () => {
   setup();
-  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=191");
+  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
   const request = screen.loadSellerIntelligence();
   assert.equal(pending.length,1);
   assert.equal(pending[0].path,"/api/seller-intelligence?connection_id=1");
@@ -1075,6 +1094,19 @@ test("buyer page failure preserves prior cards on transient error but clears the
 });
 
 
+test("single item quote groups duplicate visible terms without losing different actual prices",()=>{
+ const base={id:"1",name:"Поднятие",type:"PREMIUM",price:"25",period_days:7,min_item_price:100,max_item_price:500,is_free:false};
+ const data={item_name:"<товар>",item_price:200,options:[base,{...base,id:"2",price:"25.00"},{...base,id:"3",price:"35"},{...base,id:"4",price:"25",period_days:14}]};
+ const html=items.renderPromotionQuote(data,"item1");
+ assert.equal((html.match(/class="section-spaced promotion-quote"/g)||[]).length,1);
+ assert.equal((html.match(/<strong>25 ₽<\/strong>/g)||[]).length,2);
+ assert.equal((html.match(/<strong>35 ₽<\/strong>/g)||[]).length,1);
+ assert.match(html,/Срок: 14 дн\./);
+ assert.match(html,/&lt;товар&gt;/);
+ assert.doesNotMatch(html,/PREMIUM|<button|data-purchase/);
+ assert.match(items.renderPromotionQuote({options:[{type:"DEFAULT",is_free:true,price:0}]},"item1"),/Бесплатно/);
+ assert.match(items.renderPromotionQuote({options:[{name:"Поднятие",price:" "}]}, "item1"),/Цена неизвестна/);
+});
 test("promotion estimate never renders purchase control even for a stale ready response", async () => {
   setup(); core.state.selectedItemIds.add("own-card");
   byId("bulk-promotion-option").value = "premium";
