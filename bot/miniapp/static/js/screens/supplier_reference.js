@@ -52,3 +52,63 @@ export function renderReferenceOffers(data, filters, labels) {
   return { hasMatches, html: html + (narrowed && truncated
     ? '<p class="muted">Поиск охватывает до 40 сохранённых отдельных предложений каждого поставщика, не весь его каталог.</p>' : "") };
 }
+
+export function comparisonFilters(data, allPairs, state, game, regionLabel) {
+  const search = String(state.providerComparisonSearch || "").trim().toLocaleLowerCase();
+  const statusFilter = state.providerComparisonStatus || "all";
+  const typeFilter = state.providerComparisonType || "all";
+  const deliveryFilter = state.providerComparisonDelivery || "all";
+  const selector = document.getElementById("provider-comparison-region");
+  if (selector?.options) {
+    selector.dataset.game = game;
+    const regions = [...new Set([...allPairs.flatMap(pair => pair.offers.map(offer => offer.region)), ...referenceRegions(data)]
+      .filter(code => code && code !== "all" && code !== "unknown"))].sort();
+    selector.innerHTML = data.vouchers
+      ? '<option value="all">Все страны</option><option value="unknown">Не указан</option>' + regions.map(code => `<option>${esc(code)}</option>`).join("")
+      : '<option value="all">Все регионы</option><option value="unknown">Не указан</option>' +
+        regions.map(code => `<option value="${esc(code)}">${esc(regionLabel(code))}</option>`).join("");
+    const retained = state.providerComparisonRegion || "all";
+    selector.value = ["all", "unknown", ...regions].includes(retained) ? retained : (state.providerComparisonRegion = "all");
+  }
+  const rowCatalog = [
+    ...allPairs.flatMap(pair => pair.offers.map(offer => ({...pair, ...offer}))),
+    ...Object.entries(data.unmatched || {}).flatMap(([provider, rows]) =>
+      (Array.isArray(rows) ? rows : []).map(row => ({...row, provider})))
+  ];
+  const options = (id, stateKey, values, label) => {
+    const control = document.getElementById(id);
+    const selected = state[stateKey] || "all";
+    if (!control?.options) return selected;
+    control.innerHTML = '<option value="all">' + esc(label) + '</option>' +
+      [...values].map(([key, name]) => `<option value="${esc(key)}">${esc(name)}</option>`).join("");
+    control.value = selected;
+    if (selected !== "all" && !values.has(selected)) control.value = state[stateKey] = "all";
+    return control.value || "all";
+  };
+  const quantities = new Map();
+  for (const row of rowCatalog) {
+    const key = quantityKey(row);
+    if (key) quantities.set(key, row.nominal || `${row.quantity} ${row.unit}`);
+  }
+  const sortedQuantities = new Map([...quantities].sort(([a, x], [b, y]) =>
+    x.localeCompare(y, "ru", {numeric: true})));
+  if (rowCatalog.some(row => !quantityKey(row))) sortedQuantities.set("unknown", "Не указан");
+  const providers = new Map([...new Set(rowCatalog.map(row => row.provider).filter(Boolean))].sort().map(name => [name, name]));
+  return {search, status: statusFilter, type: typeFilter,
+    delivery: deliveryFilter, region: state.providerComparisonRegion || "all",
+    quantity: options("provider-comparison-quantity", "providerComparisonQuantity", sortedQuantities, "Все номиналы"),
+    provider: options("provider-comparison-provider", "providerComparisonProvider", providers, "Все поставщики"),
+    stock: state.providerComparisonStock || "all"};
+}
+
+export function filterComparisonPairs(allPairs, filters) {
+  return allPairs.filter(pair => {
+    return !(filters.status === "confirmed" && !pair.confirmed)
+      && !(filters.status === "preview" && pair.confirmed);
+  }).map(pair => {
+    const offers = pair.offers.filter(offer => offerMatches({...pair, ...offer}, filters));
+    // Do not present the original group's winner or savings as a filtered result.
+    return offers.length === pair.offers.length ? pair
+      : {...pair, offers, filtered: true, priceComparable: false};
+  }).filter(pair => pair.offers.length);
+}

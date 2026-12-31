@@ -477,7 +477,7 @@ test("all local Mini App module imports agree on their cache version", async () 
 });
 
 test("new supplier expenses survive returning to the comparison screen", async () => {
-  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=225");
+  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=226");
   byId("provider-usd-rub-rate").value = "80";
   byId("provider-ogpixelpay-fee").value = "6.5";
   byId("provider-shop2topup-fixed").value = "12";
@@ -491,7 +491,7 @@ test("new supplier expenses survive returning to the comparison screen", async (
 });
 
 test("supplier comparison shows expired USDT quotes without ranking or USD conversion", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=225");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=226");
   const game = "PUBG Mobile";
   const data = core.state.providerComparisonData;
   const offer = { title: "60 UC", currency: "USDT", price: "0.96", provider: "Game TopUp Distribution",
@@ -512,7 +512,7 @@ test("supplier comparison shows expired USDT quotes without ranking or USD conve
 });
 
 test("supplier comparison preserves opaque Topix units, IDR and gift-card face currency", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=225");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=226");
   const previous = core.state.providerComparisonData;
   const partners = { topix: "Topix", digiflazz: "Digiflazz", reloadly: "Reloadly" };
   const offers = [
@@ -539,7 +539,7 @@ test("supplier comparison preserves opaque Topix units, IDR and gift-card face c
 });
 
 test("supplier rates change the confirmed minimum and expire independently of fees and quotes", async () => {
-  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=225");
+  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=226");
   const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=221");
   const old = core.state.providerComparisonData;
   const now = Date.now();
@@ -608,8 +608,8 @@ test("supplier interface separates management and comparison while retaining exp
 });
 
 test("reference search filters single offers, adds their countries, and never ranks them", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=225");
-  const { filterReferenceOffers } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=221");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=226");
+  const { filterReferenceOffers } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=222");
   const previous = { ...core.state };
   const regionSelect = byId("provider-comparison-region");
   const previousOptions = regionSelect.options;
@@ -667,7 +667,7 @@ test("GamesDrop KZT and EUR use distinct explicit rates, never USD parity", asyn
 
 
 test("supplier tabs switch panels without re-rendering or refreshing stored credentials", async () => {
-  const { selectSupplierTab } = await import("../../bot/miniapp/static/js/screens/plugins.js?v=226");
+  const { selectSupplierTab } = await import("../../bot/miniapp/static/js/screens/plugins.js?v=227");
   const partnerHost=byId("supplier-partner-controls");
   partnerHost.innerHTML="provider form draft";
   const compare=byId("provider-comparison-panel"), manage=byId("supplier-management");
@@ -714,8 +714,8 @@ test("supplier background refresh only runs in comparison, leaves cached results
 });
 
 test("supplier filters use exact structured quantity, availability and same-offer region/delivery", async () => {
-  const { offerMatches, filterReferenceOffers, quantityKey } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=221");
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=225");
+  const { offerMatches, filterReferenceOffers, quantityKey } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=222");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=226");
   const previous = { ...core.state };
   const a = {provider:"Supplier A", game:"Roblox", title:"42 Robux", nominal:"42 Robux", quantity:"42", unit:"robux",
     product_type:"currency", region:"US", delivery:"direct_topup", stock_known:true, available:true, currency:"RUB", price:"42"};
