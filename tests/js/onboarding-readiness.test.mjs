@@ -1,0 +1,71 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+const nodes = new Map();
+class Element extends EventTarget {
+  constructor(id) {
+    super(); this.id = id; this.isConnected = true; this.checked = false;
+    this.style = {}; this.dataset = {}; this._html = "";
+    this.classList = {add(){},remove(){},toggle(){},contains(){return false;}};
+  }
+  set innerHTML(value) {
+    this._html = String(value);
+    if (this.id === "view") {
+      for (const [id,node] of nodes) if (id !== "view" && id !== "toast") {
+        node.isConnected = false; nodes.delete(id);
+      }
+      for (const m of this._html.matchAll(/id="([^"]+)"/g)) nodes.set(m[1],new Element(m[1]));
+    }
+  }
+  get innerHTML(){return this._html;}
+  querySelectorAll(){return [];}
+}
+const root = new Element("view");
+nodes.set("view",root); nodes.set("toast",new Element("toast"));
+globalThis.document = {body:new Element("body"),documentElement:new Element("html"),
+  getElementById:id=>nodes.get(id)||null,querySelectorAll:()=>[],querySelector:()=>null,addEventListener(){}};
+globalThis.window = {Telegram:{WebApp:{initData:"signed-fixture",ready(){},expand(){},setHeaderColor(){},setBackgroundColor(){}}},
+  localStorage:{getItem(){return null;},setItem(){throw Error("no persistent cache");}},setTimeout,clearTimeout};
+let calls=[];
+globalThis.fetch = async(path,opts)=>{calls.push({path,opts});return {ok:false,status:403,json:async()=>({message:"fixture denied"})};};
+const core = await import("../../bot/miniapp/static/js/core.js?v=144");
+const {renderAccount} = await import("../../bot/miniapp/static/js/screens/account.js?v=153");
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
+const ready = {version:1,connection_id:1,connection:"recorded",catalog_access:"allowed",first_snapshot:"observed"};
+function dashboard(projection=ready,connections=[{id:1,active:true,status:"active",label:"Store 1"}]) {
+  return {user:{first_name:"Fixture"},dashboard:{connections,features:["items_list"],onboarding_readiness:projection}};
+}
+async function render(data){calls=[];core.applyBootstrap(data);renderAccount();await tick();}
+test("actual account screen adds a local next step without any new request",async()=>{
+  const nav=[];core.registerAppAction("navigate",target=>nav.push(target));
+  await render(dashboard());
+  assert.match(root.innerHTML,/Первый результат/);
+  assert.match(root.innerHTML,/Получен ранее/);
+  assert.match(root.innerHTML,/авторизация Playerok и разрешение/);
+  assert.ok(nodes.get("onboarding-overview"));
+  nodes.get("onboarding-overview").dispatchEvent(new Event("click"));
+  assert.deepEqual(nav,["home"]);
+  const baseline=calls.map(r=>r.path).sort();
+  assert.ok(calls.every(r=>r.opts?.method === "GET"));
+  await render(dashboard(null));
+  assert.doesNotMatch(root.innerHTML,/Первый результат/);
+  assert.deepEqual(calls.map(r=>r.path).sort(),baseline);
+});
+test("unknown, disabled and mismatched shop never offer first-value link",async()=>{
+  await render(dashboard({...ready,connection:"unverified"}));
+  assert.match(root.innerHTML,/Нет локального подтверждения/);
+  assert.equal(nodes.has("onboarding-overview"),false);
+  await render(dashboard({...ready,catalog_access:"disabled"}));
+  assert.match(root.innerHTML,/Недоступен на текущем тарифе/);
+  assert.equal(nodes.has("onboarding-overview"),false);
+  await render(dashboard({...ready,connection_id:null,connection:"disabled",first_snapshot:"unknown"},[]));
+  assert.match(root.innerHTML,/Подключения отключены/);
+  await render(dashboard(ready,[{id:2,active:true,status:"active"}]));
+  assert.doesNotMatch(root.innerHTML,/Первый результат/);
+  await render(dashboard());
+  const obsolete=nodes.get("onboarding-overview");
+  const nav=[];core.registerAppAction("navigate",target=>nav.push(target));
+  await render(dashboard({...ready,connection_id:2,first_snapshot:"unknown"},[{id:2,active:true,status:"active"}]));
+  obsolete.dispatchEvent(new Event("click"));
+  assert.deepEqual(nav,[]);
+});

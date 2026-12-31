@@ -472,6 +472,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 and getattr(active, "credentials_ref", None) and str(getattr(active, "playerok_account_id", None) or "").strip()
                 and self.perms.allows(ctx, Feature.ITEMS_LIST)
             ),
+            "onboarding_readiness": self._miniapp_onboarding_readiness(telegram_id, ctx),
             "sales": sales,
             "sales_sync_state": sales_sync_state,
             "stats_visible": settings.get("stats_visible", True) is not False,
