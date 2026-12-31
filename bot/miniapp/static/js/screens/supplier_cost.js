@@ -2,7 +2,7 @@
 import { esc } from "../core.js?v=202";
 
 const storageKey = "pa.supplierRates.v1";
-const currencies = ["USD", "USDT", "IDR"];
+const currencies = ["USD", "USDT", "IDR", "EUR", "KZT"];
 const lifetime = 24 * 60 * 60 * 1000;
 export const partnerFees = {
   ogpixelpay: "OGPixelPay", shop2topup: "SHOP2TOPUP", gamesdrop: "GamesDrop", bulkepin: "Bulk Epin",

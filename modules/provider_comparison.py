@@ -332,7 +332,9 @@ def _price_and_currency(row: dict[str, Any], default_currency: str | None, *, pr
     if not price.is_finite() or price <= 0 or price.adjusted() > 12:
         return None, currency or None
     supported = currency in {"USD", "RUB"} or (reference and currency == "?")
-    if provider == PARTNERS["gtd"]:
+    if provider == PARTNERS["gamesdrop"]:
+        supported = currency in {"USD", "RUB", "EUR", "KZT"}
+    elif provider == PARTNERS["gtd"]:
         supported = currency == "USDT"
     elif provider == PARTNERS["digiflazz"]:
         supported = currency == "IDR"

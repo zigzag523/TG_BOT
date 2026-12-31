@@ -3,9 +3,9 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { referenceRegions, renderReferenceOffers } from "./supplier_reference.js?v=220";
-import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=212";
-import { renderItemPanel } from "./supplier_item.js?v=212";
-import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=211";
+import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=221";
+import { renderItemPanel } from "./supplier_item.js?v=221";
+import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=221";
 import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=202";
 import { activationLabel, bindPartners, partnerControls } from "./partner_controls.js?v=220";
 

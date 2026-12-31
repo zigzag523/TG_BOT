@@ -104,14 +104,26 @@ async def _shop2topup(client, game):
 
 
 async def _gamesdrop(client, game, country_code=""):
+    from modules.provider_comparison import normalize_game
+
     base = "https://partner.gamesdrop.io/api/v1/offers"
     country = {"countryCode": country_code} if country_code else {}
-    data = await _read(client, base + "/sync", {"search": game, "page": 1, "limit": MAX_QUOTES, **country})
+    # Sync supports up to 5000 groups, but stay bounded and quote only ten
+    # relevant, distinct groups. Search is by product text, not exact game.
+    catalogue_limit = 100
+    data = await _read(client, base + "/sync", {"search": game, "page": 1, "limit": catalogue_limit, **country})
     rows = []
-    for item in data["rows"][:MAX_QUOTES]:
-        identifier = item["offerGroupId"]
-        if type(identifier) is not int or identifier <= 0 or identifier == 999:
+    seen = set()
+    for item in data["rows"][:catalogue_limit]:
+        if (not isinstance(item, dict) or normalize_game(item.get("productName")) != game
+                or not isinstance(item.get("offerGroupName"), str) or not item["offerGroupName"].strip()):
             continue
+        identifier = item.get("offerGroupId")
+        if type(identifier) is not int or identifier <= 0 or identifier == 999 or identifier in seen:
+            continue
+        if len(seen) >= MAX_QUOTES:
+            break
+        seen.add(identifier)
         quote = await _read(client, base + "/find-one", {"offerId": identifier, "quantity": 1, **country})
         # A group ID alone does not establish the sellable denomination.
         # Never label a different selected offer with the catalogue variant's name.

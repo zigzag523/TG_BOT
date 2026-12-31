@@ -236,7 +236,7 @@ class PartnerCatalogTests(Base):
                  quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
         ])
         base = "https://partner.gamesdrop.io/api/v1/offers/"
-        self.assertEqual(calls, [("POST", base + "sync", {"search": self.game, "page": 1, "limit": 10}),
+        self.assertEqual(calls, [("POST", base + "sync", {"search": self.game, "page": 1, "limit": 100}),
                                  ("POST", base + "find-one", {"offerId": 101, "quantity": 1})])
         self.assertEqual((offer["source_id"], offer["price"]), ("101", "0.92"))
         self.assertTrue(group["confirmed"])
@@ -340,6 +340,46 @@ class PartnerCatalogTests(Base):
             scope.save_plugin_connection(key, "b" * 32)
             refresh()
             self.assertEqual(reader.await_args.args[2:], ())
+
+    def test_gamesdrop_quotes_relevant_group_after_unrelated_catalogue_rows(self):
+        common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
+                      currency="KZT", isRequiredGameUserId=True, isRequiredGameServerId=False)
+        item = dict(common, offerGroupName="60 UC", price=470, inStock=True)
+        wrong = [dict(item, offerGroupId=200 + index, productName="Free Fire") for index in range(15)]
+        quote = dict(common, offerId=101, offerName="60 UC", quantity=1, price=450, unitPrice=450,
+                     totalPrice=450, isReturnDataForCustomer=False, canFulfillQuantity=True,
+                     isPriceFresh=True, isSettlementCompatible=True, quoteCheckedAt=self.now.isoformat(),
+                     quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
+        calls, group, offer = self.exercise("gamesdrop", "GamesDrop", [
+            {"rows": wrong + [item, item, dict(item, offerGroupId=999)]}, quote,
+        ])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][2]["limit"], 100)
+        self.assertEqual(calls[1][2]["offerId"], 101)
+        self.assertEqual((offer["currency"], offer["price"]), ("KZT", "450"))
+        self.assertTrue(group["confirmed"])
+
+    def test_gamesdrop_quotes_at_most_ten_distinct_groups(self):
+        from modules.partner_catalogs import _gamesdrop
+
+        common = dict(productName=self.game, regionCode="GLB", platformCode="mobile", currency="EUR",
+                      isRequiredGameUserId=True, isRequiredGameServerId=False, offerGroupName="60 UC", inStock=True)
+        requested = []
+
+        def respond(request):
+            body = json.loads(request.content)
+            if request.url.path.endswith("/sync"):
+                return httpx.Response(200, json={"rows": [dict(common, offerGroupId=index) for index in range(1, 101)]})
+            identifier = body["offerId"]
+            requested.append(identifier)
+            # Invalid quotes still count toward the request budget.
+            return httpx.Response(200, json=dict(common, offerId=identifier, offerGroupId=identifier, offerName="wrong"))
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                return await _gamesdrop(client, self.game)
+        self.assertEqual(asyncio.run(run()), [])
+        self.assertEqual(requested, list(range(1, 11)))
 
     def test_bulkepin_exact_category_without_stock(self):
         calls, group, offer = self.exercise("bulkepin", "Bulk Epin", [
