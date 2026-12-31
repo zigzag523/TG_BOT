@@ -158,6 +158,32 @@ class ExpiryTests(StockFixture):
         self.assertEqual(self.restart()["sent"], 1)
         self.client.send_message.assert_awaited_once_with("chat", "one")
 
+    def test_permanent_policy_denies_fallback_even_after_template_delete_or_static_recreate(self):
+        self.publish()
+        scope = self.ctx.scope
+        scope.delete_customer_delivery_item("item")
+        fallback_ref = self.store.put(self.uid, "synthetic-fallback")
+        scope.set_customer_delivery_item("*", fallback_ref)
+        self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "no_stock")
+        self.client.send_message.assert_not_awaited()
+        self.assertIsNone(self.repo.get_customer_delivery(self.uid, "order", self.cid))
+        # A pre-067 writer sees the wildcard template and would insert a static
+        # pending queue row. The database itself must reject it, not merely UI.
+        for ref in (fallback_ref, self.ref):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "expiry_writer_required"), self.db.tx() as c:
+                c.execute("INSERT INTO customer_deliveries(user_id,connection_id,playerok_deal_id,item_id,"
+                          "chat_id,secret_ref,created_at,updated_at) VALUES (?,?,?,'item','chat',?,?,?)",
+                          (self.uid, self.cid, "old-fallback", ref, iso(self.now), iso(self.now)))
+        scope.set_customer_delivery_item("item", self.store.put(self.uid, "synthetic-static"))
+        self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "no_stock")
+        self.client.send_message.assert_not_awaited()
+        self.assertEqual(self.rows("SELECT status FROM customer_delivery_stock_items"), [("available",)])
+        # An independent unguarded item can still resolve the general template.
+        other = {**self.deal, "id": "other-order", "item_id": "unguarded"}
+        self.client.get_deal.return_value = other
+        self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, other)), "sent")
+        self.client.send_message.assert_awaited_once_with("chat", "synthetic-fallback")
+
     def test_invalid_or_busy_opt_in_never_changes_prior_stock(self):
         for stamp in ("2030-01-01", "2030-02-29T00:00:00Z", "2030-01-01T00:00:00+00:00", iso(self.now)):
             with self.assertRaises(StockImportError):

@@ -46,11 +46,37 @@ WHEN NEW.status='reserved' AND NEW.expiry_writer<=OLD.expiry_writer
     AND EXISTS (SELECT 1 FROM customer_stock_policy_scope WHERE id=OLD.id AND policy_version IS NOT NULL)
 BEGIN SELECT RAISE(ABORT,'expiry_writer_required'); END;
 
+-- The permanent policy is for the deal's requested item, not just the
+-- stock source selected by the caller. Deleting/replacing its exact template
+-- must not permit a wildcard/name/static fallback, including in old code.
+CREATE TRIGGER expiry_require_exact_deal BEFORE INSERT ON customer_deliveries
+WHEN EXISTS (
+    SELECT 1 FROM customer_stock_expiry_policy p
+    JOIN playerok_connections a ON a.user_id=p.user_id AND a.playerok_account_id=p.account_id
+    WHERE a.id=NEW.connection_id AND p.user_id=NEW.user_id AND p.template_item_id=NEW.item_id)
+AND (NEW.status<>'pending' OR NEW.expiry_attempt<>0 OR NOT EXISTS (
+    SELECT 1 FROM customer_delivery_stock_items s
+    JOIN customer_stock_policy_scope v ON v.id=s.id
+    WHERE s.user_id=NEW.user_id AND s.connection_id=NEW.connection_id
+      AND s.template_item_id=NEW.item_id AND s.deal_id=NEW.playerok_deal_id
+      AND s.secret_ref=NEW.secret_ref AND s.status='reserved' AND s.expiry_writer=1
+      AND v.policy_version=1))
+BEGIN SELECT RAISE(ABORT,'expiry_writer_required'); END;
+
 CREATE TRIGGER expiry_require_claimant BEFORE UPDATE OF status ON customer_deliveries
-WHEN NEW.status='sending' AND (NEW.expiry_attempt<>NEW.attempts OR NEW.expiry_attempt<=OLD.expiry_attempt)
-    AND EXISTS (SELECT 1 FROM customer_delivery_stock_items s
+WHEN NEW.status='sending' AND (
+    EXISTS (SELECT 1 FROM customer_delivery_stock_items s
         JOIN customer_stock_policy_scope v ON v.id=s.id
         WHERE s.user_id=NEW.user_id AND s.secret_ref=NEW.secret_ref AND v.policy_version IS NOT NULL)
+    OR EXISTS (SELECT 1 FROM customer_stock_expiry_policy p
+        JOIN playerok_connections a ON a.user_id=p.user_id AND a.playerok_account_id=p.account_id
+        WHERE a.id=NEW.connection_id AND p.user_id=NEW.user_id AND p.template_item_id=NEW.item_id))
+AND (NEW.expiry_attempt<>NEW.attempts OR NEW.expiry_attempt<=OLD.expiry_attempt OR NOT EXISTS (
+    SELECT 1 FROM customer_delivery_stock_items s JOIN customer_stock_policy_scope v ON v.id=s.id
+    WHERE s.user_id=NEW.user_id AND s.connection_id=NEW.connection_id
+      AND s.template_item_id=NEW.item_id AND s.deal_id=NEW.playerok_deal_id
+      AND s.secret_ref=NEW.secret_ref AND s.status='reserved' AND s.expiry_writer=1
+      AND v.policy_version=1))
 BEGIN SELECT RAISE(ABORT,'expiry_writer_required'); END;
 
 -- stock_utc() is registered only on this application's eligibility reads.

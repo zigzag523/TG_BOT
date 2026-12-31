@@ -28,7 +28,11 @@ AND (
         EXISTS (
             SELECT 1 FROM customer_delivery_stock_items s
             JOIN customer_stock_eligibility v ON v.id=s.id AND v.eligible
-              AND (v.policy_version IS NULL OR (s.expiry_writer=1 AND s.template_item_id=d.item_id
+              AND ((v.policy_version IS NULL AND NOT EXISTS (
+                SELECT 1 FROM customer_stock_expiry_policy p JOIN playerok_connections a
+                ON a.user_id=p.user_id AND a.playerok_account_id=p.account_id
+                WHERE a.id=d.connection_id AND p.user_id=d.user_id AND p.template_item_id=d.item_id
+              )) OR (v.policy_version=1 AND s.expiry_writer=1 AND s.template_item_id=d.item_id
                 AND (d.status<>'sending' OR d.expiry_attempt=d.attempts)))
             WHERE s.user_id=d.user_id AND s.connection_id=d.connection_id
               AND s.deal_id=d.playerok_deal_id AND s.secret_ref=d.secret_ref AND s.status='reserved'
@@ -38,7 +42,12 @@ AND (
             WHERE s.user_id=d.user_id AND s.connection_id=d.connection_id AND s.deal_id=d.playerok_deal_id
         )
     ) OR (
-        EXISTS (
+        NOT EXISTS (
+            SELECT 1 FROM customer_stock_expiry_policy p JOIN playerok_connections a
+            ON a.user_id=p.user_id AND a.playerok_account_id=p.account_id
+            WHERE a.id=d.connection_id AND p.user_id=d.user_id AND p.template_item_id=d.item_id
+        )
+        AND EXISTS (
             SELECT 1 FROM customer_delivery_items t
             WHERE t.user_id=d.user_id AND t.connection_id=d.connection_id
               AND t.stock_mode='static' AND t.secret_ref=d.secret_ref AND t.enabled=1

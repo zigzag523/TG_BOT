@@ -45,6 +45,14 @@ class RepositoryDeliveryMixin:
                               (user_id, delivery_key, connection_id, connection_id)).fetchone()
             if require_current_template and (stock is None or not stock["enabled"] or stock["secret_ref"] != str(secret_ref)):
                 raise DeliveryTemplateChanged(delivery_key)
+            requested_expiry = c.execute(
+                "SELECT 1 FROM customer_stock_expiry_policy p JOIN playerok_connections a "
+                "ON a.user_id=p.user_id AND a.playerok_account_id=p.account_id "
+                "WHERE p.user_id=? AND a.id=? AND p.template_item_id=?",
+                (user_id, connection_id, item_id),
+            ).fetchone()
+            if requested_expiry and (delivery_key != str(item_id) or not stock or stock["stock_mode"] != "pool"):
+                raise DeliveryStockEmpty(item_id)
             selected_secret_ref = str(secret_ref)
             expiry_controlled = False
             if stock is not None and stock["stock_mode"] == "pool":

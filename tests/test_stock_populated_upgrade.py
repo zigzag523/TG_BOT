@@ -56,7 +56,7 @@ class TestPopulatedUpgrade(StockFixture):
             return [list(map(tuple, c.execute(sql))) for sql in (
                 "SELECT id,user_id,connection_id,template_item_id,secret_ref,status,deal_id,created_at,updated_at "
                 "FROM customer_delivery_stock_items ORDER BY id",
-                "SELECT * FROM customer_deliveries ORDER BY id",
+                "SELECT id,user_id,playerok_deal_id,item_id,chat_id,secret_ref,status,error,attempts,next_attempt_at,created_at,updated_at,sent_at,connection_id FROM customer_deliveries ORDER BY id",
                 "SELECT * FROM customer_delivery_items ORDER BY item_id")]
 
     def upgrade(self):
@@ -73,11 +73,14 @@ class TestPopulatedUpgrade(StockFixture):
             self.assertEqual(self.snapshot(self.db), before)
         # Exercise current recovery and stock import only after all additive migrations.
         for source in sorted(MIGRATIONS_DIR.glob("*.sql")):
-            if "061" <= source.name[:3] <= "066":
+            if "061" <= source.name[:3] <= "067":
                 (self.staged / source.name).write_bytes(source.read_bytes())
                 self.assertEqual(self.db.migrate(), [source.stem])
                 self.assertEqual(self.db.migrate(), [])
                 self.assertEqual(self.snapshot(self.db), before)
+                if source.name.startswith("067"):
+                    self.assertEqual(self.rows("SELECT DISTINCT expiry_writer FROM customer_delivery_stock_items"), [(0,)])
+                    self.assertEqual(self.rows("SELECT DISTINCT expiry_attempt FROM customer_deliveries"), [(0,)])
         self.restored = Database(self.db.backup(self.staged / "after.db"))
         self.assertEqual(self.restored.migrate(), [])
         self.assertEqual(self.snapshot(self.restored), before)
@@ -200,6 +203,13 @@ class TestDeliveryBindingUpgrade(StockFixture):
         self.assertEqual(self.rows("SELECT * FROM customer_deliveries ORDER BY id"), before)
         self.assertEqual(self.rows("SELECT b.playerok_account_id,b.credentials_ref FROM customer_deliveries d "
                                    "LEFT JOIN customer_delivery_bindings b ON b.delivery_id=d.id"), [(None, None)] * 5)
+        # Current recovery code uses the later expiry views. Keep the exact
+        # 063->064 assertions above, then upgrade before invoking current code.
+        for later in sorted(MIGRATIONS_DIR.glob("*.sql")):
+            if "065" <= later.name[:3] <= "067":
+                (self.staged / later.name).write_bytes(later.read_bytes())
+                self.assertEqual(self.db.migrate(), [later.stem])
+                self.assertEqual([row[:len(before[0])] for row in self.rows("SELECT * FROM customer_deliveries ORDER BY id")], before)
         self.now += timedelta(minutes=11)
         client = AsyncMock()
         self.cache_delivery_client(self.delivery.manager, self.ctx, client)

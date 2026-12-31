@@ -131,7 +131,7 @@ class ScopeCustomerDeliveryMixin:
                     """, policy_key * 2).fetchone()
                     if busy:
                         raise StockImportError("stock_expiry_busy")
-                    c.execute("INSERT INTO customer_stock_expiry_policy VALUES (?,?,?,1,?)", (*policy_key, now))
+                    c.execute("INSERT INTO customer_stock_expiry_policy(user_id,account_id,template_item_id,version,enabled_at) VALUES (?,?,?,1,?)", (*policy_key, now))
             elif policy:
                 raise StockImportError("stock_expiry_required")
             lot_id = c.execute(
