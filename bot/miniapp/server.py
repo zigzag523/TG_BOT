@@ -907,6 +907,18 @@ def create_app(config: Config, service) -> web.Application:
             raise ValueError("invalid_sku_query")
         return web.json_response(await service.miniapp_sku_economics(actor.telegram_id, days, connection_id, compare=compare == "1"))
 
+    async def owner_portfolio(request: web.Request) -> web.Response:
+        actor = identity(request)
+        if set(request.query) != {"days"} or len(request.query.getall("days", [])) != 1:
+            raise ValueError("invalid_portfolio_query")
+        try:
+            days = int(request.query["days"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_portfolio_query") from None
+        if days not in (7, 30, 90):
+            raise ValueError("invalid_portfolio_query")
+        return web.json_response(await service.miniapp_owner_portfolio(actor.telegram_id, days))
+
     async def account_analytics(request: web.Request) -> web.Response:
         current = identity(request)
         try:
@@ -2559,6 +2571,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/finance", finance)
     app.router.add_get("/api/finance/sku", sku_economics)
     app.router.add_get("/api/analytics/accounts", account_analytics)
+    app.router.add_get("/api/analytics/portfolio", owner_portfolio)
     app.router.add_get("/api/items/{item_id}/review", card_review)
     app.router.add_get("/api/items/{item_id}/testimonial-stats", item_testimonial_stats)
     app.router.add_post("/api/items/{item_id}/draft-preview", card_draft_preview)

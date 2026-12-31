@@ -477,3 +477,78 @@ test("deal evidence is explicit, exact-store and copies only after owner click",
   await mod.loadDealEvidence("bad&ref");
   assert.equal(pending.length,0);
 });
+
+test("owner portfolio renders observed coverage, unknown stores and nothing actionable", async () => {
+  setup();
+  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=151");
+  core.state.bootstrap.dashboard.portfolio_coverage_available=true;
+  const result=screen.loadAccountsAnalytics(30);
+  const request=pending[0];
+  assert.equal(request.path,"/api/analytics/portfolio?days=30");
+  assert.equal(request.opts.method,"GET");
+  resolve(request.path,{version:1,source:"local_deals",coverage:"observed_only",currency:"RUB",
+    currency_basis:"local_model",period_days:30,start_at:"2026-11-01T00:00:00Z",end_at:"2026-12-01T00:00:00Z",
+    timezone:"Asia/Bishkek",profit_available:true,truncated:false,
+    accounts:[{connection_id:1,label:"<script>shop</script>",status:"observed",observation:{
+      observed_sales:3,gross_count:1,gross:null,credit_known_count:2,cost_known_count:1,
+      contribution_known_count:1,known_contribution:50,observed_refunds:1,refund_value_count:0,recorded_refund_value:null}},
+      {connection_id:2,label:"Other",status:"unverified",observation:null}],
+    aggregate:{observed_stores:1,listed_stores:2,observed_sales:3,gross:null,contribution:null}});
+  await result;
+  const html=byId("accounts-analytics-content").innerHTML;
+  assert.match(html,/Известный вклад по 1 из 3 продаж/);
+  assert.match(html,/50 ₽/);
+  assert.match(html,/Подключение не подтверждено/);
+  assert.match(html,/полнота истории/i);
+  assert.match(html,/&lt;script&gt;shop/);
+  assert.doesNotMatch(html,/<script>|<button|data-connection-switch/);
+  assert.equal(pending.length,0);
+  assert.equal(core.state.bootstrap.dashboard.connections[0].id,1);
+});
+
+test("owner portfolio stale period is discarded, team route is unchanged",async()=>{
+  setup();
+  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=151");
+  core.state.bootstrap.dashboard.portfolio_coverage_available=true;
+  const old=screen.loadAccountsAnalytics(7),current=screen.loadAccountsAnalytics(30);
+  const payload={version:1,source:"local_deals",coverage:"observed_only",currency:"RUB",
+    currency_basis:"local_model",period_days:30,start_at:"2026-11-01T00:00:00Z",end_at:"2026-12-01T00:00:00Z",
+    timezone:"UTC",profit_available:false,accounts:[],aggregate:{observed_sales:null,observed_stores:0,listed_stores:0}};
+  resolve("/api/analytics/portfolio?days=30",payload);await current;
+  const html=byId("accounts-analytics-content").innerHTML;
+  assert.match(html,/Итоги неизвестны/);
+  resolve("/api/analytics/portfolio?days=7",{...payload,period_days:7,start_at:"old-shop"});await old;
+  assert.equal(byId("accounts-analytics-content").innerHTML,html);
+  core.state.bootstrap.dashboard.portfolio_coverage_available=false;
+  const legacy=screen.loadAccountsAnalytics(30);
+  resolve("/api/analytics/accounts?days=30",{accounts:[],aggregate:{sales_count:2,revenue:100},note:"legacy"});
+  await legacy;
+  assert.match(byId("accounts-analytics-content").innerHTML,/legacy/);
+  assert.doesNotMatch(byId("accounts-analytics-content").innerHTML,/Итоги неизвестны/);
+});
+
+test("owner local portfolio is accessible before the existing live analytics job finishes or fails",async()=>{
+  setup();
+  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=151");
+  core.state.bootstrap.dashboard.portfolio_coverage_available=true;
+  core.state.bootstrap.dashboard.connections.push({id:2,status:"pending"});
+  screen.renderAnalytics();
+  assert.match(core.view.innerHTML,/id="accounts-analytics-section"/);
+  assert.equal(pending.length,1);
+  assert.equal(pending[0].path,"/api/analytics/jobs");
+  const section=byId("accounts-analytics-section");
+  byId("accounts-analytics-period").value="30";
+  section.open=true;
+  section.dispatchEvent(new Event("toggle"));
+  assert.equal(pending.length,2);
+  assert.equal(pending[1].path,"/api/analytics/portfolio?days=30");
+  const live=pending.shift();
+  live.resolve({ok:false,status:403,json:async()=>({message:"Unavailable fixture"})});
+  resolve("/api/analytics/portfolio?days=30",{version:1,source:"local_deals",coverage:"observed_only",
+    currency:"RUB",currency_basis:"local_model",period_days:30,start_at:"2026-11-01T00:00:00Z",end_at:"2026-12-01T00:00:00Z",
+    timezone:"UTC",profit_available:false,accounts:[],aggregate:{observed_sales:null,observed_stores:0,listed_stores:0}});
+  await new Promise(r=>setTimeout(r,0));
+  assert.match(byId("accounts-analytics-content").innerHTML,/Итоги неизвестны/);
+  assert.match(core.view.innerHTML,/id="accounts-analytics-section"/);
+  assert.equal(pending.length,0);
+});
