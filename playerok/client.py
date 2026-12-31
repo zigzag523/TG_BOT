@@ -393,6 +393,13 @@ def _deal_dict(deal) -> dict | None:
             for key, attr in (("quantity", "quantity"), ("step", "step"), ("stepPriceMinor", "step_price_minor"),
                               ("totalMinor", "total_minor"), ("unitName", "unit_name"))
         }
+    if status == "CONFIRMED":
+        # Preserve source evidence before enrichment may substitute updatedAt.
+        # The SDK also silently attaches UTC to timezone-less strings.
+        raw = _value(deal, "raw")
+        confirmed = raw.get("completedAt") if isinstance(raw, dict) else _value(deal, "completedAt")
+        if confirmed:
+            marker["confirmed_at"] = confirmed
     if status == "FAILED":
         marker["cancel_at"] = (
             _utc_iso(_value(deal, "completed_at") or _value(deal, "completedAt"))
@@ -2045,6 +2052,11 @@ class PlayerokClient:
 
     @staticmethod
     def _apply_deal_details(deal: dict, full: dict, raw: Any = None) -> dict:
+        if (full.get("id") != deal.get("id") or full.get("direction") != "OUT"
+                or (deal.get("item_id") and full.get("item_id") and deal["item_id"] != full["item_id"])):
+            deal.pop("confirmed_at", None)
+        elif full.get("completed_at"):
+            deal["confirmed_at"] = full.get("confirmed_at")
         for field in ("quantity", "completed_at", "created_at", "refund_at", "cancel_at", "item_name", "item_id"):
             value = full.get(field)
             if value not in (None, ""):

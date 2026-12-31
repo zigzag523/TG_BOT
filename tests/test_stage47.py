@@ -216,10 +216,10 @@ class TestDefaultCost(ServiceBase):
         self.assertEqual(sorted(r["profit"] for r in rows.values()), [70.0, 170.0])
         self.assertEqual(scope.apply_item_costs({"y": 50.0}, 30.0), 1)          # товар важнее общей
         self.assertEqual(sorted(r["profit"] for r in scope.list_profit()), [70.0, 150.0])
-        self.assertEqual(scope.apply_item_costs({"y": 50.0}, 40.0), 1)          # смена общей трогает только «общие»
-        self.assertEqual(sorted(r["profit"] for r in scope.list_profit()), [60.0, 150.0])
-        self.assertEqual(scope.clear_default_costs(), 1)
-        self.assertEqual(len(scope.list_profit()), 1)
+        self.assertEqual(scope.apply_item_costs({"y": 50.0}, 40.0), 0)          # история не переоценивается
+        self.assertEqual(sorted(r["profit"] for r in scope.list_profit()), [70.0, 150.0])
+        self.assertEqual(scope.clear_default_costs(), 0)
+        self.assertEqual(len(scope.list_profit()), 2)
 
     def test_clear_default_costs_is_scoped_to_selected_account(self):
         self.give(A, Plan.PRO)
@@ -233,8 +233,8 @@ class TestDefaultCost(ServiceBase):
         second_scope.record_deal("stage47-deal-2", "CONFIRMED", "Item 2", 200, success_at="2026-11-30T10:00:00Z")
         self.assertEqual(first_scope.apply_item_costs({}, 20), 1)
         self.assertEqual(second_scope.apply_item_costs({}, 30), 1)
-        self.assertEqual(first_scope.clear_default_costs(), 1)
-        self.assertEqual(first_scope.list_profit(), [])
+        self.assertEqual(first_scope.clear_default_costs(), 0)
+        self.assertEqual(first_scope.list_profit()[0]["cost_price"], 20)
         self.assertEqual(second_scope.list_profit()[0]["cost_price"], 30)
 
     def test_service_command(self):
