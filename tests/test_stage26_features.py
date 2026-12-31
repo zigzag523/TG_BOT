@@ -184,7 +184,8 @@ class TestStage26Features(Base):
     def test_customer_delivery_keeps_payload_out_of_database_and_is_idempotent(self):
         async def scenario():
             ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
-            service = CustomerDelivery(self.secrets, self.repo, perms=self.perms)
+            service = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager())
+            self.cache_delivery_client(service.manager, ctx, self.client)
             await service.add_item(ctx, self.client, "item-1", "LOGIN:pass-secret-value")
             secret_row = ctx.scope.get_customer_delivery_item("item-1")
             self.assertNotIn("LOGIN:pass-secret-value", str(secret_row))
@@ -202,7 +203,8 @@ class TestStage26Features(Base):
     def test_quantity_blocks_customer_stock_retry_and_confirmation(self):
         async def scenario():
             ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
-            service = CustomerDelivery(self.secrets, self.repo, perms=self.perms)
+            service = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager())
+            self.cache_delivery_client(service.manager, ctx, self.client)
             await service.add_item(ctx, self.client, "item-1", "fixture")
             await service.add_stock(ctx, "item-1", ["one", "two"])
             available = ctx.scope.customer_delivery_stock_available_ids("item-1")

@@ -41,6 +41,18 @@ class Base(unittest.TestCase):
         uid = self.repo.find_user_by_telegram_id(telegram_id).id
         return self.repo.scope(uid, self.repo.active_connection_id(uid))
 
+    def delivery_manager(self, repo=None):
+        from core.connections import ConnectionManager
+        # The delivery path can only inspect this cache. There is no factory or secret reader.
+        return ConnectionManager(repo or self.repo, None, None, self.config)
+
+    @staticmethod
+    def cache_delivery_client(manager, ctx, client):
+        connection = ctx.scope.get_connection(ctx.scope.connection_id)
+        client.verified_account_id = lambda: connection.playerok_account_id
+        manager._install_verified_client(ctx, connection.id, connection.credentials_ref,
+                                         connection.playerok_account_id, client)
+
     def connect_test_account(self, telegram_id, account_id: str = "test-account") -> int:
         """Создаёт активное подключение, как в реальном контексте scheduler/listener."""
         scope = self.perms.authorize_basic(telegram_id).scope

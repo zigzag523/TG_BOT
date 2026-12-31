@@ -181,7 +181,7 @@ class RecoveryFlowTests(Base):
                 self.sends += 1
 
         client = Client()
-        service = CustomerDelivery(secret_store=object(), repo=self.repo, perms=self.perms)
+        service = CustomerDelivery(secret_store=object(), repo=self.repo, perms=self.perms, manager=self.delivery_manager())
         report = asyncio.run(service.recover(ctx, client))
         saved = self.repo.get_customer_delivery(ctx.user_id, "deal-1", ctx.scope.connection_id)
         self.assertEqual(report["interrupted"], 1)

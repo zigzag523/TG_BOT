@@ -87,7 +87,7 @@ class RepositoryDeliveryMixin:
 
     def claim_customer_delivery(self, delivery_id: int, user_id: int, max_attempts: int = 5,
                                 connection_id: int | None = None, *,
-                                guard: Callable[[], bool] | None = None) -> dict | None:
+                                guard: Callable[[], bool] | None = None, new_only: bool = False) -> dict | None:
         """Claim only pending or known-unsent failed rows, in the exact queue scope."""
         now = self.now_iso()
         with self.db.tx() as c:
@@ -96,8 +96,9 @@ class RepositoryDeliveryMixin:
             if c.execute(
                 "UPDATE customer_deliveries AS d SET status='sending',attempts=attempts+1,updated_at=? "
                 "WHERE d.id=? AND d.user_id=? AND d.connection_id=? AND d.attempts < ? "
+                "AND (? = 0 OR d.status='pending') "
                 "AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?) AND " + CLAIMABLE,
-                (now, delivery_id, user_id, connection_id, max_attempts, now),
+                (now, delivery_id, user_id, connection_id, max_attempts, int(new_only), now),
             ).rowcount != 1:
                 return None
             updated = c.execute(

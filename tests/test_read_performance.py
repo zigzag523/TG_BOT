@@ -42,7 +42,7 @@ class TestReadPerformance(Base):
         self.scope_ = scope = self.scope(A)
         self.service = service = object.__new__(BotService)
         service.repo, service.perms = self.repo, self.perms
-        service.customer_delivery = CustomerDelivery(MemorySecrets(), self.repo, perms=self.perms)
+        service.customer_delivery = CustomerDelivery(MemorySecrets(), self.repo, perms=self.perms, manager=self.delivery_manager())
         ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
         service._ctx = self.perms.authorize_basic
         self.calls = []

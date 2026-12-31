@@ -21,7 +21,7 @@ class TestMiniAppStockPoolStage82(Base):
         self.connection_id = self.connect_test_account(A, "stage82-miniapp-stock")
         self.ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY).for_connection(self.connection_id)
         self.secrets = EncryptedFileSecretStore(Path(self.tmp.name) / "secrets", Fernet.generate_key().decode())
-        self.customer_delivery = CustomerDelivery(self.secrets, self.repo, perms=self.perms)
+        self.customer_delivery = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager())
         template_ref = self.secrets.put(self.ctx.user_id, "secret-template-data")
         self.ctx.scope.set_customer_delivery_item("*", template_ref)
         self.service = object.__new__(BotService)

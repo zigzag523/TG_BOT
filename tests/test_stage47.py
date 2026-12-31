@@ -142,7 +142,7 @@ class TestDefaultTemplate(ServiceBase):
 
     def test_default_fallback_own_priority_and_stock(self):
         self.connect_test_account(A)
-        cd, ctx = CustomerDelivery(self.secrets, self.repo, perms=self.perms), self.perms.authorize(A, Feature.AUTO_DELIVERY)
+        cd, ctx = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager()), self.perms.authorize(A, Feature.AUTO_DELIVERY)
 
         class C:
             sent = []
@@ -157,13 +157,15 @@ class TestDefaultTemplate(ServiceBase):
             await cd.add_item(ctx, C(), "*", "GENERAL")
             await cd.add_item(ctx, C(), "own", "OWN")
             await cd.set_limit(ctx, "*", 2)
-            res = [await cd.handle(ctx, C(), DEALS[d]) for d in ("d1", "d2", "d3", "d4")]
+            client = C()
+            self.cache_delivery_client(cd.manager, ctx, client)
+            res = [await cd.handle(ctx, client, DEALS[d]) for d in ("d1", "d2", "d3", "d4")]
             self.assertEqual(res, ["sent", "sent", "sent", "no_stock"])      # лимит общего шаблона списывается только им
         run(go())
         self.assertEqual(C.sent, ["GENERAL", "OWN", "GENERAL"])
 
     def test_template_add_caches_owned_item_name_for_miniapp(self):
-        cd = CustomerDelivery(self.secrets, self.repo, perms=self.perms)
+        cd = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager())
         ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
 
         class Client:
@@ -178,7 +180,7 @@ class TestDefaultTemplate(ServiceBase):
         self.assertEqual([row["id"] for row in cached], ["owned-item-1"])
 
     def test_add_many_dedup_and_bad_id(self):
-        cd, ctx = CustomerDelivery(self.secrets, self.repo, perms=self.perms), self.perms.authorize(A, Feature.AUTO_DELIVERY)
+        cd, ctx = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager()), self.perms.authorize(A, Feature.AUTO_DELIVERY)
 
         class C:
             async def get_item(self, i):

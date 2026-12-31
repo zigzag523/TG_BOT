@@ -145,7 +145,7 @@ class TestStage115AutoPause(Base):
         async def notify(telegram_id: int, text: str):
             alerts.append((telegram_id, text))
 
-        delivery = CustomerDelivery(None, self.repo, notify=notify, perms=self.perms)
+        delivery = CustomerDelivery(None, self.repo, notify=notify, perms=self.perms, manager=self.delivery_manager())
         asyncio.run(delivery._after_consume(ctx, "*"))
 
         template = ctx.scope.get_customer_delivery_item("*")
@@ -159,7 +159,7 @@ class TestStage115AutoPause(Base):
         ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY).for_connection(connection_id)
         ctx.scope.set_customer_delivery_item("*", "encrypted-secret-reference")
         ctx.scope.set_customer_delivery_stock("*", 0)
-        delivery = CustomerDelivery(None, self.repo, perms=self.perms)
+        delivery = CustomerDelivery(None, self.repo, perms=self.perms, manager=self.delivery_manager())
         asyncio.run(delivery._after_consume(ctx, "*"))
         self.assertTrue(bool(ctx.scope.get_customer_delivery_item("*")["enabled"]))
 

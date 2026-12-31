@@ -18,6 +18,7 @@ class DeliveryProofTests(StockFixture):
         self.deal = dict(id="order", direction="OUT", status="PAID", item_id="item",
                          item_name="Dummy", chat_id="chat")
         self.client = AsyncMock()
+        self.cache_delivery_client(self.delivery.manager, self.ctx, self.client)
         self.client.get_deal.return_value = self.deal
 
     def current(self):
@@ -27,7 +28,7 @@ class DeliveryProofTests(StockFixture):
         self.now += timedelta(minutes=11)
         repo = Repository(Database(self.db.path), clock=lambda: self.now)
         ctx = replace(self.ctx, scope=repo.scope(self.uid, self.cid))
-        return asyncio.run(CustomerDelivery(self.store, repo, perms=PermissionService(repo, self.config)).recover(ctx, self.client))
+        return asyncio.run(CustomerDelivery(self.store, repo, perms=PermissionService(repo, self.config), manager=self.delivery_manager(repo)).recover(ctx, self.client))
 
     def assert_held(self):
         row = self.current()
@@ -241,6 +242,106 @@ class DeliveryProofTests(StockFixture):
         self.client.send_message.assert_not_awaited()
         self.assertIsNone(self.current())
         self.assertEqual(self.ctx.scope.get_customer_delivery_item("*")["stock_left"], 1)
+
+    def test_stale_client_on_entry_cannot_read_reserve_or_send(self):
+        replacement = AsyncMock()
+        self.cache_delivery_client(self.delivery.manager, self.ctx, replacement)
+        self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
+        self.client.get_deal.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+        replacement.get_deal.assert_not_awaited()
+        replacement.send_message.assert_not_awaited()
+        self.assertIsNone(self.current())
+
+    def test_unverified_adapter_on_entry_cannot_read_or_send(self):
+        self.client.verified_account_id = lambda: "another-account"
+        self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
+        self.client.get_deal.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+        self.assertIsNone(self.current())
+
+    def test_client_replaced_without_db_change_during_final_read(self):
+        self.deny_during_read(lambda: self.cache_delivery_client(self.delivery.manager, self.ctx, AsyncMock()))
+
+    def test_client_and_ref_replaced_during_final_read(self):
+        def replace_both():
+            self.rekey()
+            self.cache_delivery_client(self.delivery.manager, self.ctx, AsyncMock())
+
+        self.deny_during_read(replace_both)
+
+    def test_client_replaced_during_secret_read(self):
+        def replace_client(*args):
+            self.cache_delivery_client(self.delivery.manager, self.ctx, AsyncMock())
+            return "fixture"
+
+        with patch.object(self.store, "get", side_effect=replace_client) as read:
+            self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
+            read.assert_called_once()
+        self.client.send_message.assert_not_awaited()
+        self.assertEqual(self.current()["status"], "unknown")
+
+    def check_duplicate(self, status):
+        self.limit_static(2)
+        did, _ = self.reserve(self.deal["id"])
+        if status == "sending":
+            self.repo.claim_customer_delivery(did, self.uid, connection_id=self.cid)
+        elif status != "pending":
+            self.repo.finish_customer_delivery(did, self.uid, status, "interrupted_before_send", connection_id=self.cid)
+        before = self.repo.get_customer_delivery(self.uid, self.deal["id"], self.cid)
+        self.assertEqual(before["status"], status)
+        with (patch.object(self.repo, "claim_customer_delivery", wraps=self.repo.claim_customer_delivery) as claim,
+              patch.object(self.store, "get") as read):
+            result = asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal))
+            claim.assert_not_called()
+            read.assert_not_called()
+        self.assertEqual(result, "needs_review" if status in ("pending", "failed") else status)
+        self.client.send_message.assert_not_awaited()
+        self.assertEqual(self.repo.get_customer_delivery(self.uid, self.deal["id"], self.cid), before)
+        self.assertEqual(self.ctx.scope.get_customer_delivery_item("*")["stock_left"], 1)
+
+    def test_duplicate_pending_is_not_a_new_dispatch(self):
+        self.check_duplicate("pending")
+
+    def test_duplicate_failed_is_not_a_new_dispatch(self):
+        self.check_duplicate("failed")
+
+    def test_duplicate_pending_created_during_read_is_not_claimed(self):
+        async def concurrent_reservation(_):
+            self.reserve("order")
+            return self.deal
+
+        self.client.get_deal.side_effect = concurrent_reservation
+        with patch.object(self.repo, "claim_customer_delivery") as claim:
+            self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
+            claim.assert_not_called()
+        self.client.send_message.assert_not_awaited()
+        self.assertEqual(self.current()["attempts"], 0)
+
+    def test_new_reservation_changed_to_failed_cannot_be_retried_by_handle(self):
+        claim = self.repo.claim_customer_delivery
+
+        def interrupt(did, *args, **kwargs):
+            self.repo.finish_customer_delivery(did, self.uid, "failed", "interrupted_before_send", connection_id=self.cid)
+            return claim(did, *args, **kwargs)
+
+        with patch.object(self.repo, "claim_customer_delivery", side_effect=interrupt):
+            self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
+        self.assertEqual(self.current()["status"], "failed")
+        self.assertEqual(self.current()["attempts"], 0)
+        self.client.send_message.assert_not_awaited()
+
+    def test_stale_cache_reference_before_first_snapshot(self):
+        self.rekey()
+        self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
+        self.client.get_deal.assert_not_awaited()
+        self.assertIsNone(self.current())
+
+    def test_duplicate_terminal_states_are_reported(self):
+        for status in ("sent", "sending", "unknown", "abandoned"):
+            with self.subTest(status=status):
+                self.deal["id"] = status
+                self.check_duplicate(status)
 
     def test_grant_revoked_during_final_read(self):
         self.deny_during_read(self.revoke_feature)

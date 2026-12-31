@@ -107,7 +107,7 @@ class TestPopulatedUpgrade(StockFixture):
         repo = Repository(self.restored, clock=lambda: self.now)
         ctx = replace(self.ctx, scope=repo.scope(self.uid, self.cid))
         client = AsyncMock()
-        service = CustomerDelivery(self.store, repo, perms=PermissionService(repo, self.config))
+        service = CustomerDelivery(self.store, repo, perms=PermissionService(repo, self.config), manager=self.delivery_manager(repo))
         for interrupted in (1, 0):
             self.assertEqual(asyncio.run(service.recover(ctx, client)), {"interrupted": interrupted, "sent": 0})
         self.assertEqual(ctx.scope.customer_delivery_stock_summary()[0],
@@ -152,7 +152,7 @@ class TestPopulatedUpgrade(StockFixture):
         # A missing secret would mask an attempted send. Use a dummy reader.
         store = Mock()
         store.get.return_value = "synthetic-placeholder"
-        result = asyncio.run(CustomerDelivery(store, repo, perms=PermissionService(repo, self.config)).recover(ctx, client))
+        result = asyncio.run(CustomerDelivery(store, repo, perms=PermissionService(repo, self.config), manager=self.delivery_manager(repo)).recover(ctx, client))
         self.assertEqual((result["sent"], client.send_message.await_count), (0, 0))
         store.get.assert_not_called()
         self.assertEqual(ctx.scope.customer_delivery_stock_summary()[0]["available"], 0)
