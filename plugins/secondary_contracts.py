@@ -40,12 +40,18 @@ def _id(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value)
 
 
+def _unique(pairs):
+    obj = dict(pairs)
+    _require(len(obj) == len(pairs), "ambiguous_response")
+    return obj
+
+
 def _call(transport, method, path, body=None):
     _require(type(transport) is httpx.MockTransport, "mock_only")
     request = httpx.Request(method, "https://mock.invalid" + path, json=body)
     try:
         response = transport.handle_request(request)
-        data = response.json(parse_float=Decimal)
+        data = response.json(parse_float=Decimal, object_pairs_hook=_unique)
         if (response.is_success and isinstance(data, dict) and not data.get("error")
                 and data.get("success", True) is True and data.get("ok", True) is True):
             return response.status_code, data
@@ -78,9 +84,11 @@ def _body(item, order):
              and all(_id(k) and (_text(v) or type(v) is int and v > 0)
                      for k, v in selection.items()))
     if item.provider == "gtd":
+        _require(item.currency == "USDT", "invalid_currency")
         common = dict(client_ref=order.operation_id, fields=fields)
         if item.kind in ("topups", "giftcards"):
-            _require(set(selection) == {"product", "variant"} and all(map(_id, selection.values()))
+            _require(set(selection) == {"product", "variant"} and all(
+                isinstance(v, str) and re.fullmatch(r"[0-9a-f]{24}", v) for v in selection.values())
                      and bool(fields) == (item.kind == "topups"))
             return dict(**common, **selection)
         _require(item.kind in _SERVICES)
@@ -154,7 +162,16 @@ def _reference(value):
     return ""
 
 
-def _normalize(order, response, *, reference=""):
+def _gtd_paid_total(data):
+    label = data.get("total_label")
+    match = re.fullmatch(r"([0-9]{1,12}(?:\.[0-9]{1,12})?) USDT", label) if isinstance(label, str) else None
+    _require(match, "invalid_total")
+    paid = _money(match[1])
+    _require("total" not in data or _money(data["total"]) == paid, "invalid_total")
+    return paid
+
+
+def _normalize(order, response, *, reference="", kind="", revealed=False):
     code, reply = response
     creating = not reference
     unknown = Result("unknown", reference)
@@ -195,13 +212,40 @@ def _normalize(order, response, *, reference=""):
         return unknown
     states = {"processing": "pending", "completed": "delivered", "refunded": "refunded"}
     if gtd:
-        states["refund_pending"] = "pending"
         debit = data.get("wallet_debited")
-        if type(debit) is not bool or (status == "completed" and
-                (not debit or data.get("delivery_status", "completed") != "completed")):
+        supplier_ref = _reference(data.get("reference"))
+        if type(debit) is not bool or not supplier_ref:
             return unknown
-        return Result(states.get(status, "unknown"), key,
-                      supplier_reference=_reference(data.get("reference")), wallet_debited=debit)
+        if creating:
+            # An accepted confirmation is not evidence of delivery or refund.
+            state = "pending" if status in ("processing", "completed", "refund_pending") else "unknown"
+        else:
+            try:
+                if _gtd_paid_total(data) > _money(order.unit_cap):
+                    return unknown
+            except ValueError:
+                return unknown
+            if status in ("processing", "refund_pending"):
+                state = "pending"
+            elif status == "refunded":
+                # GTD documents refunded as credited, not just failed.
+                state = "refunded" if data.get("delivery_status") != "completed" and not data.get("codes") else "unknown"
+            elif status == "completed" and debit and data.get("delivery_status") == "completed":
+                if kind in ("giftcards", "game-keys"):
+                    codes = data.get("codes")
+                    state = "delivered" if (
+                        revealed and data.get("can_reveal") is True and isinstance(codes, list)
+                        and bool(codes) and all(
+                            isinstance(code, dict) and _text(code.get("label")) and _text(code.get("value"))
+                            for code in codes
+                        )
+                    ) else "unknown"
+                else:
+                    state = "delivered" if kind in ("topups", "steam-topup", "steam-gifts",
+                                                     "telegram-stars", "telegram-premium") else "unknown"
+            else:
+                state = "unknown"
+        return Result(state, key, supplier_reference=supplier_ref, wallet_debited=debit)
     states["pending"] = "pending"
     return Result(states.get(status, "unknown"), key)
 
@@ -232,6 +276,26 @@ def poll(order: Order, transport: httpx.MockTransport, *, reference: str, kind: 
             root += "/services/" + kind
         body = {"order_id": int(reference) if reference.isdigit() else reference, "reveal": False}
         response = _call(transport, "POST", root + "/order-status", body)
+        result = _normalize(order, response, reference=reference, kind=kind)
+        data = response[1].get("data", {})
+        # Only a correlated completed code order may be inspected in this local fixture.
+        if (kind in ("giftcards", "game-keys") and result.reference == reference
+                and result.supplier_reference and isinstance(data, dict)
+                and data.get("status") == "completed" and data.get("delivery_status") == "completed"
+                and data.get("can_reveal") is True and result.wallet_debited is True):
+            body["reveal"] = True
+            receipt_response = _call(transport, "POST", root + "/order-status", body)
+            revealed = _normalize(order, receipt_response, reference=reference, kind=kind, revealed=True)
+            # This is one receipt observation, not a new order or a refund.
+            if revealed.state != "delivered" or revealed.supplier_reference != result.supplier_reference:
+                return Result("unknown", reference)
+            try:
+                if _gtd_paid_total(data) != _gtd_paid_total(receipt_response[1]["data"]):
+                    return Result("unknown", reference)
+            except (ValueError, KeyError, TypeError):
+                return Result("unknown", reference)
+            return revealed
+        return result
     else:
         response = _call(transport, "GET", root + "/orders/" + reference)
     return _normalize(order, response, reference=reference)
