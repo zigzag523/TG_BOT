@@ -1278,11 +1278,12 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         stats[provider]["unpaired_candidates"] = len(unpaired)
         unmatched[provider] = [{"supplier_type": row.get("supplier_type"), "source_id": row.get("source_id"),
                                 "stock_known": row.get("stock_known"), "available": row.get("available"),
-                                "category": row.get("category"), "basis": row.get("basis"), "expires_at": row.get("expires_at"),
+                                "category": row.get("category"), "product_type": row.get("product_type"), "variant": row.get("variant"),
+                                "basis": row.get("basis"), "expires_at": row.get("expires_at"),
                                 "cache_loaded_at": row.get("cache_loaded_at"), "price": row["price"], "currency": row["currency"], "title": row["title"], "nominal": row["nominal"],
                                 "reason": "Нет подтверждённой пары или не проверены условия цены.",
                                 "region": row["region"], "delivery": row["delivery"]}
-                               for row in unpaired[:10]]
+                               for row in unpaired[:40]]
 
     # Rentals are time-based products; report their status separately instead of
     # silently omitting them from a consumables comparison.

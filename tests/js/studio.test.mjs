@@ -459,7 +459,7 @@ test("all local Mini App module imports agree on their cache version", async () 
 });
 
 test("new supplier expenses survive returning to the comparison screen", async () => {
-  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=218");
+  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=219");
   byId("provider-usd-rub-rate").value = "80";
   byId("provider-ogpixelpay-fee").value = "6.5";
   byId("provider-shop2topup-fixed").value = "12";
@@ -473,7 +473,7 @@ test("new supplier expenses survive returning to the comparison screen", async (
 });
 
 test("supplier comparison shows expired USDT quotes without ranking or USD conversion", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=218");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=219");
   const game = "PUBG Mobile";
   const data = core.state.providerComparisonData;
   const offer = { title: "60 UC", currency: "USDT", price: "0.96", provider: "Game TopUp Distribution",
@@ -494,7 +494,7 @@ test("supplier comparison shows expired USDT quotes without ranking or USD conve
 });
 
 test("supplier comparison preserves opaque Topix units, IDR and gift-card face currency", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=218");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=219");
   const previous = core.state.providerComparisonData;
   const partners = { topix: "Topix", digiflazz: "Digiflazz", reloadly: "Reloadly" };
   const offers = [
@@ -521,7 +521,7 @@ test("supplier comparison preserves opaque Topix units, IDR and gift-card face c
 });
 
 test("supplier rates change the confirmed minimum and expire independently of fees and quotes", async () => {
-  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=218");
+  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=219");
   const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=211");
   const old = core.state.providerComparisonData;
   const now = Date.now();
@@ -583,5 +583,48 @@ test("supplier comparison comes first, expenses and secondary actions remain ava
   for (const id of ["provider-refresh-prices", "provider-compare-run", "provider-open-connections", "provider-comparison-filter-apply",
     "provider-resellcodes-fee", "provider-g2bulk-currency", "supplier-item-panel", "provider-resellcodes"]) {
     assert.ok(screen.includes(`id="${id}"`), id);
+  }
+});
+
+test("reference search filters single offers, adds their countries, and never ranks them", async () => {
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=219");
+  const { filterReferenceOffers } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=219");
+  const previous = { ...core.state };
+  const regionSelect = byId("provider-comparison-region");
+  const previousOptions = regionSelect.options;
+  const previousDataset = { ...regionSelect.dataset };
+  const previousHTML = regionSelect.innerHTML;
+  try {
+    regionSelect.options = [];
+    regionSelect.dataset = {};
+    regionSelect.innerHTML = '<option value="all">Все</option>';
+    core.state.providerComparisonData = { game: "Steam", vouchers: true, groups: [],
+      stats: { Reloadly: { unpaired_candidates: 50 } },
+      unmatched: { Reloadly: [
+        { title: "10 GBP", price: "12", currency: "USD", region: "GB", delivery: "gift_card_code", product_type: "gift_card" },
+        { title: "25 USD", price: "24", currency: "USD", region: "US", delivery: "gift_card_code", product_type: "gift_card" },
+      ] } };
+    Object.assign(core.state, { providerComparisonSearch: "10 GBP", providerComparisonStatus: "all",
+      providerComparisonType: "gift_card", providerComparisonRegion: "all", providerComparisonDelivery: "all" });
+    renderSupplierComparison();
+    const html = byId("provider-comparison-result").innerHTML;
+    assert.match(regionSelect.innerHTML, /<option>GB<\/option>/);
+    assert.match(regionSelect.innerHTML, /<option>US<\/option>/);
+    assert.match(html, /<details class="comparison-diagnostics" open><summary>Reloadly/);
+    assert.match(html, /<strong>10 GBP<\/strong>/);
+    assert.doesNotMatch(html, /<strong>25 USD<\/strong>|compare-offer-best/);
+    assert.match(html, /не весь его каталог/);
+    const data = core.state.providerComparisonData;
+    assert.equal(filterReferenceOffers(data, { region: "US", search: "10 GBP" })[0].matches.length, 0);
+    assert.equal(filterReferenceOffers(data, { delivery: "direct_topup" })[0].matches.length, 0);
+    assert.equal(filterReferenceOffers(data, { type: "currency" })[0].matches.length, 0);
+    core.state.providerComparisonStatus = "confirmed";
+    renderSupplierComparison();
+    assert.doesNotMatch(byId("provider-comparison-result").innerHTML, /<strong>10 GBP<\/strong>/);
+  } finally {
+    Object.assign(core.state, previous);
+    regionSelect.options = previousOptions;
+    regionSelect.dataset = previousDataset;
+    regionSelect.innerHTML = previousHTML;
   }
 });

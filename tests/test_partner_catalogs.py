@@ -391,6 +391,7 @@ class PartnerCatalogTests(Base):
         self.assertEqual((card["title"], card["region"], card["price"], card["currency"]),
                          ("10 USD", "US", "9.4", "EUR"))
         self.assertFalse(card["stock_known"])
+        self.assertEqual(card["product_type"], "gift_card")
         ctx = self.service._plugin_ctx(OWNER)
         operator = replace(ctx, team_role="operator")
         self.assertFalse(compare_cached_provider_catalogs(operator, self.game)["partners"])
