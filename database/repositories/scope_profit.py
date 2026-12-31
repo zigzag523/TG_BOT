@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 
-from .support import DealCostScopeChanged, DealNotFound
+from .support import DealCostScopeChanged, DealNotFound, redact
 
 class ScopeProfitMixin:
     """Прибыль, себестоимость и кеш каталога."""
@@ -163,6 +163,79 @@ class ScopeProfitMixin:
         with self._db.tx() as c:
             self._write_item_cost(c, item, values[0], values[1], currency, rate)
 
+    def apply_item_costs(self, costs: dict, default: float | None = None, *,
+                         selected_only: bool = False) -> int:
+        """Only explicit selected corrections may replace a shop default snapshot.
+        Manual and item-specific costs stay fixed. Reads and ingest never call this method.
+        """
+        if selected_only and self.connection_id is None:
+            raise ValueError("Выберите аккаунт Playerok для изменения себестоимости товара.")
+        valid = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e12
+        default = float(default) if not selected_only and valid(default) else None
+        effective_costs = dict(costs or {})
+        if not selected_only:
+            effective_costs.update(self.catalog_item_cost_defaults())
+        if not effective_costs and default is None:
+            return 0
+        with self._db.tx() as c:
+            return self._apply_item_costs_tx(c, effective_costs, default, selected_only=selected_only)
+
+    def _apply_item_costs_tx(self, c, effective_costs: dict, default: float | None, *, selected_only: bool) -> int:
+        """Shared correction rules; caller owns the transaction."""
+        valid = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e12
+        done = 0
+        rows = c.execute(
+            "SELECT d.id, d.item_id, d.price, p.deal_id AS rec, p.is_default AS isdef, p.cost_price AS old "
+            "FROM deals d LEFT JOIN profit_records p ON p.user_id = d.user_id AND p.deal_id = d.id "
+            "WHERE d.user_id = ? AND (? IS NULL OR d.connection_id = ?) "
+            "AND d.success_at IS NOT NULL AND d.price IS NOT NULL "
+            "AND (p.deal_id IS NULL OR p.is_default = 1) "
+            "AND (p.cost_version_id IS NULL OR (? AND EXISTS (SELECT 1 FROM item_cost_versions v "
+            "JOIN playerok_connections a ON a.user_id=v.user_id AND a.id=v.connection_id "
+            "WHERE v.id=p.cost_version_id AND v.connection_id=d.connection_id AND v.user_id=d.user_id "
+            "AND a.connection_status='active' AND a.playerok_account_id=v.account_id)))",
+            (self.user_id, *self._cxp, selected_only)).fetchall()
+        for r in rows:
+            item_cost = effective_costs.get(str(r["item_id"])) if r["item_id"] is not None else None
+            if valid(item_cost):
+                cost, is_def = float(item_cost), 0
+            elif default is not None and r["rec"] is None:
+                cost, is_def = default, 1
+            else:
+                continue
+            if r["rec"] is not None and r["isdef"] == is_def and float(r["old"]) == cost:
+                continue                                                  # уже актуально
+            c.execute("INSERT INTO profit_records(user_id, deal_id, cost_price, profit, is_default) VALUES (?,?,?,?,?) "
+                      "ON CONFLICT(deal_id) DO UPDATE SET cost_price=excluded.cost_price, profit=excluded.profit, "
+                      "is_default=excluded.is_default, cost_version_id=NULL, cost_event_at=NULL "
+                      "WHERE profit_records.user_id = excluded.user_id "
+                      "AND profit_records.is_default = 1",
+                      (self.user_id, r["id"], cost, r["price"] - cost, is_def))
+            done += 1
+        return done
+
+    def set_verified_item_cost(self, binding: dict, item_id: str, amount: float | None) -> tuple[bool, int]:
+        """Save/clear one verified own card and correct eligible sales atomically."""
+        item = str(item_id or "").strip()
+        if self.connection_id is None or not item or len(item) > 128 or any(ch.isspace() for ch in item):
+            raise DealCostScopeChanged
+        if amount is not None and (type(amount) not in (int, float) or not 0 <= amount < 1e12):
+            raise ValueError("invalid_cost")
+        with self._db.tx() as c:
+            # Reuse the exact owner/actor/selection/account and grant guard from
+            # single-deal costing; the active store cannot change until commit.
+            self._assert_manual_cost_binding(c, binding)
+            if amount is None:
+                changed = self._clear_item_cost_tx(c, item)
+                corrected = 0
+            else:
+                self._write_item_cost(c, item, amount, amount, "RUB", None)
+                corrected = self._apply_item_costs_tx(c, {item: amount}, None, selected_only=True)
+                changed = True
+            c.execute("INSERT INTO operation_logs(user_id,operation,result,details,created_at) VALUES (?,?,?,?,?)",
+                      (self.user_id, "miniapp_item_cost", "ok", redact(f"item_id={item};set={amount is not None}"), self._now()))
+            return changed, corrected
+
     def _write_item_cost(self, c, item, rub, amount, currency, rate):
         c.execute(
             "INSERT INTO playerok_item_cost_defaults(user_id,connection_id,item_id,cost_price_rub,source_amount,source_currency,fx_rate,updated_at) "
@@ -277,12 +350,15 @@ class ScopeProfitMixin:
         if self.connection_id is None or not item or len(item) > 128:
             return False
         with self._db.tx() as c:
-            cur = c.execute(
-                "DELETE FROM playerok_item_cost_defaults WHERE user_id=? AND connection_id=? AND item_id=?",
-                (self.user_id, self.connection_id, item),
-            )
-            if cur.rowcount:
-                self._append_cost_version(c, item, None)
+            return self._clear_item_cost_tx(c, item)
+
+    def _clear_item_cost_tx(self, c, item: str) -> bool:
+        cur = c.execute(
+            "DELETE FROM playerok_item_cost_defaults WHERE user_id=? AND connection_id=? AND item_id=?",
+            (self.user_id, self.connection_id, item),
+        )
+        if cur.rowcount:
+            self._append_cost_version(c, item, None)
         return cur.rowcount > 0
 
     def catalog_item_cost(self, item_id: str) -> dict | None:

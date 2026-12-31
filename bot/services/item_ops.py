@@ -23,6 +23,7 @@ from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, Quantity
 from core.connections import (ClientAuthError, ClientError, ClientForbidden, ClientNotSent, ClientRateLimited,
                               ClientTransientError, ClientValidationError)
 from core.permissions import AccessDenied, Feature
+from database.repository import DealCostScopeChanged
 from modules.customer_delivery import norm_name
 from modules.excel import MAX_ROWS as EXCEL_MAX_ROWS, ITEM_STATUSES
 
@@ -389,28 +390,59 @@ class ItemOpsMixin:
                                             {row["id"]: row["cost_price"] for row in rows}, selected_only=True)
         return {"saved": len(rows), "corrected_sales": corrected}
 
+    def _current_item_cost_context(self, telegram_id: int, binding: dict):
+        """Fail closed if the authorized shop or grant changed since request admission."""
+        try:
+            ctx, current = self._cost_context(telegram_id)
+            if current != binding:
+                raise DealCostScopeChanged
+            return ctx
+        except (DealCostScopeChanged, AccessDenied):
+            raise ValueError("stale_preview") from None
+
+    def _commit_item_cost(self, telegram_id: int, binding: dict, item_key: str,
+                          amount: float | None) -> tuple[bool, int]:
+        # Reauthorize in the actual synchronous writer. The repository also
+        # rechecks the binding inside the write lock before changing any rows.
+        ctx = self._current_item_cost_context(telegram_id, binding)
+        try:
+            return ctx.scope.set_verified_item_cost(binding, item_key, amount)
+        except DealCostScopeChanged:
+            raise ValueError("stale_preview") from None
+
     async def miniapp_item_cost_set(self, telegram_id: int, item_id: str, cost_price) -> dict:
         """Себестоимость собственной карточки в текущем аккаунте; None очищает значение."""
-        ctx, _connection_id, client = await self._api(telegram_id, Feature.PROFIT)
         item_key = str(item_id or "").strip()
         if not item_key or len(item_key) > 128 or any(ch.isspace() for ch in item_key):
             raise ValueError("Некорректный ID карточки.")
-        # Получение через read-port гарантирует, что карточка принадлежит активному аккаунту.
+        amount = None if cost_price is None or cost_price == "" else self._rub_cost(cost_price)
+        try:
+            _, binding = await asyncio.to_thread(self._cost_context, telegram_id)
+        except DealCostScopeChanged:
+            raise ValueError("stale_preview") from None
+        if binding["connection_id"] is None:
+            raise ValueError("stale_preview")
+        ctx, connection_id, client = await self._api(telegram_id, Feature.PROFIT)
+        # Bind the actual client context to the pre-await actor/store. The
+        # selected store and grant can change while the client is acquired.
+        if (ctx.user_id != binding["user_id"] or ctx.scope.user_id != binding["user_id"]
+                or ctx.scope.connection_id != binding["connection_id"] or connection_id != binding["connection_id"]
+                or ctx.telegram_id != binding["actor"] or ctx.team_role != binding["role"]
+                or ctx.plan is None or ctx.plan.value != binding["plan"] or ctx.is_owner != binding["service_owner"]):
+            raise ValueError("stale_preview")
+        await asyncio.to_thread(self._current_item_cost_context, telegram_id, binding)
+        # The read port verifies ownership; no marketplace writes.
         item = await client.get_item(item_key)
-        if item.get("id") != item_key or _connection_id != ctx.scope.connection_id:
+        if not isinstance(item, dict) or item.get("id") != item_key:
             raise ValueError("invalid_cost_batch")
-        if cost_price is None or cost_price == "":
-            changed = await asyncio.to_thread(ctx.scope.clear_catalog_item_cost_default, item_key)
+        changed, corrected = await asyncio.to_thread(self._commit_item_cost, telegram_id, binding, item_key, amount)
+        if amount is None:
             message = "Настройка себестоимости удалена; история продаж сохранена." if changed else "Для этой карточки себестоимость не была задана."
         else:
-            amount = self._rub_cost(cost_price)
-            await asyncio.to_thread(ctx.scope.set_catalog_item_cost_default, item_key, amount, amount, "RUB")
-            corrected = await asyncio.to_thread(ctx.scope.apply_item_costs, {item_key: amount}, selected_only=True)
             message = (f"Себестоимость сохранена для карточки; обновлено продаж без ручной себестоимости: {corrected}. "
                        "Для новых продаж нужна подтверждённая дата сделки.")
-        await asyncio.to_thread(ctx.scope.log, "miniapp_item_cost", "ok", f"item_id={item_key};set={cost_price is not None and cost_price != ''}")
-        return {"success": True, "cost_price": None if cost_price is None or cost_price == "" else amount,
-                "message": message}
+        return {"success": True, "cost_price": amount, "message": message}
+
     async def miniapp_bulk_promotion_preview(self, telegram_id: int, item_ids: list[str]) -> dict:
         """Build a one-time paid-promotion preview for up to 50 owned active cards."""
         if not isinstance(item_ids, list) or not 1 <= len(item_ids) <= 50:
