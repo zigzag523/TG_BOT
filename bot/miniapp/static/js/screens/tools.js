@@ -2,15 +2,15 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, esc, money, number, pageHeader, state, view } from "../core.js?v=145";
-import { calculatePremium, checkComplianceText, loadDealDeadlines, loadSalesHeatmap, loadSellerReviews } from "./wallet.js?v=151";
+import { api, beginRead, esc, money, number, pageHeader, state, view } from "../core.js?v=191";
+import { calculatePremium, checkComplianceText, loadDealDeadlines, loadSalesHeatmap, loadSellerReviews } from "./wallet.js?v=191";
 
-import { enhancePeriodSelect } from "../studio.js?v=149";
-import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=5";
-import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=1";
-import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=2";
-import { bindEventCalendar, eventCalendarMarkup } from "../event-calendar.js?v=2";
-import { bindSkuJournal, skuJournalMarkup } from "../sku-review-journal.js?v=1";
+import { enhancePeriodSelect } from "../studio.js?v=191";
+import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=191";
+import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=191";
+import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=191";
+import { bindEventCalendar, eventCalendarMarkup } from "../event-calendar.js?v=191";
+import { bindSkuJournal, skuJournalMarkup } from "../sku-review-journal.js?v=191";
 
 // Exact kopecks, not binary floating point. Blank is unknown, never zero.
 function scenarioMoney(value, negative = false) {
@@ -135,7 +135,7 @@ export function renderTools() {
   const worklist = observedWorklistMarkup(true);
   view.innerHTML = `${pageHeader("Работа с заказами", "Заказы", "Сроки и очередь текущего магазина. Остальные инструменты ниже.")}
     ${worklist ? `<section class="panel">${worklist}</section>` : ""}
-    <section class="panel"><div class="section-head"><div class="section-title">Сроки выполнения заказов</div><button id="deadlines-refresh" class="btn btn-quiet">Обновить</button></div><p class="wallet-intro-copy">Сроки рассчитаны только по подтверждённому времени оплаты.</p><div id="deadlines-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем активные заказы…</div></div><details class="section-spaced"><summary>Как считаются сроки</summary><p class="wallet-intro-copy">Показываем стандартный ориентир для оплаченных заказов. В исторических данных источник времени оплаты не всегда подтверждён. Фактический срок проверяйте в сделке. Время первого локального сохранения не равно времени оплаты.</p></details></section>
+    <section class="panel"><div class="section-head"><div class="section-title">Сроки выполнения заказов</div><button id="deadlines-refresh" class="btn btn-quiet">Обновить</button></div><p class="wallet-intro-copy">Сроки рассчитаны только по подтверждённому времени оплаты.</p><div id="deadlines-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем активные заказы…</div></div><details class="section-spaced studio-card-details"><summary>Как считаются сроки</summary><p class="wallet-intro-copy">Показываем стандартный ориентир для оплаченных заказов. В исторических данных источник времени оплаты не всегда подтверждён. Фактический срок проверяйте в сделке. Время первого локального сохранения не равно времени оплаты.</p></details></section>
     ${businessRiskMarkup()}
     <details class="panel studio-other-actions" id="tools-reviews-details"><summary class="section-title">Отзывы покупателей</summary><div class="section-head"><button id="seller-reviews-refresh" class="btn btn-quiet">Обновить</button></div><p class="wallet-intro-copy">Отзывы, полученные на Playerok. В обычном режиме следующие страницы подгружаются автоматически при прокрутке; в экономном — только кнопкой.</p><div id="seller-reviews-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></details>
     <details class="panel studio-other-actions" id="tools-advanced"><summary class="section-title">Дополнительные инструменты</summary><p class="muted">Расчёты, планирование и разовые проверки.</p>

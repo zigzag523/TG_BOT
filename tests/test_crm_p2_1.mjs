@@ -12,7 +12,7 @@ const stub = () => ({ innerHTML: "", textContent: "", value: "", className: "",
   addEventListener() {}, querySelector: () => stub(), querySelectorAll: () => [] });
 globalThis.document = { getElementById: () => stub(), querySelector: () => stub() };
 
-const { applyBuyerProfileUpdate } = await import(pathToFileURL(here.pathname + "../bot/miniapp/static/js/screens/crm.js").href + "?v=144");
+const { applyBuyerProfileUpdate } = await import(pathToFileURL(here.pathname + "../bot/miniapp/static/js/screens/crm.js").href + "?v=191");
 
 function makeCard() {
   const fields = new Map();
