@@ -53,6 +53,7 @@ def ingest_deal(scope: UserScope, deal: dict, *, historical: bool = False) -> st
         item_id=deal.get("item_id"), success_at=deal.get("completed_at"), paid_at=paid_at,
         refund_at=deal.get("refund_at"), cancel_at=deal.get("cancel_at"), historical=historical,
         buyer_id=deal.get("buyer_id"), transaction_fee=deal.get("transaction_fee"),
+        amount_basis=deal.get("amount_basis"),
     )
     buyer_id = str(deal.get("buyer_id") or "").strip()
     if buyer_id and (deal.get("buyer_name") or deal.get("buyer_username")):
