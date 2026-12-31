@@ -165,7 +165,7 @@ export function accountConnectionControls(data) {
     <div class="section-head"><div class="section-title">Подключения Playerok</div><div class="section-note">${(data.connections || []).length} шт.</div></div>
     <section class="panel">${connectionRows(data.connections, data.can_manage_connections === true)}</section>
     ${data.key_lifecycle_available===true ? '<section class="panel"><details><summary class="section-title">Срок API-ключа</summary><p class="muted">Ручная отметка даты существующего ключа, без передачи или повторной авторизации.</p><button id="key-lifecycle-load" type="button" class="btn btn-quiet">Показать отметку</button><div id="key-lifecycle-content" aria-live="polite"></div></details></section>' : ""}
-    ${data.can_manage_connections === true && data.active_connection_status !== "not_available" ? `<section class="panel">
+    ${data.can_manage_connections === true && data.active_connection_status !== "not_available" ? `<details class="panel studio-card-details" ${data.connections?.some(row => row.active && row.status === "active") ? "" : "open"}><summary class="section-title">Подключить аккаунт или заменить API-ключ</summary>
       <label for="key-target">Подключение Playerok</label>
         <select id="key-target" class="field select-field">
           <option value="">Новый аккаунт</option>
@@ -176,7 +176,7 @@ export function accountConnectionControls(data) {
         <input id="playerok-key" type="password" class="field" placeholder="plk_…" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="1024">
       <p class="muted">При смене способа входа выберите прежний аккаунт, чтобы сохранить настройки и историю.</p>
       <button id="save-key" class="btn">Проверить и сохранить</button>
-    </section>` : ""}
+    </details>` : ""}
     <p class="muted" style="margin:8px 3px">${data.can_manage_connections === true ? "Смена активного аккаунта переключает каталог, сделки, шаблоны выдачи и автоматизации. API-ключ можно заменить выше или отправить боту в личном чате командой /connect." : "Активный магазин и его подключение выбирает владелец."}</p>
 `;
 }
@@ -193,25 +193,23 @@ export function renderAccount() {
       <div class="metric-row"><div class="metric-name">Часовой пояс</div><div class="metric-value">${esc(data.stats_timezone)}</div></div>
       <div class="metric-row"><div class="metric-name">Отчёты</div><div class="metric-value">${data.stats_visible ? "Включены" : "Отключены"}</div></div>
     </section>
-    ${subscriptionTimeline(data)}
-    <section class="panel">
-      <div class="section-title">Отображение</div>
-      <label class="muted" style="display:flex;align-items:center;gap:8px;margin:8px 0"><input type="checkbox" id="low-data-toggle"> Экономить трафик</label>
-      <p class="muted">В этой сессии фото товаров и следующие страницы кошелька и отзывов загружаются только по запросу. Не меняет работу магазина и автоматизаций.</p>
-    </section>
     ${onboardingChecklist(data)}
     ${accountConnectionControls(data)}
     <div class="section-head"><div class="section-title">Состояние аккаунта Playerok</div><button id="seller-account-refresh" class="btn btn-quiet">Обновить</button></div>
     <section class="panel"><div id="seller-account-state"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем профиль и состояние кошелька…</div></div></section>
-    <div class="section-head"><div class="section-title">Доступные функции</div></div>
-    <section class="panel">${(data.features || []).map((feature) => `<span class="tag tag-list">${esc(featureName(feature))}</span>`).join("") || `<div class="muted">Пока нет активных функций.</div>`}</section>
     <div class="muted" style="margin:12px 3px">Сохранённый API-ключ нигде не показывается. ${data.can_manage_connections === true ? "Заменить ключ или подключить новый аккаунт можно выше или в Telegram-боте командой /connect." : "Управлять подключением может только владелец."}</div>
-    <div class="section-head"><div class="section-title">Команда магазина</div><div class="section-note">Сотрудники и права</div></div>
-    <section class="panel"><div id="team-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем команду…</div></div></section>
     <div class="section-head"><div class="section-title">Центр уведомлений</div><div class="section-note">Продажи · сообщения · инциденты · дайджест</div></div>
     <section class="panel"><div id="notification-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем настройки уведомлений…</div></div></section>
-    <div class="section-head"><div class="section-title">Диагностика</div><div class="section-note">Без торговых изменений</div></div>
-    <section class="panel"><div id="account-diagnostics"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Проверяем локальное состояние…</div></div></section>
+    <div class="section-head"><div class="section-title">Команда магазина</div><div class="section-note">Сотрудники и права</div></div>
+    <section class="panel"><div id="team-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем команду…</div></div></section>
+    <details class="panel studio-card-details">
+      <summary class="section-title">Отображение и трафик</summary>
+      <label class="muted" style="display:flex;align-items:center;gap:8px;margin:8px 0"><input type="checkbox" id="low-data-toggle"> Экономить трафик</label>
+      <p class="muted">В этой сессии фото товаров и следующие страницы кошелька и отзывов загружаются только по запросу. Не меняет работу магазина и автоматизаций.</p>
+    </details>
+    ${subscriptionTimeline(data)}
+    <details class="panel studio-card-details"><summary class="section-title">Доступные функции</summary>${(data.features || []).map((feature) => `<span class="tag tag-list">${esc(featureName(feature))}</span>`).join("") || `<div class="muted">Пока нет активных функций.</div>`}</details>
+    <details class="panel studio-card-details" ${data.connections?.some(row => row.active && row.status === "active") ? "" : "open"}><summary class="section-title">Диагностика подключения</summary><div class="section-note">Без торговых изменений</div><div id="account-diagnostics"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Проверяем локальное состояние…</div></div></details>
     ${costPackageCard(data)}
     ${data.support_snapshot_available === true ? '<section class="panel"><details><summary class="section-title">Пакет для поддержки</summary><p class="muted">Только владельцу: сохранённые категории состояния без ключей, реквизитов и сырых журналов. Никуда не отправляется автоматически.</p><button id="support-snapshot-load" type="button" class="btn btn-quiet">Подготовить пакет</button><div id="support-snapshot-content"></div></details></section>' : ""}`;
   const onboardingOverview = document.getElementById("onboarding-overview");
@@ -451,6 +449,10 @@ export async function loadAccountDiagnostics() {
   try {
     const data = await api("/api/diagnostics");
     if (!current()) return;
+    if ((data.checks || []).some(item => item.status !== "ok")) {
+      const details = box.closest?.("details");
+      if (details) details.open = true;
+    }
     const rows = (data.checks || []).map((item) => `<div class="metric-row"><div><div class="metric-name">${esc(item.title)}</div><div class="muted">${esc(item.message)}</div></div><span class="status-chip ${item.status === "ok" ? "success" : "danger"}">${item.status === "ok" ? "Норма" : "Внимание"}</span></div>`).join("");
     box.innerHTML = `${rows}<div class="button-row" style="display:flex;gap:8px;margin-top:12px"><button id="check-playerok" class="btn">Проверить Playerok</button><button id="refresh-diagnostics" class="btn btn-quiet">Обновить</button></div><div id="playerok-check-result" class="muted" style="margin-top:9px">${esc(data.note || "")}</div>`;
     document.getElementById("refresh-diagnostics").addEventListener("click", loadAccountDiagnostics);
@@ -465,5 +467,5 @@ export async function loadAccountDiagnostics() {
       } catch (error) { if (resultBox) resultBox.textContent = error.message; }
       finally { button.disabled = false; }
     });
-  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; const details = box.closest?.("details"); if (details) details.open = true; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
