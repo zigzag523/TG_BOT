@@ -86,6 +86,7 @@ class Deal:
     cancel_at: str | None
     buyer_id: str | None = None
     paid_at_verified: bool = False
+    paid_at_source: str | None = None
 
 
 @dataclass(frozen=True)

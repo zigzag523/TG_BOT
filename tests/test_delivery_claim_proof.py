@@ -69,6 +69,30 @@ class DeliveryProofTests(StockFixture):
         self.assertEqual(self.current(), before)
         self.assertIsNone(self.repo.claim_customer_delivery(before["id"], self.uid, connection_id=self.cid))
 
+    def test_new_handle_cannot_infer_missing_fresh_deal_or_chat(self):
+        for field in ("id", "chat_id"):
+            with self.subTest(field=field):
+                self.client.get_deal.return_value = {**self.deal, field: None}
+                self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "stale")
+                self.assertIsNone(self.current())
+        self.client.send_message.assert_not_awaited()
+
+    def test_owner_does_not_recover_or_create_attempt_for_operator_pending(self):
+        invite = self.ctx.scope.team_member_add(771002, "operator")
+        self.accept_team_invite(771002, self.uid)
+        operator = self.perms.authorize(771002, Feature.AUTO_DELIVERY).for_connection(self.cid)
+        self.repo.begin_customer_delivery(self.uid, "order", "item", "chat", self.ref, "*", self.cid,
+                                          actor_telegram_id=operator.telegram_id)
+        self.assertTrue(self.ctx.scope.team_member_remove(invite["id"]))
+        with patch.object(self.repo, "claim_customer_delivery") as claim, \
+             patch.object(type(self.ctx.scope), "operation_attempt_begin") as audit:
+            self.assertEqual(self.restart(), {"interrupted": 0, "sent": 0})
+            claim.assert_not_called()
+            audit.assert_not_called()
+        self.assertEqual(self.current()["status"], "pending")
+        self.client.get_deal.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+
     def test_durable_pending_account_replaced(self):
         self.reserve("order")
         self.ctx.scope.set_connection_status(self.cid, "active", "replacement")

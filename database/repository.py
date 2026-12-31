@@ -55,6 +55,7 @@ from .repositories.support import (  # noqa: F401  публичный API databa
     DealNotFound,
     DealCostScopeChanged,
     DeliveryStockEmpty,
+    DeliveryBindingChanged,
     DeliveryTemplateChanged,
     LicenseAlreadyUsed,
     LicenseError,

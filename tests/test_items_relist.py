@@ -341,8 +341,8 @@ class TestAdapterItems(unittest.IsolatedAsyncioTestCase):
 
             async def priority_statuses(self, price, item_id):
                 calls["prio"] = (price, item_id)
-                return [M(id="paid", is_free=False, type=M(value="DEFAULT")), M(id="vip", is_free=True, type=M(value="VIP")),
-                        M(id="free", is_free=True, type=M(value="DEFAULT"))]
+                return [M(id="paid", is_free=False, type=M(value="PREMIUM")), M(id="vip", is_free=True, type=M(value="VIP")),
+                        M(id="free", is_free=True, type=M(value="DEFAULT"), raw={"price": 0})]
 
             async def update(self, item_id, changes):
                 calls.setdefault("updates", []).append((item_id, dict(changes)))
@@ -352,7 +352,8 @@ class TestAdapterItems(unittest.IsolatedAsyncioTestCase):
 
             async def get(self, **kw):
                 calls["get"] = kw
-                return M(id="1", name="Мой", price=10, status=M(value="APPROVED"), user=M(id="me"), is_mine=None)
+                return M(id="1", name="Мой", price=10, status=M(value="EXPIRED"), user=M(id="me"),
+                         raw={"keepInSale": False}, is_mine=None)
 
         class Account:
             items = Items()
@@ -369,11 +370,54 @@ class TestAdapterItems(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls["prio"], (10.0, "1"))
         await c.publish_item("1", "free")
         self.assertEqual(calls["publish"], ("1", {"priority_statuses": ["free"]}))
-        await c.publish_item("1", "free", keep_in_sale=True)
-        self.assertEqual(calls["updates"], [("1", {"keepInSale": True})])
-        self.assertEqual(calls["publish"], ("1", {"priority_statuses": ["free"]}))
-        self.assertEqual((await c.get_item("1"))["status"], "APPROVED")
+        self.assertNotIn("updates", calls)
         self.assertEqual(calls["get"], {"item_id": "1"})
+
+    async def test_publish_rechecks_free_status_and_never_updates_keep_in_sale(self):
+        from core.connections import ClientValidationError
+        from playerok.client import PlayerokClient
+        from unittest.mock import AsyncMock
+
+        M = types.SimpleNamespace
+        item = M(id="1", name="Item", price=10, status="EXPIRED", user=M(id="me"),
+                 keep_in_sale=False, raw={"keepInSale": False})
+        free = M(id="free", type="DEFAULT", price=0, is_free=True, raw={"price": 0})
+        paid = M(id="paid", type="PREMIUM", price=50, is_free=False, raw={"price": 50})
+        items = M(get=AsyncMock(return_value=item), priority_statuses=AsyncMock(return_value=[free, paid]),
+                  update=AsyncMock(), publish=AsyncMock())
+        client = PlayerokClient(M(items=items, get_me=AsyncMock(return_value=M(id="me"))), None)
+        self.assertEqual(await client.free_priority_status("1", 99), "free")
+        items.priority_statuses.assert_awaited_once_with(10.0, item_id="1")
+        for keep in (True, False):
+            with self.assertRaises(ClientValidationError):
+                await client.publish_item("1", "paid", keep_in_sale=keep)
+        # SDK can return is_free=True even for missing, malformed or rounded prices.
+        for price in (None, False, "bad", 0.01, 50):
+            free.raw = {} if price is None else {"price": price}
+            with self.subTest(price=price), self.assertRaises(ClientValidationError):
+                await client.publish_item("1", "free")
+        free.raw = {"price": 0}
+        for statuses in ([], [paid], [free, free], [free, M(id="free", type="VIP")]):
+            items.priority_statuses.return_value = statuses
+            with self.assertRaises(ClientValidationError):
+                await client.publish_item("1", "free")
+        items.priority_statuses.return_value = [free]
+        for raw in ({}, {"keepInSale": True}, {"keepInSale": 0}):
+            item.raw = raw
+            with self.assertRaises(ClientValidationError):
+                await client.publish_item("1", "free")
+        item.raw = {"keepInSale": False}
+        for field, value in (("id", "other"), ("price", None), ("status", "DRAFT"), ("status", "APPROVED")):
+            previous = getattr(item, field)
+            setattr(item, field, value)
+            with self.assertRaises(ClientValidationError):
+                await client.publish_item("1", "free")
+            setattr(item, field, previous)
+        items.update.assert_not_awaited()
+        items.publish.assert_not_awaited()
+        await client.publish_item("1", "free")
+        items.publish.assert_awaited_once_with("1", priority_statuses=["free"])
+        items.update.assert_not_awaited()
 
 
 if __name__ == "__main__":

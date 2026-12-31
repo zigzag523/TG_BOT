@@ -9,6 +9,7 @@ import json
 
 from ..models import Deal
 from core.identifiers import normalize_buyer_id
+from core.deal_safety import explicit_payment_time
 from sales_stats import ALLOWED_TRANSITIONS
 from sales_stats import classify_status
 
@@ -51,7 +52,8 @@ class ScopeDealsMixin:
         name = " ".join(str(item_name or "").split())
         buyer = normalize_buyer_id(buyer_id)
         ts = self._now()
-        paid_source = _normalise_event_time(paid_at) if category in ("active", "success") else None
+        paid_moment = explicit_payment_time({"paid_at": paid_at}) if category in ("active", "success") else None
+        paid_source = iso(paid_moment) if paid_moment is not None else None
         # Без доказанного timestamp оплаты не подставляем время импорта/создания:
         # такой оплата неизвестна и не попадает в дедлайны/доход.
         paid_verified = bool(paid_source)
@@ -67,7 +69,7 @@ class ScopeDealsMixin:
         with self._db.tx() as c:
             row = c.execute(
                 "SELECT id, status, category, item_id, item_name, price, transaction_fee, amount_basis, "
-                "paid_at, paid_at_verified, success_at, refund_at, cancel_at, buyer_id "
+                "paid_at, paid_at_verified, paid_at_source, success_at, refund_at, cancel_at, buyer_id "
                 "FROM deals WHERE user_id = ? AND playerok_deal_id = ? AND (? IS NULL OR connection_id = ?)",
                 (self.user_id, deal_key, *self._cxp),
             ).fetchone()
@@ -97,7 +99,7 @@ class ScopeDealsMixin:
             if category == current or (category == "success" and current == "refund"):
                 # Историческая синхронизация корректирует время события из API, а не время импорта.
                 paid_value = paid_source
-                better_paid = bool(paid_value and (not row["paid_at"] or not row["paid_at_verified"] or paid_value < row["paid_at"]))
+                better_paid = bool(paid_value and (not row["paid_at"] or not row["paid_at_verified"] or row["paid_at_source"] != "explicit_paid_at" or paid_value < row["paid_at"]))
                 better_success = bool(success_source and success_source != row["success_at"])
                 better_name = bool(name and not row["item_name"])
                 better_price = (row["price"] is None and value is not None) or better_finance or better_basis
@@ -122,6 +124,7 @@ class ScopeDealsMixin:
                         "status = CASE WHEN ? THEN ? ELSE status END, "
                         "paid_at = CASE WHEN ? THEN ? ELSE paid_at END, "
                         "paid_at_verified = CASE WHEN ? THEN 1 ELSE paid_at_verified END, "
+                        "paid_at_source = CASE WHEN ? THEN 'explicit_paid_at' ELSE paid_at_source END, "
                         "success_at = CASE WHEN ? THEN ? ELSE success_at END, "
                         "refund_at = CASE WHEN ? THEN ? ELSE refund_at END, "
                         "cancel_at = CASE WHEN ? THEN ? ELSE cancel_at END, "
@@ -131,7 +134,7 @@ class ScopeDealsMixin:
                         "buyer_id = CASE WHEN buyer_id IS NULL OR buyer_id = '' THEN ? ELSE buyer_id END, updated_at = ? "
                         "WHERE user_id = ? AND id = ?",
                         (int(better_status), str(status).strip().upper(), int(better_paid), paid_value,
-                         int(better_paid), int(better_success), success_source,
+                         int(better_paid), int(better_paid), int(better_success), success_source,
                          int(replace_refund), refund, int(replace_cancel), cancel,
                          int(better_name), name, value, item_id, buyer, ts, self.user_id, row["id"]),
                     )
@@ -151,25 +154,26 @@ class ScopeDealsMixin:
             if row is None:
                 inserted = c.execute(
                     "INSERT INTO deals(user_id, playerok_deal_id, item_id, item_name, status, category, price, "
-                    "paid_at, success_at, refund_at, cancel_at, created_at, updated_at, connection_id, buyer_id, paid_at_verified, transaction_fee, amount_basis) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "paid_at, success_at, refund_at, cancel_at, created_at, updated_at, connection_id, buyer_id, paid_at_verified, paid_at_source, transaction_fee, amount_basis) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (self.user_id, deal_key, item_id, name, raw_status, category, value,
-                     paid_source, success, refund, cancel, ts, ts, self.connection_id, buyer, int(paid_verified), fee, basis))
+                     paid_source, success, refund, cancel, ts, ts, self.connection_id, buyer, int(paid_verified), "explicit_paid_at" if paid_verified else None, fee, basis))
                 if capture:
                     self._capture_sale_cost(c, inserted.lastrowid, item_id, confirmed_at)
                 return "new"
             c.execute(
                 "UPDATE deals SET status = ?, category = ?, "
                 "paid_at = CASE WHEN ? IS NULL THEN paid_at "
-                "WHEN paid_at IS NULL OR paid_at_verified = 0 OR ? < paid_at THEN ? ELSE paid_at END, "
+                "WHEN paid_at IS NULL OR paid_at_verified = 0 OR paid_at_source IS NULL OR ? < paid_at THEN ? ELSE paid_at END, "
                 "paid_at_verified = CASE WHEN ? THEN 1 ELSE paid_at_verified END, "
+                "paid_at_source = CASE WHEN ? THEN 'explicit_paid_at' ELSE paid_at_source END, "
                 "success_at = COALESCE(?, success_at), refund_at = COALESCE(?, refund_at), "
                 "cancel_at = COALESCE(?, cancel_at), item_name = CASE WHEN item_name = '' THEN ? ELSE item_name END, "
                 "price = COALESCE(price, ?), "
                 "item_id = CASE WHEN item_id IS NULL OR item_id = '' THEN ? ELSE item_id END, "
                 "buyer_id = CASE WHEN buyer_id IS NULL OR buyer_id = '' THEN ? ELSE buyer_id END, updated_at = ? "
                 "WHERE user_id = ? AND id = ?",
-                (raw_status, category, paid_source, paid_source, paid_source, int(paid_verified), success, refund, cancel, name, value, item_id, buyer, ts,
+                (raw_status, category, paid_source, paid_source, paid_source, int(paid_verified), int(paid_verified), success, refund, cancel, name, value, item_id, buyer, ts,
                  self.user_id, row["id"]))
             update_finance()
             if capture:
@@ -520,7 +524,8 @@ class ScopeDealsMixin:
         safe_limit = max(1, min(int(limit), 500))
         with self._db.tx(write=False) as c:
             rows = c.execute(
-                "SELECT playerok_deal_id,item_name,price,paid_at,paid_at_verified,status "
+                "SELECT playerok_deal_id,item_name,price,paid_at, "
+                "CASE WHEN paid_at_source='explicit_paid_at' THEN paid_at_verified ELSE 0 END AS paid_at_verified,status "
                 "FROM deals WHERE user_id=? AND (? IS NULL OR connection_id=?) "
                 "AND category='active' AND status='PAID' ORDER BY paid_at ASC,id ASC LIMIT ?",
                 (self.user_id, *self._cxp, safe_limit),
@@ -534,7 +539,7 @@ class ScopeDealsMixin:
                               "WHERE user_id = ? AND (? IS NULL OR connection_id = ?) AND success_at >= ? AND success_at < ?", (self.user_id, *self._cxp, start, end)).fetchone()
             elif column == "paid_at":     # только ещё не подтверждённые
                 r = c.execute("SELECT COUNT(*) n, COALESCE(SUM(price), 0) t, COALESCE(SUM(price IS NULL), 0) z FROM deals "
-                              "WHERE user_id = ? AND (? IS NULL OR connection_id = ?) AND category = 'active' AND paid_at >= ? AND paid_at < ?",
+                              "WHERE user_id = ? AND (? IS NULL OR connection_id = ?) AND category = 'active' AND paid_at_verified=1 AND paid_at_source='explicit_paid_at' AND paid_at >= ? AND paid_at < ?",
                               (self.user_id, *self._cxp, start, end)).fetchone()
             elif column == "refund_at":
                 r = c.execute("SELECT COUNT(*) n, COALESCE(SUM(price), 0) t, COALESCE(SUM(price IS NULL), 0) z FROM deals "
@@ -559,7 +564,8 @@ class ScopeDealsMixin:
                 "COALESCE(SUM(price IS NULL),0) AS missing_price, "
                 "COALESCE(SUM(CASE WHEN category='refund' THEN refund_at IS NULL "
                 "WHEN category='cancelled' THEN cancel_at IS NULL "
-                "WHEN category='success' THEN success_at IS NULL ELSE 0 END),0) AS missing_time "
+                "WHEN category='success' THEN success_at IS NULL WHEN category='active' THEN "
+                "(paid_at IS NULL OR paid_at_verified!=1 OR paid_at_source IS NULL) ELSE 0 END),0) AS missing_time "
                 "FROM deals WHERE user_id=? AND (? IS NULL OR connection_id=?) AND category=?",
                 (self.user_id, *self._cxp, category),
             ).fetchone()
@@ -645,11 +651,14 @@ class ScopeDealsMixin:
         with self._db.tx(write=False) as c:
             rows = c.execute(
                 "SELECT d.playerok_deal_id,d.item_id,d.item_name,d.status,d.category,d.price,"
-                "d.paid_at,d.success_at,d.refund_at,d.cancel_at,p.cost_price,p.profit,d.transaction_fee,d.amount_basis "
+                "CASE WHEN d.paid_at_verified=1 AND d.paid_at_source='explicit_paid_at' THEN d.paid_at END AS paid_at, "
+                "d.success_at,d.refund_at,d.cancel_at,p.cost_price,p.profit,d.transaction_fee,d.amount_basis "
                 "FROM deals d LEFT JOIN profit_records p ON p.user_id=d.user_id AND p.deal_id=d.id "
-                "WHERE d.user_id=? AND (? IS NULL OR d.connection_id = ?) AND ((d.paid_at>=? AND d.paid_at<?) OR (d.success_at>=? AND d.success_at<?) "
+                "WHERE d.user_id=? AND (? IS NULL OR d.connection_id = ?) AND ((d.paid_at_verified=1 AND "
+                "d.paid_at_source='explicit_paid_at' AND d.paid_at>=? AND d.paid_at<?) OR (d.success_at>=? AND d.success_at<?) "
                 "OR (d.refund_at>=? AND d.refund_at<?) OR (d.cancel_at>=? AND d.cancel_at<?)) "
-                "ORDER BY COALESCE(d.success_at,d.paid_at,d.refund_at,d.cancel_at),d.id",
+                "ORDER BY COALESCE(d.success_at,CASE WHEN d.paid_at_verified=1 AND "
+                "d.paid_at_source='explicit_paid_at' THEN d.paid_at END,d.refund_at,d.cancel_at),d.id",
                 (self.user_id, *self._cxp,start,end,start,end,start,end,start,end)).fetchall()
             return [dict(row) for row in rows]
 

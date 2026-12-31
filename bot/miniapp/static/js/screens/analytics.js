@@ -3,8 +3,8 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { api, beginRead, date, esc, metric, money, number, pageHeader, showError, state, statusName, timestamp, view } from "../core.js?v=144";
-import { enhancePeriodSelect } from "../studio.js?v=147";
-import { downloadFinanceCsv } from "./operations.js?v=147";
+import { enhancePeriodSelect } from "../studio.js?v=148";
+import { downloadFinanceCsv } from "./operations.js?v=148";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 const failedNote = "Неудачные сделки (FAILED) учитываются отдельно от возвратов. Их стоимость не входит в выручку. Если даты завершения нет, для истории используется дата обновления сделки.";

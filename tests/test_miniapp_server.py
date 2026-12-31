@@ -432,8 +432,8 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
         self.assertIn("styles.css?v=150", body)
-        self.assertIn('type="module" src="/static/app.js?v=176"', body)
-        self.assertIn("app.js?v=176", body)
+        self.assertIn('type="module" src="/static/app.js?v=179"', body)
+        self.assertIn("app.js?v=179", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
 
@@ -834,20 +834,21 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("chat_send_image", 777, "chat-a", b"\x89PNG\r\n\x1a\nmock-png-data",
                        "image/png", "Проверьте скриншот", "0123456789abcdef"), self.service.calls)
 
-    async def test_promotion_purchase_requires_same_origin_and_uses_verified_identity(self):
+    async def test_promotion_purchase_requires_same_origin_and_blocks_success_replay(self):
         signed = {"Authorization": "tma " + signed_init_data(777)}
         payload = {"confirmation_token": "f" * 32, "request_id": "a" * 32}
         denied = await self.client.post("/api/items/item-1/promotion/purchase", headers=signed, json=payload)
         self.assertEqual(denied.status, 403)
         self.assertFalse(any(call[0] == "promotion_purchase" for call in self.service.calls))
         origin = str(self.client.make_url("/").origin())
-        accepted = await self.client.post("/api/items/item-1/promotion/purchase",
-                                          headers={**signed, "Origin": origin}, json=payload)
-        self.assertEqual(accepted.status, 202)
-        job = await accepted.json()
-        self.assertTrue(job.get("job_id"))
-        self.assertEqual(self.service.calls[-1],
-                         ("promotion_purchase", 777, "item-1", "f" * 32, "a" * 32))
+        with patch.object(MiniAppJobManager, "start", return_value={"status": "succeeded", "job_id": "old"}) as start:
+            blocked = await self.client.post("/api/items/item-1/promotion/purchase",
+                                             headers={**signed, "Origin": origin}, json=payload)
+        start.assert_not_called()
+        self.assertEqual(blocked.status, 409)
+        body = await blocked.json()
+        self.assertFalse(body["purchase_available"])
+        self.assertNotIn("job_id", body)
         injected = await self.client.post("/api/items/item-1/promotion/purchase",
                                           headers={**signed, "Origin": origin},
                                           json={**payload, "telegram_id": 999})
@@ -1053,18 +1054,14 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
 
         confirm_payload = {"confirmation_token": "a" * 32, "priority_status_id": "premium",
                            "request_id": "r" * 32}
-        confirm = await self.client.post("/api/items/promotion/bulk/confirm",
-            headers={**signed, "Origin": origin}, json=confirm_payload)
-        self.assertEqual(confirm.status, 202)
-        job_id = (await confirm.json())["job_id"]
-        for _ in range(20):
-            status = await self.client.get(f"/api/jobs/{job_id}", headers=signed)
-            body = await status.json()
-            if body.get("status") != "running":
-                break
-            await asyncio.sleep(0.01)
-        self.assertEqual(body["status"], "succeeded")
-        self.assertIn(("bulk_promotion_confirm", 777, "a" * 32, "premium", "r" * 32), self.service.calls)
+        with patch.object(MiniAppJobManager, "start", return_value={"status": "succeeded", "job_id": "old"}) as start:
+            blocked = await self.client.post("/api/items/promotion/bulk/confirm",
+                                             headers={**signed, "Origin": origin}, json=confirm_payload)
+        start.assert_not_called()
+        self.assertEqual(blocked.status, 409)
+        body = await blocked.json()
+        self.assertFalse(body["purchase_available"])
+        self.assertNotIn("job_id", body)
 
     async def test_delivery_template_endpoints_require_origin_and_exact_payload(self):
         origin = str(self.client.make_url("/").origin())

@@ -63,10 +63,12 @@ CLAIMABLE = """
 ) AND """ + SOURCE_PROVEN
 
 
-def recover_verified_pending(c, user_id, connection_id, now, cutoff):
+def recover_verified_pending(c, user_id, connection_id, now, cutoff, actor_telegram_id=None):
     return c.execute(
         "UPDATE customer_deliveries AS d SET status='failed',error='interrupted_before_send',"
         "updated_at=?,next_attempt_at=NULL WHERE d.user_id=? AND d.connection_id=? "
-        "AND d.status='pending' AND d.updated_at<? AND " + CLAIMABLE,
-        (now, user_id, connection_id, cutoff),
+        "AND d.status='pending' AND d.updated_at<? "
+        "AND (? IS NULL OR EXISTS (SELECT 1 FROM customer_delivery_bindings b "
+        "WHERE b.delivery_id=d.id AND b.actor_telegram_id=?)) AND " + CLAIMABLE,
+        (now, user_id, connection_id, cutoff, actor_telegram_id, actor_telegram_id),
     ).rowcount

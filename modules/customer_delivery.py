@@ -18,8 +18,7 @@ from core.secret_store import SecretStoreError
 from core.stock_identity import StockBatch, StockImportError
 from playerok.ports import PlayerokWritePort
 from database.models import Connection
-from database.repositories.delivery_queue import DeliveryBindingChanged
-from database.repository import DeliveryStockEmpty, DeliveryTemplateChanged, iso
+from database.repository import DeliveryBindingChanged, DeliveryStockEmpty, DeliveryTemplateChanged, iso
 
 DEFAULT_TEMPLATE = "*"          # общий шаблон: для товаров без собственного
 NAME_PREFIX = "name:"           # правило по названию: ключ «name:часть названия» (нижний регистр)
@@ -409,10 +408,10 @@ class CustomerDelivery:
             return "needs_review"
         if requires_manual_delivery(fresh):
             return "needs_review"
-        if ((fresh.get("id") and str(fresh["id"]) != deal_id)
+        if (str(fresh.get("id") or "") != deal_id
                 or fresh.get("direction") != "OUT" or fresh.get("status") not in ("PAID", "SENT")
                 or str(fresh.get("item_id") or "") != item_id
-                or (fresh.get("chat_id") and str(fresh["chat_id"]) != chat_id)):
+                or str(fresh.get("chat_id") or "") != chat_id):
             return "stale"
         try:
             delivery_id, created = await asyncio.to_thread(
@@ -521,7 +520,8 @@ class CustomerDelivery:
         # Interrupted sends remain unknown even when the cache was lost.
         interrupted = await asyncio.to_thread(
             ctx.scope.recover_stale_customer_sending, cutoff,
-            guard=lambda: binding is not None and self._binding_current(ctx, client, binding))
+            guard=lambda: binding is not None and self._binding_current(ctx, client, binding),
+            actor_telegram_id=ctx.telegram_id)
         sent = await self.retry_failed(ctx, client) if binding is not None else 0
         return {"interrupted": interrupted, "sent": sent}
 
@@ -536,7 +536,7 @@ class CustomerDelivery:
             return 0
         guard = partial(self._binding_current, ctx, client, binding)
         ids = await asyncio.to_thread(self.repo.due_customer_deliveries, ctx.user_id, MAX_ATTEMPTS,
-                                      ctx.scope.connection_id)
+                                      ctx.scope.connection_id, actor_telegram_id=ctx.telegram_id)
         count = 0
         for delivery_id in ids:
             attempt_id = await asyncio.to_thread(ctx.scope.operation_attempt_begin,

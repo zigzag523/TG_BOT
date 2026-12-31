@@ -163,13 +163,13 @@ class ScopeRecoveryMixin:
                         out.append(dict(fresh))
         return out
 
-    def recover_stale_customer_sending(self, older_than: str, *, guard=None) -> int:
+    def recover_stale_customer_sending(self, older_than: str, *, guard=None, actor_telegram_id: int | None = None) -> int:
         """Повторяем только проверенные pending. Прерванные sending переходят в unknown."""
         now = self._now()
         with self._db.tx() as c:
             pending_count = 0
             if guard is None or guard():
-                pending_count = recover_verified_pending(c, self.user_id, self.connection_id, now, older_than)
+                pending_count = recover_verified_pending(c, self.user_id, self.connection_id, now, older_than, actor_telegram_id)
 
             # sending может означать, что API уже принял сообщение. Повтор запрещён.
             sending_rows = c.execute(

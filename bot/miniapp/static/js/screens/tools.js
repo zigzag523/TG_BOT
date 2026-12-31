@@ -5,7 +5,7 @@
 import { api, beginRead, esc, money, number, pageHeader, state, view } from "../core.js?v=144";
 import { calculatePremium, checkComplianceText, loadDealDeadlines, loadSalesHeatmap, loadSellerReviews } from "./wallet.js?v=150";
 
-import { enhancePeriodSelect } from "../studio.js?v=147";
+import { enhancePeriodSelect } from "../studio.js?v=148";
 import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=3";
 import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=1";
 import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=1";

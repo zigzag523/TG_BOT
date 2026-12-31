@@ -10,14 +10,11 @@ from ..models import Plan
 
 from .delivery_proof import BINDING_PROVEN, CLAIMABLE, SOURCE_PROVEN
 from .support import (
+    DeliveryBindingChanged,
     DeliveryStockEmpty,
     DeliveryTemplateChanged,
     redact,
 )
-
-
-class DeliveryBindingChanged(Exception):
-    """The incoming delivery lost its original authorization or store."""
 
 
 class RepositoryDeliveryMixin:
@@ -210,14 +207,16 @@ class RepositoryDeliveryMixin:
                              "WHERE status='sending' AND updated_at < ?", (older_than,)).rowcount
 
     def due_customer_deliveries(self, user_id: int, max_attempts: int = 5,
-                                connection_id: int | None = None) -> list[int]:
+                                connection_id: int | None = None, *, actor_telegram_id: int | None = None) -> list[int]:
         now = self.now_iso()
         with self.db.tx(write=False) as c:
             rows = c.execute(
                 "SELECT d.id FROM customer_deliveries d WHERE d.user_id=? AND d.status='failed' AND d.attempts < ? "
                 "AND d.connection_id=? AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?) "
+                "AND (? IS NULL OR EXISTS (SELECT 1 FROM customer_delivery_bindings b "
+                "WHERE b.delivery_id=d.id AND b.actor_telegram_id=?)) "
                 "AND " + CLAIMABLE + " ORDER BY d.id",
-                (user_id, max_attempts, connection_id, now),
+                (user_id, max_attempts, connection_id, now, actor_telegram_id, actor_telegram_id),
             ).fetchall()
             return [int(row["id"]) for row in rows]
 
