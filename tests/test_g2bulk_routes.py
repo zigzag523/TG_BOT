@@ -93,9 +93,21 @@ class G2BulkRoutes(Base):
         game = self.game("pubg")
         item = game["catalogues"][0]
         prefix = "60 UC " + " " * 200
+        for names in ((prefix + "A", prefix + "B"), ("60 UC", "60  UC"), (prefix + "A",)):
+            game["catalogues"] = [dict(item, name=name, amount=price)
+                                  for name, price in zip(names, ("0.85", "0.72"))]
+            result = self.compare(game)
+            self.assertFalse(result["standalone_offers"])
+            rows = result["unmatched"]["G2Bulk"]
+            self.assertEqual([row["price"] for row in rows], ["0.85", "0.72"][:len(names)])
+            self.assertEqual(len({row["source_id"] for row in rows}), len(names))
+            self.assertTrue(all(row["preview"] and not row.get("link_ref") for row in rows))
+        self.peer()
         game["catalogues"] = [dict(item, name=prefix + suffix) for suffix in ("A", "B")]
-        offers = self.compare(game)["standalone_offers"]
-        self.assertEqual(len({r["link_ref"] for r in offers}), 2)
+        result = self.compare(game)
+        self.assertFalse(any(g["identity_confirmed"] for g in result["groups"]))
+        self.assertEqual(len(result["unmatched"]["G2Bulk"]), 2)
+        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {})
         for entries in [(self.game("pubg"), self.game("pubg", amount="0.76")), (self.game(None),)]:
             self.assertFalse(self.compare(*entries)["standalone_offers"])
 

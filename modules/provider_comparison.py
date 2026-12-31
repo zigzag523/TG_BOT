@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import Counter
 import hashlib
 import json
+import unicodedata
 import re
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
@@ -427,6 +428,9 @@ def _catalog_freshness(raw_timestamp: Any, *, max_age_minutes: int = 30) -> tupl
     return age_minutes <= max_age_minutes, age_minutes
 
 
+_TITLE_LIMIT = 180
+
+
 def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provider: str,
                game_value: Any, title: Any, price_row: dict[str, Any], default_currency: str | None,
                region_text: str = "", delivery_value: Any = None, delivery_context: str = "",
@@ -498,7 +502,7 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
     out.append({
         "provider": provider, "game": game, **identity,
         "platform": str(price_row.get("platform") or price_row.get("platformCode") or "").strip().lower() or None,
-        "title": str(title or "")[:180], "price": format(price, "f"), "currency": currency,
+        "title": str(title or "")[:_TITLE_LIMIT], "price": format(price, "f"), "currency": currency,
         "region": region, "delivery": delivery,
         "raw_delivery": str((delivery_value if raw_delivery_value is None else raw_delivery_value) or "")[:80],
         "delivery_evidence": str(delivery_evidence or "")[:120],
@@ -1221,7 +1225,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         diag["categories"] += sum(1 for row in categories if isinstance(row, dict)
                                    and normalize_game(row.get("title") or row.get("name")) == selected_game)
     games = payload.get("games", [])
-    topup_counts = Counter()
+    visible_routes = {}
+    ambiguous_routes = {""}
     for game_entry in games if isinstance(games, list) else []:
         if not isinstance(game_entry, dict):
             continue
@@ -1244,7 +1249,17 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
             diag["raw_offers"] += 1
             code = game_entry.get("code")
             route = _g2bulk_topup_id(code, item.get("name"))
-            topup_counts[route] += 1
+            title = _first_text(item, "name", "title", "sku", "code")
+            if route:
+                # The seller sees the game code and shortened title, never the
+                # full route hash. Count collisions before filtering by price.
+                label = unicodedata.normalize("NFKC", title[:_TITLE_LIMIT])
+                visible = (code, " ".join(label.split()).casefold())
+                if visible in visible_routes:
+                    ambiguous_routes.update((route, visible_routes[visible]))
+                visible_routes[visible] = route
+                if len(title) > _TITLE_LIMIT:
+                    ambiguous_routes.add(route)
             item_currency = item.get("currency") or game_currency
             currency_assumed = False
             if not item_currency and currency_override:
@@ -1267,7 +1282,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
             ) if value)
             before = len(candidates)
             _candidate(candidates, diag, provider="G2Bulk", game_value=game_value,
-                       title=_first_text(item, "name", "title", "sku", "code"), price_row=price_row,
+                       title=title, price_row=price_row,
                        default_currency=None, region_text=item.get("region"),
                        delivery_value=item.get("deliveryType") or "direct_topup",
                        delivery_context=context, variant_text=item.get("variant") or "",
@@ -1291,11 +1306,6 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                     offer["region"] = None
             if len(candidates) > before and cached.get("sync_status") == "error":
                 candidates[-1].update(cache_fresh=False, preview=True, cache_refresh_failed=True)
-
-    # Fail closed even when one duplicate was filtered out for a missing price.
-    for offer in candidates:
-        if _g2bulk_topup(offer) and (not offer["source_id"] or topup_counts[offer["source_id"]] != 1):
-            offer.update(region=None, preview=True)
 
     public_products = payload.get("products", [])
     products_currency = payload.get("products_currency") or payload.get("currency")
@@ -1381,7 +1391,15 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         }
 
     selected_candidates = [row for row in candidates if row["game"] == selected_game]
-    groups, single_source_groups, incompatible_pairs = _build_pairs(selected_candidates)
+    # Keep indistinguishable routes in unmatched prices only. They must not
+    # consume a peer, receive a link or replace a selectable offer.
+    pair_candidates = []
+    for offer in selected_candidates:
+        if _g2bulk_topup(offer) and offer["source_id"] in ambiguous_routes:
+            offer.update(region=None, preview=True)
+        else:
+            pair_candidates.append(offer)
+    groups, single_source_groups, incompatible_pairs = _build_pairs(pair_candidates)
     # The same opaque ID identifies a SKU with or without a comparison peer.
     # No price, client-supplied URL, or guessed currency is part of the identity.
     def link_ref(offer):
@@ -1455,7 +1473,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                     "preview": bool(row.get("preview"))} if provider == PARTNERS["gamesdrop"] else
                                    {"reason": "Нет подтверждённой пары или не проверены условия цены."}),
                                 **({"topup_info": row["topup_info"], "catalog_id": row["catalog_id"],
-                                    "catalog_family": "topups"} if _g2bulk_topup(row) else {}),
+                                    "catalog_family": "topups", "preview": bool(row.get("preview"))}
+                                   if _g2bulk_topup(row) else {}),
                                 "region": row["region"], "delivery": row["delivery"]}
                                for row in unpaired[:40]]
 
