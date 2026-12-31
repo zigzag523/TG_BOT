@@ -303,6 +303,8 @@ export async function loadSalesHeatmap(period) {
 // One pagination session per mounted review panel; at most 3 automatic
 // extra pages per refresh, with visible manual continuation and no replay.
 const reviewSessions = new WeakMap();
+const validReviewRating = value => typeof value === "number" && Number.isFinite(value) && value >= 1 && value <= 5;
+const reviewRatingFormat = new Intl.NumberFormat("ru-RU", {maximumFractionDigits: 2});
 
 export function reviewPageProgress(session, page, cursor) {
   const unique = new Map(session.items.map(row => [row.id, row]));
@@ -310,33 +312,38 @@ export function reviewPageProgress(session, page, cursor) {
     if (row?.id && (row.status == null || row.status === "APPROVED")) unique.set(row.id,row);
   }
   session.items = Array.from(unique.values());
-  const next = typeof page.end_cursor === "string" && page.end_cursor ? page.end_cursor : null;
+  const next = typeof page.end_cursor === "string" && page.end_cursor.trim() && page.end_cursor.length <= 512
+    ? page.end_cursor : null;
   if (cursor) session.seen.add(cursor);
-  session.hasNext = Boolean(page.has_next && next && !session.seen.has(next));
+  // A saved first page may contain an obsolete upstream cursor. Only explicit
+  // local-cache offsets are safe to continue from a stale response.
+  const stale = Boolean(session.stale || page.stale);
+  const safeCursor = next && (!stale || (/^local-cache:[0-9]{1,7}$/.test(next) && Number(next.slice(12)) <= 1_000_000));
+  session.hasNext = page.has_next === true && Boolean(safeCursor && !session.seen.has(next));
   session.cursor = session.hasNext ? next : null;
-  session.stalled = Boolean(page.has_next && !session.hasNext);
+  session.stalled = (page.has_next === true && !session.hasNext) || typeof page.has_next !== "boolean";
   session.total = Number.isInteger(page.total) && page.total >= 0 ? page.total : session.total;
   session.stale ||= Boolean(page.stale);
   if (page.warning) session.warning = page.warning;
   if (page.sync_status) session.syncStatus = page.sync_status;
-  const ratings = session.items.map(row => row.rating).filter(value =>
-    typeof value === "number" && Number.isFinite(value) && value >= 1 && value <= 5);
+  const ratings = session.items.map(row => row.rating).filter(validReviewRating);
+  session.ratingCount = ratings.length;
   session.average = ratings.length ? Math.round(ratings.reduce((sum,value)=>sum+value,0)/ratings.length*100)/100 : null;
 }
 
 function paintSellerReviews(box, session, error = null) {
-  const rows = session.items.map(review => `<article class="chat-message"><div class="metric-row"><strong>${review.rating == null ? "Без оценки" : esc(String(review.rating)) + " / 5 ★"}</strong><span class="muted">${esc(date(review.created_at))}</span></div><div>${esc(review.text || "Отзыв без текста")}</div><div class="muted">${esc(review.item_name || "Товар не указан")} · ${esc(review.buyer_username || "Покупатель")}</div></article>`).join("");
+  const rows = session.items.map(review => `<article class="chat-message"><div class="metric-row"><strong>${validReviewRating(review.rating) ? reviewRatingFormat.format(review.rating) + " / 5 ★" : "Без оценки"}</strong><span class="muted">${esc(date(review.created_at))}</span></div><div>${esc(review.text || "Отзыв без текста")}</div><div class="muted">${esc(review.item_name || "Товар не указан")} · ${esc(review.buyer_username || "Покупатель")}</div></article>`).join("");
   const more = session.hasNext;
   box.innerHTML = `${session.stale ? `<div class="muted">${esc(session.warning || "Показаны сохранённые отзывы; обновление API временно недоступно.")}</div>` : ""}
     ${session.syncStatus?.synced_at ? `<div class="muted">Последняя локальная синхронизация: ${esc(timestamp(session.syncStatus.synced_at))}</div>` : ""}
-    <div class="kpi-grid">${metric("Загружено опубликованных", number(session.items.length))}${metric("Средняя оценка загруженных", session.average == null ? "—" : `${number(session.average)} / 5`)}</div>
+    ${session.accessDenied ? "" : `<div class="kpi-grid">${metric("Загружено опубликованных", number(session.items.length))}${metric("Средняя оценка загруженных", session.average == null ? "—" : `${reviewRatingFormat.format(session.average)} / 5`)}</div><div class="muted">Оценок: ${number(session.ratingCount ?? 0)} из ${number(session.items.length)} загруженных отзывов.</div>`}
     ${session.total != null ? `<div class="muted">Playerok сообщает записей: ${number(session.total)}. Показываем только опубликованные отзывы.</div>` : ""}
-    ${more ? `<div class="muted">История отзывов неполная. Можно продолжить загрузку.</div>` : ""}
-    ${rows || `<div class="empty-state">${more ? "В загруженных записях нет опубликованных отзывов." : "Нет доступных опубликованных отзывов."}</div>`}
+    ${more || session.stalled ? `<div class="muted">История отзывов неполная. ${more ? "Можно продолжить загрузку." : "Учтены только доступные записи."}</div>` : ""}
+    ${rows || `<div class="empty-state">${session.accessDenied ? "Отзывы недоступны." : error ? "Не удалось загрузить отзывы." : more || session.stalled ? "В загруженных записях нет опубликованных отзывов." : "Нет доступных опубликованных отзывов."}</div>`}
     ${error ? `<div class="error-panel">${esc(error.message)}${isTransientHttpError(error) ? " Повторите запрос позже." : ""}</div>` : ""}
     ${session.stalled ? '<div class="muted">Playerok не продвинул историю отзывов. Показаны доступные записи.</div>' : ""}
     ${more ? `<button id="seller-reviews-more" class="btn btn-quiet" ${session.loading ? "disabled" : ""}>${session.loading ? "Загружаем ещё…" : "Загрузить ещё"}</button>` : ""}
-    ${error && !more ? '<button id="seller-reviews-retry" class="btn btn-quiet">Повторить загрузку</button>' : ""}`;
+    ${error && !more && !session.accessDenied ? '<button id="seller-reviews-retry" class="btn btn-quiet">Повторить загрузку</button>' : ""}`;
   box.querySelector("#seller-reviews-more")?.addEventListener("click", () => loadSellerReviews(true));
   box.querySelector("#seller-reviews-retry")?.addEventListener("click", () => loadSellerReviews(false));
 }
@@ -376,6 +383,28 @@ export async function loadSellerReviews(append = false) {
   } catch (error) {
     if (!current() || reviewSessions.get(box) !== session) return;
     failed = error;
+    if ([401, 403, 429].includes(error.status)) {
+      session.hasNext = false;
+      session.cursor = null;
+      session.autoRemaining = 0;
+      state.sellerReviewsCursor = null;
+      state.sellerReviewsHasNext = false;
+      if (error.status === 401 || error.status === 403) {
+        // As in Wallet, a permission failure invalidates previously shown data.
+        session.accessDenied = true;
+        session.items = [];
+        session.average = null;
+        session.ratingCount = 0;
+        session.total = null;
+        session.stale = false;
+        session.warning = null;
+        session.syncStatus = null;
+        session.stalled = false;
+        state.sellerReviews = [];
+      } else {
+        session.stalled = true;
+      }
+    }
   } finally {
     session.loading = false;
   }

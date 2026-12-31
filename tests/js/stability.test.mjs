@@ -830,3 +830,82 @@ test("multi store inbox displays same chat ID separately, unknown counts and par
   assert.doesNotMatch(filtered,new RegExp(id));assert.match(filtered,/Неизвестные счётчики исключены/);
   assert.equal(multiInbox.multiStoreInboxCard({multi_store_inbox_available:false,connections:[]}),"");
 });
+
+test("seller reviews preserve fractional rating and count only valid published ratings", async () => {
+  setup(); displayPrefs.setLowData(true);
+  try {
+    const load = wallet.loadSellerReviews();
+    resolve("/api/seller/reviews", {items:[
+      {id:"a", rating:5, status:"APPROVED"},
+      {id:"b", rating:4, status:"APPROVED"},
+      {id:"unknown", rating:9, status:"APPROVED"},
+      {id:"hidden", rating:1, status:"PENDING"}
+    ], has_next:false});
+    await load;
+    const html=byId("seller-reviews-content").innerHTML;
+    assert.match(html,/4,5 \/ 5/);
+    assert.match(html,/Оценок: 2/);
+    assert.match(html,/Без оценки/);
+    assert.doesNotMatch(html,/9 \/ 5/);
+  } finally { displayPrefs.setLowData(false); }
+});
+
+test("seller review continuation clears already-rendered history on access denial", async () => {
+  for (const status of [401,403]) {
+    setup(); displayPrefs.setLowData(true);
+    try {
+      const first=wallet.loadSellerReviews();
+      resolve("/api/seller/reviews",{items:[{id:"private",rating:5,text:"Старый отзыв"}],has_next:true,end_cursor:"next"});
+      await first;
+      const next=wallet.loadSellerReviews(true);
+      pending.shift().resolve({ok:false,status,json:async()=>({message:"Доступ закрыт"})});
+      await next;
+      const html=byId("seller-reviews-content").innerHTML;
+      assert.doesNotMatch(html,/Старый отзыв|seller-reviews-more/);
+      assert.match(html,/Доступ закрыт/);
+      assert.deepEqual(core.state.sellerReviews,[]);
+      assert.equal(core.state.sellerReviewsHasNext,false);
+    } finally { displayPrefs.setLowData(false); }
+  }
+});
+
+test("stale seller review snapshot never replays a live cursor; local cache can continue", async () => {
+  setup(); displayPrefs.setLowData(false);
+  const first=wallet.loadSellerReviews();
+  resolve("/api/seller/reviews",{items:[{id:"a",rating:4}],has_next:true,end_cursor:"old-live-cursor",stale:true});
+  await tick();
+  const extra=pending.length;
+  if(extra) resolve("/api/seller/reviews?cursor=old-live-cursor",reviewPage("b"));
+  await first;
+  assert.equal(extra,0);
+  assert.match(byId("seller-reviews-content").innerHTML,/История отзывов неполная/);
+
+  setup(); displayPrefs.setLowData(true);
+  try {
+    const cached=wallet.loadSellerReviews();
+    resolve("/api/seller/reviews",{items:[{id:"a",rating:4}],has_next:true,end_cursor:"local-cache:24",stale:true});
+    await cached;
+    assert.equal(core.state.sellerReviewsHasNext,true);
+    const more=wallet.loadSellerReviews(true);
+    resolve("/api/seller/reviews?cursor=local-cache%3A24",{items:[{id:"b",rating:5}],has_next:false,stale:true});
+    await more;
+    assert.deepEqual(core.state.sellerReviews.map(row=>row.id),["a","b"]);
+  } finally {displayPrefs.setLowData(false);}
+});
+
+test("seller reviews stop continuation and automatic reads after rate limiting", async () => {
+  setup(); displayPrefs.setLowData(false);
+  const first=wallet.loadSellerReviews();
+  resolve("/api/seller/reviews",{items:[{id:"a",rating:4}],has_next:true,end_cursor:"next"});
+  await tick();
+  assert.equal(pending[0].path,"/api/seller/reviews?cursor=next");
+  pending.shift().resolve({ok:false,status:429,json:async()=>({message:"Повторите позже"})});
+  await first;
+  assert.equal(pending.length,0);
+  assert.equal(core.state.sellerReviewsHasNext,false);
+  assert.deepEqual(core.state.sellerReviews.map(row=>row.id),["a"]);
+  const html=byId("seller-reviews-content").innerHTML;
+  assert.match(html,/История отзывов неполная/);
+  assert.match(html,/Повторите позже/);
+  assert.doesNotMatch(html,/seller-reviews-more/);
+});
