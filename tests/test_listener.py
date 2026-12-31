@@ -169,10 +169,10 @@ class TestListener(ListenerBase):
         self.factory.runs["tokA"] = [[paid]]
 
         await self.lm.start(self.ctx[A], self.cid[A])
-        self.assertTrue(await until(lambda: self.ctx[A].scope.has_event(
-            "auto_confirm_delivery_verified", "auto-confirmed")))
+        self.assertTrue(await until(lambda: bool(paid_reply.calls)))
         self.assertEqual(paid_reply.calls, ["auto-confirmed"])
         await asyncio.sleep(0.05)
+        self.assertFalse(self.ctx[A].scope.has_event("auto_confirm_delivery_verified", "auto-confirmed"))
         self.assertEqual(self.factory.clients["tokA"].deals["auto-confirmed"]["status"], "PAID")
         stored = self.ctx[A].scope.get_deal_by_playerok_id("auto-confirmed")
         self.assertEqual(stored.status, "PAID")

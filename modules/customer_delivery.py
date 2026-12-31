@@ -16,7 +16,7 @@ from core.deal_safety import QUANTITY_REVIEW, requires_manual_delivery
 from core.permissions import AccessDenied, Feature, PermissionService, UserContext
 from core.secret_store import SecretStoreError
 from core.stock_identity import StockBatch, StockImportError
-from playerok.ports import PlayerokWritePort
+from playerok.ports import PlayerokReadPort, PlayerokWritePort
 from database.models import Connection
 from database.repository import DeliveryBindingChanged, DeliveryStockEmpty, DeliveryTemplateChanged, iso
 
@@ -320,16 +320,17 @@ class CustomerDelivery:
             await self._after_consume(ctx, record["limited_template"], expected_ref=record["secret_ref"])
         return committed
 
-    def _cached(self, ctx: UserContext, store: Connection, client: PlayerokWritePort) -> bool:
+    def _cached(self, ctx: UserContext, store: Connection, client: PlayerokReadPort) -> bool:
         try:
             return self.manager.verified_cached_client(ctx, store) is client
         except ConnectionNotFound:
             return False
 
-    def _delivery_binding(self, ctx: UserContext, client: PlayerokWritePort) -> Connection | None:
+    def _delivery_binding(self, ctx: UserContext, client: PlayerokReadPort,
+                          feature: Feature = Feature.AUTO_DELIVERY) -> Connection | None:
         """Read-only even under the queue write lock. Never log the opaque reference."""
         try:
-            live = self.perms.authorize(ctx.telegram_id, Feature.AUTO_DELIVERY, audit=False)
+            live = self.perms.authorize(ctx.telegram_id, feature, audit=False)
         except AccessDenied:
             return None
         if ctx.scope.connection_id is None or ctx.scope.user_id != ctx.user_id:
@@ -347,10 +348,47 @@ class CustomerDelivery:
             return None
         return store if self._cached(bound, store, client) else None
 
-    def _binding_current(self, ctx: UserContext, client: PlayerokWritePort, binding: Connection) -> bool:
+    def _binding_current(self, ctx: UserContext, client: PlayerokReadPort, binding: Connection) -> bool:
         live = self._delivery_binding(ctx, client)
         return (live is not None and live.id == binding.id and live.playerok_account_id == binding.playerok_account_id
                 and live.credentials_ref == binding.credentials_ref)
+
+    def review_snapshot(self, ctx: UserContext, client: PlayerokReadPort) -> tuple[int, str, str] | None:
+        """Current review grant and exact cached connection, not a delivery receipt."""
+        binding = self._delivery_binding(ctx, client, Feature.AUTO_CONFIRM)
+        if (binding is None or ctx.scope.get_settings().get("auto_confirm_enabled") is not True
+                or not self._cached(ctx, binding, client)):
+            return None
+        return binding.id, binding.playerok_account_id, binding.credentials_ref
+
+    async def sent_for_review(self, ctx: UserContext, client: PlayerokReadPort, deal_id: str,
+                              item_id: str, chat_id: str | None) -> bool:
+        """Local evidence for a status read only. Never reconnect or read the payload."""
+        cid = ctx.scope.connection_id
+        if cid is None or ctx.scope.user_id != ctx.user_id or not deal_id or not item_id:
+            return False
+        ctx = ctx.for_connection(cid)
+        binding = await asyncio.to_thread(self._delivery_binding, ctx, client)
+        if not binding:
+            return False
+        if chat_id is None:  # A persisted Deal candidate has no chat field.
+            row = await asyncio.to_thread(self.repo.get_customer_delivery, ctx.user_id, deal_id, cid)
+            chat_id = row.get("chat_id") if row else None
+        if not chat_id:
+            return False
+
+        def guard() -> bool:
+            try:
+                live = self.perms.authorize(ctx.telegram_id, Feature.AUTO_CONFIRM, audit=False)
+            except AccessDenied:
+                return False
+            return ((live.user_id, live.telegram_id, live.team_role) == (ctx.user_id, ctx.telegram_id, ctx.team_role)
+                    and live.for_connection(cid).scope.get_settings().get("auto_confirm_enabled") is True
+                    and self._binding_current(ctx, client, binding))
+
+        current = await asyncio.to_thread(self.repo.customer_delivery_sent_current, ctx.user_id, cid,
+                                          deal_id, item_id, chat_id, guard=guard)
+        return current and self._cached(ctx, binding, client)
 
     async def handle(self, ctx: UserContext, client: PlayerokWritePort, deal: dict[str, Any]) -> str:
         self._require(ctx)

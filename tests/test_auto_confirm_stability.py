@@ -59,8 +59,8 @@ class AutoConfirmStabilityTests(Base, unittest.IsolatedAsyncioTestCase):
                                  mark_deal_sent=AsyncMock(), confirm_deal=AsyncMock())
         self.assertEqual(await self.service.handle(self.ctx, client, paid), "delivery_pending")
         self.ctx.scope.claim_event("auto_confirm_delivery_verified", paid["id"])
-        self.assertEqual(await self.service.handle(self.ctx, client, paid), "needs_review")
-        self.assertEqual(await self.service.handle_delivered(self.ctx, client, paid), "needs_review")
+        self.assertEqual(await self.service.handle(self.ctx, client, paid), "delivery_pending")
+        self.assertEqual(await self.service.handle_delivered(self.ctx, client, paid), "delivery_pending")
         client.mark_deal_sent.assert_not_awaited()
         client.confirm_deal.assert_not_awaited()
 

@@ -191,7 +191,7 @@ async def main() -> None:
     delivery = AutoDelivery(repo, secret_store, config, notify=notify)
     auto_replies = AutoReplies()
     customer_delivery = CustomerDelivery(secret_store, repo, notify=notify, perms=perms, manager=manager)
-    auto_confirm = AutoConfirm()
+    auto_confirm = AutoConfirm(customer_delivery)
     relist = RelistService(repo)
     pricing = PricingService(repo)
     recreate = RecreateService()
