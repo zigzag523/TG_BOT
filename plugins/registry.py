@@ -14,7 +14,14 @@ class ProviderSpec:
     public_read_only: bool = False
 
 
+COMPARISON_PROVIDERS = tuple(
+    ProviderSpec(key, title, "Цены только для чтения в сравнении поставщиков.",
+                 "digital_goods", ("catalog_read", "comparison"))
+    for key, title in (("ogpixelpay", "OGPixelPay"), ("shop2topup", "SHOP2TOPUP"), ("gamesdrop", "GamesDrop"))
+)
+
 PROVIDERS = (
+    *COMPARISON_PROVIDERS,
     ProviderSpec(
         "kosell_rentals",
         "KOSell Rentals",

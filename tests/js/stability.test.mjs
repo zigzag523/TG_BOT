@@ -12,7 +12,7 @@ globalThis.window={Telegram:{WebApp:{initData:"test",ready(){},expand(){},setHea
 let pending=[];
 globalThis.fetch=(path,opts)=>new Promise(resolve=>pending.push({path,opts,resolve}));
 const core=await import("../../bot/miniapp/static/js/core.js?v=191");
-const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
+const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=199");
 const items=await import("../../bot/miniapp/static/js/screens/items.js?v=197");
 const wallet=await import("../../bot/miniapp/static/js/screens/wallet.js?v=193");
 const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=196");
@@ -330,7 +330,7 @@ test("cached search is read-only, local-only and escapes cached names",async()=>
  assert.deepEqual([...core.state.selectedItemIds],["live"]);
 });
 
-const operationsScreen=await import("../../bot/miniapp/static/js/screens/operations.js?v=194");
+const operationsScreen=await import("../../bot/miniapp/static/js/screens/operations.js?v=199");
 test("operation diagnostics presents actionable problems and defers raw counters",()=>{
   setup();const box=byId("control-center-state");
   operationsScreen.renderControlCenter(box,{snapshot_available:true,snapshot:{connection_status:"🟢 активно",delivery_attention:2,price_failed:1},incidents:[],warnings:[]});
@@ -359,6 +359,9 @@ test("automation tab exposes existing rules first; history and legacy rules load
   assert.match(html,/<details class="section-spaced studio-card-details"><summary class="section-title">Создать новое правило/);
   assert.match(html,/<details class="panel studio-other-actions" id="operations-advanced">/);
   assert.match(html,/Автоматическая замена запрещена правилами Playerok/);
+  assert.match(html,/Прежние правила выставления/);
+  assert.match(html,/id="recreate-manual"/);
+  assert.doesNotMatch(html,/listing-rule-builder|rule-preview/);
   assert.deepEqual(pending.map(x=>[x.path,x.opts.method]),[["/api/operations","GET"],["/api/automations","GET"],["/api/price-queue","GET"]]);
   const hist=byId("workflow-history-details"), legacy=byId("listing-rules-details");
   hist.open=true;hist.dispatchEvent(new Event("toggle"));
@@ -367,12 +370,16 @@ test("automation tab exposes existing rules first; history and legacy rules load
   hist.open=false;hist.dispatchEvent(new Event("toggle"));
   hist.open=true;hist.dispatchEvent(new Event("toggle"));
   assert.equal(pending.filter(x=>x.path==="/api/automations/history").length,1);
-  // Do not build real rules in the mock; settle all read requests explicitly.
+  resolve("/api/listing-rules", {items:[{id:12,key:"legacy",name:"Старая карточка",per_run:1,price:99,enabled:true}]});
   while(pending.length)pending.shift().resolve({ok:false,status:403,json:async()=>({message:"fixture denied"})});
   await new Promise(r=>setImmediate(r));
+  const legacyRows = byId("listing-rule-list").innerHTML;
+  assert.match(legacyRows,/Старая карточка/);
+  assert.match(legacyRows,/data-listing-toggle="12"/);
+  assert.match(legacyRows,/data-listing-delete="12"/);
 });
 
-const toolsScreen=await import("../../bot/miniapp/static/js/screens/tools.js?v=193");
+const toolsScreen=await import("../../bot/miniapp/static/js/screens/tools.js?v=199");
 const worklist=await import("../../bot/miniapp/static/js/deal-worklist.js?v=191");
 const worklistDashboard=cid=>({dashboard:{features:["sales_stats"],deal_worklist_available:true,connections:[{id:cid,active:true,status:"active"}]}});
 const worklistPage=(cid,name)=>({version:1,connection_id:cid,read_only:true,as_of:"2026-12-01T12:00:00Z",coverage:"local_history_unknown",
@@ -390,15 +397,13 @@ test("tools entry keeps legacy deadline panel and loads observed worklist only o
   assert.match(core.view.innerHTML,/<details class="section-spaced studio-card-details" open>/);
   assert.ok(core.view.innerHTML.indexOf('id="observed-worklist-load"') < core.view.innerHTML.indexOf('id="deadlines-content"'));
   assert.match(core.view.innerHTML,/<details class="panel studio-other-actions" id="tools-advanced">/);
-  const heatmap=byId("tools-heatmap-details"), reviews=byId("tools-reviews-details");
-  heatmap.open=true; heatmap.dispatchEvent(new Event("toggle"));
+  assert.doesNotMatch(core.view.innerHTML,/id="(?:tools-heatmap-details|premium-calculate|compliance-check|scenario-break-even|scenario-hour)"/);
+  const reviews=byId("tools-reviews-details");
   reviews.open=true; reviews.dispatchEvent(new Event("toggle"));
-  assert.deepEqual(pending.map(x=>x.path).sort(),["/api/seller-tools/deadlines","/api/seller-tools/heatmap?days=30","/api/seller/reviews"].sort());
-  heatmap.open=false; heatmap.dispatchEvent(new Event("toggle"));
-  heatmap.open=true; heatmap.dispatchEvent(new Event("toggle"));
-  assert.equal(pending.filter(x=>x.path.includes("heatmap")).length,1);
+  reviews.open=false; reviews.dispatchEvent(new Event("toggle"));
+  reviews.open=true; reviews.dispatchEvent(new Event("toggle"));
+  assert.deepEqual(pending.map(x=>x.path),["/api/seller-tools/deadlines","/api/seller/reviews"]);
   resolve("/api/seller-tools/deadlines",{items:[],active_paid:0,verified:0,urgent:0,overdue:0});
-  resolve("/api/seller-tools/heatmap?days=30",{available:false});
   resolve("/api/seller/reviews",{items:[],has_next:false});
   await new Promise(r=>setImmediate(r));
   byId("observed-worklist-load").dispatchEvent(new Event("click"));
@@ -468,44 +473,8 @@ test("late buyer conversation cannot overwrite a new conversation", async () => 
   assert.doesNotMatch(box.innerHTML, /old-order/);
 });
 
-test("seller-entered scenario calculates exact break-even and weighted hourly contribution", async () => {
-  const tools = await import("../../bot/miniapp/static/js/screens/tools.js?v=193");
-  assert.deepEqual(tools.breakEvenScenario("3000", "150", "1500"), {status:"ok", break_even_orders:20, goal_orders:30});
-  assert.deepEqual(tools.breakEvenScenario("0", "0,01", "0"), {status:"ok", break_even_orders:0, goal_orders:0});
-  assert.deepEqual(tools.breakEvenScenario("0.3", "0.10", "0.01"), {status:"ok",break_even_orders:3,goal_orders:4});
-  assert.deepEqual(tools.breakEvenScenario("", "150", "500"), {status:"unknown"});
-  assert.deepEqual(tools.breakEvenScenario("3000", "0", "100"), {status:"nonpositive"});
-  assert.deepEqual(tools.breakEvenScenario("3000", "-1", "100"), {status:"nonpositive"});
-  assert.deepEqual(tools.breakEvenScenario("3e3", "150", "100"), {status:"unknown"});
-  assert.deepEqual(tools.breakEvenScenario("-3000", "150", "100"), {status:"unknown"});
-  assert.deepEqual(tools.activeHourScenario("400", "100"), {status:"ok", contribution_per_hour:240});
-  assert.deepEqual(tools.activeHourScenario("200", "90"), {status:"ok", contribution_per_hour:133.33});
-  assert.deepEqual(tools.activeHourScenario("-200", "90"), {status:"ok", contribution_per_hour:-133.33});
-  assert.deepEqual(tools.activeHourScenario("0", "60"), {status:"ok", contribution_per_hour:0});
-  assert.deepEqual(tools.activeHourScenario("", "60"), {status:"unknown"});
-  assert.deepEqual(tools.activeHourScenario("200", "0"), {status:"unknown"});
-});
-
-test("scenario UI calculates locally and clears stale results when assumptions change", async () => {
-  setup();
-  const tools = await import("../../bot/miniapp/static/js/screens/tools.js?v=193");
-  tools.bindBusinessScenarios();
-  byId("scenario-fixed").value = "3000";
-  byId("scenario-contribution").value = "150";
-  byId("scenario-target").value = "1500";
-  byId("scenario-break-even").dispatchEvent(new Event("click"));
-  assert.match(byId("scenario-break-even-result").textContent, /20 заказов.*30 заказов/);
-  byId("scenario-target").dispatchEvent(new Event("input"));
-  assert.equal(byId("scenario-break-even-result").textContent, "");
-  byId("scenario-hour-contribution").value = "400";
-  byId("scenario-hours-minutes").value = "100";
-  byId("scenario-hour").dispatchEvent(new Event("click"));
-  assert.match(byId("scenario-hour-result").textContent, /240 ₽/);
-  assert.equal(pending.length, 0);
-});
-
 test("SKU economics is rendered as an explicitly incomplete covered subtotal", async () => {
-  const mod = await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
+  const mod = await import("../../bot/miniapp/static/js/screens/analytics.js?v=199");
   const html = mod.renderSkuEconomics({available:true,total_items:1,items:[{
     item_id:"i",name:"<script>name</script>",sales:3,refunds:1,known_contribution:100,
     covered_count:2,gross:null,fee:null,credit:null,cost:null,gross_count:1,
@@ -520,7 +489,7 @@ test("SKU economics is rendered as an explicitly incomplete covered subtotal", a
 
 test("SKU read uses exact selected store and ignores stale reads", async () => {
   setup();
-  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
+  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=199");
   const old=mod.loadSkuEconomics(7), next=mod.loadSkuEconomics(30);
   resolve("/api/finance/sku?days=30&connection_id=1",{connection_id:1,period_days:30,
     available:true,total_items:1,items:[{name:"new",item_id:"i",sales:1}]});
@@ -556,7 +525,7 @@ test("support snapshot checks current scope, previews exact text and only copies
 
 test("SKU previous-period comparison is explicit and does not invent unmatched zero", async () => {
   setup();
-  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
+  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=199");
   const promise=mod.loadSkuEconomics(30,true);
   resolve("/api/finance/sku?days=30&connection_id=1&compare=1",{
     connection_id:1,period_days:30,available:true,total_items:1,
@@ -594,7 +563,7 @@ test("deal evidence is explicit, exact-store and copies only after owner click",
 
 test("owner portfolio renders observed coverage, unknown stores and nothing actionable", async () => {
   setup();
-  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
+  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=199");
   core.state.bootstrap.dashboard.portfolio_coverage_available=true;
   const result=screen.loadAccountsAnalytics(30);
   const request=pending[0];
@@ -622,7 +591,7 @@ test("owner portfolio renders observed coverage, unknown stores and nothing acti
 
 test("owner portfolio stale period is discarded, team route is unchanged",async()=>{
   setup();
-  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
+  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=199");
   core.state.bootstrap.dashboard.portfolio_coverage_available=true;
   const old=screen.loadAccountsAnalytics(7),current=screen.loadAccountsAnalytics(30);
   const payload={version:1,source:"local_deals",coverage:"observed_only",currency:"RUB",
@@ -643,7 +612,7 @@ test("owner portfolio stale period is discarded, team route is unchanged",async(
 
 test("local finance and portfolio are accessible before opt-in catalog job finishes or fails",async()=>{
   setup();
-  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
+  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=199");
   core.state.bootstrap.dashboard.portfolio_coverage_available=true;
   core.state.bootstrap.dashboard.connections.push({id:2,status:"pending"});
   screen.renderAnalytics();
@@ -762,7 +731,7 @@ test("key lifecycle fetch is read only and saving exact manual metadata requires
 });
 
 test("promotion manual review never treats unknown, excluded or old events as eligible", async () => {
-  const tools=await import("../../bot/miniapp/static/js/screens/tools.js?v=193");
+  const tools=await import("../../bot/miniapp/static/js/screens/tools.js?v=199");
   const review=tools.promotionRefundReview;
   assert.deepEqual(review("admin_block","2026-12-01","no","confirmed","2026-12-10"),
     {status:"manual_review",review_by:"2026-12-30",elapsed_days:9});
@@ -870,7 +839,7 @@ test("price comparison fails closed on unknown dates, malformed prices, missing 
 });
 
 test("recorded-sales scenario displays coverage and rolling error without confidence or actual revenue claim", async () => {
-  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
+  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=199");
   const html = screen.renderRecordedScenario({available:true, coverage:"observed_only", source:"local_success_records",
     sales_next_7_days:7, revenue_next_7_days:null, last_7_sales:7, previous_7_sales:3, change_percent:133.3,
     observed_days:10, history_days:28, confidence:"high", history_start:"2026-11-01", history_end:"2026-11-28",
@@ -886,7 +855,7 @@ test("recorded-sales scenario displays coverage and rolling error without confid
 
 test("seller intelligence request is pinned to the selected shop and rejects mismatched result", async () => {
   setup();
-  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
+  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=199");
   const request = screen.loadSellerIntelligence();
   assert.equal(pending.length,1);
   assert.equal(pending[0].path,"/api/seller-intelligence?connection_id=1");

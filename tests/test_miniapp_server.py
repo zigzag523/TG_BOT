@@ -433,8 +433,8 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
         self.assertIn("styles.css?v=153", body)
-        self.assertIn('type="module" src="/static/app.js?v=198"', body)
-        self.assertIn("app.js?v=198", body)
+        self.assertIn('type="module" src="/static/app.js?v=199"', body)
+        self.assertIn("app.js?v=199", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
 
@@ -449,7 +449,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn("export const state", body)
         entry = await (await self.client.get("/static/app.js")).text()
         operations = await (await self.client.get("/static/js/screens/operations.js")).text()
-        self.assertIn("screens/operations.js?v=194", entry)
+        self.assertIn("screens/operations.js?v=199", entry)
         self.assertIn("workflow-preview.js?v=191", operations)
 
     async def test_workspace_navigation_covers_every_rendered_section(self):
