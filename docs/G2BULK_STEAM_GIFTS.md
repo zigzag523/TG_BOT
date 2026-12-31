@@ -39,3 +39,38 @@ limits also apply to cached reads.
 
 Run python -B -m unittest tests.test_steam_gifts and python -B -m tools.ci_checks architecture.
 The tests use signed synthetic sessions, a permission stub and httpx.MockTransport.
+
+## Second supplier: Steam.ru game gifts
+
+The official [Steam.ru OpenAPI](https://docs.steam.ru/openapi.json) contains
+`GET /catalog/gifts` and `GET /catalog/gifts/{app_id}`. Their documented prices
+are USD. The selected shop's already-saved Steam.ru connection is used; the
+owner alone may call this catalog and must pass the selected `shop` value.
+No new key is needed; credentials are never returned or logged.
+
+* GET `/api/plugins/steamru/steam-gifts?shop=11&search=Example&page=1&limit=24`
+  returns the same list fields plus `provider: "steamru"` and `fetched_at`.
+  Availability is unknown because Steam.ru's response has no such field.
+* GET `/api/plugins/steamru/steam-gifts/42?shop=11` returns `provider`, `game`,
+  `fetched_at` (our observation timestamp), `prices_checked_at: null`,
+  `currency: "USD"`, `orderable: false` and `editions`.
+  Each edition has `edition_id` (a provider string, not G2Bulk `sub_id`), name
+  and `regions` with region, exact country codes and indicative_price string.
+  Do not map a Steam.ru edition name or region code to a G2Bulk package ID.
+  Even matching appid and country is insufficient to prove equal editions.
+
+The HMAC request uses the existing Steam.ru signer; the fixed host, no redirect,
+120-second scoped cache including credential revision, bounded query/response,
+12 reads/minute per actor or revision, 60 total, four inflight, and per-revision
+429 cooldown apply locally. No automatic retries. Disconnection/rotation means
+old cached prices are unavailable. Provider authentication errors are safe 502,
+missing connection/shop change is 409/400, and permission denial is 403.
+
+Steam.ru's order creation schema does not document a server-enforced price cap
+and has a region schema inconsistency. This work only reads catalog data; no
+purchase endpoint, order permission, key management or fabricated match exists.
+`GET /catalog/keys` is a separate product family, not compared to gifts.
+
+`python -m pytest -q tests/test_steam_gifts.py tests/test_steamru_gifts.py`
+uses signed synthetic sessions and a MockTransport; there is no authenticated
+request to the real provider and no verified production permission.

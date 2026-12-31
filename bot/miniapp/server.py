@@ -2050,6 +2050,16 @@ def create_app(config: Config, service) -> web.Application:
         params = {"appid": request.match_info["appid"]} if detail else dict(request.query)
         return web.json_response(await service.miniapp_steam_gifts(actor, "detail" if detail else "search", params))
 
+    async def steamru_gifts(request: web.Request) -> web.Response:
+        actor = identity(request).telegram_id
+        detail = "appid" in request.match_info
+        if len(request.query) != len(set(request.query)) or (detail and set(request.query) != {"shop"}):
+            raise ValueError("invalid_parameters")
+        params = dict(request.query)
+        if detail:
+            params["appid"] = request.match_info["appid"]
+        return web.json_response(await service.miniapp_steamru_gifts(actor, "detail" if detail else "search", params))
+
     async def plugin_supplier_item(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
@@ -2901,6 +2911,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/plugins/g2bulk/catalog", plugin_g2bulk_catalog)
     app.router.add_get("/api/plugins/g2bulk/steam-gifts", steam_gifts, allow_head=False)
     app.router.add_get("/api/plugins/g2bulk/steam-gifts/{appid}", steam_gifts, allow_head=False)
+    app.router.add_get("/api/plugins/steamru/steam-gifts", steamru_gifts, allow_head=False)
+    app.router.add_get("/api/plugins/steamru/steam-gifts/{appid}", steamru_gifts, allow_head=False)
     app.router.add_post("/api/plugins/comparison/item", plugin_supplier_item)
     app.router.add_post("/api/plugins/comparison/refresh", plugin_refresh_prices)
     app.router.add_post("/api/plugins/comparison/catalog", plugin_comparison_catalog)
