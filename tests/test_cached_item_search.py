@@ -124,7 +124,55 @@ class CachedItemSearchTests(Base):
         result = asyncio.run(ItemOpsMixin.miniapp_cached_items(self.service, actor, query="abc", connection_id=self.one))
         self.assertEqual(result["items"][0]["id"], "abc")
         self.assertNotIn("catalog_observations", result)
+        self.assertNotIn("record_comparison", result)
         self.assertEqual(result["coverage"], "unknown")
+
+    def _record(self, scope, item_id, price, status, observed):
+        with self.db.tx() as c:
+            c.execute("INSERT INTO item_metric_snapshots"
+                      "(user_id,connection_id,item_id,name,price,status,collected_at)"
+                      " VALUES(?,?,?,?,?,?,?)",
+                      (scope.user_id, scope.connection_id, item_id, "", price, status, observed))
+
+    def test_exact_card_compare_two_observations_only_and_scoped(self):
+        old = iso(self.now - timedelta(minutes=10))
+        new = iso(self.now)
+        self._record(self.scope_a, "abc", 0, "DRAFT", old)
+        self._record(self.scope_a, "abc", 25, "APPROVED", new)
+        self._record(self.scope_a, "abc", 25, "APPROVED", new)
+        self._record(self.scope_b, "abc", 100, "SOLD", old)
+        self._record(self.scope(B).bind(self.other), "abc", 500, "SOLD", new)
+        compare = self.search("ABC")["record_comparison"]
+        self.assertEqual(compare["state"], "compared")
+        self.assertEqual(compare["previous_at"], old)
+        self.assertEqual(compare["latest_at"], new)
+        self.assertEqual(compare["price"], {"state": "changed", "previous": 0, "latest": 25})
+        self.assertEqual(compare["status"], {"state": "changed", "previous": "DRAFT", "latest": "APPROVED"})
+        self.assertNotIn("record_comparison", self.search("привет"))
+        self.assertNotIn("record_comparison", self.search("not found"))
+        self.scope(A).set_active_connection(self.two)
+        self.assertEqual(self.search("abc", self.two)["record_comparison"]["state"], "insufficient")
+
+    def test_conflicting_duplicate_missing_price_and_invalid_timestamp(self):
+        old = iso(self.now - timedelta(minutes=10))
+        new = iso(self.now)
+        self._record(self.scope_a, "abc", None, "APPROVED", old)
+        self._record(self.scope_a, "abc", 25, "APPROVED", new)
+        self._record(self.scope_a, "abc", 30, "SOLD", new)
+        compare = self.search("abc")["record_comparison"]
+        self.assertEqual(compare["price"], {"state": "unknown"})
+        self.assertEqual(compare["status"], {"state": "unknown"})
+        self._record(self.scope_a, "abc", 3, "DRAFT", iso(self.now + timedelta(seconds=5)))
+        self.assertEqual(self.search("abc")["record_comparison"]["state"], "insufficient")
+
+    def test_same_fields_and_negative_price_unknown(self):
+        old = iso(self.now - timedelta(minutes=10))
+        new = iso(self.now)
+        self._record(self.scope_a, "abc", -1, "APPROVED", old)
+        self._record(self.scope_a, "abc", 25, "APPROVED", new)
+        compare = self.search("abc")["record_comparison"]
+        self.assertEqual(compare["price"], {"state": "unknown"})
+        self.assertEqual(compare["status"]["state"], "same")
 
     def test_bounded_and_unverified(self):
         self.scope_a.items_cache_upsert([dict(id=f"item-{i:03}", name="match", status="SOLD") for i in range(90)])

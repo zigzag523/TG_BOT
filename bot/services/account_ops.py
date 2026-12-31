@@ -25,6 +25,60 @@ log = logging.getLogger("bot.service")   # единый канал BotService (�
 
 
 class AccountOpsMixin:
+    async def miniapp_key_lifecycle(self, telegram_id: int, connection_id: int, payload: dict | None = None) -> dict:
+        """Manual advisory date only, no API key introspection, auth or rotation."""
+        from datetime import date
+        import re
+        from modules.statistics import _timezone_for
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        if payload is not None:
+            if not isinstance(payload, dict) or set(payload) != {"generation","revision","mode","expiry_date"}:
+                raise ValueError("invalid_key_lifecycle")
+            token, revision, mode, expiry = (payload[key] for key in ("generation","revision","mode","expiry_date"))
+            if (not isinstance(token,str) or not re.fullmatch(r"[a-f0-9]{64}",token)
+                    or type(revision) is not int or not 0 <= revision < 2**31
+                    or mode not in ("unknown","date","no_expiry")):
+                raise ValueError("invalid_key_lifecycle")
+            if mode == "date":
+                if not isinstance(expiry,str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}",expiry):
+                    raise ValueError("invalid_expiry_date")
+                day=date.fromisoformat(expiry)
+                if not 2000 <= day.year <= 2100:
+                    raise ValueError("invalid_expiry_date")
+            elif expiry is not None:
+                raise ValueError("invalid_expiry_date")
+
+        def binding():
+            ctx=self.perms.authorize(telegram_id,Feature.ITEMS_LIST,audit=False)
+            if ctx.team_role is not None or ctx.scope.connection_id != connection_id or ctx.plan is None:
+                raise AccessDenied("key_lifecycle_scope_changed","Выберите собственный проверенный магазин.")
+            return ctx, (ctx.user_id,ctx.telegram_id,ctx.plan.value,ctx.is_owner,connection_id)
+
+        def read_or_write():
+            ctx, initial=binding()
+            args=(ctx.telegram_id,ctx.plan.value,ctx.is_owner,self.config.license_pepper)
+            if payload is None:
+                record=ctx.scope.key_lifecycle_read(*args)
+            else:
+                record=ctx.scope.key_lifecycle_set(*args,generation=token,revision=revision,mode=mode,expiry_date=expiry)
+            # Confirm that scope and credential generation did not change since
+            # the transactional snapshot or the explicit manual edit.
+            current, latest=binding()
+            verified=current.scope.key_lifecycle_read(*args)
+            if latest != initial or verified["generation"] != record["generation"]:
+                raise AccessDenied("key_lifecycle_scope_changed","Магазин или ключ изменились. Обновите данные.")
+            if payload is not None and verified["revision"] != record["revision"]:
+                raise ValueError("stale_key_lifecycle")
+            record=verified
+            tz,tz_name=_timezone_for(current.scope)
+            today=self.repo.clock().astimezone(tz).date()
+            days=(date.fromisoformat(record["expiry_date"])-today).days if record["mode"]=="date" else None
+            return {**record,"connection_id":connection_id,"source":"seller_note" if record["recorded_at"] else "unknown",
+                    "days_remaining":days,"as_of_date":today.isoformat(),"timezone":str(tz_name)[:64],
+                    "actual_expiry_verified":False}
+        return await asyncio.to_thread(read_or_write)
+
     def _miniapp_onboarding_readiness(self, telegram_id: int, ctx) -> dict | None:
         """First-value checklist from local evidence; never a live auth or policy check."""
         def own_scope(candidate, connection_id):
