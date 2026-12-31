@@ -3,6 +3,7 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { api, beginRead, date, esc, initData, metric, money, number, pageHeader, pollJob, runAppAction, state, timestamp, toast, view } from "../core.js?v=144";
+import { readWorkflowDraft, mountWorkflowPreview } from "../workflow-preview.js?v=1";
 
 export function renderOperations() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -416,18 +417,37 @@ export async function loadAutomations(features) {
               </div>
               <div class="workflow-steps-head"><div><strong>Цепочка действий</strong><div class="muted">Шаги выполняются по порядку. Задержки переживают перезапуск.</div></div><button type="button" id="workflow-add-step" class="btn btn-quiet">＋ Добавить шаг</button></div>
               <div id="workflow-step-list" class="workflow-step-list"></div>
+              <details class="workflow-preview" open>
+                <summary>Тестовый пример (без запуска)</summary>
+                <p class="muted">Используйте вымышленные данные. Пустые поля считаются неизвестными. Проверка ничего не отправляет и не сохраняет.</p>
+                <div class="workflow-grid">
+                  <label class="field-label">Статус примера<select id="workflow-sample-status" class="field"><option value="PAID">Оплачен</option><option value="CONFIRMED">Подтверждён</option><option value="REFUNDED">Возврат</option><option value="FAILED">Неуспешный</option><option value="SENT">Отправлен (без триггера)</option><option value="">Неизвестен</option></select></label>
+                  <label class="field-label">Направление<select id="workflow-sample-direction" class="field"><option value="OUT">Продажа</option><option value="IN">Покупка</option><option value="">Неизвестно</option></select></label>
+                  <label class="field-label">ID карточки примера<input id="workflow-sample-item" class="field" maxlength="128" placeholder="Неизвестен"></label>
+                  <label class="field-label">ID покупателя примера<input id="workflow-sample-buyer" class="field" maxlength="128" placeholder="Неизвестен"></label>
+                  <label class="field-label">Сумма примера, ₽<input id="workflow-sample-price" class="field" inputmode="decimal" maxlength="15" value="100" placeholder="Неизвестна"></label>
+                </div>
+                <button type="button" id="workflow-simulate" class="btn btn-quiet">Проверить на примере</button>
+                <div id="workflow-simulation-result" class="operation-result" aria-live="polite"></div>
+              </details>
             </div>`;
           const stepList = extra.querySelector("#workflow-step-list");
+          let invalidatePreview = () => {};
           const addStep = (delay = 0, message = "") => {
             if (stepList.children.length >= 5) { toast("Максимум 5 шагов в одном сценарии."); return; }
             const index = stepList.children.length + 1;
             const step = document.createElement("div"); step.className = "workflow-step";
             step.innerHTML = `<div class="workflow-step-top"><strong>Шаг ${index}</strong><button type="button" class="btn btn-danger btn-small" data-workflow-remove>Удалить</button></div><label class="field-label">Пауза до этого шага, минут<input class="field workflow-delay" type="number" min="0" max="10080" step="1" value="${Number(delay) || 0}"></label><label class="field-label">Текст уведомления<textarea class="field workflow-message" maxlength="240" rows="2" placeholder="{item} · {price} ₽ · сделка #{deal_id}">${esc(message)}</textarea></label>`;
-            step.querySelector("[data-workflow-remove]").addEventListener("click", () => { step.remove(); Array.from(stepList.children).forEach((row, i) => { const heading = row.querySelector(".workflow-step-top strong"); if (heading) heading.textContent = `Шаг ${i + 1}`; }); });
+            step.querySelector("[data-workflow-remove]").addEventListener("click", () => { step.remove(); Array.from(stepList.children).forEach((row, i) => { const heading = row.querySelector(".workflow-step-top strong"); if (heading) heading.textContent = `Шаг ${i + 1}`; }); invalidatePreview(); });
             stepList.appendChild(step);
+            invalidatePreview();
           };
           addStep(0, "Новая сделка: {item} · {price} ₽ · #{deal_id}");
           extra.querySelector("#workflow-add-step").addEventListener("click", () => addStep(60, "Напоминание по сделке #{deal_id}"));
+          const connectionId = (state.bootstrap?.dashboard?.connections || []).find(row => row.active)?.id;
+          invalidatePreview = mountWorkflowPreview(extra.querySelector(".workflow-config"), {
+            api, beginRead, connectionId, esc
+          });
           hint.textContent = "Доступно до 5 уведомлений в цепочке. Паузы накопительные: каждый шаг стартует после предыдущего; до 7 дней на шаг. Очередь сохраняется и автоматически продолжается после перезапуска. Условия проверяются по событию, товару, покупателю и сумме. Пока поддерживаются только безопасные уведомления владельцу.";
         } else if (type === "auto_discount") {
           intervalWrap.innerHTML = "";
@@ -449,23 +469,8 @@ export async function loadAutomations(features) {
       document.getElementById("automation-create").addEventListener("click", async () => {
         let settings;
         if (typeSelect.value === "event_workflow") {
-          const val = (id) => document.getElementById(id).value.trim();
-          const minimum = Number(val("workflow-min-price") || 0);
-          const maximum = val("workflow-max-price") === "" ? null : Number(val("workflow-max-price"));
-          if (!Number.isSafeInteger(minimum) || minimum < 0 || minimum > 1000000000
-              || (maximum !== null && (!Number.isSafeInteger(maximum) || maximum < minimum || maximum > 1000000000))) {
-            toast("Проверьте диапазон суммы."); return;
-          }
-          const actions = Array.from(document.querySelectorAll("#workflow-step-list .workflow-step")).map((row) => ({
-            type: "notify_owner", delay_minutes: Number(row.querySelector(".workflow-delay").value || 0),
-            message: row.querySelector(".workflow-message").value.trim()
-          }));
-          if (!actions.length || actions.length > 5 || actions.some((action) => !Number.isSafeInteger(action.delay_minutes)
-              || action.delay_minutes < 0 || action.delay_minutes > 10080 || action.message.length > 240)) {
-            toast("Проверьте шаги, текст и задержки (0–10 080 минут)."); return;
-          }
-          settings = { trigger: val("workflow-trigger"), item_id: val("workflow-item-id"),
-            buyer_id: val("workflow-buyer-id"), min_price: minimum, max_price: maximum, actions };
+          try { settings = readWorkflowDraft(extra); }
+          catch (error) { toast(error.message); return; }
         } else if (typeSelect.value === "auto_discount") {
           const val = (id) => document.getElementById(id).value.trim();
           settings = { item_id: val("discount-item-id"), percent: Number(val("discount-percent")),

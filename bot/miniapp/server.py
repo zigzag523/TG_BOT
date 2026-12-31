@@ -2239,6 +2239,15 @@ def create_app(config: Config, service) -> web.Application:
         current = identity(request)
         return web.json_response(await service.miniapp_automation_history(current.telegram_id))
 
+    async def workflow_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request, max_bytes=16_384)
+        if set(body) != {"connection_id", "settings", "sample"}:
+            raise ValueError("invalid_automation_payload")
+        return web.json_response(await service.miniapp_workflow_preview(
+            current.telegram_id, body["connection_id"], body["settings"], body["sample"]))
+
     async def automation_create(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
@@ -2628,6 +2637,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/plugins/kosell/{rental_uid}/rockstar-code", plugin_kosell_rockstar_code)
     app.router.add_get("/api/automations", automations)
     app.router.add_post("/api/automations", automation_create)
+    app.router.add_post("/api/automations/workflow-preview", workflow_preview)
     app.router.add_patch("/api/automations/{task_id}", automation_change)
     app.router.add_delete("/api/automations/{task_id}", automation_delete)
     app.router.add_get("/api/automations/history", automation_history)
