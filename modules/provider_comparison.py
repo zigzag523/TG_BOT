@@ -14,8 +14,10 @@ from typing import Any
 
 from core.permissions import UserContext
 from modules.partner_catalogs import PROVIDERS as PARTNERS, scoped_key, snapshot
+from modules.platform_vouchers import BRANDS, brand_of, identify
 
-SUPPORTED_GAMES = ("PUBG Mobile", "Mobile Legends", "Free Fire", "Roblox", "Genshin Impact")
+MOBILE_GAMES = ("PUBG Mobile", "Mobile Legends", "Free Fire", "Roblox", "Genshin Impact")
+SUPPORTED_GAMES = MOBILE_GAMES + tuple(BRANDS)
 _UNIT_ALIASES = (
     # Product-specific currencies must be checked before broad/default context.
     ("world of wonder coins", "wow_coin"), ("world of wonder coin", "wow_coin"),
@@ -224,7 +226,7 @@ def normalize_variant(value: Any) -> str | None:
     return None
 
 
-def _price_and_currency(row: dict[str, Any], default_currency: str | None, *, provider=None) -> tuple[Decimal | None, str | None]:
+def _price_and_currency(row: dict[str, Any], default_currency: str | None, *, provider=None, reference=False) -> tuple[Decimal | None, str | None]:
     raw = row.get("price")
     currency = row.get("currency") or default_currency
     if isinstance(raw, dict):
@@ -244,7 +246,7 @@ def _price_and_currency(row: dict[str, Any], default_currency: str | None, *, pr
     currency = str(currency or "").upper()
     if not price.is_finite() or price <= 0 or price.adjusted() > 12:
         return None, currency or None
-    supported = currency in {"USD", "RUB"}
+    supported = currency in {"USD", "RUB"} or (reference and currency == "?")
     if provider == PARTNERS["gtd"]:
         supported = currency == "USDT"
     elif provider == PARTNERS["digiflazz"]:
@@ -320,13 +322,26 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
                delivery_evidence: str = "", stock_override: tuple[bool, bool, str] | None = None,
                category_slug: str | None = None, cache_loaded_at: Any = None,
                catalog_id=None, catalog_family=None) -> None:
-    game = normalize_game(game_value)
+    game = game_value if isinstance(game_value, str) and game_value in BRANDS else normalize_game(game_value)
     if game is None:
         diagnostic["other_game"] += 1
         return
     delivery_context = f"{delivery_context or ''} {category_text or ''}"
     delivery = normalize_delivery(delivery_value, delivery_context)
-    identity = _product_identity(game, title, extra_context, delivery=delivery)
+    identity = None if game in BRANDS else _product_identity(game, title, extra_context, delivery=delivery)
+    region = normalize_region(region_text)
+    if game in BRANDS:
+        if not ((provider == "G2Bulk" and catalog_family == "products")
+                or (provider == "ReSellCodes" and catalog_family == "gift_cards")):
+            return
+        card = identify(game, category_text, title, price_row, region_text, provider)
+        if card is None:
+            return
+        identity, region = card
+        delivery = "gift_card_code"
+        if not identity or not source_id or currency_assumed:
+            identity = {"product_type": "gift_card", "product_key": f"opaque:{provider}:{source_id}",
+                        "unit": "", "quantity": "", "nominal": title}
     if provider == PARTNERS["reloadly"]:
         face = price_row["face_currency"].lower()
         quantity = title.split()[0]
@@ -341,7 +356,8 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
         if len(diagnostic.setdefault("unparsed_samples", [])) < 12:
             diagnostic["unparsed_samples"].append(str(title or source_id or "—")[:120])
         return
-    price, currency = _price_and_currency(price_row, default_currency, provider=provider)
+    price, currency = _price_and_currency(price_row, default_currency, provider=provider,
+                                          reference=game in BRANDS and currency_assumed)
     if price is None or currency is None:
         diagnostic["invalid_price"] += 1
         if not currency:
@@ -360,7 +376,7 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
         "provider": provider, "game": game, **identity,
         "platform": str(price_row.get("platform") or price_row.get("platformCode") or "").strip().lower() or None,
         "title": str(title or "")[:180], "price": format(price, "f"), "currency": currency,
-        "region": normalize_region(region_text), "delivery": delivery,
+        "region": region, "delivery": delivery,
         "raw_delivery": str((delivery_value if raw_delivery_value is None else raw_delivery_value) or "")[:80],
         "delivery_evidence": str(delivery_evidence or "")[:120],
         "sku_kind": str(sku_kind or "")[:40],
@@ -665,7 +681,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
             if not isinstance(category, dict):
                 continue
             game_value = category.get("game") or category.get("brand")
-            if normalize_game(game_value) != selected_game:
+            if (game_value if selected_game in BRANDS else normalize_game(game_value)) != selected_game:
                 continue
             diag["categories"] += 1
             category_id = str(category.get("category_id") or "")
@@ -684,20 +700,23 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                 category.get("name"), category.get("note"), category_region,
                 category.get("variant"), category.get("category_id")
             ) if value)
+            category_region = category_region or category.get("region_name")
+            if not category_region and family == "gift_cards" and selected_game not in BRANDS:
+                category_region = category_context
             for offer in offers if isinstance(offers, list) else []:
                 if not isinstance(offer, dict):
                     continue
                 diag["raw_offers"] += 1
                 _candidate(candidates, diag, provider="ReSellCodes", game_value=game_value,
                            title=_first_text(offer, "name", "title", "offer_name", "offer_id"),
-                           price_row=offer, default_currency="USD", region_text=category_region or category.get("region_name") or (category_context if family == "gift_cards" else ""),
+                           price_row=offer, default_currency="USD", region_text=category_region,
                            delivery_value=category.get("fulfillment_type"), delivery_context=category_context,
                            variant_text=category.get("variant") or category_context,
                            extra_context=category_context, source_id=offer.get("offer_id"),
                            catalog_id=category_id, catalog_family=family,
                            category_text=category.get("name") or category.get("category_id"),
                            cache_loaded_at=(offer_entry.get("loaded_at") if isinstance(offer_entry, dict) else None)
-                           or cached.get("last_success_at"))
+                           or (None if selected_game in BRANDS else cached.get("last_success_at")))
     # Compatibility with the previous full-catalog snapshot format used before lazy category loading.
     legacy_offers = payload.get("offers")
     if diag["raw_offers"] == 0 and isinstance(legacy_offers, list):
@@ -966,13 +985,24 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         category_meta = next((row for row in categories if isinstance(row, dict)
                               and str(row.get("id")) == str(product.get("category_id"))), {}) if isinstance(categories, list) else {}
         category_title = category_title or str(category_meta.get("title") or category_meta.get("name") or "")
-        game_value = product.get("game") or category_title
-        if normalize_game(game_value) != selected_game:
+        game_value = (brand_of(category_title) if selected_game in BRANDS
+                      else normalize_game(product.get("game") or category_title))
+        if game_value != selected_game:
             continue
         diag["raw_offers"] += 1
         item_currency = product.get("currency") or products_currency
         currency_assumed = False
-        if not item_currency and currency_override:
+        if selected_game in BRANDS:
+            # OpenAPI Product.unit_price is USD. Old snapshots also mapped price/amount
+            # into that field, so never backfill their missing currency from the face.
+            documented = product.get("api_unit_price") is True
+            currency_assumed = (not documented and not item_currency) or product.get("api_unit_price") is False
+            if documented and item_currency and str(item_currency).upper() != "USD":
+                currency_assumed = True
+            if not item_currency and not documented:
+                diag["missing_currency"] += 1
+            item_currency = item_currency or ("USD" if documented else "?")
+        elif not item_currency and currency_override:
             item_currency = currency_override
             currency_assumed = True
             diag["currency_assumed"] += 1
@@ -984,7 +1014,10 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         price_row = {**product, "price": product.get("unit_price", product.get("price", product.get("amount"))),
                      "currency": item_currency}
         context = " ".join(str(value) for value in (category_title, product.get("description")) if value)
+        if selected_game in BRANDS and product.get("stock") == -1:
+            price_row["stock"] = "available"
         _candidate(candidates, diag, provider="G2Bulk", game_value=game_value,
+                   catalog_family="products" if selected_game in BRANDS else None,
                    title=product_title, price_row=price_row, default_currency=None,
                    region_text=product.get("region"), delivery_value=product.get("deliveryType") or "code",
                    delivery_context=context, variant_text=product.get("variant") or context,
@@ -1059,7 +1092,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         "excluded_reason": "Аренда по времени не сравнивается с UC/кристаллами/кодами. Для неё нужен отдельный раздел сравнения аренды.",
     }
     return {
-        "partners": PARTNERS, "shop": str(ctx.scope.connection_id or 0),
+        "vouchers": selected_game in BRANDS,
+        "partners": {} if selected_game in BRANDS else PARTNERS, "shop": str(ctx.scope.connection_id or 0),
         "game": selected_game, "groups": groups, "stats": stats, "unmatched": unmatched,
         "candidate_count": len(selected_candidates), "matched_groups": len(groups),
         "unique_skus_with_pairs": len({row["product_key"] for row in groups}),

@@ -22,6 +22,7 @@ from core.identifiers import is_uuid
 from core.connections import SecretStore
 from core.secret_store import SecretStoreError
 from plugins.contracts import ProviderPlugin
+from modules.platform_vouchers import GIFT_QUERIES, brand_of
 from plugins.registry import registry as provider_registry
 from modules.partner_catalogs import PROVIDERS as PARTNERS, scoped_key
 
@@ -571,8 +572,10 @@ class G2BulkClient:
             if not parsed_price.is_finite() or parsed_price < 0:
                 raise PluginError("invalid_products", "G2Bulk вернул продукт с некорректной ценой.")
             category = categories_by_id.get(str(product.get("category_id")), {})
-            category_title = product.get("category_title") or product.get("category_name") or category.get("title")
-            normalized = {**product, "unit_price": format(parsed_price, "f")}
+            category_title = product.get("category_title") or product.get("category_name") or category.get("title") or category.get("name")
+            normalized = {**product, "unit_price": format(parsed_price, "f"),
+                          "api_unit_price": product.get("unit_price") is not None,
+                          "category_region": category.get("region") or category.get("country")}
             if category_title and not normalized.get("category_title"):
                 normalized["category_title"] = str(category_title)
             product_currency = product.get("currency") or products_currency
@@ -680,7 +683,7 @@ async def _resellcodes_wait_rate_slot(account_fingerprint: str) -> None:
 
 
 class ReSellCodesClient:
-    """Read-only ReSellCodes adapter for game top-ups and Roblox gift-card offers."""
+    """Read-only ReSellCodes adapter for game top-ups and gift-card offers."""
 
     def __init__(self, api_key: str, *, base_url: str = RESELLCODES_BASE_URL, timeout: float = 20.0):
         if not isinstance(api_key, str) or not re.fullmatch(r"rsc_live_[0-9a-fA-F]{48}", api_key.strip()):
@@ -808,18 +811,20 @@ class ReSellCodesClient:
                     })
             return rows
         if family == "gift_cards":
-            if game != "Roblox":
-                raise ValueError("Gift-card каталог поддерживается только для Roblox.")
-            categories = await self._list_all("/gift-cards/categories", query="Roblox")
-            rows = []
-            for category in categories:
-                category_id, name = category.get("category_id"), category.get("name")
-                if (isinstance(category_id, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,120}", category_id)
-                        and isinstance(name, str) and "roblox" in name.casefold()):
-                    rows.append({"category_id": category_id, "game": "Roblox", "brand": "Roblox",
-                                 "name": name, "region": None, "variant": "gift_card_code",
-                                 "fulfillment_type": "gift_card_code"})
-            return rows
+            if game not in GIFT_QUERIES:
+                raise ValueError("Неизвестный бренд подарочных карт.")
+            rows = {}
+            for query in GIFT_QUERIES[game]:
+                for category in await self._list_all("/gift-cards/categories", query=query):
+                    category_id, name = category.get("category_id"), category.get("name")
+                    if not isinstance(name, str) or not isinstance(category_id, str) or not re.fullmatch(
+                            r"[A-Za-z0-9._-]{1,120}", category_id):
+                        continue
+                    if ("roblox" in name.casefold() if game == "Roblox" else brand_of(name) == game):
+                        rows[category_id] = {"category_id": category_id, "game": game, "brand": game,
+                                             "name": name, "region": category.get("region"),
+                                             "variant": "gift_card_code", "fulfillment_type": "gift_card_code"}
+            return list(rows.values())
         raise ValueError("Неизвестный тип каталога ReSellCodes.")
 
     async def category_offers(self, category_id: str, *, family: str = "topups") -> dict[str, Any]:
@@ -851,7 +856,9 @@ class ReSellCodesClient:
                 offer_id = row.get("card_id")
                 if not isinstance(offer_id, str) or not offer_id:
                     raise PluginError("invalid_catalog", "Gift-card ReSellCodes не содержит card_id.")
-                normalized.append({"offer_id": offer_id, "name": str(row.get("name") or offer_id),
+                evidence = {key: row[key] for key in ("region", "country", "face_value", "face_currency",
+                            "value_currency", "type", "fulfillment_type", "delivery_type") if key in row}
+                normalized.append({**evidence, "offer_id": offer_id, "name": str(row.get("name") or offer_id),
                                    "price_usd": self._price_usd(row.get("price_usd")),
                                    "stock": row.get("stock"), "min_quantity": row.get("min_quantity"),
                                    "max_quantity": row.get("max_quantity")})
@@ -1606,11 +1613,13 @@ class PluginManager:
         supported_games = [game_name for game_name, _ in RESELLCODES_GAME_QUERIES]
         if family not in {"topups", "gift_cards"}:
             raise ValueError("Некорректный тип каталога ReSellCodes.")
+        if family == "gift_cards":
+            supported_games = list(GIFT_QUERIES)
         if game is None:
             return {"currency": "USD", "supported_games": supported_games,
                     "supported_families": ["topups", "gift_cards"], "categories": [],
                     "sync": self._resellcodes_sync_meta(await _catalog_cache_get(ctx.scope, "resellcodes_rest"))}
-        if game not in supported_games or (family == "gift_cards" and game != "Roblox"):
+        if game not in supported_games:
             raise ValueError("Выбранная игра не поддерживается каталогом ReSellCodes.")
 
         cached = await _catalog_cache_get(ctx.scope, "resellcodes_rest") or {}
