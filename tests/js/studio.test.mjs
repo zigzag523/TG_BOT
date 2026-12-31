@@ -51,7 +51,7 @@ globalThis.window = {
   matchMedia: () => ({ matches: true }), setTimeout, clearTimeout,
 };
 const studio = await import("../../bot/miniapp/static/js/studio.js?v=191");
-const home = await import("../../bot/miniapp/static/js/screens/home.js?v=191");
+const home = await import("../../bot/miniapp/static/js/screens/home.js?v=193");
 const core = await import("../../bot/miniapp/static/js/core.js?v=191");
 
 test("theme toggles locally and updates Telegram chrome; no secret state", () => {
@@ -121,6 +121,37 @@ test("graph displays only the seven validated real weekday counts", () => {
   assert.match(home.renderHomeWeekdays({weekdays:weekdays.map(row=>({...row,sales:-1}))}),/недоступны/);
 });
 
+test("catalog funnel distinguishes missing counters and local confirmed sales",()=>{
+  const partial={items:3,views:100,deals:null,deals_known_count:1,deals_observed_sum:2};
+  const html=home.renderFunnel(partial,{confirmed_count:17},"partial");
+  assert.match(html,/Известно по 1 из 3 карточек: 2/);
+  assert.match(html,/Подтверждённые продажи · история[\s\S]*?17/);
+  assert.match(html,/История может быть неполной/);
+  assert.match(html,/Отношение счётчиков не рассчитано/);
+  assert.doesNotMatch(html,/class="funnel-fill funnel-fill-deals"/);
+  assert.doesNotMatch(html,/Сделок\/100 просмотров: 17/);
+  assert.doesNotMatch(home.renderFunnel(partial,null),/Подтверждённые продажи · история/);
+  const complete=home.renderFunnel({items:2,views:100,deals:5},{confirmed_count:17},"done");
+  assert.match(complete,/Сделок\/100 просмотров: 5/);
+  assert.doesNotMatch(complete,/Подтверждённые продажи · история/);
+  const missing=home.renderFunnel({items:2,views:0,deals:null},{confirmed_count:0},"partial");
+  assert.match(missing,/Нет полного итога/);
+  assert.doesNotMatch(missing,/счётчики просмотров и сделок равны нулю/);
+});
+
+test("plot marker positions use the SVG plotting area, not tall touch targets",()=>{
+  const weekdays=["Пн","Вт","Ср","Чт","Пт","Сб","Вс"].map((day,i)=>({day,sales:[0,5,2,9,1,0,3][i]}));
+  const html=home.renderHomeWeekdays({weekdays});
+  const points=[...html.matchAll(/--point-y:([0-9.]+)"/g)].map(m=>Number(m[1]));
+  const line=html.match(/class="studio-plot-line" d="([^"]+)"/)[1];
+  const ys=[...line.matchAll(/[ML] [0-9.]+ ([0-9.]+)/g)].map(m=>Number(m[1]));
+  assert.equal(points.length,7);
+  points.forEach((ratio,i)=>assert.ok(Math.abs(ratio*110-ys[i])<1e-8));
+  const css=readFileSync(new URL("../../bot/miniapp/static/styles.css",import.meta.url),"utf8");
+  assert.match(css,/--studio-plot-height:110px/);
+  assert.match(css,/\.studio-plot-svg \{ width:100%;height:var\(--studio-plot-height\)/);
+  assert.match(css,/top:calc\(var\(--point-y\) \* var\(--studio-plot-height\)\)/);
+});
 test("hidden statistics never request or show a graph, while navigation survives", () => {
   core.state.bootstrap={dashboard:{features:["sales_stats"],stats_visible:false,sales:null,plan:"PRO",connections:[]}};
   home.renderHome();
@@ -178,14 +209,15 @@ test("chosen bottom navigation matches More active state and keeps analytics rea
   const html = readFileSync(new URL("../../bot/miniapp/static/index.html", import.meta.url), "utf8");
   const mobile = html.match(/<nav class="bottom-nav"[\s\S]*?<\/nav>/)[0];
   assert.deepEqual([...mobile.matchAll(/data-view="([^"]+)"/g)].map(x=>x[1]),
-    ["home","items","operations","crm"]);
-  assert.match(mobile,/Обзор[\s\S]*Товары[\s\S]*Автоматизации[\s\S]*Чаты[\s\S]*Ещё/);
+    ["home","items","delivery","crm"]);
+  assert.match(mobile,/Обзор[\s\S]*Товары[\s\S]*Автовыдача[\s\S]*Чаты[\s\S]*Ещё/);
   const more = html.match(/<section id="more-menu"[\s\S]*?<\/section>/)[0];
   assert.match(more,/data-view="analytics"/);
   assert.match(more,/data-view="tools"/);
-  assert.doesNotMatch(more,/data-view="operations"/);
+  assert.match(more,/data-view="operations"/);
+  assert.doesNotMatch(more,/data-view="delivery"/);
   const oldAll = document.querySelectorAll, oldOne = document.querySelector;
-  const mobileNodes = ["home","items","operations","crm"].map(name=>{
+  const mobileNodes = ["home","items","delivery","crm"].map(name=>{
     const button = new NodeMock();
     button.dataset.view = name;
     button.classList.contains = name => name === "nav-item";
@@ -195,7 +227,7 @@ test("chosen bottom navigation matches More active state and keeps analytics rea
   document.querySelectorAll=selector=>selector===".bottom-nav [data-view]" || selector==="[data-view]" ? mobileNodes : [];
   document.querySelector=selector=>selector==="[data-more-toggle]"?moreButton:null;
   try {
-    core.setActiveNav("operations");
+    core.setActiveNav("delivery");
     assert.equal(mobileNodes[2].getAttribute("aria-current"),"page");
     assert.equal(moreButton.getAttribute("aria-current"),undefined);
     core.setActiveNav("analytics");

@@ -95,36 +95,49 @@ export function renderDataCoverage(rows) {
   }).join("")}</div><div class="section-note">Отметки отражают сохранённые наблюдения, а не текущее состояние Playerok.</div></details>`;
 }
 
-function renderFunnel(snapshot) {
+// The listing counter and the separate history do not cover the same population
+// or period. Never turn the latter into a numerator for a views-based ratio.
+export function renderFunnel(snapshot, sales = null, syncState = null) {
+  const valid = value => Number.isSafeInteger(value) && value >= 0;
+  const local = valid(sales?.confirmed_count)
+    ? `<div class="metric-row"><div><strong>Подтверждённые продажи · история</strong><div class="muted">За всё время по локальным записям, включая позднее возвращённые сделки.${syncState !== "done" ? " История может быть неполной." : ""}</div></div><strong>${number(sales.confirmed_count)}</strong></div><p class="muted">Это отдельный показатель, не счётчик сделок карточек и не основание для конверсии.</p>` : "";
   if (!snapshot) {
-    return `<div class="empty-state"><strong>Снимок каталога ещё не готов</strong><span>Он появится после подключения Playerok и синхронизации каталога.</span></div>`;
+    return `<div class="empty-state"><strong>Снимок каталога ещё не готов</strong><span>Он появится после подключения Playerok и синхронизации каталога.</span></div>${local}`;
   }
-  const views = snapshot.views == null ? null : Number(snapshot.views);
-  const deals = snapshot.deals == null ? null : Number(snapshot.deals);
-  if (views == null || !Number.isFinite(views) || views < 0) {
-    return `<div class="empty-state"><strong>Просмотры пока не получены</strong><span>Playerok не вернул счётчик просмотров в последнем снимке каталога.</span></div>`;
+  // Old snapshots and new coverage fields coexist. Unknown remains unknown.
+  const views = valid(snapshot.views) ? snapshot.views : null;
+  const deals = valid(snapshot.deals) ? snapshot.deals : null;
+  const items = snapshot.items;
+  const partial = (known, subtotal) =>
+    valid(items) && items > 0 && valid(known) && known > 0 && known < items && valid(subtotal)
+      ? `Известно по ${number(known)} из ${number(items)} карточек: ${number(subtotal)}. Итог неизвестен.`
+      : "";
+  const dealPartial = partial(snapshot.deals_known_count, snapshot.deals_observed_sum);
+  const viewsPartial = partial(snapshot.views_known_count, snapshot.views_observed_sum);
+  if (views === null) {
+    return `<div class="empty-state"><strong>Просмотры пока не получены полностью</strong><span>${esc(viewsPartial || "Playerok не вернул счётчики для полного снимка каталога.")}</span></div>
+      <div class="metric-row"><span>Сделки по счётчикам карточек</span><strong>${deals === null ? "Нет полного итога" : number(deals)}</strong></div>
+      ${dealPartial ? `<p class="muted">${esc(dealPartial)}</p>` : ""}${local}`;
   }
-  if (views === 0 && (deals == null || deals === 0)) {
-    return `<div class="empty-state"><strong>Пока нет просмотров</strong><span>Снимок каталога пуст: у карточек ещё не было просмотров и сделок.</span></div>`;
+  if (views === 0 && deals === 0) {
+    return `<div class="empty-state"><strong>Пока нет просмотров</strong><span>В последнем снимке счётчики просмотров и сделок равны нулю.</span></div>`;
   }
-  const max = Math.max(1, views, deals == null ? 0 : deals);
-  const dealsValue = deals == null ? "Нет данных" : number(deals);
-  const dealsWidth = deals == null ? 0 : Math.max(0, Math.min(100, deals / max * 100));
-  const conversion = deals != null && views > 0 ? conversionFormat.format(deals / views * 100) : null;
-  const conversionText = conversion == null ? "Отношение счётчиков пока неизвестно" : `Сделок/100 просмотров: ${conversion}`;
+  const max = Math.max(1, views, deals ?? 0);
+  const conversion = deals !== null && views > 0 ? conversionFormat.format(deals / views * 100) : null;
+  const conversionText = conversion == null ? "Отношение счётчиков не рассчитано" : `Сделок/100 просмотров: ${conversion}`;
   const collected = snapshot.collected_at ? ` · снимок от ${timestamp(snapshot.collected_at)}` : "";
-  const aria = `Воронка каталога: просмотры ${number(views)}, сделки ${deals == null ? "нет данных" : number(deals)}`;
+  const aria = `Воронка каталога: просмотры ${number(views)}, сделки по карточкам ${deals === null ? "нет полного итога" : number(deals)}`;
   return `<div class="funnel" role="img" aria-label="${esc(aria)}">
     <div class="funnel-row">
       <div class="funnel-head"><span>Просмотры</span><strong>${number(views)}</strong></div>
-      <div class="funnel-track"><div class="funnel-fill" style="width:100%"></div></div>
+      <div class="funnel-track"><div class="funnel-fill" style="width:${views / max * 100}%"></div></div>
     </div>
     <div class="funnel-row">
-      <div class="funnel-head"><span>Сделки</span><strong>${dealsValue}</strong></div>
-      <div class="funnel-track"><div class="funnel-fill funnel-fill-deals" style="width:${dealsWidth}%"></div></div>
+      <div class="funnel-head"><span>Сделки по карточкам</span><strong>${deals === null ? "Нет полного итога" : number(deals)}</strong></div>
+      ${deals === null ? `<p class="muted">${esc(dealPartial || "Playerok не вернул счётчики сделок для полного снимка.")}</p>` : `<div class="funnel-track"><div class="funnel-fill funnel-fill-deals" style="width:${deals / max * 100}%"></div></div>`}
     </div>
   </div>
-  <div class="funnel-note">${esc(conversionText)}${esc(collected)} · наблюдаемые счётчики, не уникальная конверсия</div>`;
+  <div class="funnel-note">${esc(conversionText)}${esc(collected)} · наблюдаемые счётчики, не уникальная конверсия</div>${deals === null ? local : ""}`;
 }
 
 function renderQuickActions(data, primary = true) {
@@ -173,7 +186,7 @@ export function renderHomeWeekdays(data) {
         <path fill="url(#studio-plot-fill)" d="${area}"/>
         <path class="studio-plot-line" d="${line}" vector-effect="non-scaling-stroke"/>
       </svg>
-      <div class="studio-plot-points">${points.map((point, i) => `<button type="button" class="studio-plot-point" data-plot-index="${i}" data-plot-value="${point.count}" data-plot-label="${fullDays[i]}" aria-label="${point.label}: ${number(point.count)} подтверждений" aria-pressed="false" style="--point-y:${point.y / 110 * 100}%"><span class="studio-plot-dot" aria-hidden="true"></span><span class="studio-plot-day">${point.label}</span></button>`).join("")}</div>
+      <div class="studio-plot-points">${points.map((point, i) => `<button type="button" class="studio-plot-point" data-plot-index="${i}" data-plot-value="${point.count}" data-plot-label="${fullDays[i]}" aria-label="${point.label}: ${number(point.count)} подтверждений" aria-pressed="false" style="--point-y:${point.y / 110}"><span class="studio-plot-dot" aria-hidden="true"></span><span class="studio-plot-day">${point.label}</span></button>`).join("")}</div>
     </div>
     <div class="plot-detail studio-plot-detail" data-plot-caption aria-live="polite">Нажмите на точку или день недели, чтобы увидеть число продаж.</div><p class="studio-plot-note">По дням недели · сделки без даты не входят в график.</p>`;
 }
@@ -256,7 +269,7 @@ export function renderHome() {
       <aside class="studio-home-aside">
         <details class="panel studio-other-actions"><summary class="section-title">Воронка каталога</summary>
           <div class="section-note">Просмотры и сделки по снимку</div>
-          ${renderFunnel(snapshot)}
+          ${renderFunnel(snapshot, sales, data.sales_sync_state)}
         </details>
         ${sales?.balance_at ? `<div class="studio-balance-at">Баланс: снимок от ${esc(timestamp(sales.balance_at))}</div>` : ""}
       </aside>

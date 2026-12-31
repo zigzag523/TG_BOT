@@ -137,6 +137,26 @@ class TestTermux(ServiceBase, unittest.IsolatedAsyncioTestCase):
             create.assert_not_called()
             self.assertIn("вручную", result["message"])
 
+    async def test_dashboard_metric_coverage_does_not_substitute_partial_counter(self):
+        scope = self.ctx.scope
+        scope.save_item_metric_snapshots([
+            {"id": "one", "views_counter": 80, "deals_counter": None},
+            {"id": "two", "views_counter": 20, "deals_counter": 3},
+        ])
+        snap = self.svc.miniapp_dashboard(A)["analytics_snapshot"]
+        self.assertEqual(snap["items"], 2)
+        self.assertEqual(snap["views"], 100)
+        self.assertIsNone(snap["deals"])
+        self.assertEqual(snap["deals_known_count"], 1)
+        self.assertEqual(snap["deals_observed_sum"], 3)
+        self.now += timedelta(seconds=1)
+        scope.save_item_metric_snapshots([{"id": "three", "views_counter": 0, "deals_counter": 0}])
+        snap = self.svc.miniapp_dashboard(A)["analytics_snapshot"]
+        self.assertEqual(snap["items"], 1)
+        self.assertEqual(snap["deals"], 0)
+        self.assertEqual(snap["deals_known_count"], 1)
+        self.assertEqual(snap["deals_observed_sum"], 0)
+
     async def test_analytics_during_startup(self):
         scope = self.ctx.scope
         row = {"id": "one", "status": "APPROVED", "name": "Example", "price": 100,

@@ -13,7 +13,7 @@ let pending=[];
 globalThis.fetch=(path,opts)=>new Promise(resolve=>pending.push({path,opts,resolve}));
 const core=await import("../../bot/miniapp/static/js/core.js?v=191");
 const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=191");
-const items=await import("../../bot/miniapp/static/js/screens/items.js?v=191");
+const items=await import("../../bot/miniapp/static/js/screens/items.js?v=193");
 const wallet=await import("../../bot/miniapp/static/js/screens/wallet.js?v=193");
 const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=191");
 const response=data=>({ok:true,status:200,json:async()=>data});
