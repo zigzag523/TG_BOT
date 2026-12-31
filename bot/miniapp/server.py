@@ -778,6 +778,20 @@ def create_app(config: Config, service) -> web.Application:
         result = await service.miniapp_items(current.telegram_id, status=status, page=page)
         return web.json_response(result)
 
+    async def bound_catalog_page(request: web.Request) -> web.Response:
+        keys = set(request.query)
+        if ("connection_id" not in keys or not keys <= {"connection_id", "status", "favorites_only"}
+                or any(len(request.query.getall(key)) != 1 for key in keys)):
+            raise ValueError("invalid_catalog_page")
+        current = identity(request)
+        connection_id = int(request.query["connection_id"])
+        favorite = request.query.get("favorites_only", "false")
+        if favorite not in {"true", "false"}:
+            raise ValueError("invalid_favorites_only")
+        return web.json_response(await service.miniapp_bound_catalog_page(
+            current.telegram_id, connection_id, status=request.query.get("status", "ALL"),
+            favorites_only=favorite == "true"))
+
     async def catalog_saved_views(request: web.Request) -> web.Response:
         if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
             raise ValueError("invalid_connection_id")
@@ -2454,6 +2468,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/notifications/test", notifications_test)
     app.router.add_get("/api/export/finance.csv", export_financial_summary)
     app.router.add_get("/api/items", items)
+    app.router.add_get("/api/items/bound-page", bound_catalog_page)
+
     app.router.add_get("/api/items/saved-views", catalog_saved_views)
     app.router.add_post("/api/items/saved-views", catalog_saved_views)
 

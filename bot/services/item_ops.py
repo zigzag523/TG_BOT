@@ -279,6 +279,75 @@ class ItemOpsMixin:
             "status": status,
             "search_scope": "page",
         }
+    def _bound_catalog_read_context(self, telegram_id: int, connection_id: int):
+        ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST)
+        if ctx.team_role is not None:
+            raise AccessDenied("team_store_grant_required", "Доступ сотрудников к магазину пока недоступен.")
+        ctx = ctx.for_connection(connection_id)
+        row = ctx.scope.get_connection(connection_id)
+        if (row is None or row.user_id != ctx.user_id or row.status != "active"
+                or not row.credentials_ref or not str(row.playerok_account_id or "").strip()):
+            raise AccessDenied("store_unverified", "Требуется проверенный магазин.")
+        return ctx, row
+
+    async def miniapp_bound_catalog_page(self, telegram_id: int, connection_id: int,
+                                         *, status: str = "ALL", favorites_only: bool = False) -> dict:
+        """One warm, explicit-store page for display only (#29 partial).
+
+        No implicit active selector, cache upsert, connection recovery, or action IDs.
+        """
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        if not isinstance(status, str) or status not in {"ALL", *ITEM_STATUSES}:
+            raise ValueError("invalid_item_status")
+        if type(favorites_only) is not bool:
+            raise ValueError("invalid_favorites_only")
+        ctx, row = await asyncio.to_thread(self._bound_catalog_read_context, telegram_id, connection_id)
+        client = self.connections.verified_cached_client(ctx, row)
+
+        def recheck(current_ctx, current_row):
+            if (current_ctx.user_id != ctx.user_id or current_ctx.telegram_id != ctx.telegram_id
+                    or current_row.credentials_ref != row.credentials_ref
+                    or current_row.playerok_account_id != row.playerok_account_id
+                    or self.connections.verified_cached_client(current_ctx, current_row) is not client):
+                raise AccessDenied("store_changed", "Магазин изменился. Повторите запрос.")
+
+        data = await client.list_my_items(None if status == "ALL" else status, None, 24)
+        current_ctx, current_row = await asyncio.to_thread(
+            self._bound_catalog_read_context, telegram_id, connection_id)
+        recheck(current_ctx, current_row)
+        raw = data.get("items")
+        if not isinstance(raw, list) or len(raw) > 24 or type(data.get("has_next")) is not bool:
+            raise ValueError("invalid_catalog_page")
+        ids = []
+        for item in raw:
+            if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                    or not 1 <= len(item["id"]) <= 128):
+                raise ValueError("invalid_catalog_page")
+            if item.get("owner_id") and item["owner_id"] != row.playerok_account_id:
+                raise AccessDenied("store_mismatch", "Магазин изменился. Повторите запрос.")
+            if status != "ALL" and item.get("status") != status:
+                raise ValueError("invalid_catalog_page")
+            ids.append(item["id"])
+        favorites = await asyncio.to_thread(current_ctx.scope.catalog_page_favorites, ids)
+        final_ctx, final_row = await asyncio.to_thread(
+            self._bound_catalog_read_context, telegram_id, connection_id)
+        recheck(final_ctx, final_row)
+        items = []
+        for item in raw:
+            favorite = item["id"] in favorites
+            if favorites_only and not favorite:
+                continue
+            name = item.get("name")
+            item_status = item.get("status")
+            items.append({"name": (name if isinstance(name, str) and name else "Без названия")[:180],
+                          "status": item_status if isinstance(item_status, str) and item_status in ITEM_STATUSES else "UNKNOWN",
+                          "favorite": favorite})
+        return {"version": 1, "connection_id": connection_id, "status": status,
+                "favorites_only": favorites_only, "items": items, "page": 1, "page_size": 24,
+                "loaded_count": len(raw), "has_next": data["has_next"],
+                "coverage": "first_page_only", "read_only": True}
+
     @staticmethod
     def _rub_cost(value) -> float:
         text = str(value).strip().replace(",", ".")

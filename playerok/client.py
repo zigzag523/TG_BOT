@@ -1429,6 +1429,10 @@ class PlayerokClient:
         self._me_id = str(account_id)
         return self._me_id
 
+    def verified_account_id(self) -> str | None:
+        """Cached account identity; never fetch or infer an account on this path."""
+        return getattr(self, "_me_id", None)
+
     async def _my_id(self) -> str:
         if getattr(self, "_me_id", None):
             return self._me_id
@@ -3135,6 +3139,7 @@ class PlayerokClient:
             raise _translate(error) from None
 
     async def close(self) -> None:
+        self._me_id = None
         await self._stack.aclose()
 
 
