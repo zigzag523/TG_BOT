@@ -114,10 +114,16 @@ export function renderFunnel(snapshot, sales = null, syncState = null) {
       : "";
   const dealPartial = partial(snapshot.deals_known_count, snapshot.deals_observed_sum);
   const viewsPartial = partial(snapshot.views_known_count, snapshot.views_observed_sum);
+  // A partial ratio is meaningful only for the exact same rows containing
+  // both counters. Never divide separate partial totals or local sales.
+  const paired = valid(items) && valid(snapshot.paired_known_count)
+    && snapshot.paired_known_count > 0 && snapshot.paired_known_count < items
+    && valid(snapshot.paired_views_sum) && valid(snapshot.paired_deals_sum)
+    ? `<p class="muted">По ${number(snapshot.paired_known_count)} из ${number(items)} карточек с обоими счётчиками: ${number(snapshot.paired_views_sum)} просмотров · ${number(snapshot.paired_deals_sum)} сделок. ${snapshot.paired_views_sum > 0 ? "Сделок/100 просмотров в этой выборке: " + conversionFormat.format(snapshot.paired_deals_sum / snapshot.paired_views_sum * 100) + "." : "Отношение не рассчитано (0 просмотров)."} Это не итог каталога и не уникальная конверсия.</p>` : "";
   if (views === null) {
     return `<div class="empty-state"><strong>Просмотры пока не получены полностью</strong><span>${esc(viewsPartial || "Playerok не вернул счётчики для полного снимка каталога.")}</span></div>
       <div class="metric-row"><span>Сделки по счётчикам карточек</span><strong>${deals === null ? "Нет полного итога" : number(deals)}</strong></div>
-      ${dealPartial ? `<p class="muted">${esc(dealPartial)}</p>` : ""}${local}`;
+      ${dealPartial ? `<p class="muted">${esc(dealPartial)}</p>` : ""}${paired}${local}`;
   }
   if (views === 0 && deals === 0) {
     return `<div class="empty-state"><strong>Пока нет просмотров</strong><span>В последнем снимке счётчики просмотров и сделок равны нулю.</span></div>`;
@@ -137,7 +143,7 @@ export function renderFunnel(snapshot, sales = null, syncState = null) {
       ${deals === null ? `<p class="muted">${esc(dealPartial || "Playerok не вернул счётчики сделок для полного снимка.")}</p>` : `<div class="funnel-track"><div class="funnel-fill funnel-fill-deals" style="width:${deals / max * 100}%"></div></div>`}
     </div>
   </div>
-  <div class="funnel-note">${esc(conversionText)}${esc(collected)} · наблюдаемые счётчики, не уникальная конверсия</div>${deals === null ? local : ""}`;
+  <div class="funnel-note">${esc(conversionText)}${esc(collected)} · наблюдаемые счётчики, не уникальная конверсия</div>${deals === null ? paired + local : ""}`;
 }
 
 function renderQuickActions(data, primary = true) {

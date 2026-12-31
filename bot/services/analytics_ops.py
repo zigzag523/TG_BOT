@@ -16,6 +16,7 @@ from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited
 from core.permissions import AccessDenied, Feature
 from database.repository import iso
 from modules.statistics import build_report
+from modules.item_sync import enrich_missing_metric_pairs
 
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
 
@@ -174,25 +175,10 @@ class AnalyticsOpsMixin:
             await asyncio.wait_for(ready.wait(), timeout=30)
         if items is None:
             items = await self._fetch_all_items(client, None)
-        # SDK list profiles can omit counters. Use a bounded number of owned
-        # details, taking both values from one response, never from local sales.
-        detail = getattr(client, "get_item", None)
-        if callable(detail):
-            missing = [item for item in items if item.get("id") and any(
-                _safe_metric_int(item.get(key)) is None for key in ("views_counter", "deals_counter")
-            )]
-            try:
-                async with asyncio.timeout(12):
-                    for item in missing[:8]:
-                        fresh = await detail(str(item["id"]))
-                        if str(fresh.get("id")) != str(item["id"]):
-                            continue
-                        views = _safe_metric_int(fresh.get("views_counter"))
-                        deals = _safe_metric_int(fresh.get("deals_counter"))
-                        if views is not None and deals is not None:
-                            item.update(views_counter=views, deals_counter=deals)
-            except Exception as error:  # noqa: BLE001 — partial coverage is still useful
-                log.debug("analytics_item_details: %s", type(error).__name__)
+        # Only enrich a fresh observation batch. A cached batch must remain
+        # internally consistent and opening it must not spend new API quota.
+        if catalog_source != "snapshot_cache":
+            await enrich_missing_metric_pairs(client, items)
         history = await asyncio.to_thread(ctx.scope.item_metric_history, 1000)
         local_sales_by_item = await asyncio.to_thread(ctx.scope.item_success_counts)
         if catalog_source == "snapshot_cache":
@@ -883,6 +869,7 @@ class AnalyticsOpsMixin:
         try:
             ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
             items = await self._fetch_all_items(client, None)
+            await enrich_missing_metric_pairs(client, items)
             history = await asyncio.to_thread(ctx.scope.item_metric_history, 500)
             previous: dict[str, dict] = {}
             for row in history:
