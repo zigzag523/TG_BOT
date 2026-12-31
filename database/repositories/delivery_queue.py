@@ -10,14 +10,11 @@ from ..models import Plan
 
 from .delivery_proof import CLAIMABLE, SOURCE_PROVEN
 from .support import (
+    DeliveryBindingChanged,
     DeliveryStockEmpty,
     DeliveryTemplateChanged,
     redact,
 )
-
-
-class DeliveryBindingChanged(Exception):
-    """The incoming delivery lost its original authorization or store."""
 
 
 class RepositoryDeliveryMixin:

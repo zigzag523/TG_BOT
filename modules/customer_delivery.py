@@ -18,8 +18,7 @@ from core.secret_store import SecretStoreError
 from core.stock_identity import StockBatch, StockImportError
 from playerok.ports import PlayerokWritePort
 from database.models import Connection
-from database.repositories.delivery_queue import DeliveryBindingChanged
-from database.repository import DeliveryStockEmpty, DeliveryTemplateChanged, iso
+from database.repository import DeliveryBindingChanged, DeliveryStockEmpty, DeliveryTemplateChanged, iso
 
 DEFAULT_TEMPLATE = "*"          # общий шаблон: для товаров без собственного
 NAME_PREFIX = "name:"           # правило по названию: ключ «name:часть названия» (нижний регистр)
