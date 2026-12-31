@@ -112,12 +112,17 @@ class MockPlayerokStore:
     def get_deal(self, user_id: int, deal_id: str) -> dict[str, Any] | None:
         with self.db.tx(write=False) as c:
             row = c.execute(
-                "SELECT mock_deal_id AS id,item_name,status,price,created_at FROM mock_playerok_deals "
-                "WHERE user_id=? AND mock_deal_id=?", (user_id, str(deal_id)),
+                "SELECT mock_deal_id AS id,item_name,status,price,created_at,exact_item_id,paid_at,fee_minor,currency "
+                "FROM mock_playerok_deals WHERE user_id=? AND mock_deal_id=?", (user_id, str(deal_id)),
             ).fetchone()
             if row is None:
                 return None
             deal = dict(row)
+            exact = deal.pop("exact_item_id")
+            if exact is not None:
+                return {**deal, "direction": "OUT", "item_id": exact, "chat_id": f"mock-chat-{deal['id']}"}
+            for key in ("paid_at", "fee_minor", "currency"):
+                deal.pop(key)
             item = c.execute(
                 "SELECT mock_item_id FROM mock_playerok_items WHERE user_id=? AND title=? LIMIT 1",
                 (user_id, deal["item_name"]),
@@ -213,13 +218,18 @@ class MockPlayerokStore:
         return self.get_deal(user_id, deal_id) if changed else None
 
     def send_message(self, user_id: int, chat_id: str, text: str, created_at: str) -> bool:
-        message_id = f"mock-message-{uuid.uuid4().hex[:16]}"
         with self.db.tx() as c:
-            c.execute(
-                "INSERT INTO mock_playerok_messages(user_id,mock_message_id,sender_name,text,is_read,created_at) "
-                "VALUES (?,?,?,?,1,?)", (user_id, message_id, f"Чат {str(chat_id)[:80]}", str(text)[:2000], created_at),
-            )
+            self.insert_message(c, user_id, chat_id, text, created_at)
         return True
+
+    @staticmethod
+    def insert_message(c, user_id: int, chat_id: str, text: str, created_at: str) -> None:
+        """Sandbox delivery may commit the message and its receipt in the same transaction."""
+        message_id = f"mock-message-{uuid.uuid4().hex[:16]}"
+        c.execute(
+            "INSERT INTO mock_playerok_messages(user_id,mock_message_id,sender_name,text,is_read,created_at) "
+            "VALUES (?,?,?,?,1,?)", (user_id, message_id, f"Чат {str(chat_id)[:80]}", str(text)[:2000], created_at),
+        )
 
     def list_messages(self, user_id: int) -> list[dict[str, Any]]:
         with self.db.tx(write=False) as c:

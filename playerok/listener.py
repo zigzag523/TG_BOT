@@ -84,7 +84,8 @@ class ListenerManager:
                  notify: Callable[[int, str], Awaitable[None]] | None = None, delivery=None, notifier=None,
                  auto_replies=None, customer_delivery=None, auto_confirm=None, item_sync=None,
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep, clock: Callable[[], float] = time.monotonic,
-                 sync_page_pause: float = DEAL_SYNC_PAGE_PAUSE, plugin_manager=None, event_workflows=None):
+                 sync_page_pause: float = DEAL_SYNC_PAGE_PAUSE, plugin_manager=None, event_workflows=None,
+                 procurement_sandbox=None):
         self.repo, self.connections, self.perms = repo, connections, perms
         self.notify, self._sleep, self._clock = notify, sleep, clock
         self.notifier = notifier          # EventNotifier | None — уведомления о продажах и сообщениях
@@ -95,6 +96,7 @@ class ListenerManager:
         self.item_sync = item_sync                  # ItemSync | None — кэш товаров при подключении
         self.auto_confirm = auto_confirm            # AutoConfirm | None — после статуса SENT и явного opt-in
         self.plugin_manager = plugin_manager        # PluginManager | None — external integrations/auto-fulfillment
+        self.procurement_sandbox = procurement_sandbox
         self.event_workflows = event_workflows  # EventWorkflowRunner | None — безопасные сценарии событий
         self._tasks: dict[int, tuple[int, asyncio.Task, UserContext]] = {}   # connection_id -> (connection_id, задача, контекст)
         self._balance_at: dict[int, float] = {}                              # connection_id -> время последнего снимка
@@ -707,6 +709,17 @@ class ListenerManager:
                     task.cancel()
             await asyncio.gather(event_task, sync_task, *extra, return_exceptions=True)
 
+    async def handle_mock_procurement(self, ctx: UserContext, client, event: dict) -> str | None:
+        """Explicit offline dispatch. None leaves the normal listener path unchanged."""
+        if self.procurement_sandbox is None or self.perms.config.mock_mode is not True:
+            return None
+        from playerok.mock import MockPlayerokClient
+        if type(client) is not MockPlayerokClient:
+            return None
+        if not await self._is_event_source(ctx, client, ctx.scope.connection_id):
+            return "ignored"
+        return await self.procurement_sandbox.handle_deal(ctx, client, event)
+
     async def _run(self, ctx: UserContext, connection_id: int) -> None:
         if connection_id is None or ctx.scope.connection_id != connection_id:
             return
@@ -719,6 +732,10 @@ class ListenerManager:
                 async def on_deal(deal: dict, *, client=client) -> None:
                     if not await self._is_event_source(ctx, client, connection_id):
                         return
+                    if self.procurement_sandbox is not None:
+                        # Synthetic events must never enter live delivery, plugins or sales history.
+                        if await self.handle_mock_procurement(ctx, client, deal) is not None:
+                            return
                     result = await asyncio.to_thread(ingest_deal, ctx.scope, deal)
                     log.info("Сделка записана (user_id=%s): %s", ctx.user_id, result)
                     manual = deal.get("direction") == "OUT" and requires_manual_delivery(deal)

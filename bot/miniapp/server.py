@@ -952,6 +952,18 @@ def create_app(config: Config, service) -> web.Application:
             raise ValueError("invalid_sku_query")
         return web.json_response(await service.miniapp_sku_economics(actor.telegram_id, days, connection_id, compare=compare == "1"))
 
+    async def shared_prices(request: web.Request) -> web.Response:
+        return web.json_response(service.shared_catalog.prices(identity(request).telegram_id))
+
+    async def shared_sources(request: web.Request) -> web.Response:
+        return web.json_response(service.shared_catalog.registry(identity(request).telegram_id))
+
+    async def configure_shared_source(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        body = await json_body(request, max_bytes=512)
+        service.shared_catalog.configure(identity(request).telegram_id, request.match_info["source"], body)
+        return web.Response(status=204)
+
     async def owner_portfolio(request: web.Request) -> web.Response:
         actor = identity(request)
         if set(request.query) != {"days"} or len(request.query.getall("days", [])) != 1:
@@ -2722,6 +2734,10 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/finance", finance)
     app.router.add_get("/api/finance/sku", sku_economics)
     app.router.add_get("/api/analytics/accounts", account_analytics)
+    if config.mock_mode:
+        app.router.add_get("/api/shared-catalog/prices", shared_prices)
+        app.router.add_get("/api/shared-catalog/sources", shared_sources)
+        app.router.add_put("/api/shared-catalog/sources/{source}", configure_shared_source)
     app.router.add_get("/api/analytics/portfolio", owner_portfolio)
     app.router.add_get("/api/items/{item_id}/review", card_review)
     app.router.add_get("/api/items/{item_id}/testimonial-stats", item_testimonial_stats)
@@ -2812,6 +2828,17 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/actions/price", price_set)
     app.router.add_post("/api/actions/relist/preview", relist_preview)
     app.router.add_post("/api/actions/relist/run", relist_start)
+    if config.mock_mode:
+        from modules.procurement_preview import preview
+
+        async def procurement_preview(request: web.Request) -> web.Response:
+            check_write_origin(request)
+            body = await json_body(request, max_bytes=1024)
+            ctx = service.perms.authorize(identity(request).telegram_id, Feature.PLUGINS)
+            return web.json_response(preview(ctx, body, int(service.perms.repo.clock().timestamp())))
+
+        app.router.add_post("/api/procurement/mock/preview", procurement_preview)
+
     app.router.add_post("/api/actions/recreate/preview", recreate_preview)
     app.router.add_post("/api/actions/recreate/confirm", recreate_confirm)
     app.router.add_post("/api/actions/recreate/cancel", recreate_cancel)
