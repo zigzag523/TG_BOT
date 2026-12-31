@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import inspect
 import json
 import logging
@@ -26,6 +27,7 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from config import Config
+from core.event_calendar import calendar_brief
 from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
 from core.connections import (ClientAuthError, ClientForbidden, ClientItemNotFound, ClientItemNotOwned,
                               ClientNotSent, ClientRateLimited, ClientTransientError, ClientValidationError,
@@ -963,6 +965,62 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             return {"connection_id": connection_id, "read_only": True, **data}
 
         return await asyncio.to_thread(snapshot)
+
+    def _calendar_context(self, telegram_id: int, connection_id: int):
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
+        shop = ctx.scope.get_connection(connection_id)
+        if (ctx.team_role is not None or ctx.telegram_id != telegram_id or ctx.scope.user_id != ctx.user_id
+                or ctx.scope.connection_id != connection_id or not shop or shop.id != connection_id
+                or shop.user_id != ctx.user_id or shop.status != "active"
+                or not shop.credentials_ref or not shop.credentials_ref.strip()
+                or not shop.playerok_account_id or shop.playerok_account_id != shop.playerok_account_id.strip()):
+            raise PermissionError()
+        return ctx, {"user_id": ctx.user_id, "actor": ctx.telegram_id, "connection_id": connection_id,
+                     "account_id": shop.playerok_account_id, "credentials_ref": shop.credentials_ref,
+                     "plan": ctx.plan.value if ctx.plan else None, "service_owner": ctx.is_owner}
+
+    def _calendar_snapshot_stamp(self, binding: dict) -> str:
+        # An opaque equality stamp only. It grants no access; both admission
+        # and the write transaction reauthorize the current context.
+        payload = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()
+        key = hmac.new(self.config.license_pepper.encode(), b"tg-bot-calendar-snapshot-v1", hashlib.sha256).digest()
+        return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+    async def miniapp_seller_calendar(self, telegram_id: int, connection_id: int) -> dict:
+        def snapshot():
+            ctx, binding = self._calendar_context(telegram_id, connection_id)
+            rows = ctx.scope.seller_calendar_rows(binding)
+            _, current = self._calendar_context(telegram_id, connection_id)
+            if current != binding:
+                raise PermissionError()
+            ctx.scope.seller_calendar_validate_binding(binding)
+            return {"connection_id": connection_id, "snapshot_stamp": self._calendar_snapshot_stamp(binding), **calendar_brief(
+                rows, self.repo.clock().astimezone(timezone.utc).date())}
+        return await asyncio.to_thread(snapshot)
+
+    async def miniapp_seller_calendar_set(self, telegram_id: int, connection_id: int, payload: dict) -> dict:
+        if (not isinstance(payload, dict) or set(payload) != {"slot", "revision", "event", "snapshot_stamp"}
+                or not isinstance(payload["snapshot_stamp"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", payload["snapshot_stamp"])):
+            raise ValueError("invalid_calendar_entry")
+
+        def save():
+            ctx, binding = self._calendar_context(telegram_id, connection_id)
+            stamp = self._calendar_snapshot_stamp(binding)
+            if not hmac.compare_digest(stamp, payload["snapshot_stamp"]):
+                raise PermissionError()
+            # The repository rechecks exact store/account/ref, selection, owner
+            # and grant inside the transaction before committing local data.
+            rows = ctx.scope.seller_calendar_set(binding, payload["slot"], payload["revision"], payload["event"])
+            _, current = self._calendar_context(telegram_id, connection_id)
+            if current != binding:
+                raise PermissionError()
+            ctx.scope.seller_calendar_validate_binding(binding)
+            return {"connection_id": connection_id, "snapshot_stamp": stamp, **calendar_brief(
+                rows, self.repo.clock().astimezone(timezone.utc).date())}
+        return await asyncio.to_thread(save)
 
     async def miniapp_seller_reviews(self, telegram_id: int, cursor: str | None = None) -> dict:
         if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 512):

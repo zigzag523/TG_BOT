@@ -674,3 +674,34 @@ test("exact cached card comparison shows observed records, no currency or curren
   data.record_comparison.item_id="different";
   assert.doesNotMatch(items.renderCachedSearch(data),/Сравнить две/);
 });
+
+
+test("recorded-sales scenario displays coverage and rolling error without confidence or actual revenue claim", async () => {
+  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=152");
+  const html = screen.renderRecordedScenario({available:true, coverage:"observed_only", source:"local_success_records",
+    sales_next_7_days:7, revenue_next_7_days:null, last_7_sales:7, previous_7_sales:3, change_percent:133.3,
+    observed_days:10, history_days:28, confidence:"high", history_start:"2026-11-01", history_end:"2026-11-28",
+    backtest:{available:true, target:"local_record_counts", windows:8, model_mae:1.5, naive_mae:2}});
+  assert.match(html,/Записей за 7 дней · сценарий/);
+  assert.match(html,/Полнота истории не подтверждена/);
+  assert.match(html,/8 перекрывающихся/);
+  assert.match(html,/Нет сопоставимых данных/);
+  assert.doesNotMatch(html,/Высокая|уверенность|Выручка · прогноз/);
+  assert.doesNotMatch(screen.renderRecordedScenario({available:true,sales_next_7_days:999}),/999/);
+});
+
+
+test("seller intelligence request is pinned to the selected shop and rejects mismatched result", async () => {
+  setup();
+  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=152");
+  const request = screen.loadSellerIntelligence();
+  assert.equal(pending.length,1);
+  assert.equal(pending[0].path,"/api/seller-intelligence?connection_id=1");
+  resolve(pending[0].path,{connection_id:2,forecast:{available:true,sales_next_7_days:999}});
+  await request;
+  assert.match(byId("seller-intelligence").textContent,/Магазин изменился/);
+  assert.doesNotMatch(byId("seller-intelligence").innerHTML,/999/);
+  core.state.bootstrap.dashboard.connections=[{id:2,active:false}];
+  await screen.loadSellerIntelligence();
+  assert.equal(pending.length,0);
+});

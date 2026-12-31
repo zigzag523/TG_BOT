@@ -9,6 +9,7 @@ import { enhancePeriodSelect } from "../studio.js?v=147";
 import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=3";
 import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=1";
 import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=1";
+import { bindEventCalendar, eventCalendarMarkup } from "../event-calendar.js?v=1";
 
 // Exact kopecks, not binary floating point. Blank is unknown, never zero.
 function scenarioMoney(value, negative = false) {
@@ -138,6 +139,7 @@ export function renderTools() {
     ${renderBusinessScenarios()}
     <section class="panel"><div class="section-head"><div class="section-title">Когда чаще происходят продажи</div><label class="wallet-period-label" for="heatmap-days">Период<select id="heatmap-days" class="field select-field"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option><option value="all">Всё время</option></select></label></div><div id="heatmap-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем статистику продаж…</div></div></section>
     <section class="panel"><div class="section-title">Проверка текста перед публикацией</div><p class="muted">Проверьте описание товара или сообщение покупателю на спорные формулировки. Результат — подсказка, а не гарантия модерации.</p><label class="wallet-period-label" for="compliance-kind">Что проверяем<select id="compliance-kind" class="field select-field"><option value="listing">Описание товара</option><option value="message">Сообщение покупателю</option></select></label><textarea id="compliance-text" class="field" rows="5" maxlength="12000" placeholder="Вставьте сюда текст для проверки"></textarea><button id="compliance-check" class="btn">Проверить текст</button><div id="compliance-result" class="operation-result"></div></section>
+    ${eventCalendarMarkup()}
     ${reviewQualityMarkup()}
     <section class="panel"><div class="section-head"><div class="section-title">Отзывы покупателей</div><button id="seller-reviews-refresh" class="btn btn-quiet">Обновить</button></div><p class="wallet-intro-copy">Отзывы, полученные на Playerok. В обычном режиме следующие страницы подгружаются автоматически при прокрутке; в экономном — только кнопкой.</p><div id="seller-reviews-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>`;
   state.sellerReviews = []; state.sellerReviewsCursor = null; state.sellerReviewsHasNext = false;
@@ -145,6 +147,8 @@ export function renderTools() {
   bindObservedWorklist();
   bindBusinessRisks();
   bindReviewQuality(view, {api, beginRead, esc, number, getConnectionId: () =>
+    (state.bootstrap?.dashboard?.connections || []).find(row => row.active)?.id ?? null});
+  bindEventCalendar(view, {api, beginRead, esc, getConnectionId: () =>
     (state.bootstrap?.dashboard?.connections || []).find(row => row.active)?.id ?? null});
   loadSalesHeatmap("30");
   loadSellerReviews(false);
