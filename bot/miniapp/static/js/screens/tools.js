@@ -2,13 +2,13 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, esc, money, number, pageHeader, state, view } from "../core.js?v=144";
-import { calculatePremium, checkComplianceText, loadDealDeadlines, loadSalesHeatmap, loadSellerReviews } from "./wallet.js?v=150";
+import { api, beginRead, esc, money, number, pageHeader, state, view } from "../core.js?v=145";
+import { calculatePremium, checkComplianceText, loadDealDeadlines, loadSalesHeatmap, loadSellerReviews } from "./wallet.js?v=151";
 
-import { enhancePeriodSelect } from "../studio.js?v=148";
-import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=3";
+import { enhancePeriodSelect } from "../studio.js?v=149";
+import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=4";
 import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=1";
-import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=1";
+import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=2";
 import { bindEventCalendar, eventCalendarMarkup } from "../event-calendar.js?v=2";
 import { bindSkuJournal, skuJournalMarkup } from "../sku-review-journal.js?v=1";
 

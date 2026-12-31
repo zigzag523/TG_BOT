@@ -50,7 +50,7 @@ globalThis.window = {
 };
 const studio = await import("../../bot/miniapp/static/js/studio.js?v=147");
 const home = await import("../../bot/miniapp/static/js/screens/home.js?v=149");
-const core = await import("../../bot/miniapp/static/js/core.js?v=144");
+const core = await import("../../bot/miniapp/static/js/core.js?v=145");
 
 test("theme toggles locally and updates Telegram chrome; no secret state", () => {
   studio.applyStudioTheme("light");

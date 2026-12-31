@@ -1,5 +1,5 @@
 /** Личные виды каталога: только просмотр первой страницы явного магазина. */
-import { api, beginRead, esc, pageHeader, state, statusName, view } from "./core.js?v=144";
+import { api, beginRead, esc, pageHeader, state, statusName, view } from "./core.js?v=145";
 
 const labels = { ALL: "Все статусы", APPROVED: "Активные", DRAFT: "Черновики", EXPIRED: "Истёкшие",
   SOLD: "Проданные", PENDING_APPROVAL: "На проверке", PENDING_MODERATION: "Модерация",

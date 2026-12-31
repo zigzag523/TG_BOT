@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { bindCostPackage, costPackageCard } from "../cost-package.js?v=2";
-import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js?v=144";
+import { bindCostPackage, costPackageCard } from "../cost-package.js?v=3";
+import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js?v=145";
 
 import { bindLowDataToggle } from "../display-prefs.js?v=1";
 
@@ -160,6 +160,27 @@ export async function loadKeyLifecycle(container, connection) {
   }catch(error){if(current()) container.textContent="Не удалось проверить локальную отметку срока.";}
 }
 
+export function accountConnectionControls(data) {
+  return `
+    <div class="section-head"><div class="section-title">Подключения Playerok</div><div class="section-note">${(data.connections || []).length} шт.</div></div>
+    <section class="panel">${connectionRows(data.connections, data.can_manage_connections === true)}</section>
+    ${data.key_lifecycle_available===true ? '<section class="panel"><details><summary class="section-title">Срок API-ключа</summary><p class="muted">Ручная отметка даты существующего ключа, без передачи или повторной авторизации.</p><button id="key-lifecycle-load" type="button" class="btn btn-quiet">Показать отметку</button><div id="key-lifecycle-content" aria-live="polite"></div></details></section>' : ""}
+    ${data.can_manage_connections === true && data.active_connection_status !== "not_available" ? `<section class="panel">
+      <label for="key-target">Подключение Playerok</label>
+        <select id="key-target" class="field select-field">
+          <option value="">Новый аккаунт</option>
+          ${(data.connections || []).filter(row => row.status !== "disabled").map(row =>
+            `<option value="${Number(row.id)}">Заменить ключ · ${esc(row.label)}</option>`).join("")}
+        </select>
+        <label for="playerok-key">API-ключ Playerok</label>
+        <input id="playerok-key" type="password" class="field" placeholder="plk_…" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="1024">
+      <p class="muted">При смене способа входа выберите прежний аккаунт, чтобы сохранить настройки и историю.</p>
+      <button id="save-key" class="btn">Проверить и сохранить</button>
+    </section>` : ""}
+    <p class="muted" style="margin:8px 3px">${data.can_manage_connections === true ? "Смена активного аккаунта переключает каталог, сделки, шаблоны выдачи и автоматизации. API-ключ можно заменить выше или отправить боту в личном чате командой /connect." : "Активный магазин и его подключение выбирает владелец."}</p>
+`;
+}
+
 export function renderAccount() {
   const data = state.bootstrap.dashboard;
   const user = state.bootstrap.user;
@@ -179,27 +200,12 @@ export function renderAccount() {
       <p class="muted">В этой сессии фото товаров и следующие страницы кошелька и отзывов загружаются только по запросу. Не меняет работу магазина и автоматизаций.</p>
     </section>
     ${onboardingChecklist(data)}
-    <div class="section-head"><div class="section-title">Подключения Playerok</div><div class="section-note">${(data.connections || []).length} шт.</div></div>
-    <section class="panel">${connectionRows(data.connections, true)}</section>
-    ${data.key_lifecycle_available===true ? '<section class="panel"><details><summary class="section-title">Срок API-ключа</summary><p class="muted">Ручная отметка даты существующего ключа, без передачи или повторной авторизации.</p><button id="key-lifecycle-load" type="button" class="btn btn-quiet">Показать отметку</button><div id="key-lifecycle-content" aria-live="polite"></div></details></section>' : ""}
-    <section class="panel" ${data.active_connection_status === "not_available" ? "hidden" : ""}>
-      <label for="key-target">Подключение Playerok</label>
-        <select id="key-target" class="field select-field">
-          <option value="">Новый аккаунт</option>
-          ${(data.connections || []).filter(row => row.status !== "disabled").map(row =>
-            `<option value="${Number(row.id)}">Заменить ключ · ${esc(row.label)}</option>`).join("")}
-        </select>
-        <label for="playerok-key">API-ключ Playerok</label>
-        <input id="playerok-key" type="password" class="field" placeholder="plk_…" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="1024">
-      <p class="muted">При смене способа входа выберите прежний аккаунт, чтобы сохранить настройки и историю.</p>
-      <button id="save-key" class="btn">Проверить и сохранить</button>
-    </section>
-    <p class="muted" style="margin:8px 3px">Смена активного аккаунта переключает каталог, сделки, шаблоны выдачи и автоматизации. API-ключ можно заменить выше или отправить боту в личном чате командой /connect.</p>
+    ${accountConnectionControls(data)}
     <div class="section-head"><div class="section-title">Состояние аккаунта Playerok</div><button id="seller-account-refresh" class="btn btn-quiet">Обновить</button></div>
     <section class="panel"><div id="seller-account-state"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем профиль и состояние кошелька…</div></div></section>
     <div class="section-head"><div class="section-title">Доступные функции</div></div>
     <section class="panel">${(data.features || []).map((feature) => `<span class="tag tag-list">${esc(featureName(feature))}</span>`).join("") || `<div class="muted">Пока нет активных функций.</div>`}</section>
-    <div class="muted" style="margin:12px 3px">Сохранённый API-ключ нигде не показывается. Заменить ключ или подключить новый аккаунт можно выше или в Telegram-боте командой /connect.</div>
+    <div class="muted" style="margin:12px 3px">Сохранённый API-ключ нигде не показывается. ${data.can_manage_connections === true ? "Заменить ключ или подключить новый аккаунт можно выше или в Telegram-боте командой /connect." : "Управлять подключением может только владелец."}</div>
     <div class="section-head"><div class="section-title">Команда магазина</div><div class="section-note">Сотрудники и права</div></div>
     <section class="panel"><div id="team-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем команду…</div></div></section>
     <div class="section-head"><div class="section-title">Центр уведомлений</div><div class="section-note">Продажи · сообщения · инциденты · дайджест</div></div>
@@ -223,7 +229,8 @@ export function renderAccount() {
     const store = state.bootstrap?.dashboard?.connections?.find(row => row.active);
     loadSupportSnapshot(document.getElementById("support-snapshot-content"), store?.id);
   });
-  document.getElementById("save-key").addEventListener("click", async event => {
+  document.getElementById("save-key")?.addEventListener("click", async event => {
+    if (data.can_manage_connections !== true || state.bootstrap?.dashboard !== data) return;
     const field = document.getElementById("playerok-key");
     const target = document.getElementById("key-target").value;
     const button = event.currentTarget;

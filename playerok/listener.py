@@ -39,7 +39,8 @@ def _safe_error_detail(error: Exception) -> str:
     return type(error).__name__
 
 
-def ingest_deal(scope: UserScope, deal: dict, *, historical: bool = False) -> str:
+def ingest_deal(scope: UserScope, deal: dict, *, historical: bool = False,
+                guard: Callable[[], bool] | None = None) -> str:
     """Исходящие сделки -> БД; у истории неизвестное время возврата не подменяется временем импорта."""
     if deal.get("direction") != "OUT":
         return "ignored"
@@ -53,7 +54,12 @@ def ingest_deal(scope: UserScope, deal: dict, *, historical: bool = False) -> st
         buyer_id=deal.get("buyer_id"), transaction_fee=deal.get("transaction_fee"),
         amount_basis=deal.get("amount_basis"),
         confirmed_at=deal.get("confirmed_at") if not deal.get("quantity") else None,
+        guard=guard,
     )
+    if guard is not None:
+        # Guarded reconciliation needs only the deal event; do not do separate
+        # profile writes after the proof transaction has completed.
+        return result
     buyer_id = str(deal.get("buyer_id") or "").strip()
     if buyer_id and (deal.get("buyer_name") or deal.get("buyer_username")):
         # Имя/ник уже присутствуют в публичной модели сделки; отдельный запрос не нужен.
@@ -547,6 +553,34 @@ class ListenerManager:
         await self._authorize_event(ctx, client, connection_id, Feature.AUTO_DELIVERY, audit=False)
         return plugin_ctx
 
+    async def _sync_review(self, ctx: UserContext, client, deal_id: str, item_id: str, *, paid: bool) -> bool:
+        """Read back one observed confirmation without trusting an earlier callback."""
+        cid = ctx.scope.connection_id
+        bound = await self._authorize_event(ctx, client, cid, Feature.AUTO_CONFIRM, audit=False)
+        if (await asyncio.to_thread(bound.scope.get_settings)).get("auto_confirm_enabled") is not True:
+            return False
+        binding = await self.auto_confirm.review_snapshot(bound, client)
+        if binding is None:
+            return False
+        if paid and await self.auto_confirm.current_candidate(bound, client, deal_id, item_id) is not True:
+            return False
+        fresh = await client.get_deal(deal_id)
+        if (fresh.get("status") != "CONFIRMED" or fresh.get("direction") != "OUT"
+                or str(fresh.get("id") or "") != deal_id or requires_manual_delivery(fresh)
+                or (item_id and str(fresh.get("item_id") or "") != item_id)):
+            return False
+        bound = await self._authorize_event(ctx, client, cid, Feature.AUTO_CONFIRM, audit=False)
+        if (await asyncio.to_thread(bound.scope.get_settings)).get("auto_confirm_enabled") is not True:
+            return False
+        if paid and await self.auto_confirm.current_delivery(bound, client, fresh) is not True:
+            return False
+        if await self.auto_confirm.review_snapshot(bound, client) != binding:
+            return False
+        result = await asyncio.to_thread(
+            ingest_deal, bound.scope, fresh,
+            guard=lambda: self.auto_confirm.review_snapshot_now(bound, client) == binding)
+        return result != "binding_changed"
+
     async def _auto_confirm_recovery_loop(self, ctx: UserContext, client, connection_id: int) -> None:
         """Периодически добирает SENT-сделки, если WebSocket-событие подтверждения потерялось."""
         while True:
@@ -558,59 +592,10 @@ class ListenerManager:
                 settings = await asyncio.to_thread(confirm_ctx.scope.get_settings)
                 settings = settings if isinstance(settings, dict) else {}
                 auto_confirm_enabled = settings.get("auto_confirm_enabled") is True
-                plugin_ctx = None
-                if self.plugin_manager is not None:
-                    try:
-                        plugin_ctx = await self._authorize_fulfillment(ctx, client, connection_id)
-                    except Exception:
-                        plugin_ctx = None
-                # Выключенное автоподтверждение без включённых плагинов не должно
-                # порождать ни одного запроса к Playerok.
-                if not auto_confirm_enabled and plugin_ctx is None:
-                    continue
-                if plugin_ctx is not None:
-                    try:
-                        candidates = await asyncio.to_thread(confirm_ctx.scope.list_auto_confirm_candidates, 20)
-                        for candidate in candidates:
-                            deal_id = str(candidate.playerok_deal_id or "")
-                            if not deal_id or not self._auto_confirm_allowed(connection_id, deal_id):
-                                continue
-                            # Дешёвая локальная проверка привязки: get_deal только для KOSell-сделок.
-                            probe = {"direction": "OUT", "item_id": getattr(candidate, "item_id", None),
-                                     "id": deal_id, "playerok_deal_id": deal_id}
-                            try:
-                                mapped = await self.plugin_manager.is_kosell_mapped(confirm_ctx, probe)
-                            except Exception:
-                                mapped = False
-                            if not mapped:
-                                continue
-                            fresh_candidate = await client.get_deal(deal_id)
-                            if requires_manual_delivery(fresh_candidate):
-                                self._auto_confirm_mark(connection_id, deal_id, retry=False)
-                                continue
-                            if fresh_candidate.get("direction") != "OUT" or fresh_candidate.get("status") not in {"PAID", "SENT"}:
-                                self._auto_confirm_mark(connection_id, deal_id, retry=False)
-                                continue
-                            if await self.plugin_manager.is_kosell_mapped(confirm_ctx, fresh_candidate):
-                                await asyncio.to_thread(confirm_ctx.scope.claim_event,
-                                                        "auto_confirm_external_required", deal_id)
-                                if fresh_candidate.get("status") == "PAID":
-                                    plugin_ctx = await self._authorize_fulfillment(ctx, client, connection_id)
-                                    plugin_result = await self.plugin_manager.kosell_auto_fulfill(
-                                        plugin_ctx, client, fresh_candidate
-                                    )
-                                    if plugin_result.get("status") in {"sent", "duplicate"}:
-                                        await asyncio.to_thread(confirm_ctx.scope.claim_event,
-                                                                "auto_confirm_delivery_verified", deal_id)
-                            self._auto_confirm_mark(connection_id, deal_id, retry=True)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as plugin_error:  # noqa: BLE001 — plugin failure must not enable confirmation
-                        log.warning("KOSell recovery user_id=%s: %s", ctx.user_id, type(plugin_error).__name__)
                 if not auto_confirm_enabled:
                     continue
-                if plugin_ctx is not None:
-                    confirm_ctx = await self._authorize_event(ctx, client, connection_id, Feature.AUTO_CONFIRM, audit=False)
+                # Review candidates cannot establish authorization for a provider
+                # purchase or delivery. Keep this polling loop read-only upstream.
                 confirmed_ids = await self.auto_confirm.recover_pending(
                     confirm_ctx, client, limit=20,
                     should_check=lambda deal_id: self._auto_confirm_allowed(connection_id, deal_id),
@@ -622,9 +607,9 @@ class ListenerManager:
                 for deal_id in confirmed_ids:
                     self._auto_confirm_mark(connection_id, deal_id, retry=False)
                     try:
-                        fresh = await client.get_deal(deal_id)
-                        if fresh.get("direction") == "OUT" and fresh.get("status") == "CONFIRMED":
-                            await asyncio.to_thread(ingest_deal, confirm_ctx.scope, fresh)
+                        row = await asyncio.to_thread(confirm_ctx.scope.get_deal_by_playerok_id, deal_id)
+                        if row and row.status in ("SENT", "PAID") and await self._sync_review(
+                                confirm_ctx, client, deal_id, str(row.item_id or ""), paid=row.status == "PAID"):
                             synced += 1
                     except asyncio.CancelledError:
                         raise
@@ -802,15 +787,11 @@ class ListenerManager:
                             log.error("notifier: %s", type(error).__name__)
                     if manual:
                         return
-                    delivery_verified = False
+                    customer_sent = False
                     if self.delivery is not None and ctx.is_owner and deal.get("status") in ("PAID", "SENT"):
                         try:
+                            # Service-license status is not a store-bound customer receipt.
                             await self.delivery.handle(ctx, client, deal)
-                            # Для сервисных лицензий доверяем только сохранённому status=sent,
-                            # а не факту создания кода/сообщения о начале выдачи.
-                            delivery_row = await asyncio.to_thread(self.delivery.repo.get_delivery,
-                                                                   str(deal.get("id") or ""))
-                            delivery_verified = bool(delivery_row and delivery_row.get("status") == "sent")
                         except asyncio.CancelledError:
                             raise
                         except Exception as error:   # noqa: BLE001
@@ -834,7 +815,7 @@ class ListenerManager:
                         if delivery_ctx is not None:
                             try:
                                 delivery_status = await self.customer_delivery.handle(delivery_ctx, client, deal)
-                                delivery_verified = delivery_verified or delivery_status == "sent"
+                                customer_sent = delivery_status == "sent"
                             except asyncio.CancelledError:
                                 raise
                             except Exception as error:  # noqa: BLE001
@@ -850,8 +831,6 @@ class ListenerManager:
                     if plugin_ctx is not None:
                         try:
                             plugin_result = await self.plugin_manager.kosell_auto_fulfill(plugin_ctx, client, deal)
-                            if plugin_result.get("status") in {"sent", "duplicate"}:
-                                delivery_verified = True
                             if plugin_result.get("status") not in {"not_mapped", "skipped", "duplicate"}:
                                 log.info("KOSell fulfillment user_id=%s connection_id=%s status=%s",
                                          ctx.user_id, connection_id, plugin_result.get("status", "unknown"))
@@ -861,8 +840,8 @@ class ListenerManager:
                             log.warning("KOSell fulfillment user_id=%s connection_id=%s exception=%s",
                                         ctx.user_id, connection_id, type(error).__name__)
 
-                    # Обычный товар уже выдан данными в карточке Playerok (например, логин/пароль):
-                    # подтверждаем сразу. KOSell/лицензии/одноразовый stock pool требуют результата провайдера.
+                    # Never mint a generic success marker. A customer callback
+                    # is only a hint to recheck the durable store-specific proof.
                     external_required = kosell_mapping_active
                     if self.auto_confirm is not None and deal.get("status") in ("PAID", "SENT"):
                         try:
@@ -876,16 +855,11 @@ class ListenerManager:
                             # Невозможность определить внешнюю выдачу не должна закрыть сделку.
                             # Если KOSell уже распознан выше, он всё равно остаётся защищённым.
                             pass
-                    if delivery_verified and deal.get("id"):
-                        await asyncio.to_thread(ctx.scope.claim_event,
-                                                "auto_confirm_delivery_verified", str(deal.get("id")))
                     if deal.get("id") and external_required:
                         await asyncio.to_thread(ctx.scope.claim_event,
                                                 "auto_confirm_external_required", str(deal.get("id")))
-                    should_auto_confirm = (deal.get("status") == "SENT"
-                                           or (deal.get("status") == "PAID"
-                                               and (delivery_verified or not external_required)))
-                    if self.auto_confirm is not None and should_auto_confirm:
+                    should_review = deal.get("status") == "SENT" or (deal.get("status") == "PAID" and customer_sent)
+                    if self.auto_confirm is not None and should_review:
                         try:
                             confirm_ctx = await self._authorize_event(ctx, client, connection_id, Feature.AUTO_CONFIRM)
                         except Exception:
@@ -893,16 +867,18 @@ class ListenerManager:
                         if confirm_ctx is not None:
                             try:
                                 if deal.get("status") == "PAID":
+                                    if await self.auto_confirm.current_delivery(confirm_ctx, client, deal) is not True:
+                                        return
                                     confirm_result = await self.auto_confirm.handle_delivered(confirm_ctx, client, deal)
                                 else:
                                     confirm_result = await self.auto_confirm.handle(confirm_ctx, client, deal)
                                 if confirm_result == "confirmed":
-                                    # Автоподтверждение само меняет статус на Playerok; обновляем локальную
-                                    # статистику и баланс без ожидания следующего WebSocket-события.
+                                    # Only ingest an independently observed confirmation for this exact deal.
                                     try:
-                                        verified_deal = await client.get_deal(str(deal.get("id") or ""))
-                                        await asyncio.to_thread(ingest_deal, ctx.scope, verified_deal)
-                                        await self.refresh_balance(ctx, connection_id)
+                                        if await self._sync_review(
+                                                confirm_ctx, client, str(deal["id"]), str(deal.get("item_id") or ""),
+                                                paid=deal.get("status") == "PAID"):
+                                            await self.refresh_balance(confirm_ctx, connection_id)
                                     except asyncio.CancelledError:
                                         raise
                                     except Exception as error:  # noqa: BLE001 — статус сделки уже подтверждён

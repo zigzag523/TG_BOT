@@ -87,7 +87,6 @@ class CustomerDeliveryClaimTests(Base):
         self.assertEqual(self.repo.get_customer_delivery(self.uid, "concurrent", self.cid)["attempts"], 1)
 
     def test_unknown_between_precheck_and_claim_never_sends(self):
-        did = self.begin("race")
         deal = dict(id="race", item_id="item-1", item_name="Fixture", chat_id="chat-1",
                     direction="OUT", status="PAID")
         sends = []
@@ -99,17 +98,20 @@ class CustomerDeliveryClaimTests(Base):
             async def send_message(self, chat, payload):
                 sends.append((chat, payload))
 
+        client = Client()
+        manager = self.delivery_manager()
+        self.cache_delivery_client(manager, self.ctx, client)
         original = self.repo.claim_customer_delivery
 
-        def race(delivery_id, user_id, max_attempts=5, connection_id=None):
+        def race(delivery_id, user_id, max_attempts=5, connection_id=None, **kwargs):
             self.repo.finish_customer_delivery(
                 delivery_id, user_id, "unknown", "concurrent_unknown", connection_id=connection_id,
             )
-            return original(delivery_id, user_id, max_attempts, connection_id)
+            return original(delivery_id, user_id, max_attempts, connection_id, **kwargs)
 
         with patch.object(self.repo, "claim_customer_delivery", new=race):
-            result = asyncio.run(CustomerDelivery(self.secrets, self.repo).handle(self.ctx, Client(), deal))
+            result = asyncio.run(CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=manager).handle(self.ctx, client, deal))
         self.assertEqual(result, "unknown")
         self.assertEqual(sends, [])
         record = self.repo.get_customer_delivery(self.uid, "race", self.cid)
-        self.assertEqual((record["id"], record["status"], record["attempts"]), (did, "unknown", 0))
+        self.assertEqual((record["status"], record["attempts"]), ("unknown", 0))

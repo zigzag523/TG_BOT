@@ -2,10 +2,10 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, downloadListingTemplate, esc, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, timestamp, toast, uploadListingWorkbook, view } from "../core.js?v=144";
+import { api, beginRead, date, downloadListingTemplate, esc, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, timestamp, toast, uploadListingWorkbook, view } from "../core.js?v=145";
 
 import { isLowData } from "../display-prefs.js?v=1";
-import { catalogViewStore, renderCatalogViews } from "../catalog-views.js?v=1";
+import { catalogViewStore, renderCatalogViews } from "../catalog-views.js?v=2";
 
 function productPhotoUrl(item) {
   const url = item.photo_url;

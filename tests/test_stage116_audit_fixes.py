@@ -37,10 +37,10 @@ class TestStage116TeamAccessGuards(Base):
         switch_reply = self.service.account_switch(771116, str(self.connection_b))
         off_reply = self.service.account_off_ask(771116, str(self.connection_a))
 
-        self.assertIn("только владельцу магазина и оператору", switch_reply.text)
-        self.assertIn("только владельцу магазина и оператору", off_reply.text)
+        self.assertIn("только владельцу магазина", switch_reply.text)
+        self.assertIn("только владельцу магазина", off_reply.text)
         off_result = asyncio.run(self.service.account_off(771116, str(self.connection_a)))
-        self.assertIn("только владельцу магазина и оператору", off_result.text)
+        self.assertIn("только владельцу магазина", off_result.text)
         self.assertEqual(self.repo.active_connection_id(self.repo.find_user_by_telegram_id(A).id), before)
         self.assertIsNotNone(self.scope(A).get_connection(self.connection_a))
 
@@ -49,12 +49,12 @@ class TestStage116TeamAccessGuards(Base):
         self.assertEqual(denied.exception.code, "team_role_restricted")
 
         disconnect_reply = asyncio.run(self.service.disconnect(771116))
-        self.assertIn("только владельцу магазина и оператору", disconnect_reply.text)
+        self.assertIn("только владельцу магазина", disconnect_reply.text)
         self.assertIsNotNone(self.scope(A).get_connection(self.connection_a))
 
     def test_analyst_cannot_add_or_reauthorize_playerok_account(self):
         reply = self.service.connect_begin(771116)
-        self.assertIn("только владельцу магазина и оператору", reply.text)
+        self.assertIn("только владельцу магазина", reply.text)
 
         self.service._login = {
             771116: SimpleNamespace(
@@ -62,7 +62,7 @@ class TestStage116TeamAccessGuards(Base):
             )
         }
         input_reply = asyncio.run(self.service.connect_input(771116, "plk_invalid"))
-        self.assertIn("только владельцу магазина и оператору", input_reply.text)
+        self.assertIn("только владельцу магазина", input_reply.text)
         self.assertNotIn(771116, self.service._login)
 
     def test_analyst_cannot_read_wallet_profile_or_transaction_history(self):
@@ -113,10 +113,25 @@ class TestStage116TeamAccessGuards(Base):
         self.assertEqual(after.get("stats_visible", True), before.get("stats_visible", True))
         self.assertEqual(after.get("stats_timezone"), before.get("stats_timezone"))
 
-    def test_operator_can_switch_playerok_connection(self):
-        result = self.service.miniapp_switch_connection(771117, self.connection_b)
-        self.assertEqual(result["active_connection_id"], self.connection_b)
-        self.assertEqual(self.repo.active_connection_id(self.repo.find_user_by_telegram_id(A).id), self.connection_b)
+    def test_operator_cannot_change_owner_global_connection_state(self):
+        self.assertTrue(self.scope(A).set_active_connection(self.connection_a))
+        with self.assertRaises(AccessDenied) as denied:
+            self.service.miniapp_switch_connection(771117, self.connection_b)
+        self.assertEqual(denied.exception.code, "team_role_restricted")
+        for reply in (self.service.account_switch(771117, str(self.connection_b)),
+                      self.service.account_off_ask(771117, str(self.connection_a)),
+                      asyncio.run(self.service.account_off(771117, str(self.connection_a))),
+                      asyncio.run(self.service.disconnect(771117)), self.service.connect_begin(771117)):
+            self.assertIn("только владельцу магазина", reply.text)
+        with self.assertRaises(AccessDenied):
+            asyncio.run(self.service.submit_playerok_key(771117, "plk_fixture", self.connection_a))
+        self.assertEqual(self.scope(A).connection_id, self.connection_a)
+        dashboard = self.service.miniapp_dashboard(771117)
+        self.assertFalse(dashboard["can_manage_connections"])
+        self.assertEqual([row["id"] for row in dashboard["connections"]], [self.connection_a])
+        self.assertFalse(self.service.accounts(771117).menu)
+        self.assertTrue(self.service.miniapp_dashboard(A)["can_manage_connections"])
+        self.assertEqual(self.service.miniapp_switch_connection(A, self.connection_b)["active_connection_id"], self.connection_b)
 
     def test_diagnostics_requires_operations_health_feature(self):
         self.service.operations_health = OperationsHealthService(self.repo)

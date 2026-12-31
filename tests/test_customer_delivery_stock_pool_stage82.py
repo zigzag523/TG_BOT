@@ -30,7 +30,7 @@ class TestCustomerDeliveryStockPoolStage82(Base):
         self.ctx_a2 = self.perms.authorize(A, Feature.AUTO_DELIVERY).for_connection(self.connection_a2)
         self.ctx_b = self.perms.authorize(B, Feature.AUTO_DELIVERY).for_connection(self.connection_b)
         self.secrets = EncryptedFileSecretStore(Path(self.tmp.name) / "secrets", Fernet.generate_key().decode())
-        self.delivery = CustomerDelivery(self.secrets, self.repo)
+        self.delivery = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager())
         self.template_ref = self.secrets.put(self.uid_a, "fallback template")
         self.ctx_a.scope.set_customer_delivery_item("*", self.template_ref)
 
@@ -208,6 +208,7 @@ class TestCustomerDeliveryStockPoolStage82(Base):
             return dict(deal)
         from types import SimpleNamespace
         client = SimpleNamespace(get_deal=fresh, send_message=AsyncMock())
+        self.cache_delivery_client(self.delivery.manager, self.ctx_a, client)
         result = asyncio.run(self.delivery.handle(self.ctx_a, client, deal))
         self.assertEqual(result, "not_configured")
         client.send_message.assert_not_awaited()

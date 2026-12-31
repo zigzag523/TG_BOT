@@ -4,8 +4,8 @@
  * Сводка из dashboard; распределение продаж из существующего read-only heatmap.
  * Ни одного нового серверного API или торговой операции.
  */
-import { api, bindQuickNav, connectionStatus, esc, money, number, runAppAction, state, timestamp, view } from "../core.js?v=144";
-import { enhancePeriodSelect, studioIcon } from "../studio.js?v=148";
+import { api, bindQuickNav, connectionStatus, esc, money, number, runAppAction, state, timestamp, view } from "../core.js?v=145";
+import { enhancePeriodSelect, studioIcon } from "../studio.js?v=149";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 

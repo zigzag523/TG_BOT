@@ -184,7 +184,8 @@ class TestStage26Features(Base):
     def test_customer_delivery_keeps_payload_out_of_database_and_is_idempotent(self):
         async def scenario():
             ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
-            service = CustomerDelivery(self.secrets, self.repo)
+            service = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager())
+            self.cache_delivery_client(service.manager, ctx, self.client)
             await service.add_item(ctx, self.client, "item-1", "LOGIN:pass-secret-value")
             secret_row = ctx.scope.get_customer_delivery_item("item-1")
             self.assertNotIn("LOGIN:pass-secret-value", str(secret_row))
@@ -202,7 +203,8 @@ class TestStage26Features(Base):
     def test_quantity_blocks_customer_stock_retry_and_confirmation(self):
         async def scenario():
             ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
-            service = CustomerDelivery(self.secrets, self.repo)
+            service = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager())
+            self.cache_delivery_client(service.manager, ctx, self.client)
             await service.add_item(ctx, self.client, "item-1", "fixture")
             await service.add_stock(ctx, "item-1", ["one", "two"])
             available = ctx.scope.customer_delivery_stock_available_ids("item-1")
@@ -263,7 +265,7 @@ class TestStage26Features(Base):
             self.assertEqual(result, "delivery_pending")
             self.assertTrue(ctx.scope.claim_event("auto_confirm_delivery_verified", "paid-delivered"))
             self.assertEqual(await service.handle_delivered(ctx, self.client, self.client.deals["paid-delivered"]),
-                             "needs_review")
+                             "delivery_pending")
             self.assertEqual(self.client.deals["paid-delivered"]["status"], "PAID")
             self.assertEqual(self.client.confirmed, [])
         asyncio.run(scenario())
@@ -291,7 +293,7 @@ class TestStage26Features(Base):
             await asyncio.to_thread(ingest_deal, ctx.scope, self.client.deals["recover-me"])
             self.assertEqual(await service.recover_pending(ctx, self.client), [])
 
-            # Для внешнего KOSell fulfillment доказательство `sent` также переживает рестарт.
+            # Маркер провайдера сохраняется для истории и не подтверждает выдачу конкретным магазином.
             self.client.deals["recover-plugin"] = {
                 "id": "recover-plugin", "direction": "OUT", "status": "PAID", "item_id": "item-1"
             }

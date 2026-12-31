@@ -201,7 +201,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self.relist = relist         # RelistService | None
         self.auto_replies = auto_replies or AutoReplies()
         self.customer_delivery = customer_delivery
-        self.auto_confirm = auto_confirm or AutoConfirm()
+        self.auto_confirm = auto_confirm or AutoConfirm(customer_delivery)
         self.automation = automation
         self.recreate = recreate or RecreateService()
         self.pricing = pricing or PricingService(repo)
@@ -244,7 +244,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
     def _team_operator_ctx(self, telegram_id: int) -> UserContext:
         """Контекст для операций, меняющих общие ресурсы магазина.
 
-        Владелец и оператор могут управлять подключениями и общими настройками.
+        Владелец и оператор могут управлять разрешёнными общими настройками. Подключения — только владелец.
         Аналитик остаётся строго read-only, даже если знает callback/API endpoint.
         """
         ctx = self._ctx(telegram_id)
@@ -377,6 +377,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         """Read-only dashboard data for Telegram Mini App; scope is always derived server-side."""
         ctx = self._ctx(telegram_id)
         is_read_only_team_member = getattr(ctx, "team_role", None) not in (None, "operator")
+        can_manage_connections = getattr(ctx, "team_role", None) is None
         subscription = ctx.scope.current_subscription()
         connections = ctx.scope.list_connections()
         active = self._active_conn(ctx)
@@ -438,7 +439,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             "trial_available": bool(not is_read_only_team_member and not ctx.is_owner and ctx.plan is None and self.config.trial_days > 0
                                      and ctx.scope.trial_eligible()),
             "features": sorted(feature.value for feature in Feature if self.perms.allows(ctx, feature)),
-            "connections": [] if is_read_only_team_member else connection_rows,
+            "connections": [] if is_read_only_team_member else (connection_rows if can_manage_connections else [row for row in connection_rows if row["active"]]),
+            "can_manage_connections": can_manage_connections,
             "relist_limit": settings.get("relist_limit", 20),
             "analytics_snapshot": self._dashboard_metrics(telegram_id, active)
                                   if active and active.status == "active" else None,

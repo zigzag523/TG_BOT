@@ -53,7 +53,7 @@ class TestAgeSetting(ServiceBase):
 class TestDeliveryLimit(ServiceBase):
     class Client:
         async def get_item(self, item_id): return {"id": item_id}
-        async def get_deal(self, deal_id): return {"direction": "OUT", "status": "PAID", "item_id": "i1", "chat_id": "c"}
+        async def get_deal(self, deal_id): return {"id": deal_id, "direction": "OUT", "status": "PAID", "item_id": "i1", "chat_id": "c"}
         async def send_message(self, chat_id, text): self.sent.append(text)
         sent: list
 
@@ -63,11 +63,12 @@ class TestDeliveryLimit(ServiceBase):
         client.sent = []
 
         async def notify(tid, text): told.append(text)
-        cd = CustomerDelivery(self.secrets, self.repo, notify=notify)
+        cd = CustomerDelivery(self.secrets, self.repo, notify=notify, perms=self.perms, manager=self.delivery_manager())
         self.connect_test_account(A)
         ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
 
         async def go():
+            self.cache_delivery_client(cd.manager, ctx, client)
             await cd.add_item(ctx, client, "i1", "SECRET")
             self.assertTrue(await cd.set_limit(ctx, "i1", 2, 1))
             deal = lambda n: {"direction": "OUT", "status": "PAID", "id": f"d{n}", "item_id": "i1", "chat_id": "c"}

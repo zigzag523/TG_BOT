@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 from core.permissions import Feature
 from database.models import Plan
@@ -57,6 +58,25 @@ class AutoConfirmPollingTests(ServiceBase, unittest.IsolatedAsyncioTestCase):
             return lm
         finally:
             listener_module.AUTO_CONFIRM_RECOVERY_EVERY = original
+
+    async def test_review_poll_does_not_dispatch_provider_from_historical_marker(self):
+        self.scope.update_settings({"auto_confirm_enabled": True})
+        self.scope.record_deal("d", "SENT", "Товар", 100, item_id="it-1")
+        self.scope.claim_event("auto_confirm_delivery_verified", "d")
+        self.assertTrue(self.scope.list_auto_confirm_candidates(20))
+        connections = SimpleNamespace(is_current_client=lambda ctx, client: client is self.client)
+        plugin = AsyncMock()
+        plugin.is_kosell_mapped.return_value = True
+        review = AutoConfirm()
+        review.recover_pending = AsyncMock(side_effect=asyncio.CancelledError)
+        lm = ListenerManager(self.repo, connections, self.perms, auto_confirm=review, plugin_manager=plugin)
+        with patch("playerok.listener.AUTO_CONFIRM_RECOVERY_EVERY", 0):
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(lm._auto_confirm_recovery_loop(self.ctx, self.client, self.cid), 3)
+        review.recover_pending.assert_awaited_once()
+        plugin.is_kosell_mapped.assert_not_awaited()
+        plugin.kosell_auto_fulfill.assert_not_awaited()
+        self.assertEqual(self.client.get_deal_calls, 0)
 
     async def test_disabled_auto_confirm_makes_zero_upstream_calls(self):
         self.scope.update_settings({"auto_confirm_enabled": False})

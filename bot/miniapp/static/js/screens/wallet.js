@@ -2,11 +2,11 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { bindInteractiveBars, renderInteractiveBars } from "../chart.js?v=146";
-import { api, beginRead, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js?v=144";
+import { bindInteractiveBars, renderInteractiveBars } from "../chart.js?v=147";
+import { api, beginRead, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js?v=145";
 
 import { isLowData } from "../display-prefs.js?v=1";
-import { bindCashPlan, cashPlanCard } from "../cash-plan.js?v=1";
+import { bindCashPlan, cashPlanCard } from "../cash-plan.js?v=2";
 
 const MAX_WALLET_PAGES = 10;
 const periods = [[7, "7 дней"], [30, "30 дней"], [90, "90 дней"], [0, "Всё время"]];
