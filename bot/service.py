@@ -479,6 +479,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 and self.perms.allows(ctx, Feature.ITEMS_LIST)
             ),
             "onboarding_readiness": self._miniapp_onboarding_readiness(telegram_id, ctx),
+            "subscription_timeline": self._miniapp_subscription_timeline(telegram_id, ctx, subscription, now),
             "support_snapshot_available": bool(
                 getattr(ctx, "team_role", None) is None and active
                 and getattr(ctx.scope, "connection_id", None) == active.id
@@ -778,6 +779,32 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 or current_connection.credentials_ref != connection.credentials_ref):
             raise AccessDenied("store_changed", "Магазин изменился. Повторите запрос.")
         return {"version": 1, "connection_id": connection_id, "read_only": True, **data}
+
+    async def miniapp_deal_evidence(self, telegram_id: int, connection_id: int, deal_id: str) -> dict:
+        """Owner chooses exact local record and manually reviews copyable observations."""
+        from modules.deal_evidence import local_deal_evidence, valid_deal_reference
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63 or not valid_deal_reference(deal_id):
+            raise ValueError("invalid_deal_evidence")
+
+        def binding():
+            ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
+            store = ctx.scope.get_connection(connection_id)
+            if (ctx.team_role is not None or ctx.scope.connection_id != connection_id
+                    or store is None or store.user_id != ctx.user_id or store.status != "active"
+                    or not store.credentials_ref or not store.playerok_account_id):
+                raise AccessDenied("evidence_scope_changed", "Выберите подтверждённый собственный магазин.")
+            return ctx, (ctx.user_id, ctx.telegram_id, ctx.plan, ctx.team_role, connection_id,
+                         store.playerok_account_id, store.credentials_ref)
+
+        def read():
+            ctx, original = binding()
+            row = ctx.scope.observed_deal_evidence(deal_id)
+            _, latest = binding()
+            if original != latest or row is None:
+                raise AccessDenied("evidence_unavailable", "Запись не найдена в выбранном магазине или доступ изменился.")
+            return {"version": 1, "connection_id": connection_id, "deal_id": deal_id, "read_only": True,
+                    "text": local_deal_evidence(deal_id, row, self.repo.clock())}
+        return await asyncio.to_thread(read)
 
     async def miniapp_deal_deadlines(self, telegram_id: int) -> dict:
         ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)

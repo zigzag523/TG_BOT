@@ -8,6 +8,7 @@ import { downloadFinanceCsv } from "./operations.js?v=147";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 const failedNote = "Неудачные сделки (FAILED) учитываются отдельно от возвратов. Их стоимость не входит в выручку. Если даты завершения нет, для истории используется дата обновления сделки.";
+const refundNote = "Сумма сделок с возвратом взята из сохранённых записей. Фактическая сумма возврата покупателю и возврат комиссии не подтверждены.";
 
 export function renderProfitBreakdown(profit) {
   if (!profit) return "";
@@ -35,7 +36,7 @@ export function renderProfitBreakdown(profit) {
 function historyCoverage(allTime) {
   const counts = [
     [allTime.missing_price, "продаж без суммы"],
-    [allTime.refund_missing_price, "возвратов без суммы"],
+    [allTime.refund_missing_price, "сделок с возвратом без суммы"],
     [allTime.cancellation_missing_price, "неудачных сделок без суммы"],
   ].filter(([n]) => Number(n) > 0);
   const dates = Number(allTime.sales_unknown_date_count || 0) + Number(allTime.refund_unknown_date_count || 0) + Number(allTime.cancellation_unknown_date_count || 0);
@@ -94,10 +95,10 @@ export async function loadAnalytics() {
     const rankedItems = Array.isArray(data.top_items) ? data.top_items : [];
     const compactCard = (item, index) => {
       const viewsLabel = item.views == null ? "—" : number(item.views);
-      const conversion = item.conversion_percent == null ? "—" : `${conversionFormat.format(item.conversion_percent)}%`;
+      const conversion = item.conversion_percent == null ? "—" : `${conversionFormat.format(item.conversion_percent)}`;
       const deals = item.deals == null ? "—" : number(item.deals);
       const dateLabel = item.published_at ? `Опубликован: ${date(item.published_at)}` : item.created_at ? `Создан: ${date(item.created_at)}` : "Дата неизвестна";
-      return `<div class="compact-ranking-row"><span class="compact-rank">${String(index + 1).padStart(2,"0")}</span><div class="analytics-item-copy"><strong>${esc(item.name)}</strong><div class="muted">${esc(statusName(item.status))} · Сделки ${deals}${item.deals_source === "local_history" ? " (локально)" : ""} · Конверсия ${conversion}</div></div><div class="compact-ranking-value"><strong>${viewsLabel}</strong><span>просм.</span></div><div class="compact-rank-detail muted">${esc(dateLabel)}${item.views_delta == null ? "" : ` · просмотры ${item.views_delta >= 0 ? "+" : ""}${number(item.views_delta)}`}</div></div>`;
+      return `<div class="compact-ranking-row"><span class="compact-rank">${String(index + 1).padStart(2,"0")}</span><div class="analytics-item-copy"><strong>${esc(item.name)}</strong><div class="muted">${esc(statusName(item.status))} · Сделки ${deals}${item.deals_source === "local_history" ? " (локально)" : ""} · Сделок/100 просмотров ${conversion}</div></div><div class="compact-ranking-value"><strong>${viewsLabel}</strong><span>просм.</span></div><div class="compact-rank-detail muted">${esc(dateLabel)}${item.views_delta == null || item.views_delta < 0 ? "" : ` · разница показаний +${number(item.views_delta)}`}</div></div>`;
     };
     const top = rankedItems.slice(0,5).map(compactCard).join("");
     const rest = rankedItems.slice(5).map((item,index) => compactCard(item,index+5)).join("");
@@ -105,20 +106,20 @@ export async function loadAnalytics() {
     const multipleAccounts = Array.isArray(connections) && connections.length > 1;
     container.innerHTML = `
       <div class="section-head"><div class="section-title">Продажи и возвраты за всё время</div><div class="section-note">${historyNote}</div></div>
-      <section class="panel studio-financial-hero">${data.all_time ? `<div class="kpi-grid">${metric("Выручка до возвратов", money(data.all_time.revenue), "kpi-cyan")}${metric("Подтверждено", number(data.all_time.sales_count))}${metric("Возвраты", `${number(data.all_time.refund_count)} · ${money(data.all_time.refund_amount)}`, "kpi-violet")}${metric("Неудачные сделки", `${number(data.all_time.cancellation_count)} · ${money(data.all_time.cancellation_amount)}`, "kpi-green")}</div>${data.all_time.settlement?.known_count ? `<div class="metric-row"><span class="metric-name">Комиссия Playerok (до возвратов)</span><strong>${money(data.all_time.settlement.fee)}</strong></div><div class="metric-row"><span class="metric-name">Начисления после комиссии (до возвратов)</span><strong>${money(data.all_time.settlement.net)}</strong></div>` : ""}${data.all_time.settlement?.unknown_count ? `<div class="muted">Комиссия и выручка ещё не сверены по ${number(data.all_time.settlement.unknown_count)} сделкам. Суммы могут быть неполными.</div>` : ""}<div class="metric-row"><span class="metric-name">Оплачено, ожидает завершения</span><strong>${number(data.all_time.active_count)} · ${money(data.all_time.active_amount)}</strong></div>
+      <section class="panel studio-financial-hero">${data.all_time ? `<div class="kpi-grid">${metric("Выручка до возвратов", money(data.all_time.revenue), "kpi-cyan")}${metric("Подтверждено", number(data.all_time.sales_count))}${metric("Сделки с возвратом", `${number(data.all_time.refund_count)} · из истории ${money(data.all_time.refund_amount)}`, "kpi-violet")}${metric("Неудачные сделки", `${number(data.all_time.cancellation_count)} · ${money(data.all_time.cancellation_amount)}`, "kpi-green")}</div>${data.all_time.settlement?.known_count ? `<div class="metric-row"><span class="metric-name">Комиссия Playerok (до возвратов)</span><strong>${money(data.all_time.settlement.fee)}</strong></div><div class="metric-row"><span class="metric-name">Начисления после комиссии (до возвратов)</span><strong>${money(data.all_time.settlement.net)}</strong></div>` : ""}${data.all_time.settlement?.unknown_count ? `<div class="muted">Комиссия и выручка ещё не сверены по ${number(data.all_time.settlement.unknown_count)} сделкам. Суммы могут быть неполными.</div>` : ""}<div class="metric-row"><span class="metric-name">Оплачено, ожидает завершения</span><strong>${number(data.all_time.active_count)} · ${money(data.all_time.active_amount)}</strong></div>
       ${data.all_time.net_count ? `<div class="metric-row compact-money-total"><span>Прибыль до вывода по ${number(data.all_time.net_count)} продажам</span><strong>${money(data.all_time.net_profit)}</strong></div>` : ""}
       ${data.all_time.profit_sales_count != null ? `<details class="studio-card-details compact-finance-details"><summary>Как рассчитана прибыль</summary>${renderProfitBreakdown(data.all_time)}</details>` : ""}
-      ${historyCoverage(data.all_time)}<details class="studio-card-details compact-finance-details"><summary>Как считаются итоги</summary><div class="muted">${failedNote} Возвраты показываются отдельно, выручка и прибыль до возвратов.</div></details>` : `<div class="empty-state">Финансовая сводка недоступна или скрыта в настройках статистики.</div>`}</section>
+      ${historyCoverage(data.all_time)}<details class="studio-card-details compact-finance-details"><summary>Как считаются итоги</summary><div class="muted">${failedNote} ${refundNote} Выручка и прибыль до возвратов.</div></details>` : `<div class="empty-state">Финансовая сводка недоступна или скрыта в настройках статистики.</div>`}</section>
       <div class="section-head"><div class="section-title">Каталог</div></div>
       <div class="kpi-grid">${metric("Карточек", number(data.items_count))}${metric("Просмотры", data.views_total == null ? "Нет данных" : number(data.views_total), "kpi-cyan")}${metric("Сделки по карточкам", data.deals_total == null ? (Number(data.local_deals_total) > 0 ? `${number(data.local_deals_total)}*` : "Нет данных") : number(data.deals_total), "kpi-violet")}${metric("Истёкшие карточки", number(data.expired_count), "kpi-green")}</div>
       <div class="muted">Счётчики Playerok: просмотры ${number(data.views_known_count || 0)} из ${number(data.items_count || 0)} карточек, сделки ${number(data.deals_known_count || 0)}. Общая сумма показывается только при наличии данных по всем карточкам. Дополнительно локальная история содержит ${number(data.local_deals_total || 0)} подтверждённых продаж по ${number(data.local_deals_items_count || 0)} карточкам; они отмечены отдельно и не подменяют счётчик Playerok.${freshness}</div>
 
-      <div class="section-head"><div class="section-title">Конверсия карточек</div><div class="section-note">Сделки / просмотры</div></div>
+      <div class="section-head"><div class="section-title">Соотношение счётчиков</div><div class="section-note">Наблюдаемых сделок на 100 просмотров</div></div>
       <section class="panel"><div class="kpi-value">${data.conversion_percent != null
-        ? `${conversionFormat.format(data.conversion_percent)}%`
+        ? `${conversionFormat.format(data.conversion_percent)}`
         : data.conversion_sample
-          ? `${conversionFormat.format(data.conversion_sample.percent)}% <span class="muted">по ${number(data.conversion_sample.count)} из ${number(data.items_count)} карточек с обоими счётчиками</span>`
-          : "Нет данных для расчёта"}</div><div class="muted">${data.high_views_no_deals_count == null ? "Нельзя определить: Playerok не вернул оба счётчика просмотров и сделок." : `У ${number(data.high_views_no_deals_count)} карточек не менее 30 просмотров и пока нет сделок (учтены только карточки с обоими счётчиками).`}</div></section>
+          ? `${conversionFormat.format(data.conversion_sample.percent)} <span class="muted">по ${number(data.conversion_sample.count)} из ${number(data.items_count)} карточек с обоими счётчиками</span>`
+          : "Нет данных для расчёта"}</div><p class="muted">Не конверсия уникальных покупателей: период и определение счётчиков Playerok не подтверждены.</p><div class="muted">${data.high_views_no_deals_count == null ? "Нельзя определить: Playerok не вернул оба счётчика просмотров и сделок." : `У ${number(data.high_views_no_deals_count)} карточек не менее 30 наблюдаемых просмотров и нулевой счётчик сделок (учтены только карточки с обоими счётчиками).`}</div></section>
       <div class="section-head"><div class="section-title">Рекомендации и прогноз</div><div class="section-note">Локальная аналитика</div></div>
       <section class="panel"><div id="seller-intelligence"><div class="loader"></div><div class="muted">Анализируем синхронизированные данные</div></div></section>
       <div class="section-head"><div class="section-title">Карточки по просмотрам</div><div class="section-note">Топ ${Math.min(5, rankedItems.length)}</div></div>
@@ -165,7 +166,7 @@ export async function loadAccountsAnalytics(days) {
     if (!current()) return;
     const total = data.aggregate || {};
     const rows = (data.accounts || []).map((row) => `<div class="metric-row"><div><strong>${esc(row.label)}</strong><div class="muted">${row.visible ? `${number(row.sales_count)} продаж · возвратов ${number(row.refund_count)}` : "Статистика скрыта настройкой аккаунта"}</div></div><div class="metric-value">${row.visible ? money(row.revenue) : "—"}</div></div>`).join("");
-    box.innerHTML = `<div class="kpi-grid">${metric("Продаж", number(total.sales_count))}${metric("Выручка до возвратов", money(total.revenue), "kpi-cyan")}${metric("Возвраты", money(total.refund_amount), "kpi-violet")}${metric("Чистая прибыль", money(total.profit), "kpi-green")}</div>${rows || `<div class="empty-state">Нет подключённых аккаунтов с историей.</div>`}<div class="muted">${esc(data.note)}</div>`;
+    box.innerHTML = `<div class="kpi-grid">${metric("Продаж", number(total.sales_count))}${metric("Выручка до возвратов", money(total.revenue), "kpi-cyan")}${metric("Сделки с возвратом · сумма записей", money(total.refund_amount), "kpi-violet")}${metric("Чистая прибыль", money(total.profit), "kpi-green")}</div>${rows || `<div class="empty-state">Нет подключённых аккаунтов с историей.</div>`}<div class="muted">${esc(data.note)} ${refundNote}</div>`;
   } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
@@ -260,7 +261,7 @@ export async function loadFinancials(days) {
         ${metric("Выручка до возвратов", money(sales.revenue), "kpi-cyan")}
       </div>
       <div class="metric-row"><div class="metric-name">Оплачено, ожидает завершения (сейчас)</div><div class="metric-value">${number(sales.waiting_count)} · ${money(sales.waiting_total)}</div></div>
-      <div class="metric-row"><div class="metric-name">Возвраты</div><div class="metric-value">${number(data.refunds?.count)} · ${money(data.refunds?.amount)}</div></div>
+      <div class="metric-row"><div class="metric-name">Сделки с возвратом · сумма записей</div><div class="metric-value">${number(data.refunds?.count)} · ${money(data.refunds?.amount)}</div></div>
       <div class="metric-row"><div class="metric-name">Неудачные сделки</div><div class="metric-value">${number(data.cancellations?.count)} · ${money(data.cancellations?.amount)}</div></div>
       <div class="muted">${failedNote}</div>
       ${(data.refunds?.unknown_date_count || data.cancellations?.unknown_date_count) ? `<div class="muted">В истории есть события без даты Playerok: возвратов ${number(data.refunds?.unknown_date_count)} · неудачных сделок ${number(data.cancellations?.unknown_date_count)}. Они включены в общие итоги, но не могут быть отнесены к выбранному периоду.</div>` : ""}
@@ -268,6 +269,6 @@ export async function loadFinancials(days) {
     ` : `<div class="muted">Статистика сделок недоступна.</div>`;
     const profitHtml = profit ? `<div class="section-title" style="margin-top:18px">Расчёт прибыли</div>${renderProfitBreakdown(profit)}`
       : '<div class="muted" style="margin-top:12px">Расчёт прибыли доступен с функцией «Учёт прибыли».</div>';
-    container.innerHTML = `${salesHtml}${profitHtml}<div class="muted" style="margin-top:12px">Период: ${date(data.start_at)} — ${date(data.end_at)} · часовой пояс ${esc(data.timezone || "UTC")}<br>Возвраты показаны отдельно и не вычитаются автоматически. Вывод средств учитывается только как оценка по вашей настройке.</div>`;
+    container.innerHTML = `${salesHtml}${profitHtml}<div class="muted" style="margin-top:12px">Период: ${date(data.start_at)} — ${date(data.end_at)} · часовой пояс ${esc(data.timezone || "UTC")}<br>${refundNote} Возвраты не вычитаются автоматически. Вывод средств учитывается только как оценка по вашей настройке.</div>`;
   } catch (error) { if (!current()) return; container.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }

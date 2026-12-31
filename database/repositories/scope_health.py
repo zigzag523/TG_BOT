@@ -16,6 +16,22 @@ class ScopeHealthMixin:
     def list_subscriptions(self) -> list[Subscription]:
         return self._repo.list_subscriptions(self.user_id)
 
+    def subscription_schedule(self, as_of: str) -> dict:
+        """Bounded current/future periods in one local snapshot; no license identifiers."""
+        with self._db.tx(write=False) as c:
+            current = c.execute(
+                "SELECT plan,starts_at,expires_at FROM subscriptions "
+                "WHERE user_id=? AND status='active' AND starts_at<=? AND expires_at>? "
+                "ORDER BY expires_at DESC,id LIMIT 2", (self.user_id, as_of, as_of),
+            ).fetchall()
+            queued = c.execute(
+                "SELECT plan,starts_at,expires_at FROM subscriptions "
+                "WHERE user_id=? AND status='active' AND starts_at>? "
+                "ORDER BY starts_at,id LIMIT 21", (self.user_id, as_of),
+            ).fetchall()
+        return {"current": [dict(row) for row in current],
+                "queued": [dict(row) for row in queued[:20]], "has_more": len(queued) > 20}
+
     def log(self, operation: str, result: str, details: str = "") -> None:
         self._repo.log(self.user_id, operation, result, details)
 

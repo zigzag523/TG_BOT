@@ -10,6 +10,17 @@ import sqlite3
 class ScopeOperationsMixin:
     """Операции перевыставления, пересоздания и цен."""
 
+    def observed_deal_evidence(self, deal_id: str) -> dict | None:
+        """Exact local observation only; disclose no raw transaction or secret data."""
+        if self.connection_id is None:
+            raise PermissionError("connection_required")
+        with self._db.tx(write=False) as c:
+            rows = c.execute(
+                "SELECT status,created_at,updated_at FROM deals "
+                "WHERE user_id=? AND connection_id=? AND playerok_deal_id=? LIMIT 2",
+                (self.user_id, self.connection_id, deal_id)).fetchall()
+            return dict(rows[0]) if len(rows) == 1 else None
+
     def relist_get(self, item_id: str) -> dict | None:
         with self._db.tx(write=False) as c:
             r = c.execute("SELECT item_id, status, error, updated_at FROM relist_operations "

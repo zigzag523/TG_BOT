@@ -96,7 +96,11 @@ def build_report(scope: UserScope, kind: str, now: datetime) -> str:
     for icon, label, column, category in (("↩️", "Возвраты (отдельно)", "refund_at", "refund"),
                                           ("🚫", "Неудачные — FAILED (отдельно)", "cancel_at", "cancelled")):
         n, total, nop = scope.period_summary(column, s, e)
-        lines.append(f"{icon} {label}: {n} на {_money(total)}")
+        if category == "refund":
+            lines.append(f"↩️ Сделки с возвратом: {n} · сохранённая сумма {_money(total)}")
+            lines.append("  Фактическая сумма возврата покупателю не подтверждена.")
+        else:
+            lines.append(f"{icon} {label}: {n} на {_money(total)}")
         _all_count, _all_total, _all_missing_price, unknown_dates = scope.category_summary(category)
         if unknown_dates:
             lines.append(f"  ⚠️ Ещё {unknown_dates} событий без даты Playerok — не распределены по периоду")

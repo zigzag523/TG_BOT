@@ -29,7 +29,7 @@ globalThis.window = {Telegram:{WebApp:{initData:"signed-fixture",ready(){},expan
 let calls=[];
 globalThis.fetch = async(path,opts)=>{calls.push({path,opts});return {ok:false,status:403,json:async()=>({message:"fixture denied"})};};
 const core = await import("../../bot/miniapp/static/js/core.js?v=144");
-const {renderAccount} = await import("../../bot/miniapp/static/js/screens/account.js?v=153");
+const {renderAccount} = await import("../../bot/miniapp/static/js/screens/account.js?v=155");
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const ready = {version:1,connection_id:1,connection:"recorded",catalog_access:"allowed",first_snapshot:"observed"};
 function dashboard(projection=ready,connections=[{id:1,active:true,status:"active",label:"Store 1"}]) {
@@ -68,4 +68,35 @@ test("unknown, disabled and mismatched shop never offer first-value link",async(
   await render(dashboard({...ready,connection_id:2,first_snapshot:"unknown"},[{id:2,active:true,status:"active"}]));
   obsolete.dispatchEvent(new Event("click"));
   assert.deepEqual(nav,[]);
+});
+
+const activePeriod = {plan:"ULTRA",starts_at:"2026-12-01T00:00:00Z",expires_at:"2026-12-08T00:00:00Z"};
+const queuedPeriod = {plan:"START",starts_at:"2026-12-08T00:00:00Z",expires_at:"2027-01-08T00:00:00Z"};
+const schedule = {version:1,source:"local_subscription_records",as_of:"2026-12-02T00:00:00Z",
+  state:"active",current:activePeriod,queued:[queuedPeriod],has_more:false};
+const withTimeline = data => {const fixture=dashboard();fixture.dashboard.subscription_timeline=data;return fixture;};
+test("account renders exact recorded UTC transitions without a new request or action",async()=>{
+  await render(withTimeline(schedule));
+  const section=root.innerHTML.match(/<details class="panel"><summary class="section-title">Периоды подписки[\s\S]*?<\/details>/)?.[0];
+  assert.ok(section);
+  assert.match(section,/ULTRA[\s\S]*Действующий период/);
+  assert.match(section,/START[\s\S]*Записанный будущий период/);
+  assert.match(section,/2026-12-08 00:00:00 UTC/);
+  assert.match(section,/не включительно/);
+  assert.match(section,/не обещает автоматическое продление/);
+  assert.doesNotMatch(section,/<button|license|api_key/);
+  const baseline=calls.map(r=>r.path).sort();
+  await render(withTimeline(null));
+  assert.doesNotMatch(root.innerHTML,/Периоды подписки/);
+  assert.deepEqual(calls.map(r=>r.path).sort(),baseline);
+});
+test("no subscription, bounded queue and unknown data don't invent validity",async()=>{
+  await render(withTimeline({...schedule,state:"none",current:null,has_more:true}));
+  assert.match(root.innerHTML,/действующей подписки нет/);
+  assert.match(root.innerHTML,/список ограничен/);
+  await render(withTimeline({...schedule,state:"unknown",current:null,queued:[]}));
+  assert.match(root.innerHTML,/Периоды не подтверждены/);
+  await render(withTimeline({...schedule,current:{...activePeriod,starts_at:"<script>"}}));
+  assert.match(root.innerHTML,/Периоды не подтверждены/);
+  assert.doesNotMatch(root.innerHTML,/<script>/);
 });

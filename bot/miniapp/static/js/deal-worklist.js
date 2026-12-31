@@ -11,7 +11,7 @@ function worklistStore() {
 }
 
 export function observedWorklistMarkup() {
-  return worklistStore() ? '<details class="section-spaced"><summary class="section-title">Локальная очередь PAID/SENT · только просмотр</summary><p class="muted">Отдельно показываем сохранённые оплаченные и отмеченные отправленными сделки, в том числе без подтверждённого источника времени оплаты. Сроки здесь не рассчитываются.</p><button id="observed-worklist-load" class="btn btn-quiet" type="button">Показать / обновить очередь</button><div id="observed-worklist-result" aria-live="polite"></div></details>' : "";
+  return worklistStore() ? '<details class="section-spaced"><summary class="section-title">Локальная очередь PAID/SENT · только просмотр</summary><p class="muted">Отдельно показываем сохранённые оплаченные и отмеченные отправленными сделки, в том числе без подтверждённого источника времени оплаты. Сроки здесь не рассчитываются.</p><button id="observed-worklist-load" class="btn btn-quiet" type="button">Показать / обновить очередь</button><div id="observed-worklist-result" aria-live="polite"></div><div class="section-spaced"><label class="muted">ID сделки для черновика обращения<input id="deal-evidence-id" class="field" maxlength="128" placeholder="ID сделки"></label><button id="deal-evidence-load" type="button" class="btn btn-quiet">Подготовить сведения по сделке</button><div id="deal-evidence-result" aria-live="polite"></div></div></details>' : "";
 }
 
 function validWorklist(data, cid) {
@@ -50,6 +50,45 @@ export async function loadObservedWorklist() {
   } catch (error) { if (current()) box.textContent = error.message || "Не удалось прочитать очередь."; }
 }
 
+export async function loadDealEvidence(dealId) {
+  const store = worklistStore();
+  const container = document.getElementById("deal-evidence-result");
+  if (!store || !container) return;
+  const read = beginRead(container);
+  const cid = store.id;
+  const current = () => read() && worklistStore()?.id === cid;
+  if (typeof dealId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(dealId)) {
+    container.textContent = "Введите корректный ID сделки.";
+    return;
+  }
+  container.textContent = "Формируем локальные сведения…";
+  try {
+    const data = await api(`/api/seller-tools/deal-evidence?connection_id=${cid}&deal_id=${encodeURIComponent(dealId)}`);
+    if (!current()) return;
+    if (data.version !== 1 || data.connection_id !== cid || data.deal_id !== dealId || data.read_only !== true || typeof data.text !== "string") {
+      container.textContent = "Магазин или запись изменились. Повторите запрос.";
+      return;
+    }
+    container.innerHTML = '<label class="muted">Сведения для ручной проверки<textarea class="field" rows="9" readonly data-evidence-preview></textarea></label><button class="btn btn-quiet" type="button" data-evidence-copy>Скопировать черновик</button><div class="muted" data-evidence-status aria-live="polite"></div>';
+    const preview = container.querySelector("[data-evidence-preview]");
+    preview.value = data.text;
+    container.querySelector("[data-evidence-copy]").addEventListener("click", async () => {
+      if (!current()) return;
+      const status = container.querySelector("[data-evidence-status]");
+      try {
+        await window.navigator.clipboard.writeText(preview.value);
+        if (current()) status.textContent = "Скопировано. Проверьте сведения и дополните их вручную.";
+      } catch {
+        preview.focus(); preview.select();
+        if (current()) status.textContent = "Текст выделен, скопируйте вручную.";
+      }
+    });
+  } catch (error) { if (current()) container.textContent = error.message || "Сведения недоступны."; }
+}
+
 export function bindObservedWorklist() {
   document.getElementById("observed-worklist-load")?.addEventListener("click", () => { void loadObservedWorklist(); });
+  const field = document.getElementById("deal-evidence-id"), result = document.getElementById("deal-evidence-result");
+  field?.addEventListener("input", () => { if (result) { beginRead(result); result.textContent = ""; } });
+  document.getElementById("deal-evidence-load")?.addEventListener("click", () => { void loadDealEvidence(field?.value.trim()); });
 }
