@@ -263,3 +263,54 @@ test("cached search is read-only, local-only and escapes cached names",async()=>
  assert.deepEqual(core.state.items.map(x=>x.id),["live"]);
  assert.deepEqual([...core.state.selectedItemIds],["live"]);
 });
+
+const toolsScreen=await import("../../bot/miniapp/static/js/screens/tools.js?v=150");
+const worklist=await import("../../bot/miniapp/static/js/deal-worklist.js?v=1");
+const worklistDashboard=cid=>({dashboard:{features:["sales_stats"],deal_worklist_available:true,connections:[{id:cid,active:true,status:"active"}]}});
+const worklistPage=(cid,name)=>({version:1,connection_id:cid,read_only:true,as_of:"2026-12-01T12:00:00Z",coverage:"local_history_unknown",
+  deadline:"unknown",payment_time:"unknown",order:"local_insert",groups:[
+    {status:"PAID",local_count:31,shown_count:1,truncated:true,items:[{deal_id:"d1",item_name:name,first_recorded_at:"2026-12-01T11:00:00Z"}]},
+    {status:"SENT",local_count:1,shown_count:1,truncated:false,items:[{deal_id:"d2",item_name:"Sent",first_recorded_at:null}]}
+  ]});
+
+test("tools entry keeps legacy deadline panel and loads observed worklist only on explicit tap",async()=>{
+  setup();core.state.bootstrap=worklistDashboard(1);
+  toolsScreen.renderTools();
+  assert.match(core.view.innerHTML,/В исторических данных источник времени оплаты не всегда подтверждён/);
+  assert.match(core.view.innerHTML,/Локальная очередь PAID\/SENT/);
+  assert.deepEqual(pending.map(x=>x.path).sort(),["/api/seller-tools/deadlines","/api/seller-tools/heatmap?days=30","/api/seller/reviews"].sort());
+  resolve("/api/seller-tools/deadlines",{items:[],active_paid:0,verified:0,urgent:0,overdue:0});
+  resolve("/api/seller-tools/heatmap?days=30",{available:false});
+  resolve("/api/seller/reviews",{items:[],has_next:false});
+  await new Promise(r=>setImmediate(r));
+  byId("observed-worklist-load").dispatchEvent(new Event("click"));
+  assert.deepEqual(pending.map(x=>[x.path,x.opts.method]),[["/api/seller-tools/worklist?connection_id=1","GET"]]);
+  assert.equal(pending[0].opts.headers.Authorization,"tma test");
+  resolve(pending[0].path,worklistPage(1,"<script>unsafe</script>"));
+  await new Promise(r=>setImmediate(r));
+  const html=byId("observed-worklist-result").innerHTML;
+  assert.match(html,/&lt;script&gt;/);
+  assert.match(html,/Время оплаты и фактический срок не подтверждены/);
+  assert.match(html,/Первое локальное сохранение \(в т.ч. импорт\)/);
+  assert.match(html,/список ограничен/);
+  assert.match(html,/SENT · отмечены отправленными/);
+  assert.doesNotMatch(html,/<button|Просрочен|Осталось|data-confirm/);
+});
+
+test("observed worklist rejects old-store or mismatched responses and hides ungranted entry",async()=>{
+  setup();core.state.bootstrap=worklistDashboard(1);
+  const old=worklist.loadObservedWorklist();
+  core.applyBootstrap(worklistDashboard(2));
+  resolve("/api/seller-tools/worklist?connection_id=1",worklistPage(1,"old"));
+  await old;
+  assert.doesNotMatch(byId("observed-worklist-result").innerHTML,/old/);
+  const wrong=worklist.loadObservedWorklist();
+  resolve("/api/seller-tools/worklist?connection_id=2",worklistPage(1,"wrong store"));
+  await wrong;
+  assert.doesNotMatch(byId("observed-worklist-result").innerHTML,/wrong store/);
+  assert.match(byId("observed-worklist-result").textContent,/Некорректный ответ/);
+  core.state.bootstrap.dashboard.deal_worklist_available=false;
+  assert.equal(worklist.observedWorklistMarkup(),"");
+  await worklist.loadObservedWorklist();
+  assert.equal(pending.length,0);
+});

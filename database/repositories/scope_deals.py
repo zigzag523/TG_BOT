@@ -15,6 +15,8 @@ from sales_stats import classify_status
 from .support import (
     _deal,
     _normalise_event_time,
+    iso,
+    parse_iso,
 )
 
 class ScopeDealsMixin:
@@ -471,6 +473,46 @@ class ScopeDealsMixin:
                 "AND success_at>=? AND success_at<? GROUP BY substr(success_at,1,10) ORDER BY day",
                 (self.user_id, *self._cxp, start, end),
             )]
+
+    def observed_deal_worklist(self, *, limit_per_group: int = 30) -> dict:
+        """Exact, local PAID/SENT projection: first record, not payment time."""
+        if self.connection_id is None or self.connection_id <= 0:
+            raise ValueError("connection_required")
+        if type(limit_per_group) is not int or not 1 <= limit_per_group <= 30:
+            raise ValueError("invalid_worklist_limit")
+        as_of = self._now()
+        now = parse_iso(as_of)
+
+        def recorded_at(value: object) -> str | None:
+            if not isinstance(value, str) or len(value) != 20:
+                return None
+            try:
+                parsed = parse_iso(value)
+                return value if iso(parsed) == value and parsed <= now else None
+            except (TypeError, ValueError, OverflowError):
+                return None
+
+        groups = []
+        with self._db.tx(write=False) as c:
+            counts = {row["status"]: int(row["n"]) for row in c.execute(
+                "SELECT status,COUNT(*) AS n FROM deals WHERE user_id=? AND connection_id=? "
+                "AND category='active' AND status IN ('PAID','SENT') GROUP BY status",
+                (self.user_id, self.connection_id),
+            )}
+            for status in ("PAID", "SENT"):
+                rows = c.execute(
+                    "SELECT playerok_deal_id,item_name,created_at FROM deals WHERE user_id=? AND connection_id=? "
+                    "AND category='active' AND status=? ORDER BY id ASC LIMIT ?",
+                    (self.user_id, self.connection_id, status, limit_per_group),
+                ).fetchall()
+                items = [{"deal_id": str(row["playerok_deal_id"] or "")[:128],
+                          "item_name": str(row["item_name"] or "")[:160],
+                          "first_recorded_at": recorded_at(row["created_at"])} for row in rows]
+                total = counts.get(status, 0)
+                groups.append({"status": status, "local_count": total, "shown_count": len(items),
+                               "truncated": total > len(items), "items": items})
+        return {"as_of": as_of, "coverage": "local_history_unknown", "payment_time": "unknown",
+                "deadline": "unknown", "order": "local_insert", "groups": groups}
 
     def deadline_deals(self, limit: int = 100) -> list[dict]:
         """Only verified PAID (not yet SENT) deals in this user/account scope."""
