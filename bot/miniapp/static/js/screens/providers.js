@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { referenceRegions, renderReferenceOffers } from "./supplier_reference.js?v=220";
+import { referenceRegions, renderReferenceOffers, offerMatches, quantityKey } from "./supplier_reference.js?v=221";
 import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=221";
 import { renderItemPanel } from "./supplier_item.js?v=221";
 import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=221";
@@ -510,31 +510,54 @@ export function renderSupplierComparison() {
   const deliveryFilter = state.providerComparisonDelivery || "all";
   const selector = document.getElementById("provider-comparison-region");
   if (selector?.options) {
-    if (!selector.dataset.original) selector.dataset.original = selector.innerHTML;
-    const retained = selector.dataset.game === game ? state.providerComparisonRegion : null;
     selector.dataset.game = game;
-    const regions = [...new Set([...allPairs.flatMap(pair => pair.offers.map(offer => offer.region)), ...referenceRegions(data), retained]
-      .filter(code => code && code !== "all"))].sort();
+    const regions = [...new Set([...allPairs.flatMap(pair => pair.offers.map(offer => offer.region)), ...referenceRegions(data)]
+      .filter(code => code && code !== "all" && code !== "unknown"))].sort();
     selector.innerHTML = data.vouchers
-      ? '<option value="all">Все страны</option>' + regions.map(code => `<option>${esc(code)}</option>`).join("")
-      : selector.dataset.original + regions
-        .filter(code => !selector.dataset.original.includes(`value="${esc(code)}"`))
-        .map(code => `<option value="${esc(code)}">${esc(regionLabel(code))}</option>`).join("");
-    selector.value = state.providerComparisonRegion || "all";
-    if (!selector.value) selector.value = state.providerComparisonRegion = "all";
+      ? '<option value="all">Все страны</option><option value="unknown">Не указан</option>' + regions.map(code => `<option>${esc(code)}</option>`).join("")
+      : '<option value="all">Все регионы</option><option value="unknown">Не указан</option>' +
+        regions.map(code => `<option value="${esc(code)}">${esc(regionLabel(code))}</option>`).join("");
+    const retained = state.providerComparisonRegion || "all";
+    selector.value = ["all", "unknown", ...regions].includes(retained) ? retained : (state.providerComparisonRegion = "all");
   }
-  const regionFilter = state.providerComparisonRegion || "all";
+  const rowCatalog = [
+    ...allPairs.flatMap(pair => pair.offers.map(offer => ({...pair, ...offer}))),
+    ...Object.entries(data.unmatched || {}).flatMap(([provider, rows]) =>
+      (Array.isArray(rows) ? rows : []).map(row => ({...row, provider})))
+  ];
+  const options = (id, stateKey, values, label) => {
+    const control = document.getElementById(id);
+    const selected = state[stateKey] || "all";
+    if (!control?.options) return selected;
+    control.innerHTML = '<option value="all">' + esc(label) + '</option>' +
+      [...values].map(([key, name]) => `<option value="${esc(key)}">${esc(name)}</option>`).join("");
+    control.value = selected;
+    if (selected !== "all" && !values.has(selected)) control.value = state[stateKey] = "all";
+    return control.value || "all";
+  };
+  const quantities = new Map();
+  for (const row of rowCatalog) {
+    const key = quantityKey(row);
+    if (key) quantities.set(key, row.nominal || `${row.quantity} ${row.unit}`);
+  }
+  const sortedQuantities = new Map([...quantities].sort(([a, x], [b, y]) =>
+    x.localeCompare(y, "ru", {numeric: true})));
+  if (rowCatalog.some(row => !quantityKey(row))) sortedQuantities.set("unknown", "Не указан");
+  const providers = new Map([...new Set(rowCatalog.map(row => row.provider).filter(Boolean))].sort().map(name => [name, name]));
+  const filters = {search, status: statusFilter, type: typeFilter,
+    delivery: deliveryFilter, region: state.providerComparisonRegion || "all",
+    quantity: options("provider-comparison-quantity", "providerComparisonQuantity", sortedQuantities, "Все номиналы"),
+    provider: options("provider-comparison-provider", "providerComparisonProvider", providers, "Все поставщики"),
+    stock: state.providerComparisonStock || "all"};
   const visiblePairs = allPairs.filter(pair => {
-    if (statusFilter === "confirmed" && !pair.confirmed) return false;
-    if (statusFilter === "preview" && pair.confirmed) return false;
-    if (typeFilter !== "all" && pair.product_type !== typeFilter) return false;
-    if (deliveryFilter !== "all" && !(pair.offers || []).some(offer => deliveryFilter === "unknown" ? !offer.delivery : offer.delivery === deliveryFilter)) return false;
-    if (regionFilter !== "all" && !(pair.offers || []).some(offer => regionFilter === "unknown" ? !offer.region : offer.region === regionFilter)) return false;
-    if (!search) return true;
-    const haystack = [pair.nominal, pair.game, pair.product_type, ...pair.offers.flatMap(offer => [offer.provider, offer.title,
-      offer.region, offer.delivery, offer.variant, offer.source_id])].join(" ").toLocaleLowerCase();
-    return haystack.includes(search);
-  });
+    return !(statusFilter === "confirmed" && !pair.confirmed)
+      && !(statusFilter === "preview" && pair.confirmed);
+  }).map(pair => {
+    const offers = pair.offers.filter(offer => offerMatches({...pair, ...offer}, filters));
+    // Do not present the original group's winner or savings as a filtered result.
+    return offers.length === pair.offers.length ? pair
+      : {...pair, offers, filtered: true, priceComparable: false};
+  }).filter(pair => pair.offers.length);
   const pageSize = 15;
   const pageCount = Math.max(1, Math.ceil(visiblePairs.length / pageSize));
   state.providerComparisonPage = Math.max(1, Math.min(state.providerComparisonPage, pageCount));
@@ -569,13 +592,16 @@ export function renderSupplierComparison() {
         && offer.provider === pair.best.provider && offer.comparablePrice === pair.best.comparablePrice;
       const priceCaption = offer.basis ? priceBasis(offer) : isBest || pair.confirmed ? "Расчётная цена с учётом текущих курса и расходов" : "Цена для справки — совместимость пока не подтверждена";
       const skuKindLabel = ({ fixed: "фиксированная цена", unit: "цена за единицу", amount: "цена за сумму" }[String(offer.sku_kind || "").toLowerCase()] || offer.sku_kind);
-      return `<div class="compare-offer ${isBest ? "compare-offer-best" : ""}"><div class="compare-offer-top"><strong>${esc(offer.provider)}</strong>${isBest ? `<span class="tag good">Минимальная цена</span>` : ""}${offer.currency_assumed ? `<span class="tag warn">Валюта задана вручную</span>` : ""}</div><div class="compare-offer-title">${esc(offer.title || pair.nominal)}</div>${offer.category ? `<div class="compare-offer-sub">Категория поставщика: ${esc(offer.category)}</div>` : ""}${offer.category_slug ? `<div class="compare-offer-sub">Раздел каталога API: ${esc(offer.category_slug)}</div>` : ""}<div class="compare-offer-price">${offer.rateIssue ? esc(apiPrice(offer)) : rub(offer.comparablePrice)}</div><div class="compare-offer-sub">${esc(priceCaption)} · ${offer.rateIssue ? esc(offer.rateIssue) : `API ${esc(apiPrice(offer))} · после пересчёта ${rub(offer.priceRub)} · расходы ${rub(offer.feeRub)}`}</div>${offer.priceChange ? `<div class="compare-offer-sub">${esc(priceChangeLabel(offer.priceChange))}</div>` : ""}<div class="compare-offer-meta">${offer.platform ? `Платформа: ${esc(offer.platform)} · ` : ""}Регион: ${esc(regionLabel(offer.region))} · выдача: ${esc(deliveryLabel(offer.delivery))} · ${esc(stockLabel(offer))}${activationLabel(offer) ? " · " + esc(activationLabel(offer)) : ""}${offer.variant ? ` · режим ${esc(offer.variant.toUpperCase())}` : ""}</div>${offer.raw_delivery ? `<div class="compare-offer-sub">Поле выдачи поставщика: ${esc(offer.raw_delivery)}</div>` : ""}${offer.delivery_evidence ? `<div class="compare-offer-sub">${esc(offer.delivery_evidence)}</div>` : ""}${skuKindLabel ? `<div class="compare-offer-sub">Модель цены в API: ${esc(skuKindLabel)}${offer.sku_kind ? ` (${esc(offer.sku_kind)})` : ""}; это не способ выдачи.</div>` : ""}${offer.updated_at ? `<div class="compare-offer-sub">Обновлено у поставщика: ${esc(offer.updated_at)}</div>` : ""}${offer.cache_loaded_at ? `<div class="compare-offer-sub">Снимок получен: ${esc(offer.cache_loaded_at)}${offer.cache_age_minutes != null ? ` · ${number(offer.cache_age_minutes)} мин. назад` : ""}</div>` : `<div class="compare-offer-sub">Время загрузки снимка неизвестно</div>`}${offer.source_id ? `<div class="compare-offer-sub">SKU: ${esc(offer.source_id)}</div>` : ""}</div>`;
+      return `<div class="compare-offer ${isBest ? "compare-offer-best" : ""}"><div class="compare-offer-top"><strong>${esc(offer.provider)}</strong><div class="compare-offer-price">${offer.rateIssue ? esc(apiPrice(offer)) : rub(offer.comparablePrice)}</div></div><div class="compare-offer-title">${esc(offer.title || pair.nominal)}</div><div class="compare-offer-meta">${esc(regionLabel(offer.region))} · ${esc(deliveryLabel(offer.delivery))} · ${esc(stockLabel(offer))}${offer.variant ? " · " + esc(offer.variant.toUpperCase()) : ""}</div>${isBest ? '<span class="tag good">Мин. цена</span>' : ""}${offer.currency_assumed ? '<span class="tag warn">Валюта задана вручную</span>' : ""}<details class="compare-offer-details"><summary>Детали цены</summary><div class="compare-offer-sub">${esc(priceCaption)} · ${offer.rateIssue ? esc(offer.rateIssue) : `API ${esc(apiPrice(offer))} · после пересчёта ${rub(offer.priceRub)} · расходы ${rub(offer.feeRub)}`}</div>${offer.category ? `<div class="compare-offer-sub">Категория: ${esc(offer.category)}</div>` : ""}${offer.category_slug ? `<div class="compare-offer-sub">Раздел API: ${esc(offer.category_slug)}</div>` : ""}${offer.priceChange ? `<div class="compare-offer-sub">${esc(priceChangeLabel(offer.priceChange))}</div>` : ""}${offer.platform ? `<div class="compare-offer-sub">Платформа: ${esc(offer.platform)}</div>` : ""}${activationLabel(offer) ? `<div class="compare-offer-sub">${esc(activationLabel(offer))}</div>` : ""}${offer.raw_delivery ? `<div class="compare-offer-sub">Поле выдачи: ${esc(offer.raw_delivery)}</div>` : ""}${offer.delivery_evidence ? `<div class="compare-offer-sub">${esc(offer.delivery_evidence)}</div>` : ""}${skuKindLabel ? `<div class="compare-offer-sub">Модель цены: ${esc(skuKindLabel)} (не способ выдачи)</div>` : ""}${offer.updated_at ? `<div class="compare-offer-sub">Обновлено: ${esc(offer.updated_at)}</div>` : ""}<div class="compare-offer-sub">${offer.cache_loaded_at ? "Снимок: " + esc(offer.cache_loaded_at) : "Время снимка неизвестно"}</div>${offer.source_id ? `<div class="compare-offer-sub">SKU: ${esc(offer.source_id)}</div>` : ""}</details></div>`;
     }).join("");
-    const stateTag = pair.confirmed ? `<span class="tag good">Совпадение и наличие подтверждены</span>`
-      : pair.identityConfirmed ? `<span class="tag warn">Товар совпадает · наличие/цена требуют проверки</span>`
-        : `<span class="tag warn">Только одинаковый номинал · не сравнивать</span>`;
-    const best = !pair.identityConfirmed
-      ? `<div class="compare-best-line compare-best-unknown"><span>Сравнение цен приостановлено</span><strong>Проверь регион, платформу, выдачу и условия цены</strong><span class="muted">Ни один поставщик не объявляется самым дешёвым. Ниже показаны только отдельные цены.</span></div>`
+    const stateTag = pair.confirmed ? `<span class="tag good">Подтверждено</span>`
+      : pair.identityConfirmed ? `<span class="tag warn">Нужно проверить цену</span>`
+        : `<span class="tag warn">Не сопоставлено</span>`;
+    const best = pair.filtered
+      ? '<div class="compare-best-line compare-best-unknown"><span>Показаны предложения по фильтру. Победитель скрыт.</span></div>'
+      : !pair.identityConfirmed
+      ? '<div class="compare-best-line compare-best-unknown"><strong>Цены справочные</strong><span>Регион или способ выдачи не подтверждены. Победителя нет.</span></div>'
+
       : !pair.priceComparable
         ? `<div class="compare-best-line compare-best-unknown"><strong>${esc(pair.offers.find(row => row.rateIssue)?.rateIssue
           || (pair.offers.some(row => !row.fresh) ? "Обновите цены поставщиков · срок снимка 30 минут или до истечения котировки"
@@ -604,14 +630,18 @@ export function renderSupplierComparison() {
     const cost = calculate({ ...row, provider });
     return cost.rateIssue ? esc(cost.rateIssue) : `${rub(cost.comparablePrice)} с расходами ${rub(cost.feeRub)}`;
   };
-  const reference = renderReferenceOffers(data, { search, status: statusFilter, type: typeFilter, region: regionFilter,
-    delivery: deliveryFilter }, { apiPrice, unmatchedPrice, priceBasis, stockLabel, regionLabel, deliveryLabel, activationLabel });
+  const referenceTotal = (provider, row) => {
+    const cost = calculate({...row, provider});
+    return !cost.rateIssue && Number.isFinite(cost.comparablePrice)
+      ? esc(rub(cost.comparablePrice)) : "—";
+  };
+  const reference = renderReferenceOffers(data, filters, { apiPrice, unmatchedPrice, referenceTotal, priceBasis, stockLabel, regionLabel, deliveryLabel, activationLabel });
   const pager = visiblePairs.length > pageSize ? `<div class="provider-pagination"><button class="btn btn-quiet" id="provider-comparison-prev" ${state.providerComparisonPage <= 1 ? "disabled" : ""}>Назад</button><span class="muted">Страница ${state.providerComparisonPage} из ${pageCount} · показано ${number(visiblePairs.length)} SKU</span><button class="btn btn-quiet" id="provider-comparison-next" ${state.providerComparisonPage >= pageCount ? "disabled" : ""}>Далее</button></div>` : `<div class="muted">Позиций в результате: ${number(visiblePairs.length)}.</div>`;
   const typeName = (value) => ({ currency: "Игровая валюта", gift_card: "Подарочные карты", pass: "Пропуски / подписки" }[value] || "Цифровые товары");
   const regionName = (value) => value ? regionLabel(value) : "Регион не подтверждён";
   const deliveryName = (value) => value ? deliveryLabel(value) : "Способ выдачи не подтверждён";
   const groupValue = (pair) => {
-    switch (state.providerComparisonGroupBy) {
+    switch (document.getElementById("provider-comparison-group")?.value || "none") {
       case "type_region_delivery": return `${typeName(pair.product_type)} · ${regionName(pair.region)} · ${deliveryName(pair.delivery)}`;
       case "region_delivery": return `${regionName(pair.region)} · ${deliveryName(pair.delivery)}`;
       case "region": return regionName(pair.region);
@@ -641,7 +671,7 @@ export function renderSupplierComparison() {
   const sources = data.vouchers
     ? `<p class="muted">Обновите G2Bulk и подключённый YuPay; в ReSellCodes выберите страну → Подарочные карты. Наличие платформы зависит от каталога аккаунта. Сравниваются только коды одной страны, валюты и номинала. Валюта закупки указана отдельно. Цены Reloadly справочные: без подтверждения наличия и итоговых расходов.</p>${Object.keys(data.partners || {}).length ? partnersInline : ""}`
     : partnersInline;
-  box.innerHTML = `${sources}${summary}${conclusion}${pubgCatalogWarning}${problems.size ? `<div class="error-panel">${[...problems].map(esc).join(" · ")}</div>` : ""}<div class="section-head"><div class="section-title">Сопоставленные товары</div><div class="section-note">Показываем по ${pageSize} SKU на странице</div></div>${list}${pager}${reference.html}${diagnostics}<div class="muted comparison-footnote">Курс и расходы применяются локально. Совпадение по названию и номиналу само по себе не считается сравнением: для ценовой пары обязательны одинаковые подтверждённые регион и способ выдачи; если поставщик указывает Auto/Fast, режим тоже должен совпадать. Для неполных данных показываются отдельные цены без победителя и расчёта экономии. Каталоги читаются из пользовательского SQLite-кэша; покупки не выполняются.</div>`;
+  box.innerHTML = `${sources}<details class="comparison-overview"><summary>Сводка всего каталога · ${number(confirmedPairs.length)} подтверждено</summary>${summary}${conclusion}${pubgCatalogWarning}</details>${problems.size ? `<div class="error-panel">${[...problems].map(esc).join(" · ")}</div>` : ""}<div class="section-head"><div class="section-title">Предложения</div><div class="section-note">${number(visiblePairs.length)} групп</div></div>${list}${pager}${reference.html}${diagnostics}<div class="muted comparison-footnote">Курс и расходы применяются локально. Совпадение по названию и номиналу само по себе не считается сравнением: для ценовой пары обязательны одинаковые подтверждённые регион и способ выдачи; если поставщик указывает Auto/Fast, режим тоже должен совпадать. Для неполных данных показываются отдельные цены без победителя и расчёта экономии. Каталоги читаются из пользовательского SQLite-кэша; покупки не выполняются.</div>`;
   if (!partnerHost) bindPartners(box, data, loadSupplierComparison);
   clearTimeout(comparisonExpiryTimer);
   if (Number.isFinite(nextExpiry)) {
