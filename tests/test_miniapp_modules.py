@@ -122,7 +122,13 @@ const nodes = new Map();
 globalThis.document = {
   body: element(),
   getElementById(id) { if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id); },
-  querySelector() { return null; }, querySelectorAll() { return []; },
+  querySelector(selector) {
+    if (selector === "[data-more-toggle]" || selector === "[data-more-close]") {
+      return this.getElementById(selector);
+    }
+    return null;
+  },
+  querySelectorAll() { return []; },
   addEventListener(type, fn) { listeners.push([type, fn]); },
   createElement() { return element(); },
 };
@@ -150,7 +156,7 @@ for (const [name, fn] of Object.entries(screens)) {
   const mod = await import(`${base}/js/screens/${name}.js?v=203`);
   if (typeof mod[fn] !== "function") throw new Error(`${name}: нет ${fn}`);
 }
-await import(`${base}/app.js?v=237`);
+await import(`${base}/app.js?v=245`);
 if (!listeners.some(([type]) => type === "keydown")) throw new Error("обвязка событий не выполнена");
 if (typeof core.registerAppAction !== "function") throw new Error("нет реестра действий ядра");
 if (core.runAppAction("missing-action") !== undefined) throw new Error("реестр действий вернул лишнее");

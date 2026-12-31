@@ -1684,7 +1684,7 @@ textarea.field { min-height: 84px; }
 }
 
 @media (min-width: 761px) {
-  .more-menu, .more-backdrop { display: none; }
+  .more-menu, .more-menu.open, .more-backdrop { display: none; }
   .toast { bottom: 24px; }
 }
 
@@ -2583,3 +2583,8 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
 .procurement-notice, [data-manual-state]:not(:empty) {
   color: var(--amber-ink); background: var(--amber-soft); border-radius: var(--radius-sm); margin-top: 8px; padding: 8px;
 }
+
+/* Read-only Steam catalog: exact foreign identifiers can be long. */
+.steam-catalog .procurement-row, .steam-catalog .metric-row > span { min-width:0; overflow-wrap:anywhere; }
+.steam-catalog [data-game] { max-width:100%; min-height:44px; white-space:normal; overflow-wrap:anywhere; text-align:left; }
+.steam-catalog .metric-row > strong { flex-shrink:0; white-space:nowrap; }

@@ -15,6 +15,7 @@ from decimal import Decimal, InvalidOperation
 
 from core.connections import ConnectionNotFound
 from core.permissions import Feature, UserContext
+from plugins.g2bulk_steam import CatalogError
 from modules.comparison_refresh import refresh_prices
 from modules.partner_catalogs import manage_catalog
 from modules.plugin_manager import PluginError, kosell_connection_revision, normalize_kosell_cap
@@ -137,6 +138,31 @@ class PluginOpsMixin:
             self._plugin_ctx(telegram_id), category_id, family=family, force_refresh=force_refresh)
     async def miniapp_plugin_g2bulk_catalog(self, telegram_id: int, *, force_refresh: bool = False) -> dict:
         return await self.plugin_manager.g2bulk_catalog(self._plugin_ctx(telegram_id), force_refresh=force_refresh)
+
+    async def miniapp_steam_gifts(self, telegram_id: int, action: str, params: dict) -> dict:
+        ctx = self._plugin_ctx(telegram_id)
+        try:
+            return await self.plugin_manager.steam_gifts.execute(ctx, action, params, "")
+        except CatalogError as exc:
+            code = {429: "rate_limited", 404: "game_not_found"}.get(exc.status, "catalog_unavailable")
+            message = {429: "Слишком много запросов. Повторите позже.", 404: "Игра не найдена."}
+            raise PluginError(code, message.get(exc.status, "Каталог Steam временно недоступен."),
+                              status=exc.status, retry_after=exc.retry_after) from None
+
+    async def miniapp_steamru_gifts(self, telegram_id: int, action: str, params: dict, *, family: str = "gifts") -> dict:
+        ctx = self._plugin_ctx(telegram_id)
+        try:
+            return await self.plugin_manager.steamru_gifts.execute(ctx, action, params, family=family)
+        except CatalogError as exc:
+            messages = {409: ("catalog_connection", "Проверьте сохранённое подключение Steam.ru и выбранный магазин."),
+                        401: ("provider_auth", "Steam.ru отклонил сохранённый ключ."),
+                        403: ("provider_forbidden", "Steam.ru отклонил доступ. Проверьте права и IP сервера."),
+                        429: ("rate_limited", "Steam.ru ограничил запросы. Повторите позже."),
+                        404: ("game_not_found", "Игра недоступна в вашем каталоге Steam.ru.")}
+            code, message = messages.get(exc.status, ("catalog_unavailable", "Каталог Steam.ru временно недоступен."))
+            status = 502 if exc.status in (401, 403) else exc.status
+            raise PluginError(code, message, status=status, retry_after=exc.retry_after) from None
+
     async def miniapp_comparison_catalog(self, telegram_id: int, body: dict) -> dict:
         ctx = self._plugin_ctx(telegram_id)
         if not isinstance(body, dict) or set(body) - {"provider", "game", "action", "token", "shop", "api_secret", "country_code"}:
