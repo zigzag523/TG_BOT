@@ -540,7 +540,7 @@ export async function loadChatInbox(cursor = null, append = false) {
       const dealCount = (chat.deal_ids || []).length;
       return `<div class="chat-row"><div><div class="crm-id">${esc(participantText)}</div><div class="muted">Диалог · Сделок: ${number(dealCount)}</div></div><div style="display:grid;gap:6px;justify-items:end"><span class="tag ${chat.unread ? "warn" : ""}">Непрочитано: ${number(chat.unread)}</span><button class="btn btn-quiet" data-chat-open="${esc(chat.id)}">Открыть</button></div></div>`;
     }).join("");
-    box.innerHTML = `<div class="chat-layout"><section class="panel"><div class="section-head"><div><div class="section-title">Входящие чаты</div><div class="section-note">Непрочитанных чатов: ${number(data.unread_chats)}</div></div><button id="chat-refresh" class="btn btn-quiet" type="button" aria-label="Обновить список чатов">↻</button></div>${data.unread_chats !== 0 ? `<button id="chat-mark-all-read" class="btn btn-quiet">Отметить все прочитанными</button>` : ""}${rows || `<div class="empty-state">Playerok не вернул чаты для текущего аккаунта.</div>`}${state.chatHasNext ? `<button id="chat-more" class="btn btn-quiet">Загрузить ещё</button>` : ""}</section><section class="panel"><div id="chat-detail"><div class="empty-state">Выберите чат слева, чтобы открыть переписку.</div></div></section></div>`;
+    box.innerHTML = `<div class="chat-layout"><section class="panel"><div class="section-head"><div><div class="section-title">Входящие чаты</div><div class="section-note">Непрочитанных чатов: ${number(data.unread_chats)}</div></div><button id="chat-refresh" class="btn btn-quiet" type="button" aria-label="Обновить список чатов">↻</button></div>${data.unread_chats !== 0 ? `<button id="chat-mark-all-read" class="btn btn-quiet">Отметить все прочитанными</button>` : ""}${rows || `<div class="empty-state">Playerok не вернул чаты для текущего аккаунта.</div>`}${state.chatHasNext ? `<button id="chat-more" class="btn btn-quiet">Загрузить ещё</button>` : ""}</section><section class="panel" id="chat-detail-panel" aria-label="Переписка"><div id="chat-back-row" hidden><button id="chat-back" class="btn btn-quiet" type="button" style="margin-bottom:10px">К списку чатов</button></div><div id="chat-detail"><div class="empty-state">Выберите чат в списке, чтобы открыть переписку.</div></div></section></div>`;
     document.getElementById("chat-refresh").addEventListener("click", () => { state.selectedChat = ""; loadChatInbox(); });
     const markAll = document.getElementById("chat-mark-all-read");
     if (markAll) markAll.addEventListener("click", async () => {
@@ -550,17 +550,38 @@ export async function loadChatInbox(cursor = null, append = false) {
       catch (error) { toast(error.message); markAll.disabled = false; }
     });
     const more = document.getElementById("chat-more"); if (more) more.addEventListener("click", () => { more.disabled = true; loadChatInbox(state.chatCursor, true); });
-    box.querySelectorAll("[data-chat-open]").forEach((button) => button.addEventListener("click", () => openChat(button.dataset.chatOpen)));
+    document.getElementById("chat-back")?.addEventListener("click", () => {
+      const selected = Array.from(box.querySelectorAll("[data-chat-open]"))
+        .find(button => button.dataset.chatOpen === state.selectedChat);
+      const target = selected || document.getElementById("chat-refresh");
+      target?.focus?.({preventScroll: true});
+      target?.scrollIntoView?.({block: "center", behavior: "auto"});
+    });
+    box.querySelectorAll("[data-chat-open]").forEach((button) => button.addEventListener("click", () => openChat(button.dataset.chatOpen, {navigate: true})));
     if (state.selectedChat) openChat(state.selectedChat);
   } catch (error) { if (!current()) return; showError(box, error.message); }
 }
 
-export async function openChat(chatId) {
+// Scroll only on an explicit chat selection on narrow screens. Re-rendering an
+// existing chat (refresh/pagination) must never steal focus or jump the page.
+export function revealChatDetail(navigate = false) {
+  const back = document.getElementById("chat-back");
+  const row = document.getElementById("chat-back-row");
+  if (row) row.hidden = false;
+  if (!navigate || !window.matchMedia?.("(max-width: 760px)")?.matches) return;
+  back?.focus?.({preventScroll: true});
+  const panel = document.getElementById("chat-detail-panel");
+  if (panel?.style) panel.style.scrollMarginTop = `${(document.querySelector?.(".topbar")?.offsetHeight || 64) + 12}px`;
+  panel?.scrollIntoView?.({block: "start", behavior: "auto"});
+}
+
+export async function openChat(chatId, {navigate = false} = {}) {
   state.selectedChat = chatId;
   const detail = document.getElementById("chat-detail");
   if (!detail) return;
   const current = beginRead(detail);
   detail.innerHTML = `<div class="muted">Проверяем чат в Playerok…</div>`;
+  revealChatDetail(navigate);
   try {
     const chat = await api(`/api/chats/${encodeURIComponent(chatId)}`);
     if (!current()) return;
