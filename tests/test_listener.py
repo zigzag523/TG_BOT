@@ -128,6 +128,7 @@ class TestListener(ListenerBase):
         self.lm.customer_delivery = AsyncMock()
         self.lm.auto_replies = AsyncMock()
         self.lm.auto_confirm = AutoConfirm()
+        self.ctx[A].scope.set_connection_status(self.cid[A], "active", "acc-tokA")
         await self.lm.auto_confirm.set_enabled(self.perms.authorize(A, Feature.AUTO_CONFIRM), True)
         paid = dict(deal("bulk", "PAID"), quantity={"quantity": 2}, item_id="i", chat_id="chat")
         self.factory.runs["tokA"] = [[paid]]
@@ -140,6 +141,7 @@ class TestListener(ListenerBase):
 
     async def test_real_delivery_triggers_paid_reply_without_automatic_status_mutation(self):
         self.give(A, Plan.ULTRA, 30)
+        self.ctx[A].scope.set_connection_status(self.cid[A], "active", "acc-tokA")
         ctx = self.perms.authorize(A, Feature.AUTO_CONFIRM)
         await AutoConfirm().set_enabled(ctx, True)
 

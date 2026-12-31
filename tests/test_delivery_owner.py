@@ -255,11 +255,12 @@ class TestDelivery(DeliveryBase):
         factory = DFactory()
         mgr = ConnectionManager(self.repo, self.secrets, factory, self.config)
         auto_confirm = AutoConfirm()
-        await auto_confirm.set_enabled(self.perms.authorize(OWNER, Feature.AUTO_CONFIRM), True)
         lm = ListenerManager(self.repo, mgr, self.perms, delivery=self.delivery, auto_confirm=auto_confirm)
         DeliveryClient.deals["w1"] = mk("w1")
         factory.runs["tokO"], factory.runs["tokA"] = [[mk("w1")]], [[mk("w1")]]
         cid_o = await mgr.add_connection_async(self.ctx, "tokO")
+        self.ctx.scope.set_connection_status(cid_o, "active", "acc-tokO")
+        await auto_confirm.set_enabled(self.perms.authorize(OWNER, Feature.AUTO_CONFIRM).for_connection(cid_o), True)
         ctx_a = self.perms.authorize_basic(A)
         cid_a = await mgr.add_connection_async(ctx_a, "tokA")
         await lm.start(ctx_a, cid_a)
