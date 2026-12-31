@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import inspect
 import json
 import logging
@@ -26,6 +27,7 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from config import Config
+from core.event_calendar import calendar_brief
 from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
 from core.connections import (ClientAuthError, ClientForbidden, ClientItemNotFound, ClientItemNotOwned,
                               ClientNotSent, ClientRateLimited, ClientTransientError, ClientValidationError,
@@ -473,6 +475,20 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 and getattr(active, "credentials_ref", None) and str(getattr(active, "playerok_account_id", None) or "").strip()
                 and self.perms.allows(ctx, Feature.SALES_STATS)
             ),
+            "business_risks_available": bool(
+                getattr(ctx, "team_role", None) is None and active and active.status == "active"
+                and getattr(ctx.scope, "connection_id", None) == active.id
+                and ((type(settings.get("active_connection_id")) is int and settings["active_connection_id"] == active.id)
+                     or (settings.get("active_connection_id") is None and len(connections) == 1
+                         and connections[0].id == active.id))
+                and isinstance(getattr(active, "credentials_ref", None), str) and active.credentials_ref
+                and active.credentials_ref == active.credentials_ref.strip()
+                and isinstance(getattr(active, "playerok_account_id", None), str) and active.playerok_account_id
+                and active.playerok_account_id == active.playerok_account_id.strip()
+                and settings.get("stats_visible", True) is not False
+                and self.perms.allows(ctx, Feature.SALES_STATS)
+                and (self.perms.allows(ctx, Feature.PROFIT) or self.perms.allows(ctx, Feature.AUTO_DELIVERY))
+            ),
             "portfolio_coverage_available": bool(
                 getattr(ctx, "team_role", None) is None and self.perms.allows(ctx, Feature.SALES_STATS)
             ),
@@ -765,6 +781,95 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             confirmed = [row for row in rows if row.get("success_at")]
         return {**build_sales_heatmap(confirmed, now=now, days=days, timezone_name=timezone_name), "available": True}
 
+    async def miniapp_business_risks(self, telegram_id: int, connection_id: int) -> dict:
+        """Owner-only observed-evidence inbox; never changes operations or calls Playerok."""
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        from modules.business_risk import observed_negative_sales
+        from modules.sku_economics import MAX_SOURCE_ROWS
+
+        def binding(feature):
+            ctx = self.perms.authorize(telegram_id, feature, audit=False)
+            if (ctx.team_role is not None or ctx.telegram_id != telegram_id
+                    or ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id != connection_id):
+                raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
+            settings = ctx.scope.get_settings()
+            selected = settings.get("active_connection_id")
+            if selected is None:
+                connections = ctx.scope.list_connections()
+                if len(connections) != 1 or connections[0].id != connection_id:
+                    raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
+            elif type(selected) is not int or selected != connection_id:
+                raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
+            shop = ctx.scope.get_connection(connection_id)
+            if (shop is None or shop.id != connection_id or shop.user_id != ctx.user_id
+                    or shop.status != "active" or not isinstance(shop.credentials_ref, str)
+                    or not shop.credentials_ref.strip() or shop.credentials_ref != shop.credentials_ref.strip()
+                    or not isinstance(shop.playerok_account_id, str) or not shop.playerok_account_id
+                    or shop.playerok_account_id != shop.playerok_account_id.strip()
+                    or settings.get("stats_visible", True) is False):
+                raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
+            return ctx, shop, (ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.plan, ctx.enabled_features,
+                              connection_id, shop.playerok_account_id, shop.credentials_ref)
+
+        def read():
+            base, shop, original = binding(Feature.SALES_STATS)
+
+            def current():
+                _, _, latest = binding(Feature.SALES_STATS)
+                if latest != original:
+                    raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+
+            def grant(feature):
+                current()
+                try:
+                    ctx, _, latest = binding(feature)
+                except AccessDenied as error:
+                    if error.code not in {"no_subscription", "plan_too_low", "feature_disabled", "feature_not_enabled"}:
+                        raise
+                    return None
+                if latest != original:
+                    raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+                return ctx
+
+            now = self.repo.clock()
+            start, end = iso(now - timedelta(days=30)), iso(now)
+            financial_ctx = grant(Feature.PROFIT)
+            stock_ctx = grant(Feature.AUTO_DELIVERY)
+            financial = {"status": "not_available"}
+            if financial_ctx is not None:
+                granted = grant(Feature.PROFIT)
+                if granted is None:
+                    raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+                try:
+                    rows = granted.scope.sku_period_rows(start, end, MAX_SOURCE_ROWS + 1)
+                    financial = observed_negative_sales(rows, start, end)
+                except Exception as error:  # never present a read error as absence of loss
+                    log.warning("business risk financial read: %s", type(error).__name__)
+                    financial = {"status": "unavailable"}
+                current()
+            stock = {"status": "not_available"}
+            if stock_ctx is not None:
+                # Recheck before reading inventory (features may have changed after the financial read).
+                granted = grant(Feature.AUTO_DELIVERY)
+                if granted is None:
+                    raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+                try:
+                    stock = granted.scope.business_risk_paid_pools(shop.playerok_account_id)
+                except Exception as error:
+                    log.warning("business risk stock read: %s", type(error).__name__)
+                    stock = {"status": "unavailable"}
+                current()
+            if ((grant(Feature.PROFIT) is not None) != (financial_ctx is not None)
+                    or (grant(Feature.AUTO_DELIVERY) is not None) != (stock_ctx is not None)):
+                raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+            current()
+            return {"version": 1, "connection_id": connection_id, "read_only": True,
+                    "coverage": "local_observations_only", "as_of": end, "period_start": start,
+                    "period_end": end, "currency": "RUB", "financial": financial, "inventory": stock}
+
+        return await asyncio.to_thread(read)
+
     async def miniapp_observed_deal_worklist(self, telegram_id: int, connection_id: int) -> dict:
         """Owner-only read of this store's saved active statuses, not an SLA calculator."""
         if type(connection_id) is not int or not 1 <= connection_id < 2**63:
@@ -860,6 +965,62 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             return {"connection_id": connection_id, "read_only": True, **data}
 
         return await asyncio.to_thread(snapshot)
+
+    def _calendar_context(self, telegram_id: int, connection_id: int):
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
+        shop = ctx.scope.get_connection(connection_id)
+        if (ctx.team_role is not None or ctx.telegram_id != telegram_id or ctx.scope.user_id != ctx.user_id
+                or ctx.scope.connection_id != connection_id or not shop or shop.id != connection_id
+                or shop.user_id != ctx.user_id or shop.status != "active"
+                or not shop.credentials_ref or not shop.credentials_ref.strip()
+                or not shop.playerok_account_id or shop.playerok_account_id != shop.playerok_account_id.strip()):
+            raise PermissionError()
+        return ctx, {"user_id": ctx.user_id, "actor": ctx.telegram_id, "connection_id": connection_id,
+                     "account_id": shop.playerok_account_id, "credentials_ref": shop.credentials_ref,
+                     "plan": ctx.plan.value if ctx.plan else None, "service_owner": ctx.is_owner}
+
+    def _calendar_snapshot_stamp(self, binding: dict) -> str:
+        # An opaque equality stamp only. It grants no access; both admission
+        # and the write transaction reauthorize the current context.
+        payload = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()
+        key = hmac.new(self.config.license_pepper.encode(), b"tg-bot-calendar-snapshot-v1", hashlib.sha256).digest()
+        return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+    async def miniapp_seller_calendar(self, telegram_id: int, connection_id: int) -> dict:
+        def snapshot():
+            ctx, binding = self._calendar_context(telegram_id, connection_id)
+            rows = ctx.scope.seller_calendar_rows(binding)
+            _, current = self._calendar_context(telegram_id, connection_id)
+            if current != binding:
+                raise PermissionError()
+            ctx.scope.seller_calendar_validate_binding(binding)
+            return {"connection_id": connection_id, "snapshot_stamp": self._calendar_snapshot_stamp(binding), **calendar_brief(
+                rows, self.repo.clock().astimezone(timezone.utc).date())}
+        return await asyncio.to_thread(snapshot)
+
+    async def miniapp_seller_calendar_set(self, telegram_id: int, connection_id: int, payload: dict) -> dict:
+        if (not isinstance(payload, dict) or set(payload) != {"slot", "revision", "event", "snapshot_stamp"}
+                or not isinstance(payload["snapshot_stamp"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", payload["snapshot_stamp"])):
+            raise ValueError("invalid_calendar_entry")
+
+        def save():
+            ctx, binding = self._calendar_context(telegram_id, connection_id)
+            stamp = self._calendar_snapshot_stamp(binding)
+            if not hmac.compare_digest(stamp, payload["snapshot_stamp"]):
+                raise PermissionError()
+            # The repository rechecks exact store/account/ref, selection, owner
+            # and grant inside the transaction before committing local data.
+            rows = ctx.scope.seller_calendar_set(binding, payload["slot"], payload["revision"], payload["event"])
+            _, current = self._calendar_context(telegram_id, connection_id)
+            if current != binding:
+                raise PermissionError()
+            ctx.scope.seller_calendar_validate_binding(binding)
+            return {"connection_id": connection_id, "snapshot_stamp": stamp, **calendar_brief(
+                rows, self.repo.clock().astimezone(timezone.utc).date())}
+        return await asyncio.to_thread(save)
 
     async def miniapp_seller_reviews(self, telegram_id: int, cursor: str | None = None) -> dict:
         if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 512):
