@@ -41,3 +41,24 @@ test("report escapes labels and distinguishes unknown, free and exact partial va
   assert.match(render("101"), /неизвестна: 2/);
   assert.doesNotMatch(render("101"), /<img>/);
 });
+
+test("expiry import requires opt-in and keeps the exact UTC second", async () => {
+  fields["delivery-pool-template"].value = "item";
+  fields["delivery-stock-entries"].value = "synthetic";
+  fields["delivery-expiry-kind"] = { value: "utc" };
+  fields["delivery-expiry-at"] = { value: "2030-05-01T00:00:01Z" };
+  let request;
+  globalThis.fetch = async (_, options) => {
+    request = JSON.parse(options.body);
+    return Response.json({ added: 1 });
+  };
+  window.confirm = () => false;
+  await importDeliveryStock();
+  assert.equal(request, undefined);
+  window.confirm = () => true;
+  await importDeliveryStock();
+  assert.deepEqual(request.lot, { version: 2, enable_expiry: true, currency: "RUB", unit_cost: null,
+    expiry_kind: "utc", expires_at: "2030-05-01T00:00:01Z" });
+  assert.equal(fields["delivery-expiry-at"].value, "");
+  assert.equal(fields["delivery-expiry-kind"].value, "");
+});

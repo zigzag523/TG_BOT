@@ -26,6 +26,7 @@ class RepositoryDeliveryMixin:
                                 guard: Callable[[], bool] | None = None,
                                 actor_telegram_id: int | None = None) -> tuple[int, bool]:
         with self.db.tx() as c:
+            c.create_function("stock_utc", 0, self.now_iso)
             # BEGIN IMMEDIATE prevents changes while the read-only permission
             # service checks the same database and we reserve the exact source.
             if guard is not None and not guard():
@@ -44,19 +45,30 @@ class RepositoryDeliveryMixin:
                               (user_id, delivery_key, connection_id, connection_id)).fetchone()
             if require_current_template and (stock is None or not stock["enabled"] or stock["secret_ref"] != str(secret_ref)):
                 raise DeliveryTemplateChanged(delivery_key)
+            requested_expiry = c.execute(
+                "SELECT 1 FROM customer_stock_expiry_policy p JOIN playerok_connections a "
+                "ON a.user_id=p.user_id AND a.playerok_account_id=p.account_id "
+                "WHERE p.user_id=? AND a.id=? AND p.template_item_id=?",
+                (user_id, connection_id, item_id),
+            ).fetchone()
+            if requested_expiry and (delivery_key != str(item_id) or not stock or stock["stock_mode"] != "pool"):
+                raise DeliveryStockEmpty(item_id)
             selected_secret_ref = str(secret_ref)
+            expiry_controlled = False
             if stock is not None and stock["stock_mode"] == "pool":
                 pool_row = c.execute(
-                    "SELECT id,secret_ref FROM customer_delivery_stock_items WHERE user_id=? AND template_item_id=? "
-                    "AND connection_id=? AND status='available' AND EXISTS (SELECT 1 FROM customer_stock_coverage v "
-                    "WHERE v.id=customer_delivery_stock_items.id AND v.verified AND v.connection_status='active') "
-                    "ORDER BY id LIMIT 1",
-                    (user_id, delivery_key, connection_id),
+                    "SELECT s.id,s.secret_ref,v.policy_version FROM customer_delivery_stock_items s "
+                    "JOIN customer_stock_eligibility v ON v.id=s.id AND v.eligible AND v.connection_status='active' "
+                    "WHERE s.user_id=? AND s.template_item_id=? AND s.connection_id=? AND s.status='available' "
+                    "AND (v.policy_version IS NULL OR (s.template_item_id=? AND ?=?)) "
+                    "ORDER BY v.expires_at IS NULL, v.expires_at, s.id LIMIT 1",
+                    (user_id, delivery_key, connection_id, item_id, secret_ref, stock["secret_ref"]),
                 ).fetchone()
                 if pool_row is None:
                     raise DeliveryStockEmpty(delivery_key)
+                expiry_controlled = pool_row["policy_version"] is not None
                 reserved = c.execute(
-                    "UPDATE customer_delivery_stock_items SET status='reserved',deal_id=?,updated_at=? "
+                    "UPDATE customer_delivery_stock_items SET status='reserved',expiry_writer=1,deal_id=?,updated_at=? "
                     "WHERE id=? AND user_id=? AND status='available' AND (? IS NULL OR connection_id=?)",
                     (str(deal_id), now, int(pool_row["id"]), user_id, connection_id, connection_id),
                 ).rowcount
@@ -89,7 +101,7 @@ class RepositoryDeliveryMixin:
             )
             # Validate the actual reserved source before committing the decrement.
             # A failed check rolls back both the queue insert and the reservation.
-            if (require_current_template or (stock and stock["stock_left"] is not None)) and not c.execute(
+            if (require_current_template or expiry_controlled or (stock and stock["stock_left"] is not None)) and not c.execute(
                 "SELECT 1 FROM customer_deliveries d WHERE d.id=? AND d.user_id=? AND d.connection_id=? AND "
                 + SOURCE_PROVEN, (cur.lastrowid, user_id, connection_id),
             ).fetchone():
@@ -103,10 +115,11 @@ class RepositoryDeliveryMixin:
         """Claim only pending or known-unsent failed rows, in the exact queue scope."""
         now = self.now_iso()
         with self.db.tx() as c:
+            c.create_function("stock_utc", 0, self.now_iso)
             if guard is not None and not guard():
                 return None
             if c.execute(
-                "UPDATE customer_deliveries AS d SET status='sending',attempts=attempts+1,updated_at=? "
+                "UPDATE customer_deliveries AS d SET status='sending',expiry_attempt=attempts+1,attempts=attempts+1,updated_at=? "
                 "WHERE d.id=? AND d.user_id=? AND d.connection_id=? AND d.attempts < ? "
                 "AND (? = 0 OR d.status='pending') "
                 "AND (? IS NULL OR EXISTS (SELECT 1 FROM customer_delivery_bindings b "
@@ -118,6 +131,12 @@ class RepositoryDeliveryMixin:
                 return None
             updated = c.execute(
                 "SELECT d.*,p.playerok_account_id AS claim_account, "
+                "(SELECT l.expiry_template_ref FROM customer_stock_history h "
+                "JOIN customer_stock_lot_units u ON u.history_id=h.id JOIN customer_stock_lots l ON l.id=u.lot_id "
+                "WHERE h.user_id=d.user_id AND h.secret_ref=d.secret_ref) AS expiry_pool_ref, "
+                "(SELECT v.expires_at FROM customer_stock_eligibility v JOIN customer_delivery_stock_items s "
+                "ON s.id=v.id WHERE s.user_id=d.user_id AND s.connection_id=d.connection_id "
+                "AND s.secret_ref=d.secret_ref AND s.deal_id=d.playerok_deal_id) AS activation_deadline, "
                 "(SELECT t.item_id FROM customer_delivery_items t WHERE t.user_id=d.user_id "
                 "AND t.connection_id=d.connection_id AND t.secret_ref=d.secret_ref "
                 "AND t.stock_mode='static' AND t.stock_left IS NOT NULL) AS limited_template "
@@ -131,6 +150,7 @@ class RepositoryDeliveryMixin:
     def customer_delivery_claim_current(self, record: dict, *, guard: Callable[[], bool] | None = None) -> bool:
         """Recheck the attempt and its source after awaits, without reading secrets."""
         with self.db.tx(write=guard is not None) as c:
+            c.create_function("stock_utc", 0, self.now_iso)
             if guard is not None and not guard():
                 return False
             return c.execute(
@@ -210,6 +230,7 @@ class RepositoryDeliveryMixin:
                                 connection_id: int | None = None, *, actor_telegram_id: int | None = None) -> list[int]:
         now = self.now_iso()
         with self.db.tx(write=False) as c:
+            c.create_function("stock_utc", 0, self.now_iso)
             rows = c.execute(
                 "SELECT d.id FROM customer_deliveries d WHERE d.user_id=? AND d.status='failed' AND d.attempts < ? "
                 "AND d.connection_id=? AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?) "

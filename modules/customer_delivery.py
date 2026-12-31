@@ -301,6 +301,11 @@ class CustomerDelivery:
                                     f"item={item_id};enabled={bool(enabled)}")
         return changed
 
+    def _before_deadline(self, record: dict) -> bool:
+        # The event loop may resume later than the final database check.
+        deadline = record.get("activation_deadline")
+        return deadline is None or self.repo.now_iso() < deadline
+
     async def _finish_send(self, ctx: UserContext, record: dict, status: str, error: str = "", *,
                            attempt_id: int | None = None, cancelled: asyncio.CancelledError | None = None) -> bool:
         """Submit one local write. Propagate cancellation after a bounded drain, including repeated cancel()."""
@@ -333,6 +338,8 @@ class CustomerDelivery:
         # A lost grant/binding permits only holding the attempt, not new stock actions or alerts.
         if committed and record.get("limited_template") and error != "delivery_proof_lost":
             await self._after_consume(ctx, record["limited_template"], expected_ref=record["secret_ref"])
+        if committed and record.get("expiry_pool_ref") and error != "delivery_proof_lost":
+            await self._after_consume(ctx, record["item_id"], expected_ref=record["expiry_pool_ref"], pool=True)
         return committed
 
     def _cached(self, ctx: UserContext, store: Connection, client: PlayerokReadPort) -> bool:
@@ -502,7 +509,7 @@ class CustomerDelivery:
             # Also check the cache on the event loop: a replacement can occur
             # between completion of the SQLite worker and resumption here.
             if (not await asyncio.to_thread(self.repo.customer_delivery_claim_current, record, guard=current_binding)
-                    or not self._cached(ctx, binding, client)):
+                    or not self._cached(ctx, binding, client) or not self._before_deadline(record)):
                 await self._finish_send(ctx, record, "unknown", "delivery_proof_lost")
                 return "needs_review"
             await client.send_message(chat_id, payload)
@@ -519,10 +526,11 @@ class CustomerDelivery:
         await asyncio.to_thread(ctx.scope.log, "customer_delivery", "ok", f"deal={deal_id};item={item_id}")
         return await verified_result()
 
-    async def _after_consume(self, ctx: UserContext, item_id: str, *, expected_ref: str | None = None) -> None:
+    async def _after_consume(self, ctx: UserContext, item_id: str, *, expected_ref: str | None = None,
+                             pool: bool = False) -> None:
         template = await asyncio.to_thread(ctx.scope.get_customer_delivery_item, item_id)
         if not template or (expected_ref is not None and (
-                template["secret_ref"] != expected_ref or template["stock_mode"] != "static")):
+                template["secret_ref"] != expected_ref or template["stock_mode"] != ("pool" if pool else "static"))):
             return
         settings = await asyncio.to_thread(ctx.scope.get_settings)
         alert_at = settings.get("stock_alert_at", DEFAULT_ALERT_AT)
@@ -542,7 +550,7 @@ class CustomerDelivery:
             return
         if left == 0 and settings.get("stock_auto_pause") is True and bool(template.get("enabled")):
             if template.get("stock_mode") == "pool":
-                paused = await asyncio.to_thread(ctx.scope.toggle_customer_delivery_item, item_id, False)
+                paused = await asyncio.to_thread(ctx.scope.pause_exhausted_pool, item_id, template["secret_ref"])
             else:
                 paused = await asyncio.to_thread(ctx.scope.pause_exhausted_static_template, item_id,
                                                  template["secret_ref"])
@@ -603,7 +611,7 @@ class CustomerDelivery:
 
             async def still_current() -> bool:
                 if (await asyncio.to_thread(self.repo.customer_delivery_claim_current, record, guard=guard)
-                        and self._cached(ctx, binding, client)):
+                        and self._cached(ctx, binding, client) and self._before_deadline(record)):
                     return True
                 await self._finish_send(ctx, record, "unknown", "delivery_proof_lost", attempt_id=attempt_id)
                 return False

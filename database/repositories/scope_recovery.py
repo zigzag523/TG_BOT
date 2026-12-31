@@ -169,6 +169,7 @@ class ScopeRecoveryMixin:
         with self._db.tx() as c:
             pending_count = 0
             if guard is None or guard():
+                c.create_function("stock_utc", 0, self._now)
                 pending_count = recover_verified_pending(c, self.user_id, self.connection_id, now, older_than, actor_telegram_id)
 
             # sending может означать, что API уже принял сообщение. Повтор запрещён.

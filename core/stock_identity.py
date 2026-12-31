@@ -7,6 +7,7 @@ import re
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from core.secret_store import EncryptedFileSecretStore, SecretStoreError
 
@@ -17,16 +18,34 @@ class StockImportError(ValueError):
 
 @dataclass(frozen=True)
 class StockLot:
-    """Version 1. One seller declaration for every unit of an import."""
+    """One seller declaration per import. Version 2 adds explicit expiry control."""
     unit_cost_minor: int | None = None
+    expiry_kind: str | None = None
+    expires_at: str | None = None
 
     def __post_init__(self):
+        if self.expiry_kind == "utc":
+            stamp = self.expires_at
+            if not isinstance(stamp, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", stamp):
+                raise StockImportError("invalid_stock_expiry")
+            try:
+                datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                raise StockImportError("invalid_stock_expiry") from None
+        elif self.expiry_kind not in (None, "unknown", "never") or self.expires_at is not None:
+            raise StockImportError("invalid_stock_expiry")
         cost = self.unit_cost_minor
         if cost is not None and (type(cost) is not int or not 0 <= cost <= 9_999_999_999):
             raise StockImportError("invalid_stock_cost")
 
     @classmethod
     def parse(cls, value: object) -> StockLot:
+        if isinstance(value, dict) and type(value.get("version")) is int and value["version"] == 2:
+            if (set(value) != {"version", "currency", "unit_cost", "expiry_kind", "expires_at", "enable_expiry"}
+                    or value["enable_expiry"] is not True or value["expiry_kind"] is None):
+                raise StockImportError("invalid_stock_expiry")
+            cost = cls.parse(dict(version=1, currency=value["currency"], unit_cost=value["unit_cost"]))
+            return cls(cost.unit_cost_minor, value["expiry_kind"], value["expires_at"])
         if (not isinstance(value, dict) or set(value) != {"version", "currency", "unit_cost"}
                 or type(value["version"]) is not int or value["version"] != 1 or value["currency"] != "RUB"):
             raise StockImportError("invalid_stock_cost")
