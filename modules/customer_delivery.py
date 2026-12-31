@@ -11,12 +11,14 @@ from datetime import timedelta
 from functools import partial
 from typing import Any
 
+from core.connections import ConnectionManager, ConnectionNotFound
 from core.deal_safety import QUANTITY_REVIEW, requires_manual_delivery
-from core.permissions import Feature, UserContext
+from core.permissions import AccessDenied, Feature, PermissionService, UserContext
 from core.secret_store import SecretStoreError
 from core.stock_identity import StockBatch, StockImportError
 from playerok.ports import PlayerokWritePort
-from database.repository import DeliveryStockEmpty, DeliveryTemplateChanged, iso
+from database.models import Connection
+from database.repository import DeliveryBindingChanged, DeliveryStockEmpty, DeliveryTemplateChanged, iso
 
 DEFAULT_TEMPLATE = "*"          # общий шаблон: для товаров без собственного
 NAME_PREFIX = "name:"           # правило по названию: ключ «name:часть названия» (нижний регистр)
@@ -52,7 +54,10 @@ async def resolve_template(ctx: UserContext, item_id: str, item_name: str) -> di
 
 
 class CustomerDelivery:
-    def __init__(self, secret_store, repo, notify=None):
+    def __init__(self, secret_store, repo, notify=None, *, perms: PermissionService, manager: ConnectionManager):
+        if perms.repo is not repo or manager.repo is not repo:
+            raise ValueError("Delivery permissions must use the queue repository")
+        self.perms, self.manager = perms, manager
         self.secrets, self.repo = secret_store, repo
         self.notify = notify          # async (telegram_id, text); предупреждения об остатке лимита
 
@@ -310,9 +315,35 @@ class CustomerDelivery:
         committed = write.result()
         # The limit already blocks new reservations at zero. Keep the enabled
         # template as proof until the current delivery has a durable outcome.
-        if committed and record.get("limited_template"):
+        # A lost grant/binding permits only holding the attempt, not new stock actions or alerts.
+        if committed and record.get("limited_template") and error != "delivery_proof_lost":
             await self._after_consume(ctx, record["limited_template"], expected_ref=record["secret_ref"])
         return committed
+
+    def _cached(self, ctx: UserContext, store: Connection, client: PlayerokWritePort) -> bool:
+        try:
+            return self.manager.verified_cached_client(ctx, store) is client
+        except ConnectionNotFound:
+            return False
+
+    def _delivery_binding(self, ctx: UserContext, client: PlayerokWritePort) -> Connection | None:
+        """Read-only even under the queue write lock. Never log the opaque reference."""
+        try:
+            live = self.perms.authorize(ctx.telegram_id, Feature.AUTO_DELIVERY, audit=False)
+        except AccessDenied:
+            return None
+        if (live.user_id, live.telegram_id, live.team_role) != (ctx.user_id, ctx.telegram_id, ctx.team_role):
+            return None
+        # A background store need not be the one currently selected in the UI.
+        cid = ctx.scope.connection_id
+        bound = live.for_connection(cid)
+        store = bound.scope.get_connection(cid)
+        if not store or store.status != "active" or store.user_id != ctx.user_id or store.id != cid:
+            return None
+        account, ref = store.playerok_account_id, store.credentials_ref
+        if not account or account.strip() != account or not ref or ref.strip() != ref:
+            return None
+        return store if self._cached(bound, store, client) else None
 
     async def handle(self, ctx: UserContext, client: PlayerokWritePort, deal: dict[str, Any]) -> str:
         self._require(ctx)
@@ -323,12 +354,35 @@ class CustomerDelivery:
             return "incomplete"
         if requires_manual_delivery(deal):
             return "needs_review"
-        # Gate upstream reads locally. The reservation and claim still recheck
-        # their own proofs atomically if the connection changes during a read.
-        account = await self._active_account(ctx)
-        if account is None:
+        if ctx.scope.connection_id is None or ctx.scope.user_id != ctx.user_id:
             return "needs_review"
-        details = deal if deal.get("item_name") else await client.get_deal(deal_id)
+        ctx = ctx.for_connection(ctx.scope.connection_id)
+        binding = await asyncio.to_thread(self._delivery_binding, ctx, client)
+        if binding is None:
+            return "needs_review"
+
+        def current_binding() -> bool:
+            live = self._delivery_binding(ctx, client)
+            return (live is not None and live.playerok_account_id == binding.playerok_account_id
+                    and live.credentials_ref == binding.credentials_ref)
+
+        def duplicate_status(row: dict | None) -> str:
+            # A new event cannot authorize resuming a row with no durable account proof.
+            if row and row.get("status") in ("sent", "sending", "unknown", "abandoned"):
+                return str(row["status"])
+            return "needs_review"
+
+        prior = await asyncio.to_thread(self.repo.get_customer_delivery, ctx.user_id, deal_id, binding.id)
+        if prior is not None:
+            return duplicate_status(prior)
+
+        details = deal
+        if not deal.get("item_name"):
+            if not await asyncio.to_thread(current_binding) or not self._cached(ctx, binding, client):
+                return "needs_review"
+            details = await client.get_deal(deal_id)
+            if not await asyncio.to_thread(current_binding):
+                return "needs_review"
         if requires_manual_delivery(details):
             return "needs_review"
         name = details.get("item_name", "")
@@ -336,9 +390,11 @@ class CustomerDelivery:
         if not template or not template.get("enabled"):
             return "not_configured"
         stock_key = str(template["item_id"])
-        if await self._active_account(ctx) != account:
+        if not await asyncio.to_thread(current_binding) or not self._cached(ctx, binding, client):
             return "needs_review"
         fresh = await client.get_deal(deal_id)
+        if not await asyncio.to_thread(current_binding):
+            return "needs_review"
         if requires_manual_delivery(fresh):
             return "needs_review"
         if ((fresh.get("id") and str(fresh["id"]) != deal_id)
@@ -349,7 +405,10 @@ class CustomerDelivery:
         try:
             delivery_id, created = await asyncio.to_thread(
                 self.repo.begin_customer_delivery, ctx.user_id, deal_id, item_id, chat_id, template["secret_ref"],
-                stock_key, connection_id=ctx.scope.connection_id, require_current_template=True)
+                stock_key, connection_id=ctx.scope.connection_id, require_current_template=True,
+                guard=current_binding)
+        except DeliveryBindingChanged:
+            return "needs_review"
         except DeliveryTemplateChanged:
             return "not_configured"
         except DeliveryStockEmpty:
@@ -358,32 +417,28 @@ class CustomerDelivery:
                               f"⛔ Лимит выдач ({'общий шаблон' if stock_key == DEFAULT_TEMPLATE else 'товар ' + item_id}) исчерпан. Сделка {deal_id} оплачена, но выдача НЕ выполнена. "
                               "Выдайте вручную или увеличьте лимит: /client_delivery_limit ID_ТОВАРА N")
             return "no_stock"
-        if created and template.get("stock_mode") == "pool":
+        if not created:  # A concurrent worker reserved it after the initial lookup.
+            current = await asyncio.to_thread(self.repo.get_customer_delivery, ctx.user_id, deal_id, binding.id)
+            return duplicate_status(current if current and current["id"] == delivery_id else None)
+        if template.get("stock_mode") == "pool":
             await self._after_consume(ctx, stock_key)
-        if not created:
-            # The queue snapshot is intentionally immutable: no changing payload after a deal starts.
-            current = await asyncio.to_thread(self.repo.get_customer_delivery, ctx.user_id, deal_id,
-                                               ctx.scope.connection_id)
-            if current and current.get("status") in ("sent", "sending", "unknown", "abandoned"):
-                return str(current["status"])
         record = await asyncio.to_thread(self.repo.claim_customer_delivery, delivery_id, ctx.user_id,
-                                         MAX_ATTEMPTS, ctx.scope.connection_id)
+                                         MAX_ATTEMPTS, ctx.scope.connection_id, guard=current_binding, new_only=True)
         if record is None:
-            # The state may have changed after the earlier caller precheck.
-            # Report a terminal/current send state only for the exact queue row.
-            current = await asyncio.to_thread(self.repo.get_customer_delivery, ctx.user_id, deal_id,
-                                               ctx.scope.connection_id)
-            if (current and current.get("id") == delivery_id
-                    and current.get("connection_id") == ctx.scope.connection_id
-                    and current.get("status") in ("sent", "sending", "unknown", "abandoned")):
-                return str(current["status"])
-            return "needs_review"
+            current = await asyncio.to_thread(self.repo.get_customer_delivery, ctx.user_id, deal_id, binding.id)
+            return duplicate_status(current if current and current["id"] == delivery_id else None)
         if (record["item_id"] != item_id or record["chat_id"] != chat_id
-                or not await asyncio.to_thread(self.repo.customer_delivery_claim_current, record)):
+                or record["playerok_deal_id"] != deal_id or record["claim_account"] != binding.playerok_account_id
+                or not await asyncio.to_thread(self.repo.customer_delivery_claim_current, record, guard=current_binding)):
+            await self._finish_send(ctx, record, "unknown", "delivery_proof_lost")
             return "needs_review"
         try:
             payload = await asyncio.to_thread(self.secrets.get, record["secret_ref"], ctx.user_id)
-            if not await asyncio.to_thread(self.repo.customer_delivery_claim_current, record):
+            # Also check the cache on the event loop: a replacement can occur
+            # between completion of the SQLite worker and resumption here.
+            if (not await asyncio.to_thread(self.repo.customer_delivery_claim_current, record, guard=current_binding)
+                    or not self._cached(ctx, binding, client)):
+                await self._finish_send(ctx, record, "unknown", "delivery_proof_lost")
                 return "needs_review"
             await client.send_message(chat_id, payload)
         except asyncio.CancelledError as exc:

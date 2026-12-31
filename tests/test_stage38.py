@@ -63,11 +63,12 @@ class TestDeliveryLimit(ServiceBase):
         client.sent = []
 
         async def notify(tid, text): told.append(text)
-        cd = CustomerDelivery(self.secrets, self.repo, notify=notify)
+        cd = CustomerDelivery(self.secrets, self.repo, notify=notify, perms=self.perms, manager=self.delivery_manager())
         self.connect_test_account(A)
         ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
 
         async def go():
+            self.cache_delivery_client(cd.manager, ctx, client)
             await cd.add_item(ctx, client, "i1", "SECRET")
             self.assertTrue(await cd.set_limit(ctx, "i1", 2, 1))
             deal = lambda n: {"direction": "OUT", "status": "PAID", "id": f"d{n}", "item_id": "i1", "chat_id": "c"}

@@ -14,7 +14,7 @@ from cryptography.fernet import Fernet
 
 from bot.miniapp.server import create_app
 from bot.service import BotService
-from core.permissions import Feature
+from core.permissions import Feature, PermissionService
 from core.secret_store import EncryptedFileSecretStore
 from core.stock_identity import StockImportError
 from database.engine import Database, MIGRATIONS_DIR
@@ -35,7 +35,7 @@ class StockFixture(Base):
         self.key = Fernet.generate_key()
         self.directory = Path(self.tmp.name) / "secrets"
         self.store = EncryptedFileSecretStore(self.directory, self.key)
-        self.delivery = CustomerDelivery(self.store, self.repo)
+        self.delivery = CustomerDelivery(self.store, self.repo, perms=self.perms, manager=self.delivery_manager())
         self.ref = self.store.put(self.uid, "dummy-template")
         self.ctx.scope.set_customer_delivery_item("*", self.ref)
 
@@ -139,7 +139,7 @@ class TestStockHistory(StockFixture):
         restored = self.connect_test_account(A, "dummy-shop")
         repo = Repository(Database(self.db.path), clock=lambda: self.now)
         ctx = replace(self.ctx, scope=repo.scope(self.uid, restored))
-        self.delivery = CustomerDelivery(EncryptedFileSecretStore(self.directory, self.key), repo)
+        self.delivery = CustomerDelivery(EncryptedFileSecretStore(self.directory, self.key), repo, perms=PermissionService(repo, self.config), manager=self.delivery_manager(repo))
         for value in values:
             with self.assertRaisesRegex(StockImportError, "stock_duplicate"):
                 self.add(value, ctx=ctx)
@@ -177,7 +177,7 @@ class TestStockHistory(StockFixture):
     def test_key_rotation_wrong_missing_and_substituted_keys(self):
         self.add("dummy-one")
         new = Fernet.generate_key()
-        self.delivery = CustomerDelivery(EncryptedFileSecretStore(self.directory, new), self.repo)
+        self.delivery = CustomerDelivery(EncryptedFileSecretStore(self.directory, new), self.repo, perms=self.perms, manager=self.delivery_manager())
         with self.assertRaisesRegex(StockImportError, "stock_key_unavailable"):
             self.add("dummy-one")
         rotating = EncryptedFileSecretStore(self.directory, new + b"," + self.key)
@@ -185,10 +185,10 @@ class TestStockHistory(StockFixture):
         with self.assertRaisesRegex(StockImportError, "stock_duplicate"):
             self.add("dummy-one")
         self.add("dummy-two")
-        self.delivery = CustomerDelivery(self.store, self.repo)
+        self.delivery = CustomerDelivery(self.store, self.repo, perms=self.perms, manager=self.delivery_manager())
         with self.assertRaisesRegex(StockImportError, "stock_key_unavailable"):
             self.add("dummy-two")
-        self.delivery = CustomerDelivery(rotating, self.repo)
+        self.delivery = CustomerDelivery(rotating, self.repo, perms=self.perms, manager=self.delivery_manager())
         key_ref = self.rows("SELECT key_ref FROM customer_stock_keys")[0][0]
         rotating.delete(key_ref, self.uid)
         with self.assertRaisesRegex(StockImportError, "stock_key_unavailable"):

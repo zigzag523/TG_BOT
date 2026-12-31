@@ -8,7 +8,7 @@ from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
-from core.permissions import Feature
+from core.permissions import Feature, PermissionService
 from database.engine import Database
 from database.models import Plan
 from database.repository import Repository
@@ -24,7 +24,7 @@ class FinalizationCases:
         self.cid = self.connect_test_account(A)
         self.ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY).for_connection(self.cid)
         self.uid = self.ctx.user_id
-        self.service = CustomerDelivery(self.secrets, self.repo)
+        self.service = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager())
         self.deal = dict(id="order", direction="OUT", status="PAID", item_id="item",
                          item_name="Synthetic", chat_id="chat")
         ref = self.secrets.put(self.uid, "template")
@@ -35,6 +35,7 @@ class FinalizationCases:
             self.repo.claim_customer_delivery(did, self.uid, connection_id=self.cid)
             self.repo.finish_customer_delivery(did, self.uid, "failed", "get_deal_failed", connection_id=self.cid)
         self.client = AsyncMock()
+        self.cache_delivery_client(self.service.manager, self.ctx, self.client)
         self.client.get_deal.return_value = self.deal
         self.client.send_message.return_value = None
 
@@ -58,7 +59,7 @@ class FinalizationCases:
                                      (self.uid, self.cid)).fetchone()
             self.assertEqual(attempt["status"], "succeeded" if status == "sent" else "unknown")
         ctx = replace(self.ctx, scope=scope)
-        recovery = await CustomerDelivery(self.secrets, repo).recover(ctx, self.client)
+        recovery = await CustomerDelivery(self.secrets, repo, perms=PermissionService(repo, self.config), manager=self.delivery_manager(repo)).recover(ctx, self.client)
         self.assertEqual(recovery, {"interrupted": 0, "sent": 0})
         self.client.send_message.assert_awaited_once_with("chat", "fixture")
 

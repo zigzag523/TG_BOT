@@ -101,7 +101,7 @@ class PermissionService:
             self.repo.log(user.id, operation, "denied", code)
         return AccessDenied(code, message)
 
-    def _resolve_identity(self, telegram_id: int) -> tuple[User, str | None]:
+    def _resolve_identity(self, telegram_id: int, *, audit: bool = True) -> tuple[User, str | None]:
         """Resolve team members server-side; never accepts an owner ID from the request.
 
         Personal data always wins: an accepted team invitation must never shadow an
@@ -110,6 +110,8 @@ class PermissionService:
         """
         personal = self.repo.find_user_by_telegram_id(telegram_id)
         if personal is not None and personal.status != "active":
+            if not audit:  # Read-only authorization may run under an existing SQLite write lock.
+                raise AccessDenied("blocked", "Доступ заблокирован.")
             raise self._deny(personal, "access", "blocked", "Доступ заблокирован.")
         if personal is not None and self.repo.user_has_personal_account(personal.id):
             return personal, None
@@ -155,7 +157,7 @@ class PermissionService:
                            owner, self._scope(user.id), enabled, team_role)
 
     def authorize(self, telegram_id: int, feature: Feature, *, audit: bool = True) -> UserContext:
-        user, team_role = self._resolve_identity(telegram_id)
+        user, team_role = self._resolve_identity(telegram_id, audit=audit)
         op = f"feature:{feature.value}"
         deny = (lambda code, msg: self._deny(user, op, code, msg)) if audit \
             else (lambda code, msg: AccessDenied(code, msg))
