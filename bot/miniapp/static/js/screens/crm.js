@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, apiUpload, makeRequestId, date, esc, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js?v=144";
+import { api, beginRead, apiUpload, makeRequestId, date, esc, isTransientHttpError, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js?v=144";
 import { bindMultiStoreInbox, multiStoreInboxCard } from "../multi-store-inbox.js?v=2";
 
 export function renderCrm() {
@@ -27,6 +27,19 @@ export function renderCrm() {
 
 const SEGMENT_LABELS = {regular: "Обычный", vip: "VIP", watch: "Внимание", blocked: "Чёрный список"};
 const SEGMENT_BADGES = {regular: "", vip: "good", watch: "warn", blocked: "bad"};
+
+function buyerSearchMatches(buyer, query) {
+  if (!query) return true;
+  if (!buyer) return false;
+  const username = typeof buyer.buyer_username === "string" ? buyer.buyer_username.trim().replace(/^@/, "") : "";
+  // Search known fields, never the card's shared form options, action labels
+  // or an expanded private conversation rendered inside the same element.
+  const fields = [buyer.buyer_display_name, username, username ? "@" + username : "",
+    buyer.buyer_id, buyer.note, SEGMENT_LABELS[buyer.segment],
+    buyer.repeat_buyer === true ? "Повторный покупатель" : "",
+    ...(Array.isArray(buyer.tags) ? buyer.tags : [])];
+  return fields.some(value => typeof value === "string" && value.toLocaleLowerCase("ru-RU").includes(query));
+}
 
 export function applyBuyerProfileUpdate(buyers, buyerId, updated, card) {
   const index = buyers.findIndex((row) => row.buyer_id === buyerId);
@@ -54,6 +67,10 @@ export async function loadBuyerCRM(append = false) {
   const box = document.getElementById("crm-content");
   if (!box) return;
   const current = beginRead(box);
+  if (append) {
+    const warning = document.getElementById("buyer-load-warning");
+    if (warning) warning.textContent = "";
+  }
   try {
     const offset = append ? state.buyers.length : 0;
     const data = await api(`/api/buyers?limit=50&offset=${offset}&sort=${encodeURIComponent(state.buyerSort)}`);
@@ -83,7 +100,7 @@ export async function loadBuyerCRM(append = false) {
         ${state.bootstrap.dashboard.features.includes("autoreply") ? `<div class="action-row"><button class="btn btn-quiet" data-open-buyer-paid-reply>Автоответ после оплаты</button></div><div data-buyer-paid-reply></div>` : ""}
       </article>`;
     }).join("");
-    box.innerHTML = `<section class="panel"><div class="section-title">База покупателей</div><details class="studio-card-details"><summary>Как считаются данные и сегменты</summary><p class="muted">Список собирается из покупателей в сделках текущего аккаунта. VIP, «Обычный» и «Внимание» — ваши группы для сортировки, теги и заметка видны только вам, а «Чёрный список» — личная метка, которая не блокирует покупателя на Playerok. Загружено ${number(state.buyers.length)} из ${number(state.buyersTotal)}; кнопка «Показать ещё 50» добавит следующую страницу. Рекомендация — подсказка по локальной истории.</p><div class="muted">Уникальных покупателей: ${number(state.buyers.length)} из ${number(state.buyersTotal)} · Сделок в истории: ${number(data.coverage?.deals_total)} · С найденным покупателем: ${number(data.coverage?.with_buyer)} · Без ID покупателя: ${number(data.coverage?.without_buyer)} · восстановлено ID за этот запрос: ${number(data.backfilled)}</div></details><div class="toolbar studio-crm-toolbar" style="margin-top:12px"><input id="buyer-search" class="field" type="search" maxlength="100" placeholder="${state.buyersTotal > state.buyers.length ? `Поиск по загруженным (${state.buyers.length} из ${state.buyersTotal})` : "Поиск покупателя"}" value="${esc(state.buyerSearch)}"><select id="buyer-segment-filter" class="field select-field"><option value="all">Все сегменты</option><option value="vip">VIP</option><option value="regular">Обычные</option><option value="watch">Внимание</option><option value="blocked">Чёрный список</option></select><select id="buyer-sort" class="field select-field"><option value="spent">Сумма покупок</option><option value="sales">Количество покупок</option><option value="recent">Последняя активность</option><option value="average">Средний чек</option></select></div>${state.buyersTotal > state.buyers.length ? `<div class="muted" style="margin-top:8px">Поиск и фильтры применяются к загруженным ${state.buyers.length} из ${state.buyersTotal} покупателей. Нажмите «Показать ещё 50», чтобы загрузить следующую страницу.</div>` : ""}<div class="muted" id="buyer-filter-count"></div></section><div id="buyer-cards">${cards || `<div class="empty-state">Покупатели отображаются по уникальному Playerok ID. Старые сделки без ID учитываются отдельно в покрытии базы. Приватные контакты сюда не попадают.</div>`}</div>${state.buyerHasMore ? `<button id="buyers-more" class="btn btn-quiet">Показать ещё 50 покупателей</button>` : ""}<button id="buyers-refresh" class="btn btn-quiet">↻ Обновить покупателей</button>`;
+    box.innerHTML = `<section class="panel"><div class="section-title">База покупателей</div><details class="studio-card-details"><summary>Как считаются данные и сегменты</summary><p class="muted">Список собирается из покупателей в сделках текущего аккаунта. VIP, «Обычный» и «Внимание» — ваши группы для сортировки, теги и заметка видны только вам, а «Чёрный список» — личная метка, которая не блокирует покупателя на Playerok. Загружено ${number(state.buyers.length)} из ${number(state.buyersTotal)}; кнопка «Показать ещё 50» добавит следующую страницу. Рекомендация — подсказка по локальной истории.</p><div class="muted">Уникальных покупателей: ${number(state.buyers.length)} из ${number(state.buyersTotal)} · Сделок в истории: ${number(data.coverage?.deals_total)} · С найденным покупателем: ${number(data.coverage?.with_buyer)} · Без ID покупателя: ${number(data.coverage?.without_buyer)} · восстановлено ID за этот запрос: ${number(data.backfilled)}</div></details><div class="toolbar studio-crm-toolbar" style="margin-top:12px"><input id="buyer-search" class="field" type="search" maxlength="100" aria-label="Имя, ник, ID, заметка или метка покупателя" placeholder="${state.buyersTotal > state.buyers.length ? `Поиск по загруженным (${state.buyers.length} из ${state.buyersTotal})` : "Поиск покупателя"}" value="${esc(state.buyerSearch)}"><select id="buyer-segment-filter" class="field select-field"><option value="all">Все сегменты</option><option value="vip">VIP</option><option value="regular">Обычные</option><option value="watch">Внимание</option><option value="blocked">Чёрный список</option></select><select id="buyer-sort" class="field select-field"><option value="spent">Сумма покупок</option><option value="sales">Количество покупок</option><option value="recent">Последняя активность</option><option value="average">Средний чек</option></select></div>${state.buyersTotal > state.buyers.length ? `<div class="muted" style="margin-top:8px">Поиск и фильтры применяются к загруженным ${state.buyers.length} из ${state.buyersTotal} покупателей. Нажмите «Показать ещё 50», чтобы загрузить следующую страницу.</div>` : ""}<div class="muted" id="buyer-filter-count"></div></section><div class="muted" id="buyer-load-warning" role="status" aria-live="polite"></div><div id="buyer-cards">${cards || `<div class="empty-state">Покупатели отображаются по уникальному Playerok ID. Старые сделки без ID учитываются отдельно в покрытии базы. Приватные контакты сюда не попадают.</div>`}</div>${state.buyerHasMore ? `<button id="buyers-more" class="btn btn-quiet">Показать ещё 50 покупателей</button>` : ""}<button id="buyers-refresh" class="btn btn-quiet">↻ Обновить покупателей</button>`;
     const searchInput = document.getElementById("buyer-search");
     const segmentSelect = document.getElementById("buyer-segment-filter");
     const sortSelect = document.getElementById("buyer-sort");
@@ -96,12 +113,11 @@ export async function loadBuyerCRM(append = false) {
       const query = state.buyerSearch.trim().toLocaleLowerCase("ru-RU");
       const cardsBox = document.getElementById("buyer-cards");
       const cards = Array.from(cardsBox.querySelectorAll("[data-buyer-card]"));
+      const buyersById = new Map(state.buyers.map(row => [String(row.buyer_id),row]));
       const matched = cards.filter((card) => {
-        const buyer = state.buyers.find((row) => row.buyer_id === card.dataset.buyerCard);
+        const buyer = buyersById.get(card.dataset.buyerCard);
         const segmentOk = state.buyerSegmentFilter === "all" || (buyer && buyer.segment === state.buyerSegmentFilter);
-        const searchable = [card.textContent, buyer?.buyer_display_name, buyer?.buyer_username,
-          buyer?.buyer_id, buyer?.note, ...(buyer?.tags || [])].filter(Boolean).join(" ").toLocaleLowerCase("ru-RU");
-        const queryOk = !query || searchable.includes(query);
+        const queryOk = buyerSearchMatches(buyer,query);
         card.hidden = !(segmentOk && queryOk);
         return segmentOk && queryOk;
       });
@@ -162,7 +178,23 @@ export async function loadBuyerCRM(append = false) {
       }
     }));
     document.getElementById("buyers-more")?.addEventListener("click", (event) => { event.currentTarget.disabled = true; loadBuyerCRM(true); });
-  } catch (error) { if (!current()) return; showError(box, error.message); }
+  } catch (error) {
+    if (!current()) return;
+    if (error.status === 401 || error.status === 403) {
+      state.buyers = [];
+      state.buyersTotal = 0;
+      state.buyerConnection = null;
+      state.buyerHasMore = false;
+    } else if (append && state.buyers.length && (error.status === 429 || !error.status || isTransientHttpError(error))) {
+      const warning = document.getElementById("buyer-load-warning");
+      if (warning) warning.textContent = "Не удалось загрузить следующую страницу. Ранее загруженные покупатели сохранены. " +
+        (error.status === 429 ? "Достигнут лимит запросов, повторите позже." : "Повторите загрузку.");
+      const more = document.getElementById("buyers-more");
+      if (more) more.disabled = false;
+      return;
+    }
+    showError(box, error.message);
+  }
 }
 
 async function openBuyerPaidReply(box, buyer, connection) {
