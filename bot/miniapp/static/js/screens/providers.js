@@ -5,7 +5,7 @@
 import { renderItemPanel } from "./supplier_item.js?v=207";
 import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=207";
 import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=202";
-import { bindPartners, partnerControls } from "./partner_controls.js?v=202";
+import { bindPartners, partnerControls } from "./partner_controls.js?v=208";
 
 export async function loadYuPayCatalog(forceRefresh = false) {
   const box = document.getElementById("yupay-catalog-box"); if (!box) return;
