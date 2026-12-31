@@ -88,6 +88,38 @@ def snapshot(scope, key, game=None):
     return connection, selected
 
 
+def partner_management(ctx):
+    """Read the latest snapshot for the current shop and credential revision."""
+    from modules.platform_vouchers import BRANDS
+    from modules.provider_comparison import MOBILE_GAMES, SUPPORTED_GAMES
+
+    rows = []
+    for provider, title in PROVIDERS.items():
+        if provider == "reloadly" and ctx.team_role is not None:
+            continue  # Voucher operations require the shop owner.
+        connection, cache = snapshot(ctx.scope, scoped_key(ctx.scope, provider))
+        payload = cache.get("payload", {})
+        games = BRANDS if provider == "reloadly" else MOBILE_GAMES
+        game = payload.get("game")
+        if game not in SUPPORTED_GAMES:
+            game = None
+        items = payload.get("rows")
+        error = cache.get("last_error_code")
+        rows.append({
+            "key": provider, "title": title, "connected": bool(connection),
+            "status": "active" if connection else "disconnected",
+            "action_game": game if game in games else next(iter(games)),
+            "snapshot_game": game,
+            "snapshot_count": len(items) if isinstance(items, list) else 0,
+            "loaded": bool(cache.get("last_success_at")),
+            "last_success_at": cache.get("last_success_at"),
+            "last_attempt_at": cache.get("last_attempt_at"),
+            "sync_status": cache.get("sync_status", "never"),
+            "last_error_code": error if error in _ERROR_MESSAGES or error == "refresh_cancelled" else None,
+        })
+    return {"shop": str(ctx.scope.connection_id or 0), "rows": rows}
+
+
 async def _read(client, url, body=None):
     response = await client.request("POST" if body is not None else "GET", url, json=body)
     response.raise_for_status()
