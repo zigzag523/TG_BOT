@@ -10,6 +10,7 @@ from datetime import timedelta
 from typing import Any
 from uuid import uuid4
 
+from core.listing_safety import LISTING_POLICY_NOTICE
 from core.permissions import Feature, UserContext
 from database.repository import Repository, iso
 from playerok.ports import PlayerokWritePort
@@ -88,16 +89,7 @@ class RecoveryService:
                     report["errors"].append(f"relist:{error}")
 
             if Feature.RECREATE_ITEMS in ctx.enabled_features and self.recreate is not None:
-                if not await self._renew(ctx, token):
-                    report["status"] = "lock_lost"
-                    return report
-                result, error = await self._attempt(
-                    ctx, "recreate", "pending_operations",
-                    lambda: self.recreate.recover_pending(ctx, client, RECOVERY_BATCH, force=startup),
-                )
-                report["recreate"] = result or {}
-                if error:
-                    report["errors"].append(f"recreate:{error}")
+                report["recreate"] = {"checked": 0, "stopped": LISTING_POLICY_NOTICE}
 
             if Feature.AUTO_DELIVERY in ctx.enabled_features and self.customer_delivery is not None:
                 if not await self._renew(ctx, token):

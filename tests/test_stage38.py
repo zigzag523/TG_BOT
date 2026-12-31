@@ -129,58 +129,28 @@ class TestRecreateSchedule(ServiceBase):
         self.sched = RecreateSchedule(self.rec, self.repo, notify=notify)
         self.ctx = self.perms.authorize(A, Feature.RECREATE_ITEMS)
 
-    def manual_done(self, client):
-        rep = run(self.rec.run_older_items(self.ctx, client, ["old"]))
-        self.assertEqual(rep["done"], ["old"])
-
-    def test_needs_manual_run_and_valid_args(self):
-        with self.assertRaises(RecreateInputError):
+    def test_no_new_schedule_or_resume_after_ack(self):
+        from unittest.mock import AsyncMock
+        client = AsyncMock()
+        with self.assertRaisesRegex(PermissionError, "вручную"):
             run(self.sched.create(self.ctx, 60))
-        self.manual_done(OldCardClient())
-        for bad in ((30,), (60, 6), (60, 3, 2, 0), (60, 1, 1, 169)):
-            with self.assertRaises(RecreateInputError):
-                run(self.sched.create(self.ctx, *bad))
-        task = run(self.sched.create(self.ctx, 60, 1, 3, 24))
-        self.assertEqual(task.settings["per_day"], 3)
-        with self.assertRaises(RecreateInputError):                                  # второе расписание не создаётся
-            run(self.sched.create(self.ctx, 60))
-
-    def test_failure_quarantine_backoff_and_release(self):
-        client = OldCardClient()
-        self.manual_done(client)
-        run(self.sched.create(self.ctx, 60, 1, 5, 24))
-        client.mismatch_copy = True
-        self.now += timedelta(hours=2)
-        self.assertEqual(run(self.sched.run_due(self.ctx, client)), 1)
-        st = run(self.sched._task(self.ctx)).settings
-        self.assertEqual(st["consecutive_failures"], 1)
-        self.assertGreater(st["quarantine_until"], self.repo.now_iso())
-        self.assertTrue(any("карантин 24 ч" in t for t in self.told))
-        calls = len(client.calls)
-        self.now += timedelta(hours=3)
-        self.assertEqual(run(self.sched.run_due(self.ctx, client)), 0)               # карантин: к Playerok не обращаемся
-        self.assertEqual(len(client.calls), calls)
-        self.assertTrue(run(self.sched.release_quarantine(self.ctx)))
-        self.now += timedelta(hours=3)
-        self.assertEqual(run(self.sched.run_due(self.ctx, client)), 1)               # копия прошлой попытки на месте → снова сбой
-        self.assertEqual(run(self.sched._task(self.ctx)).settings["consecutive_failures"], 1)
-
-    def test_blocked_by_unknown_until_ack_and_daily_limit(self):
-        client = OldCardClient()
-        self.manual_done(client)
-        run(self.sched.create(self.ctx, 60, 1, 1, 24))
-        self.now += timedelta(hours=2)
-        self.assertEqual(run(self.sched.run_due(self.ctx, client)), 0)               # за 24 ч уже 1 из 1
-        self.assertTrue(run(self.sched._task(self.ctx)).settings["last_result"]["daily_limit"])
+        self.assertFalse(self.ctx.scope.list_tasks())
+        task = self.ctx.scope.create_task("recreate_auto", {
+            "connection_id": self.ctx.scope.connection_id, "next_run_at": self.repo.now_iso(),
+            "per_run": 1, "per_day": 5, "interval_minutes": 60, "consecutive_failures": 1}, True)
         self.ctx.scope.recreate_begin("x", '{"old":{"id":"x"}}')
         self.ctx.scope.recreate_update("x", "unknown", error="TimeoutError")
-        self.now += timedelta(hours=30)
-        calls = len(client.calls)
+        self.assertFalse(run(self.sched.is_active(self.ctx)))
         self.assertEqual(run(self.sched.run_due(self.ctx, client)), 0)
-        self.assertEqual(len(client.calls), calls)
-        self.assertTrue(any("приостановлено" in t for t in self.told))
+        with self.assertRaisesRegex(PermissionError, "вручную"):
+            run(self.sched.release_quarantine(self.ctx))
         self.assertTrue(self.ctx.scope.recreate_ack("x"))
         self.assertEqual(self.ctx.scope.recreate_blocking(), [])
+        self.now += timedelta(hours=30)
+        self.assertEqual(run(self.sched.run_due(self.ctx, client)), 0)
+        self.assertEqual(self.ctx.scope.get_task(task.id), task)
+        self.assertEqual(client.mock_calls, [])
+        self.assertEqual(self.told, [])
 
 
 class TestDigest(ServiceBase):

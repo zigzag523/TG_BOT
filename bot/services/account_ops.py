@@ -207,6 +207,13 @@ class AccountOpsMixin:
             log.warning("subscription timeline: %s", type(error).__name__)
             return None
 
+    def _account_owner_ctx(self, telegram_id: int):
+        """Global connection state belongs to the actual shop owner, not a team role."""
+        ctx = self._ctx(telegram_id)
+        if ctx.team_role is not None:
+            raise AccessDenied("team_role_restricted", "Управление подключениями доступно только владельцу магазина.")
+        return ctx
+
     def accounts(self, telegram_id: int) -> Reply:
         """/accounts: список аккаунтов, выбор активного, добавление и отключение."""
         try:
@@ -215,16 +222,18 @@ class AccountOpsMixin:
             return Reply(f"🚫 {error}")
         rows = ctx.scope.list_connections()
         if not rows:
-            suffix = "\nПодключить: /connect" if ctx.team_role in (None, "operator") else ""
+            suffix = "\nПодключить: /connect" if ctx.team_role is None else ""
             return Reply("🔗 Аккаунты Playerok не подключены." + suffix)
         limit = self._conn_limit(ctx)
         active = self._active_conn(ctx)
-        can_manage = ctx.team_role in (None, "operator")
-        lines = [f"🔗 Аккаунты Playerok ({len(rows)} из {limit})", "━━━━━━━━━━━━━━━━━━"]
+        can_manage = ctx.team_role is None
+        lines = [f"🔗 Аккаунты Playerok ({len(rows)} из {limit})" if can_manage else "🔗 Выбранный владельцем магазин", "━━━━━━━━━━━━━━━━━━"]
         menu: list[tuple[str, str]] = []
         for index, row in enumerate(rows, 1):
             label = account_label(row, index)
             is_active = active is not None and row.id == active.id
+            if not can_manage and not is_active:
+                continue
             lines.append(f"{'✅' if is_active else '▫️'} {label} — {self._CONN_NAMES.get(row.status, row.status)}")
             if can_manage and not is_active:
                 menu.append((f"➡️ Сделать активным: {label}", f"m:acc:switch:{row.id}"))
@@ -235,11 +244,11 @@ class AccountOpsMixin:
         lines.append("\nАктивный аккаунт используется в статистике, прибыли, товарах и остальных командах. "
                      "Уведомления приходят со всех аккаунтов с пометкой.")
         if not can_manage:
-            lines.append("\nРежим просмотра: управлять подключениями может владелец магазина или оператор.")
+            lines.append("\nРежим просмотра: управлять подключениями может только владелец магазина.")
         return Reply("\n".join(lines), tuple(menu))
     def account_switch(self, telegram_id: int, raw: str) -> Reply:
         try:
-            ctx = self._team_operator_ctx(telegram_id)
+            ctx = self._account_owner_ctx(telegram_id)
             connection_id = int(raw)
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
@@ -250,7 +259,7 @@ class AccountOpsMixin:
         return self.accounts(telegram_id)
     def account_off_ask(self, telegram_id: int, raw: str) -> Reply:
         try:
-            ctx = self._team_operator_ctx(telegram_id)
+            ctx = self._account_owner_ctx(telegram_id)
             conn = ctx.scope.get_connection(int(raw))
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
@@ -264,7 +273,7 @@ class AccountOpsMixin:
                      (("✅ Да, отключить", f"m:acc:off_ok:{conn.id}"), ("↩️ Нет", "m:acc:list:")))
     async def account_off(self, telegram_id: int, raw: str) -> Reply:
         try:
-            ctx = self._team_operator_ctx(telegram_id)
+            ctx = self._account_owner_ctx(telegram_id)
             conn = ctx.scope.get_connection(int(raw))
             if conn is not None and conn.status != "disabled":
                 if self.listeners is not None:
@@ -305,7 +314,7 @@ class AccountOpsMixin:
         """Переключает только собственный аккаунт; секреты подключения никогда не возвращаются."""
         if isinstance(connection_id, bool) or int(connection_id) <= 0:
             raise ValueError("invalid_connection_id")
-        ctx = self._team_operator_ctx(telegram_id)
+        ctx = self._account_owner_ctx(telegram_id)
         connection = ctx.scope.get_connection(int(connection_id))
         if connection is None or connection.status == "disabled":
             raise ValueError("connection_not_available")
@@ -324,14 +333,14 @@ class AccountOpsMixin:
                  "error": "ошибка подключения"}
         rows = ctx.scope.list_connections()
         if not rows:
-            suffix = "" if ctx.team_role not in (None, "operator") else "\nСпособ передачи доступа ещё настраивается владельцем сервиса."
+            suffix = "" if ctx.team_role is not None else "\nСпособ передачи доступа ещё настраивается владельцем сервиса."
             return Reply("🔗 Аккаунт Playerok не подключён." + suffix)
         if len(rows) > 1:
             return self.accounts(telegram_id)
-        suffix = "" if ctx.team_role not in (None, "operator") else "\nОтключить: /disconnect"
+        suffix = "" if ctx.team_role is not None else "\nОтключить: /disconnect"
         return Reply("🔗 Аккаунт Playerok: " + names.get(rows[0].status, rows[0].status) + "." + suffix)
     def _connect_context(self, telegram_id: int):
-        ctx = self._team_operator_ctx(telegram_id)
+        ctx = self._account_owner_ctx(telegram_id)
         try:
             self.perms.authorize(telegram_id, Feature.ITEMS_LIST)
         except AccessDenied as error:
@@ -458,7 +467,7 @@ class AccountOpsMixin:
                      delete_source=True)
     async def disconnect(self, telegram_id: int) -> Reply:
         try:
-            ctx = self._team_operator_ctx(telegram_id)
+            ctx = self._account_owner_ctx(telegram_id)
             current = self._active_conn(ctx)
             if current is None:
                 return Reply("У вас нет подключённого аккаунта Playerok.")
