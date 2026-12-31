@@ -184,7 +184,7 @@ class MockPlayerokStore:
     def publish_item(self, user_id: int, item_id: str) -> bool:
         with self.db.tx() as c:
             return c.execute(
-                "UPDATE mock_playerok_items SET status='APPROVED' WHERE user_id=? AND mock_item_id=?",
+                "UPDATE mock_playerok_items SET status='APPROVED' WHERE user_id=? AND mock_item_id=? AND status='EXPIRED'",
                 (user_id, str(item_id))).rowcount == 1
 
     def confirm_deal(self, user_id: int, deal_id: str) -> dict[str, Any] | None:
@@ -461,13 +461,15 @@ class MockPlayerokClient(PlayerokReadPort):
 
     async def free_priority_status(self, item_id: str, price: Any) -> str | None:
         self._check()
-        await self.get_item(item_id)
-        return "mock-free"
+        item = await self.get_item(item_id)
+        return "mock-free" if item.get("status") == "EXPIRED" else None
 
     async def publish_item(self, item_id: str, priority_status_id: str, *, keep_in_sale: bool = False) -> None:
         self._check()
+        if keep_in_sale is not False or priority_status_id != "mock-free":
+            raise ClientValidationError("Доступна только бесплатная публикация без keepInSale.")
         if not self.store.publish_item(self.user_id, item_id):
-            raise ValueError("Демо-товар не найден.")
+            raise ClientValidationError("Бесплатно перевыставляется только собственная истёкшая демо-карточка.")
 
     async def confirm_deal(self, deal_id: str, *, manual: bool = False) -> dict[str, Any]:
         self._check()

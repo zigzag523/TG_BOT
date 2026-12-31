@@ -1253,29 +1253,18 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         confirmed = await client.confirm_deal("deal-1")
         self.assertEqual(confirmed["status"], "CONFIRMED")
 
-    async def test_publish_uses_documented_update_for_keep_in_sale(self):
-        lib = install_fake_library()
-        from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("plk_test")
-        account = lib.Account.instances[0]
-        updates = []
-        publishes = []
-        original_update = account.items.update
-        original_publish = account.items.publish
+    async def test_publish_blocks_keep_in_sale_before_any_read_or_mutation(self):
+        from core.connections import ClientValidationError
+        from playerok.client import PlayerokClient
+        from unittest.mock import AsyncMock
 
-        async def capture_update(item_id, changes):
-            updates.append((item_id, dict(changes)))
-            return await original_update(item_id, changes)
-
-        async def capture_publish(item_id, **kwargs):
-            publishes.append((item_id, dict(kwargs)))
-            return await original_publish(item_id, **kwargs)
-
-        account.items.update = capture_update
-        account.items.publish = capture_publish
-        await client.publish_item("item-1", "free-default", keep_in_sale=True)
-        self.assertEqual(updates, [("item-1", {"keepInSale": True})])
-        self.assertEqual(publishes, [("item-1", {"priority_statuses": ["free-default"]})])
+        client = object.__new__(PlayerokClient)
+        client.get_item = AsyncMock()
+        client._api_call = AsyncMock()
+        with self.assertRaisesRegex(ClientValidationError, "keepInSale"):
+            await client.publish_item("item-1", "free-default", keep_in_sale=True)
+        client.get_item.assert_not_awaited()
+        client._api_call.assert_not_awaited()
 
     async def test_remove_item_policy_denies_before_legacy_status_lookup(self):
         from core.connections import ClientValidationError
