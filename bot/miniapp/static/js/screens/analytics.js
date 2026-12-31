@@ -125,13 +125,19 @@ export async function loadAnalytics() {
       <section class="panel compact-ranking">${top || `<div class="empty-state">Нет карточек для анализа.</div>`}${rest ? `<details class="studio-card-details"><summary>Показать ещё ${number(rankedItems.length - 5)} карточек</summary>${rest}</details>` : ""}</section>
       <div class="section-head"><div class="section-title">Финансы за период</div><select id="finance-period" class="field select-field" style="max-width:130px"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option></select></div>
       <section class="panel"><div id="finance-content"><div class="muted">Загружаем финансовую сводку…</div></div></section>
+      ${state.bootstrap?.dashboard?.features?.includes("profit") && state.bootstrap.dashboard.connections?.some(row => row.active && row.status === "active") ? '<section class="panel"><details><summary class="section-title">Экономика по товарам</summary><p class="muted">Локальные данные по карточкам за выбранный выше период.</p><button id="sku-economics-load" type="button" class="btn btn-quiet">Показать расчёт</button><div id="sku-economics-content" aria-live="polite"></div></details></section>' : ""}
       ${multipleAccounts ? `<details class="panel" id="accounts-analytics-section"><summary>Сводка всех подключений</summary><label class="wallet-period-label">Период<select id="accounts-analytics-period" class="field select-field"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option></select></label><div id="accounts-analytics-content"></div></details>` : ""}
       <div class="muted" style="margin:12px 3px">Данные формируются из локальной истории сделок. Прибыль включает только продажи с учтённой себестоимостью. Выручка не равна прибыли; синхронизированные данные могут быть неполными.</div>
       <div class="button-row" style="display:flex;gap:8px;margin-top:12px"><button id="refresh-analytics" class="btn">↻ Обновить аналитику</button><button id="export-finance" class="btn btn-quiet">↓ Скачать CSV</button></div>`;
     document.getElementById("refresh-analytics").addEventListener("click", loadAnalytics);
     document.getElementById("export-finance").addEventListener("click", downloadFinanceCsv);
     const periodSelect = document.getElementById("finance-period");
-    periodSelect.addEventListener("change", () => loadFinancials(Number(periodSelect.value)));
+    periodSelect.addEventListener("change", () => {
+      const sku = document.getElementById("sku-economics-content");
+      if (sku) { beginRead(sku); sku.textContent = "Период изменился. Нажмите «Показать расчёт»."; }
+      loadFinancials(Number(periodSelect.value));
+    });
+    document.getElementById("sku-economics-load")?.addEventListener("click", () => loadSkuEconomics(Number(periodSelect.value)));
     enhancePeriodSelect(periodSelect, "Период финансов");
     loadFinancials(30);
     if (multipleAccounts) {
@@ -182,6 +188,48 @@ export async function loadSellerIntelligence() {
       : `<div class="muted">Контрольная точка метрик ещё не собрана — рекомендации появятся после синхронизации каталога.</div>`;
     box.innerHTML = `${forecastHtml}<div class="section-title" style="margin-top:14px">Рекомендации продавцу</div>${cards || `<div class="empty-state">Пока нет рекомендаций.</div>`}${metricsNote}<div class="muted">Источник рекомендаций: локальные правила (${esc(data.engine || "rules")}). Внешняя генеративная модель не используется; каждую рекомендацию можно проверить по указанным метрикам.</div>`;
   } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+}
+
+export function renderSkuEconomics(data) {
+  if (!data?.available) return '<div class="empty-state">Выберите меньший период: слишком много записей для ограниченного локального отчёта.</div>';
+  if (!Array.isArray(data.items)) return '<div class="empty-state">Данные товаров недоступны.</div>';
+  const count = number(data.total_items);
+  const explanation = "По сохранённой истории выбранного магазина и точному ID карточки. Продажи до возвратов; возвраты отдельно, без оценки их суммы. Вклад = известное зачисление минус сохранённая себестоимость, до вывода и прочих расходов.";
+  const itemRows = data.items.map(row => {
+    const rowMetric = (label, amount) => `<div class="metric-row compact-money-row"><span>${esc(label)}</span><strong>${money(amount)}</strong></div>`;
+    return `<details class="studio-card-details"><summary>${esc(row.name)} · ${number(row.sales)} продаж · вклад ${money(row.known_contribution)} (${number(row.covered_count)} из ${number(row.sales)})</summary>
+        <div class="section-note">ID: ${esc(row.item_id)} · возвраты: ${number(row.refunds)}</div>
+        ${rowMetric("Выручка", row.gross)}${rowMetric("Фактическая комиссия", row.fee)}${rowMetric("Зачисление", row.credit)}${rowMetric("Себестоимость", row.cost)}
+        <div class="muted">Известно: выручка ${number(row.gross_count)}, комиссия ${number(row.fee_count)}, зачисление ${number(row.credit_count)}, затраты ${number(row.cost_count)} из ${number(row.sales)}. «—» означает неполное покрытие, а не 0.</div></details>`;
+  }).join("");
+  return `<div class="muted">${esc(explanation)} Валюта локальной модели — ₽. История может быть неполной.</div>
+    <div class="section-note">Показано ${number(data.items.length)} из ${count} карточек${data.truncated ? " (сначала больше продаж)" : ""}.</div>
+    ${data.unknown_item_sales || data.unknown_item_refunds ? `<div class="muted">Без ID карточки: продажи ${number(data.unknown_item_sales)}, возвраты ${number(data.unknown_item_refunds)}; в группы не включены.</div>` : ""}
+    ${itemRows || '<div class="empty-state">В сохранённой истории за этот период нет событий с ID карточки.</div>'}`;
+}
+
+// Do not add a call to normal analytics loading. Seller opens this panel explicitly.
+export async function loadSkuEconomics(days) {
+  const container = document.getElementById("sku-economics-content");
+  if (!container) return;
+  const current = beginRead(container);
+  const connection = state.bootstrap?.dashboard?.connections?.find(row => row.active)?.id;
+  if (!Number.isInteger(connection) || connection <= 0 || ![7,30,90].includes(days)) {
+    container.textContent = "Выберите подключённый магазин и период.";
+    return;
+  }
+  container.textContent = "Читаем сохранённые сделки…";
+  try {
+    const data = await api(`/api/finance/sku?days=${days}&connection_id=${connection}`);
+    if (!current()) return;
+    if (data.connection_id !== connection || data.period_days !== days) {
+      container.textContent = "Магазин или период изменился. Повторите запрос.";
+      return;
+    }
+    container.innerHTML = renderSkuEconomics(data);
+  } catch (error) {
+    if (current()) container.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`;
+  }
 }
 
 export async function loadFinancials(days) {

@@ -263,3 +263,31 @@ test("cached search is read-only, local-only and escapes cached names",async()=>
  assert.deepEqual(core.state.items.map(x=>x.id),["live"]);
  assert.deepEqual([...core.state.selectedItemIds],["live"]);
 });
+
+test("SKU economics is rendered as an explicitly incomplete covered subtotal", async () => {
+  const mod = await import("../../bot/miniapp/static/js/screens/analytics.js?v=148");
+  const html = mod.renderSkuEconomics({available:true,total_items:1,items:[{
+    item_id:"i",name:"<script>name</script>",sales:3,refunds:1,known_contribution:100,
+    covered_count:2,gross:null,fee:null,credit:null,cost:null,gross_count:1,
+    fee_count:1,credit_count:2,cost_count:2
+  }]});
+  assert.match(html,/100 ₽.*2 из 3/);
+  assert.match(html,/&lt;script&gt;/);
+  assert.doesNotMatch(html,/<script>/);
+  assert.match(html,/возвраты: 1/);
+  assert.match(mod.renderSkuEconomics({available:false}),/меньший период/);
+});
+
+test("SKU read uses exact selected store and ignores stale reads", async () => {
+  setup();
+  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=148");
+  const old=mod.loadSkuEconomics(7), next=mod.loadSkuEconomics(30);
+  resolve("/api/finance/sku?days=30&connection_id=1",{connection_id:1,period_days:30,
+    available:true,total_items:1,items:[{name:"new",item_id:"i",sales:1}]});
+  await next;
+  resolve("/api/finance/sku?days=7&connection_id=1",{connection_id:1,period_days:7,
+    available:true,total_items:1,items:[{name:"old",item_id:"i",sales:1}]});
+  await old;
+  assert.match(byId("sku-economics-content").innerHTML,/new/);
+  assert.doesNotMatch(byId("sku-economics-content").innerHTML,/old/);
+});

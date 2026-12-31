@@ -411,6 +411,41 @@ class AnalyticsOpsMixin:
             "cancellations": cancellations,
             "profit": profit,
         }
+    async def miniapp_sku_economics(self, telegram_id: int, period_days: int, connection_id: int) -> dict:
+        """Local read only, with exact current actor/store binding before and after reading."""
+        if type(period_days) is not int or period_days not in (7, 30, 90):
+            raise ValueError("invalid_period")
+        if type(connection_id) is not int or connection_id <= 0:
+            raise ValueError("invalid_connection_id")
+        from modules.sku_economics import MAX_SOURCE_ROWS, sku_economics
+        from modules.statistics import _timezone_for
+
+        def binding():
+            ctx = self.perms.authorize(telegram_id, Feature.PROFIT, audit=False)
+            store = ctx.scope.get_connection(connection_id)
+            if (ctx.scope.connection_id != connection_id or store is None or store.status != "active"
+                    or not store.playerok_account_id or not store.credentials_ref):
+                raise AccessDenied("sku_connection_changed", "Выберите подтверждённый магазин.")
+            return ctx, (ctx.user_id, ctx.team_role, ctx.plan, store.playerok_account_id,
+                         store.credentials_ref, connection_id)
+
+        def read():
+            ctx, original = binding()
+            tz, tz_name = _timezone_for(ctx.scope)
+            end = self.repo.clock().astimezone(tz)
+            start = end - timedelta(days=period_days)
+            start_iso, end_iso = iso(start), iso(end)
+            rows = ctx.scope.sku_period_rows(start_iso, end_iso, MAX_SOURCE_ROWS + 1)
+            result = sku_economics(rows, start_iso, end_iso)
+            _, latest = binding()
+            if original != latest:
+                raise AccessDenied("sku_connection_changed", "Активный магазин изменился.")
+            return {**result, "connection_id": connection_id, "period_days": period_days,
+                    "start_at": start_iso, "end_at": end_iso, "timezone": str(tz_name)[:64],
+                    "coverage": "local_history_only", "currency": "RUB"}
+
+        return await asyncio.to_thread(read)
+
     async def miniapp_accounts_analytics(self, telegram_id: int, period_days: int = 30) -> dict:
         """Сводка по собственным подключениям пользователя; только локально сохранённые сделки."""
         if isinstance(period_days, bool) or int(period_days) not in {7, 30, 90}:
