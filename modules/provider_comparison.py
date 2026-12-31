@@ -1346,7 +1346,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
             continue
         standalone.append({**offer, "link_ref": ref})
     paired_sources = {(offer["provider"], offer["source_id"]) for group in groups for offer in group["offers"]}
-    unmatched: dict[str, list[dict[str, str]]] = {}
+    unmatched: dict[str, list[dict[str, Any]]] = {}
     for provider in provider_cache_keys:
         provider_rows = [row for row in selected_candidates if row["provider"] == provider]
         recognized_units = sorted({
@@ -1367,6 +1367,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                 "country_compatibility": row.get("country_compatibility"),
                                 "cache_loaded_at": row.get("cache_loaded_at"), "price": row["price"], "currency": row["currency"], "title": row["title"], "nominal": row["nominal"],
                                 **(_shop_preview(row) if provider == PARTNERS["shop2topup"] else
+                                   {"reason": row.get("reason") or "Нет подтверждённой пары или не проверены условия цены.",
+                                    "preview": bool(row.get("preview"))} if provider == PARTNERS["gamesdrop"] else
                                    {"reason": "Нет подтверждённой пары или не проверены условия цены."}),
                                 "region": row["region"], "delivery": row["delivery"]}
                                for row in unpaired[:40]]

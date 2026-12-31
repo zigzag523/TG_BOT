@@ -223,6 +223,24 @@ class PartnerCatalogTests(Base):
         self.assertFalse(group["confirmed"])
         self.assertTrue(any("баланса не подтверждены" in reason for reason in group["reasons"]))
 
+    def test_gamesdrop_unmatched_cost_warning_survives_projection(self):
+        ctx = self.service._plugin_ctx(OWNER)
+        key = scoped_key(ctx.scope, "gamesdrop")
+        ctx.scope.save_plugin_connection(key, "a" * 32)
+        row = _row("901", self.game, "90 UC", "0.92", "USD", True, "GLOBAL", "mobile",
+                   "direct_topup", observed=self.now.isoformat(),
+                   expires=(self.now + timedelta(seconds=45)).isoformat(),
+                   preview=True, gamesdrop_cost_status="wallet_fx")
+        ctx.scope.save_provider_catalog_cache(_cache_key(key, ctx.scope.get_plugin_connection(key)),
+                                              {"game": self.game, "rows": [row]})
+        result = compare_cached_provider_catalogs(ctx, self.game)
+        offer, = result["unmatched"]["GamesDrop"]
+        self.assertIs(offer["preview"], True)
+        self.assertIn("конвертации", offer["reason"])
+        self.assertEqual(offer["source_id"], "901")
+        self.assertEqual(offer["price"], "0.92")
+        self.assertEqual(result["standalone_offers"], [])
+
     def test_ogpixelpay_debit_without_delivery_is_preview(self):
         calls, group, offer = self.exercise("ogpixelpay", "OGPixelPay", [
             {"mode": "live", "balance": 123, "items": [
