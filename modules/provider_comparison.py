@@ -1046,6 +1046,9 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
             "last_success_at": cache.get("last_success_at"),
             "sync_status": cache.get("sync_status", "never"),
             "last_error_code": cache.get("last_error_code"),
+            **({"snapshot_game": (cache.get("payload") or {}).get("game"),
+                "last_attempt_at": cache.get("last_attempt_at")}
+               if provider in PARTNERS.values() else {}),
         }
 
     selected_candidates = [row for row in candidates if row["game"] == selected_game]
