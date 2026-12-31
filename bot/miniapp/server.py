@@ -1036,6 +1036,17 @@ def create_app(config: Config, service) -> web.Application:
         return web.json_response(await service.miniapp_buyers(
             current.telegram_id, limit=limit, offset=offset, sort=sort))
 
+    async def buyer_cohorts(request: web.Request) -> web.Response:
+        current = identity(request)
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_connection_id")
+        try:
+            cid = int(request.query["connection_id"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("invalid_connection_id") from None
+        return web.json_response(await service.miniapp_buyer_cohorts(current.telegram_id, cid),
+                                 headers={"Cache-Control": "no-store, private"})
+
     async def buyer_conversation(request: web.Request) -> web.Response:
         current = identity(request)
         cid = int(request.query.get("connection_id", ""))
@@ -2692,6 +2703,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_patch("/api/auto-replies/{index}", auto_reply_rule_toggle)
     app.router.add_delete("/api/auto-replies/{index}", auto_reply_rule_remove)
     app.router.add_get("/api/buyers", buyers)
+    app.router.add_get("/api/buyers/cohorts", buyer_cohorts)
     app.router.add_get("/api/buyers/{buyer_id}/conversation", buyer_conversation)
     app.router.add_get("/api/buyers/{buyer_id}/paid-reply", buyer_paid_reply)
     app.router.add_patch("/api/buyers/{buyer_id}/paid-reply", buyer_paid_reply)

@@ -50,7 +50,7 @@ globalThis.fetch = async (url) => {
 };
 
 const core = await import(pathToFileURL(here.pathname + "../bot/miniapp/static/js/core.js").href + "?v=145");
-const { loadBuyerCRM } = await import(pathToFileURL(here.pathname + "../bot/miniapp/static/js/screens/crm.js").href + "?v=152");
+const { loadBuyerCRM } = await import(pathToFileURL(here.pathname + "../bot/miniapp/static/js/screens/crm.js").href + "?v=153");
 core.state.bootstrap = {
   user: { first_name: "Тест" },
   dashboard: { features: ["new_sales", "new_messages"], connections: [] },

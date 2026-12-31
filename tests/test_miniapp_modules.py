@@ -351,7 +351,7 @@ process.exit(0);
 
     def test_individual_reply_and_control_status(self):
         script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
-const crm = await import(`${base}/js/screens/crm.js?v=144`);
+const crm = await import(`${base}/js/screens/crm.js?v=153`);
 const ops = await import(`${base}/js/screens/operations.js?v=144`);
 const box = el();
 ops.renderControlCenter(box, {snapshot:{connection_status:"🟡 ожидает подключения"}});

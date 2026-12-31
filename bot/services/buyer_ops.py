@@ -25,6 +25,37 @@ CRM_LOOKUP_SECONDS = 4
 
 
 class BuyerOpsMixin:
+    async def miniapp_buyer_cohorts(self, telegram_id: int, connection_id: int) -> dict:
+        """Aggregate-only, owner-selected store. Never fetch Playerok history here."""
+        def current():
+            ctx = self.perms.authorize(telegram_id, Feature.NEW_SALES, audit=False)
+            if (ctx.team_role is not None or ctx.telegram_id != telegram_id
+                    or ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id != connection_id):
+                raise PermissionError()
+            shop = ctx.scope.get_connection(connection_id)
+            if (not shop or shop.id != connection_id or shop.user_id != ctx.user_id
+                    or shop.status != "active" or not shop.credentials_ref
+                    or not shop.credentials_ref.strip() or not shop.playerok_account_id
+                    or shop.playerok_account_id != shop.playerok_account_id.strip()):
+                raise PermissionError()
+            return ctx, shop
+
+        def snapshot():
+            ctx, shop = current()
+            now = self.repo.clock()
+            data = ctx.scope.buyer_cohort_snapshot(shop.playerok_account_id, now)
+            latest, latest_shop = current()
+            if (latest.user_id, latest.telegram_id, latest.scope.connection_id,
+                    latest_shop.playerok_account_id, latest_shop.credentials_ref) != (
+                    ctx.user_id, ctx.telegram_id, ctx.scope.connection_id,
+                    shop.playerok_account_id, shop.credentials_ref):
+                raise PermissionError()
+            return {**data, "connection_id": connection_id, "observed_at": iso(now)}
+
+        if type(connection_id) is not int or connection_id <= 0:
+            raise ValueError("invalid_connection_id")
+        return await asyncio.to_thread(snapshot)
+
     async def miniapp_buyers(self, telegram_id: int, *, limit: int = 50, offset: int = 0,
                              sort: str = "spent") -> dict:
         """Buyer CRM по сделкам аккаунта; публичные профили Playerok кэшируются ограниченно."""

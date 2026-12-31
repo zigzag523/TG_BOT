@@ -10,6 +10,7 @@ import json
 
 from ..models import Deal
 from core.identifiers import normalize_buyer_id
+from core.buyer_cohorts import MAX_COHORT_ROWS, observed_buyer_cohorts
 from core.deal_safety import explicit_payment_time
 from sales_stats import ALLOWED_TRANSITIONS
 from sales_stats import classify_status
@@ -369,6 +370,24 @@ class ScopeDealsMixin:
                 (self.user_id, *self._cxp),
             ).fetchone()
         return {key: int(row[key] or 0) for key in ("deals_total", "with_buyer", "without_buyer")}
+
+    def buyer_cohort_snapshot(self, account_id: str, now) -> dict:
+        """Read exact store, bounded current-confirmed evidence, no external calls."""
+        if self.connection_id is None or not account_id:
+            raise PermissionError()
+        with self._db.tx(write=False) as c:
+            if c.execute(
+                "SELECT 1 FROM playerok_connections WHERE user_id=? AND id=? "
+                "AND connection_status='active' AND playerok_account_id=?",
+                (self.user_id, self.connection_id, account_id),
+            ).fetchone() is None:
+                raise PermissionError()
+            rows = [dict(row) for row in c.execute(
+                "SELECT buyer_id,paid_at,paid_at_verified,paid_at_source FROM deals "
+                "WHERE user_id=? AND connection_id=? AND status='CONFIRMED' AND category='success' "
+                "LIMIT ?", (self.user_id, self.connection_id, MAX_COHORT_ROWS + 1),
+            )]
+        return observed_buyer_cohorts(rows, now)
 
     def buyer_crm_count(self) -> int:
         """Количество уникальных покупателей в пределах текущего UserScope/аккаунта."""
