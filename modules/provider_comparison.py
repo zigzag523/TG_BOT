@@ -550,8 +550,8 @@ def _group_reasons(offers: list[dict[str, Any]]) -> list[str]:
         if not _same_platform(offers):
             reasons.append("платформа не подтверждена у всех поставщиков")
         for row in offers:
-            if row["provider"] == PARTNERS["shop2topup"] and row.get("reason"):
-                reasons.append("SHOP2TOPUP — " + row["reason"])
+            if row["provider"] in (PARTNERS["shop2topup"], PARTNERS["gamesdrop"]) and row.get("reason"):
+                reasons.append(row["provider"] + " — " + row["reason"])
         if any(row.get("preview") and (row["provider"] != PARTNERS["shop2topup"] or not row.get("reason"))
                for row in offers):
             reasons.append("условия или время цены API не подтверждены")
@@ -794,6 +794,14 @@ def _partner_offers(candidates, diag, provider, cache, game):
                 # do not establish the same country.
                 offer.update(product_key=f"opaque:{provider}:{row['source_id']}",
                              region=None, quantity="", unit="", nominal=row["title"])
+        if provider == PARTNERS["gamesdrop"]:
+            cost_status = row.get("gamesdrop_cost_status")
+            if cost_status != "same_currency":
+                preview = True
+                offer["reason"] = {
+                    "wallet_fx": "Валюта баланса отличается: итоговое списание зависит от конвертации",
+                    "wallet_profile": "Профиль расчётов в котировке не совпадает с балансом",
+                }.get(cost_status, "Валюта и режим баланса не подтверждены; обновите каталог")
         if provider == PARTNERS["gamesdrop"] and row.get("activation_country"):
             country = row.get("activation_country")
             compatibility = row.get("country_compatibility")

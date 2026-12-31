@@ -37,8 +37,14 @@ class PartnerCatalogTests(Base):
             ]}}}
         })
 
-    def exercise(self, provider, name, responses, country_code=None):
+    def exercise(self, provider, name, responses, country_code=None, wallet=None):
         calls = []
+        if provider == "gamesdrop":
+            default_wallet = dict(shopId=70, isPostpaid=False, balanceProfile="MIXED",
+                                  currency={"code": responses[1]["currency"]})
+            responses = [default_wallet if wallet is None else wallet, responses[0],
+                         *[dict(balanceProfile="MIXED", **quote) if "balanceProfile" not in quote
+                           else quote for quote in responses[1:]]]
         nonces = set()
         secret = "https://store.example.org" if provider == "topix" else "fixture-secret"
         paired = provider in ("steamru", "topix", "digiflazz", "reloadly")
@@ -68,7 +74,8 @@ class PartnerCatalogTests(Base):
                                  hmac.digest(secret.encode(), signed.encode(), "sha256").hex())
             else:
                 self.assertEqual(request.headers["authorization"], auth)
-            return httpx.Response(200, json=responses[len(calls) - 1])
+            reply = responses[len(calls) - 1]
+            return httpx.Response(503) if reply is False else httpx.Response(200, json=reply)
 
         def act(action):
             body = dict(provider=provider, game=self.game, action=action, shop="0")
@@ -201,6 +208,20 @@ class PartnerCatalogTests(Base):
                 self.assertEqual(asyncio.run(_source(self.service, OWNER, ctx, provider,
                                                     {"game": self.game}, {})), status)
             reader.assert_not_awaited()
+
+    def test_gamesdrop_legacy_snapshot_without_wallet_proof_is_not_confirmed(self):
+        ctx = self.service._plugin_ctx(OWNER)
+        key = scoped_key(ctx.scope, "gamesdrop")
+        ctx.scope.save_plugin_connection(key, "a" * 32)
+        row = _row("101", self.game, "60 UC", "0.92", "USD", True, "GLOBAL", "mobile",
+                   "direct_topup", observed=self.now.isoformat(),
+                   expires=(self.now + timedelta(seconds=45)).isoformat(), preview=False)
+        ctx.scope.save_provider_catalog_cache(_cache_key(key, ctx.scope.get_plugin_connection(key)),
+                                              {"game": self.game, "rows": [row]})
+        result = compare_cached_provider_catalogs(ctx, self.game)
+        group, = result["groups"]
+        self.assertFalse(group["confirmed"])
+        self.assertTrue(any("баланса не подтверждены" in reason for reason in group["reasons"]))
 
     def test_ogpixelpay_debit_without_delivery_is_preview(self):
         calls, group, offer = self.exercise("ogpixelpay", "OGPixelPay", [
@@ -341,10 +362,35 @@ class PartnerCatalogTests(Base):
                  quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
         ])
         base = "https://partner.gamesdrop.io/api/v1/offers/"
-        self.assertEqual(calls, [("POST", base + "sync", {"search": self.game, "page": 1, "limit": 100}),
+        self.assertEqual(calls, [("GET", base + "balance", {}), ("POST", base + "sync", {"search": self.game, "page": 1, "limit": 100}),
                                  ("POST", base + "find-one", {"offerId": 101, "quantity": 1})])
         self.assertEqual((offer["source_id"], offer["price"]), ("101", "0.92"))
         self.assertTrue(group["confirmed"])
+
+    def test_gamesdrop_wallet_cost_uncertainty_stays_reference(self):
+        common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
+                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False,
+                      regionalLimitations="REGION FREE", excludedCountryCodes=[])
+        quote = dict(common, offerId=101, offerName="60 UC", quantity=1, price=0.92,
+                     unitPrice=0.92, totalPrice=0.92, isReturnDataForCustomer=False,
+                     canFulfillQuantity=True, isPriceFresh=True, isSettlementCompatible=True,
+                     quoteCheckedAt=self.now.isoformat(),
+                     quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
+        wallet = dict(shopId=70, isPostpaid=False, balanceProfile="MIXED", currency={"code": "USD"})
+        cases = [(dict(wallet, currency={"code": "RUB"}), "конвертации"),
+                 (dict(wallet, balanceProfile="FIAT"), "Профиль"),
+                 (dict(wallet, isPostpaid=True), "не подтверждены"),
+                 ({}, "не подтверждены"), (False, "не подтверждены")]
+        for index, (balance, reason) in enumerate(cases):
+            with self.subTest(balance=balance):
+                self.service.plugin_manager.secrets.put.return_value = f"{index:032x}"
+                _, group, offer = self.exercise("gamesdrop", "GamesDrop", [
+                    {"rows": [dict(common, offerGroupName="60 UC", inStock=True)]}, quote,
+                ], wallet=balance)
+                self.assertFalse(group["confirmed"])
+                self.assertEqual(offer["price"], "0.92")
+                self.assertIn(reason, offer["reason"])
+                self.assertTrue(any(reason in value for value in group["reasons"]))
 
     def test_gamesdrop_wrong_variant_does_not_hide_other_offers(self):
         common = dict(productName=self.game, regionCode="GLB", platformCode="mobile",
@@ -396,7 +442,7 @@ class PartnerCatalogTests(Base):
         calls, group, offer = self.exercise("gamesdrop", "GamesDrop", [
             {"rows": [dict(common, offerGroupName="60 UC", inStock=True)]}, quote,
         ], country_code="de")
-        self.assertEqual([call[2]["countryCode"] for call in calls], ["DE", "DE"])
+        self.assertEqual([call[2]["countryCode"] for call in calls if call[0] == "POST"], ["DE", "DE"])
         self.assertEqual((offer["activation_country"], offer["country_compatibility"]), ("DE", expected))
         self.assertEqual(group["confirmed"], confirmed)
 
@@ -462,9 +508,9 @@ class PartnerCatalogTests(Base):
         calls, group, offer = self.exercise("gamesdrop", "GamesDrop", [
             {"rows": wrong + [item, item, dict(item, offerGroupId=999)]}, quote,
         ])
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][2]["limit"], 100)
-        self.assertEqual(calls[1][2]["offerId"], 101)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[1][2]["limit"], 100)
+        self.assertEqual(calls[2][2]["offerId"], 101)
         self.assertEqual((offer["currency"], offer["price"]), ("KZT", "450"))
         self.assertTrue(group["confirmed"])
 
@@ -476,6 +522,8 @@ class PartnerCatalogTests(Base):
         requested = []
 
         def respond(request):
+            if request.url.path.endswith("/balance"):
+                return httpx.Response(503)
             body = json.loads(request.content)
             if request.url.path.endswith("/sync"):
                 return httpx.Response(200, json={"rows": [dict(common, offerGroupId=index) for index in range(1, 101)]})
