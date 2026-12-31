@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { comparisonFilters, filterComparisonPairs, renderReferenceOffers } from "./supplier_reference.js?v=249";
+import { comparisonFilters, filterComparisonPairs, renderReferenceOffers, renderTopupRequirements } from "./supplier_reference.js?v=256";
 import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=221";
 import { renderItemPanel } from "./supplier_item.js?v=230";
 import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=221";
@@ -556,6 +556,7 @@ export function renderSupplierComparison() {
           offer.variant, stockLabel(offer)].filter(Boolean).join(" · "))}</div>
         ${reason ? `<div class="procurement-note">${esc(reason)}</div>` : ""}
         ${extraReason ? `<div class="procurement-note">${esc(extraReason)}</div>` : ""}
+        ${renderTopupRequirements(offer.provider, offer, data.vouchers)}
         <details class="compare-offer-details"><summary>Детали цены</summary><div>${esc(offer.title)}</div><div class="compare-offer-sub">${esc(priceCaption)} · ${offer.rateIssue ? esc(offer.rateIssue) : `API ${esc(apiPrice(offer))} · после пересчёта ${rub(offer.priceRub)} · расходы ${rub(offer.feeRub)}`}</div>${offer.category ? `<div class="compare-offer-sub">Категория: ${esc(offer.category)}</div>` : ""}${offer.category_slug ? `<div class="compare-offer-sub">Раздел API: ${esc(offer.category_slug)}</div>` : ""}${offer.priceChange ? `<div class="compare-offer-sub">${esc(priceChangeLabel(offer.priceChange))}</div>` : ""}${offer.platform ? `<div class="compare-offer-sub">Платформа: ${esc(offer.platform)}</div>` : ""}${activationLabel(offer) ? `<div class="compare-offer-sub">${esc(activationLabel(offer))}</div>` : ""}${offer.raw_delivery ? `<div class="compare-offer-sub">Поле выдачи: ${esc(offer.raw_delivery)}</div>` : ""}${offer.delivery_evidence ? `<div class="compare-offer-sub">${esc(offer.delivery_evidence)}</div>` : ""}${skuKindLabel ? `<div class="compare-offer-sub">Модель цены: ${esc(skuKindLabel)} (не способ выдачи)</div>` : ""}${offer.updated_at ? `<div class="compare-offer-sub">Обновлено: ${esc(offer.updated_at)}</div>` : ""}<div class="compare-offer-sub">${offer.cache_loaded_at ? "Снимок: " + esc(offer.cache_loaded_at) : "Время снимка неизвестно"}</div>${offer.source_id ? `<div class="compare-offer-sub">SKU: ${esc(offer.source_id)}</div>` : ""}</details></div>`;
     });
     const label = pair.priceComparable ? (tied

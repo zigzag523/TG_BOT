@@ -477,7 +477,7 @@ test("all local Mini App module imports agree on their cache version", async () 
 });
 
 test("new supplier expenses survive returning to the comparison screen", async () => {
-  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=253");
+  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=256");
   byId("provider-usd-rub-rate").value = "80";
   byId("provider-ogpixelpay-fee").value = "6.5";
   byId("provider-shop2topup-fixed").value = "12";
@@ -491,7 +491,7 @@ test("new supplier expenses survive returning to the comparison screen", async (
 });
 
 test("supplier comparison shows expired USDT quotes without ranking or USD conversion", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=253");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=256");
   const game = "PUBG Mobile";
   const data = core.state.providerComparisonData;
   const offer = { title: "60 UC", currency: "USDT", price: "0.96", provider: "Game TopUp Distribution",
@@ -512,7 +512,7 @@ test("supplier comparison shows expired USDT quotes without ranking or USD conve
 });
 
 test("supplier comparison preserves opaque Topix units, IDR and gift-card face currency", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=253");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=256");
   const previous = core.state.providerComparisonData;
   const partners = { topix: "Topix", digiflazz: "Digiflazz", reloadly: "Reloadly" };
   const offers = [
@@ -539,7 +539,7 @@ test("supplier comparison preserves opaque Topix units, IDR and gift-card face c
 });
 
 test("supplier rates change the confirmed minimum and expire independently of fees and quotes", async () => {
-  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=253");
+  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=256");
   const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=221");
   const old = core.state.providerComparisonData;
   const now = Date.now();
@@ -625,7 +625,7 @@ test("supplier interface separates management and comparison while retaining exp
 });
 
 test("reference search filters single offers, adds their countries, and never ranks them", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=253");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=256");
   const { filterReferenceOffers } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=249");
   const previous = { ...core.state };
   const regionSelect = byId("provider-comparison-region");
@@ -732,7 +732,7 @@ test("supplier background refresh only runs in comparison, leaves cached results
 
 test("supplier filters use exact structured quantity, availability and same-offer region/delivery", async () => {
   const { offerMatches, filterReferenceOffers, quantityKey } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=249");
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=253");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=256");
   const previous = { ...core.state };
   const a = {provider:"Supplier A", game:"Roblox", title:"42 Robux", nominal:"42 Robux", quantity:"42", unit:"robux",
     product_type:"currency", region:"US", delivery:"direct_topup", stock_known:true, available:true, currency:"RUB", price:"42"};
@@ -762,7 +762,7 @@ test("supplier filters use exact structured quantity, availability and same-offe
 });
 
 test("supplier preview cost reason is visible before expanding reference details", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=253");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=256");
   const previous = { ...core.state };
   const reason = "Валюта баланса отличается: итоговое списание зависит от конвертации <test>";
   const offer = {provider:"GamesDrop", game:"PUBG Mobile", title:"60 UC", nominal:"60 UC",
@@ -788,7 +788,7 @@ test("supplier preview cost reason is visible before expanding reference details
 });
 
 test("G2Bulk copy differentiates documented USD from unknown legacy prices", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=253");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=256");
   const source = readFileSync(new URL("../../bot/miniapp/static/js/screens/plugins.js", import.meta.url), "utf8");
   assert.match(source, /Валюта неуточнённых цен G2Bulk/);
   assert.match(source, /Новые номиналы и цены ваучеров за единицу документированы в USD/);
@@ -803,4 +803,35 @@ test("G2Bulk copy differentiates documented USD from unknown legacy prices", asy
     assert.match(html, /В сохранённых строках нет подтверждённой валюты/);
     assert.match(html, /останутся справочными/);
   } finally {core.state.providerComparisonData=old;}
+});
+
+test("G2Bulk top-up requirements are visible in comparison and reference rows", async () => {
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=256");
+  const previous = { ...core.state };
+  const offer = {provider:"G2Bulk", game:"PUBG Mobile", title:"60 UC", nominal:"60 UC",
+    unit:"UC", quantity:"60", product_type:"currency", delivery:"direct_topup",
+    stock_known:true, available:true, currency:"USD", price:"1.25",
+    preview:true, reason:"Требуется проверка региона", source_id:"test-60",
+    topup_info:{fields:["userid","serverid","charname"], notes:"Не действует для региона <test>"}};
+  try {
+    Object.assign(core.state, {providerComparisonSearch:"", providerComparisonStatus:"all",
+      providerComparisonType:"all", providerComparisonRegion:"all", providerComparisonDelivery:"all",
+      providerComparisonStock:"all", providerComparisonProvider:"all", providerComparisonQuantity:"all",
+      providerComparisonData:{game:"PUBG Mobile", groups:[{nominal:"60 UC", confirmed:false, offers:[offer]}],
+        unmatched:{G2Bulk:[{...offer,title:"90 UC",source_id:"test-90"},
+          {...offer,title:"120 UC",source_id:"test-120",topup_info:null},
+          {...offer,title:"Ваучер",source_id:"voucher",delivery:"gift_card_code",product_type:"gift_card"}]}}});
+    renderSupplierComparison();
+    const html = byId("provider-comparison-result").innerHTML;
+    const pair = html.split('class="compare-offer-details"')[0];
+    const [, reference, unknown, voucher] = html.split('class="comparison-reference-row"');
+    for (const block of [pair, reference.split("<details")[0]]) {
+      assert.match(block, /Для пополнения нужны: ID игрока, ID сервера, имя персонажа/);
+      assert.match(block, /Не действует для региона &lt;test&gt;/);
+      assert.match(block, /Требуется проверка региона/);
+    }
+    assert.match(unknown.split("<details")[0], /Требования к пополнению не подтверждены/);
+    assert.doesNotMatch(voucher.split("<details")[0], /Для пополнения нужны|Требования к пополнению/);
+    assert.doesNotMatch(html, /compare-offer-best|<test>/);
+  } finally { Object.assign(core.state, previous); }
 });
