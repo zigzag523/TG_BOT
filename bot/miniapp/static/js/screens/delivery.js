@@ -19,7 +19,8 @@ export function renderDelivery() {
       <section class="panel"><div id="delivery-templates"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>
       <section class="panel section-spaced">
         <div class="section-title">Одноразовый склад ключей</div>
-        <p class="muted">Добавьте по одной позиции на строку. Каждая позиция шифруется в защищённом хранилище, резервируется за сделкой целиком и выдаётся только один раз. Поддерживается общий шаблон * и отдельные товары.</p>
+        <p class="muted">Одна позиция на строку. Проверяем точные повторы во всех шаблонах магазина, включая удалённые позиции. Один повтор отклонит весь список. Проверка действует с момента обновления. Старый склад без подтверждённой истории требует ручной сверки. Не загружайте повторно позиции с неизвестным исходом.</p>
+        <div id="delivery-stock-hold" role="status"></div>
         <select id="delivery-pool-template" class="field select-field" aria-label="Шаблон склада"><option value="">Выберите существующий шаблон</option></select>
         <textarea id="delivery-stock-entries" class="field" rows="6" maxlength="2000000" placeholder="KEY-001
 KEY-002
@@ -52,10 +53,13 @@ export async function loadDelivery() {
       return;
     }
     const templates = data.templates || [];
+    document.getElementById("delivery-stock-hold").textContent = data.stock_unverified
+      ? `Импорт остановлен. Без проверки: ${number(data.stock_unverified)}. Обратитесь к администратору для сверки истории.`
+      : "";
     templatesBox.innerHTML = `<label class="metric-row"><span class="metric-name">Автопауза правила автовыдачи при нулевом остатке</span><input id="delivery-auto-pause" type="checkbox" ${data.auto_pause_on_empty ? "checked" : ""}></label><p class="muted">Останавливает только шаблон выдачи в боте. Карточка Playerok остаётся опубликованной.</p>` + (templates.length ? `<div class="delivery-list">${templates.map((item) => `
       <article class="delivery-template">
         <div class="delivery-template-head"><div><div class="delivery-template-title">${esc(item.label)}</div><div class="muted">${esc(item.item_id)}</div></div><span class="tag ${item.enabled ? "good" : "warn"}">${item.enabled ? "Включён" : "Выключен"}</span></div>
-        ${item.stock_mode === "pool" ? `<div class="metric-row"><span class="metric-name">Одноразовый склад</span><span class="metric-value">${number(item.pool?.available || 0)} доступно</span></div><div class="muted">Зарезервировано: ${number(item.pool?.reserved || 0)} · выдано: ${number(item.pool?.sent || 0)} · неизвестный исход: ${number(item.pool?.unknown || 0)} · заблокировано: ${number(item.pool?.abandoned || 0)}</div>${(item.available_stock || []).length ? `<div class="pool-stock-list">${item.available_stock.map((stock) => `<div class="metric-row"><span class="metric-name">Позиция #${number(stock.id)} · ${date(stock.created_at)}</span><button class="btn btn-quiet" data-stock-remove="${number(stock.id)}">Удалить</button></div>`).join("")}</div>` : `<div class="muted">Нет доступных позиций для удаления.</div>`}<button class="btn btn-danger" data-stock-clear="${esc(item.item_id)}" ${Number(item.pool?.available || 0) === 0 ? "disabled" : ""}>Очистить неиспользованный остаток</button>` : `<div class="delivery-stock-row"><input class="field" type="number" min="0" max="100000" step="1" data-delivery-stock="${esc(item.item_id)}" value="${item.stock_left == null ? "" : Number(item.stock_left)}" placeholder="Без лимита" aria-label="Лимит выдач"><button class="btn btn-quiet" data-stock-save="${esc(item.item_id)}">Лимит</button></div>`}
+        ${item.stock_mode === "pool" ? `<div class="metric-row"><span class="metric-name">Одноразовый склад</span><span class="metric-value">${number(item.pool?.available || 0)} доступно</span></div><div class="muted">Зарезервировано: ${number(item.pool?.reserved || 0)} · выдано: ${number(item.pool?.sent || 0)} · неизвестный исход: ${number(item.pool?.unknown || 0)} · на сверке: ${number(item.pool?.quarantined || 0)} · заблокировано: ${number(item.pool?.abandoned || 0)}</div>${(item.available_stock || []).length ? `<div class="pool-stock-list">${item.available_stock.map((stock) => `<div class="metric-row"><span class="metric-name">Позиция #${number(stock.id)} · ${date(stock.created_at)}</span><button class="btn btn-quiet" data-stock-remove="${number(stock.id)}">Удалить</button></div>`).join("")}</div>` : `<div class="muted">Нет доступных позиций для удаления.</div>`}<button class="btn btn-danger" data-stock-clear="${esc(item.item_id)}" ${Number(item.pool?.available || 0) === 0 ? "disabled" : ""}>Очистить неиспользованный остаток</button>` : `<div class="delivery-stock-row"><input class="field" type="number" min="0" max="100000" step="1" data-delivery-stock="${esc(item.item_id)}" value="${item.stock_left == null ? "" : Number(item.stock_left)}" placeholder="Без лимита" aria-label="Лимит выдач"><button class="btn btn-quiet" data-stock-save="${esc(item.item_id)}">Лимит</button></div>`}
         <div class="delivery-template-actions"><button class="btn btn-quiet" data-delivery-toggle="${esc(item.item_id)}" data-enabled="${item.enabled ? "1" : "0"}">${item.enabled ? "Пауза" : "Включить"}</button><button class="btn btn-danger" data-delivery-remove="${esc(item.item_id)}">Удалить</button></div>
       </article>`).join("")}</div>` : `<div class="empty-state">Шаблонов пока нет. Добавьте общий шаблон или настройте выдачу для конкретного товара.</div>`);
     document.getElementById("delivery-auto-pause")?.addEventListener("change", async (event) => {
@@ -66,7 +70,10 @@ export async function loadDelivery() {
     });
     const poolSelect = document.getElementById("delivery-pool-template");
     if (poolSelect) {
-      const previous = poolSelect.value;
+      const sameStore = Number(poolSelect.dataset.connectionId) === data.connection_id;
+      const previous = sameStore ? poolSelect.value : "";
+      if (poolSelect.dataset.connectionId && !sameStore) document.getElementById("delivery-stock-entries").value = "";
+      poolSelect.dataset.connectionId = data.connection_id;
       poolSelect.innerHTML = `<option value="">Выберите существующий шаблон</option>${templates.map((item) =>
         `<option value="${esc(item.item_id)}">${esc(item.label)}${item.stock_mode === "pool" ? " · склад" : ""}</option>`).join("")}`;
       if (templates.some((item) => item.item_id === previous)) poolSelect.value = previous;
@@ -118,7 +125,9 @@ export async function loadDelivery() {
 }
 
 export async function importDeliveryStock() {
-  const itemId = document.getElementById("delivery-pool-template")?.value || "";
+  const selector = document.getElementById("delivery-pool-template");
+  const connectionId = Number(selector?.dataset.connectionId);
+  const itemId = selector?.value || "";
   const field = document.getElementById("delivery-stock-entries");
   const entries = field?.value || "";
   const count = entries.split(/\r?\n/).filter((line) => line.trim()).length;
@@ -127,13 +136,15 @@ export async function importDeliveryStock() {
   const button = document.getElementById("delivery-stock-import");
   button.disabled = true;
   try {
-    const result = await api("/api/delivery/stock/import", { method: "POST", body: { item_id: itemId, entries } });
+    const result = await api("/api/delivery/stock/import", { method: "POST", body: { item_id: itemId, entries, connection_id: connectionId } });
     field.value = "";
     document.getElementById("delivery-stock-result").textContent = result.message || `Добавлено: ${number(result.added)}.`;
     toast("Одноразовый склад зашифрован и сохранён.");
     await loadDelivery();
-  } catch (error) { toast(error.message); }
-  finally { button.disabled = false; }
+  } catch (error) {
+    document.getElementById("delivery-stock-result").textContent = error.message;
+    toast(error.message);
+  } finally { button.disabled = false; }
 }
 
 export async function saveDeliveryTemplate() {
