@@ -5,6 +5,19 @@
 import { api, beginRead, date, esc, number, pageHeader, state, toast, view } from "../core.js?v=145";
 import { manualStockPlan } from "../stock-planning.js?v=1";
 
+const variantFields = { platform: "Платформа (STEAM)", region: "Регион (KZ)",
+  denomination: "Номинал (4000)", currency: "Валюта номинала (KZT)" };
+
+function variantInputs(source, label) {
+  return `<fieldset><legend>${label}</legend>${Object.entries(variantFields).map(([key, title]) =>
+    `<input id="variant-${source}-${key}" class="field" maxlength="32" autocomplete="off" placeholder="${title}" aria-label="${label} · ${title}">`).join("")}</fieldset>`;
+}
+
+function readVariant(source) {
+  return Object.fromEntries(Object.keys(variantFields).map(key =>
+    [key, document.getElementById(`variant-${source}-${key}`)?.value.trim() || ""]));
+}
+
 export function renderDelivery() {
   const features = new Set(state.bootstrap.dashboard.features || []);
   view.innerHTML = `${pageHeader("Выполнение заказов", "Автовыдача", "Зашифрованные шаблоны для цифровых товаров и контроль неуспешных отправок.")}
@@ -40,6 +53,11 @@ KEY-002
         </label>
         <input id="delivery-expiry-at" class="field" placeholder="2030-12-31T23:59:59Z" aria-label="Окончание активации в UTC">
         <p class="muted">Выбор срока навсегда включает контроль для склада этого ID в магазине. Позиции без срока, включая старые, и просроченные останутся на сверке. Сначала выдаются ближайшие по сроку, затем бессрочные. Проверка до отправки не гарантирует активацию.</p>
+        <details><summary>Проверка варианта товара и партии</summary>
+          <p class="muted">Сверьте отдельно карточку и партию. Нужны точный ID и срок активации. Используйте заглавные латинские коды. Если регион или номинал неприменимы, укажите N/A (для номинала также в валюте). Неизвестные данные требуют ручной проверки.</p>
+          ${variantInputs("item", "Товар")}${variantInputs("lot", "Партия")}
+          <p class="muted">При первом подтверждении привязка станет постоянной. Старые партии, смена подключения или замена шаблона потребуют сверки. Бот сравнивает ваши данные и не проверяет коды у поставщика.</p>
+        </details>
         <button id="delivery-stock-import" class="btn" style="width:100%;margin-top:9px">Зашифровать и добавить позиции</button>
         <div id="delivery-stock-result" class="muted" style="margin-top:8px"></div>
       </section>
@@ -157,6 +175,7 @@ export async function loadDelivery() {
     if (poolSelect) {
       const sameStore = Number(poolSelect.dataset.connectionId) === data.connection_id;
       const previous = sameStore ? poolSelect.value : "";
+      const previousRevision = poolSelect.selectedOptions?.[0]?.dataset.revision;
       if (poolSelect.dataset.connectionId && !sameStore) {
         document.getElementById("delivery-stock-entries").value = "";
         const costField = document.getElementById("delivery-stock-cost");
@@ -165,8 +184,13 @@ export async function loadDelivery() {
       }
       poolSelect.dataset.connectionId = data.connection_id;
       poolSelect.innerHTML = `<option value="">Выберите существующий шаблон</option>${templates.map((item) =>
-        `<option value="${esc(item.item_id)}">${esc(item.label)}${item.stock_mode === "pool" ? " · склад" : ""}</option>`).join("")}`;
+        `<option data-revision="${esc(item.revision || "")}" value="${esc(item.item_id)}">${esc(item.label)}${item.stock_mode === "pool" ? " · склад" : ""}</option>`).join("")}`;
       if (templates.some((item) => item.item_id === previous)) poolSelect.value = previous;
+      if (previous && previousRevision !== poolSelect.selectedOptions?.[0]?.dataset.revision) {
+        resetExpiry();
+        document.getElementById("delivery-stock-entries").value = "";
+        toast("Подключение или шаблон изменились. Проверьте партию заново.");
+      }
     }
     templatesBox.querySelectorAll("[data-delivery-toggle]").forEach((button) => button.addEventListener("click", async () => {
       button.disabled = true;
@@ -215,6 +239,12 @@ export async function loadDelivery() {
 }
 
 function resetExpiry() {
+  for (const source of ["item", "lot"]) {
+    for (const key of Object.keys(variantFields)) {
+      const input = document.getElementById(`variant-${source}-${key}`);
+      if (input) input.value = "";
+    }
+  }
   for (const id of ["delivery-expiry-kind", "delivery-expiry-at"]) {
     const field = document.getElementById(id);
     if (field) field.value = "";
@@ -235,11 +265,22 @@ export async function importDeliveryStock() {
   if (!itemId || !count) { toast("Выберите шаблон и добавьте позиции склада."); return; }
   if (count > 500) { toast("За один импорт можно добавить не более 500 позиций."); return; }
   if (stamp?.value.trim() && kind?.value !== "utc") { toast("Выберите срок UTC или очистите дату."); return; }
+  const itemVariant = readVariant("item"), lotVariant = readVariant("lot");
+  const values = [...Object.values(itemVariant), ...Object.values(lotVariant)];
+  const checkVariant = values.some(Boolean);
+  if (checkVariant && (!kind?.value || !values.every(Boolean))) {
+    toast("Выберите срок и заполните оба варианта полностью."); return;
+  }
   if (kind?.value) {
     if (itemId === "*" || itemId.startsWith("name:")) { toast("Выберите шаблон с точным ID товара."); return; }
-    if (!window.confirm(`Контроль срока для склада ${itemId} нельзя отключить. Старые позиции без отметки будут удержаны. Продолжить?`)) return;
+    const notice = checkVariant
+      ? `Подтверждаю постоянную привязку товара ${itemId} к варианту ${Object.values(itemVariant).join(" / ")} и контроль срока.`
+      : `Контроль срока для склада ${itemId} нельзя отключить.`;
+    if (!window.confirm(`${notice} Старые позиции без отметки будут удержаны. Продолжить?`)) return;
     Object.assign(lot, { version: 2, enable_expiry: true, expiry_kind: kind.value,
       expires_at: kind.value === "utc" ? stamp.value.trim() : null });
+    if (checkVariant) Object.assign(lot, { version: 3, enable_variant: true,
+      revision: selector.selectedOptions?.[0]?.dataset.revision, item_variant: itemVariant, lot_variant: lotVariant });
   }
   const button = document.getElementById("delivery-stock-import");
   button.disabled = true;

@@ -73,7 +73,7 @@ class TestPopulatedUpgrade(StockFixture):
             self.assertEqual(self.snapshot(self.db), before)
         # Exercise current recovery and stock import only after all additive migrations.
         for source in sorted(MIGRATIONS_DIR.glob("*.sql")):
-            if "061" <= source.name[:3] <= "067":
+            if "061" <= source.name[:3] <= "068":
                 (self.staged / source.name).write_bytes(source.read_bytes())
                 self.assertEqual(self.db.migrate(), [source.stem])
                 self.assertEqual(self.db.migrate(), [])
@@ -206,7 +206,7 @@ class TestDeliveryBindingUpgrade(StockFixture):
         # Current recovery code uses the later expiry views. Keep the exact
         # 063->064 assertions above, then upgrade before invoking current code.
         for later in sorted(MIGRATIONS_DIR.glob("*.sql")):
-            if "065" <= later.name[:3] <= "067":
+            if "065" <= later.name[:3] <= "068":
                 (self.staged / later.name).write_bytes(later.read_bytes())
                 self.assertEqual(self.db.migrate(), [later.stem])
                 self.assertEqual([row[:len(before[0])] for row in self.rows("SELECT * FROM customer_deliveries ORDER BY id")], before)

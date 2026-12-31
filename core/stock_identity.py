@@ -17,13 +17,62 @@ class StockImportError(ValueError):
 
 
 @dataclass(frozen=True)
+class VariantSpec:
+    """Seller codes. N/A is explicit and compares only to N/A."""
+    platform: str
+    region: str
+    denomination: str
+    currency: str
+
+    def __post_init__(self):
+        fields = (self.platform, self.region, self.denomination, self.currency)
+        if (not all(isinstance(v, str) for v in fields)
+                or not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{0,31}", self.platform)
+                or self.platform in {"ANY", "UNKNOWN", "GLOBAL"}
+                or (self.region != "N/A" and not re.fullmatch(r"[A-Z]{2}", self.region))):
+            raise StockImportError("invalid_stock_variant")
+        if self.denomination == self.currency == "N/A":
+            return
+        if (not re.fullmatch(r"[A-Z]{3}", self.currency)
+                or not re.fullmatch(r"[0-9]{1,8}(?:[.,][0-9]{1,2})?", self.denomination)
+                or not self.minor):
+            raise StockImportError("invalid_stock_variant")
+
+    @property
+    def minor(self) -> int | None:
+        if self.denomination == "N/A":
+            return None
+        whole, _, fraction = self.denomination.replace(",", ".").partition(".")
+        return int(whole) * 100 + int(fraction.ljust(2, "0"))
+
+    def values(self):
+        return self.platform, self.region, self.minor, self.currency
+
+    @classmethod
+    def parse(cls, value):
+        if not isinstance(value, dict) or set(value) != {"platform", "region", "denomination", "currency"}:
+            raise StockImportError("invalid_stock_variant")
+        return cls(**value)
+
+
+@dataclass(frozen=True)
 class StockLot:
     """One seller declaration per import. Version 2 adds explicit expiry control."""
     unit_cost_minor: int | None = None
     expiry_kind: str | None = None
     expires_at: str | None = None
+    item_variant: VariantSpec | None = None
+    lot_variant: VariantSpec | None = None
+    revision: str | None = None
 
     def __post_init__(self):
+        if any(v is not None for v in (self.item_variant, self.lot_variant, self.revision)):
+            if (self.expiry_kind is None or not isinstance(self.item_variant, VariantSpec)
+                    or not isinstance(self.lot_variant, VariantSpec) or not isinstance(self.revision, str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", self.revision)):
+                raise StockImportError("invalid_stock_variant")
+            if self.item_variant.values() != self.lot_variant.values():
+                raise StockImportError("stock_variant_mismatch")
         if self.expiry_kind == "utc":
             stamp = self.expires_at
             if not isinstance(stamp, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", stamp):
@@ -40,6 +89,15 @@ class StockLot:
 
     @classmethod
     def parse(cls, value: object) -> StockLot:
+        if isinstance(value, dict) and type(value.get("version")) is int and value["version"] == 3:
+            base = value.copy()
+            if base.pop("enable_variant", None) is not True:
+                raise StockImportError("invalid_stock_variant")
+            item = VariantSpec.parse(base.pop("item_variant", None))
+            lot = VariantSpec.parse(base.pop("lot_variant", None))
+            revision = base.pop("revision", None)
+            expiry = cls.parse(dict(base, version=2))
+            return cls(expiry.unit_cost_minor, expiry.expiry_kind, expiry.expires_at, item, lot, revision)
         if isinstance(value, dict) and type(value.get("version")) is int and value["version"] == 2:
             if (set(value) != {"version", "currency", "unit_cost", "expiry_kind", "expires_at", "enable_expiry"}
                     or value["enable_expiry"] is not True or value["expiry_kind"] is None):

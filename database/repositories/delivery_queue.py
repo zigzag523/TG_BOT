@@ -68,7 +68,7 @@ class RepositoryDeliveryMixin:
                     raise DeliveryStockEmpty(delivery_key)
                 expiry_controlled = pool_row["policy_version"] is not None
                 reserved = c.execute(
-                    "UPDATE customer_delivery_stock_items SET status='reserved',expiry_writer=1,deal_id=?,updated_at=? "
+                    "UPDATE customer_delivery_stock_items SET status='reserved',variant_writer=1,expiry_writer=1,deal_id=?,updated_at=? "
                     "WHERE id=? AND user_id=? AND status='available' AND (? IS NULL OR connection_id=?)",
                     (str(deal_id), now, int(pool_row["id"]), user_id, connection_id, connection_id),
                 ).rowcount
@@ -119,7 +119,7 @@ class RepositoryDeliveryMixin:
             if guard is not None and not guard():
                 return None
             if c.execute(
-                "UPDATE customer_deliveries AS d SET status='sending',expiry_attempt=attempts+1,attempts=attempts+1,updated_at=? "
+                "UPDATE customer_deliveries AS d SET status='sending',variant_attempt=attempts+1,expiry_attempt=attempts+1,attempts=attempts+1,updated_at=? "
                 "WHERE d.id=? AND d.user_id=? AND d.connection_id=? AND d.attempts < ? "
                 "AND (? = 0 OR d.status='pending') "
                 "AND (? IS NULL OR EXISTS (SELECT 1 FROM customer_delivery_bindings b "

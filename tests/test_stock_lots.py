@@ -197,7 +197,7 @@ class StockLotUpgradeTests(StockFixture):
         before = self.rows("SELECT * FROM customer_delivery_stock_items ORDER BY id")
         self.assertIn("066_stock_lots", self.db.migrate())
         self.assertEqual(self.db.migrate(), [])
-        self.assertEqual(self.rows("SELECT * FROM customer_delivery_stock_items ORDER BY id"), [row + (0,) for row in before])
+        self.assertEqual(self.rows("SELECT * FROM customer_delivery_stock_items ORDER BY id"), [row + (0, 0) for row in before])
         self.assertEqual(self.rows("SELECT * FROM customer_stock_lots"), [])
         with self.assertRaisesRegex(StockImportError, "stock_duplicate"):
             self.add("old-a")
