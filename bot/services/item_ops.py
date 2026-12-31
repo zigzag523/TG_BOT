@@ -561,7 +561,7 @@ class ItemOpsMixin:
                 or any(ch.isspace() for ch in priority_status_id)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", request_id)):
             raise ValueError("Некорректное подтверждение массового продвижения.")
-        self.perms.authorize(telegram_id, Feature.EDIT_ITEMS, audit=False)
+        await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.EDIT_ITEMS, audit=False)
         raise ValueError(PROMOTION_NOTICE)
 
     async def miniapp_bulk_preview(self, telegram_id: int, item_ids: list[str], field: str, value: str) -> dict:
