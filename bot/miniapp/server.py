@@ -1226,6 +1226,16 @@ def create_app(config: Config, service) -> web.Application:
         body = await json_body(request)
         return web.json_response(await service.miniapp_premium_estimate(current.telegram_id, body))
 
+    async def business_risks(request: web.Request) -> web.Response:
+        current = identity(request)
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id", [])) != 1:
+            raise ValueError("invalid_business_risk_query")
+        try:
+            connection_id = int(request.query["connection_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_business_risk_query") from None
+        return web.json_response(await service.miniapp_business_risks(current.telegram_id, connection_id))
+
     async def observed_deal_worklist(request: web.Request) -> web.Response:
         if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
             raise ValueError("invalid_connection_id")
@@ -2628,6 +2638,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/premium/estimate", premium_estimate)
     app.router.add_get("/api/seller-tools/deadlines", deal_deadlines)
     app.router.add_get("/api/seller-tools/worklist", observed_deal_worklist)
+    app.router.add_get("/api/seller-tools/business-risks", business_risks)
     app.router.add_get("/api/seller-tools/deal-evidence", deal_evidence)
     app.router.add_get("/api/seller-tools/heatmap", sales_heatmap)
     app.router.add_post("/api/items/promotion/bulk/preview", bulk_promotion_preview)

@@ -473,6 +473,17 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 and getattr(active, "credentials_ref", None) and str(getattr(active, "playerok_account_id", None) or "").strip()
                 and self.perms.allows(ctx, Feature.SALES_STATS)
             ),
+            "business_risks_available": bool(
+                getattr(ctx, "team_role", None) is None and active and active.status == "active"
+                and getattr(ctx.scope, "connection_id", None) == active.id
+                and isinstance(getattr(active, "credentials_ref", None), str) and active.credentials_ref
+                and active.credentials_ref == active.credentials_ref.strip()
+                and isinstance(getattr(active, "playerok_account_id", None), str) and active.playerok_account_id
+                and active.playerok_account_id == active.playerok_account_id.strip()
+                and settings.get("stats_visible", True) is not False
+                and self.perms.allows(ctx, Feature.SALES_STATS)
+                and (self.perms.allows(ctx, Feature.PROFIT) or self.perms.allows(ctx, Feature.AUTO_DELIVERY))
+            ),
             "portfolio_coverage_available": bool(
                 getattr(ctx, "team_role", None) is None and self.perms.allows(ctx, Feature.SALES_STATS)
             ),
@@ -764,6 +775,87 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             rows = await asyncio.to_thread(ctx.scope.list_deal_financial_rows, start, end)
             confirmed = [row for row in rows if row.get("success_at")]
         return {**build_sales_heatmap(confirmed, now=now, days=days, timezone_name=timezone_name), "available": True}
+
+    async def miniapp_business_risks(self, telegram_id: int, connection_id: int) -> dict:
+        """Owner-only observed-evidence inbox; never changes operations or calls Playerok."""
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        from modules.business_risk import observed_negative_sales
+        from modules.sku_economics import MAX_SOURCE_ROWS
+
+        def binding(feature):
+            ctx = self.perms.authorize(telegram_id, feature, audit=False)
+            if (ctx.team_role is not None or ctx.telegram_id != telegram_id
+                    or ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id != connection_id):
+                raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
+            shop = ctx.scope.get_connection(connection_id)
+            if (shop is None or shop.id != connection_id or shop.user_id != ctx.user_id
+                    or shop.status != "active" or not isinstance(shop.credentials_ref, str)
+                    or not shop.credentials_ref.strip() or shop.credentials_ref != shop.credentials_ref.strip()
+                    or not isinstance(shop.playerok_account_id, str) or not shop.playerok_account_id
+                    or shop.playerok_account_id != shop.playerok_account_id.strip()
+                    or ctx.scope.get_settings().get("stats_visible", True) is False):
+                raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
+            return ctx, shop, (ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.plan, ctx.enabled_features,
+                              connection_id, shop.playerok_account_id, shop.credentials_ref)
+
+        def read():
+            base, shop, original = binding(Feature.SALES_STATS)
+
+            def current():
+                _, _, latest = binding(Feature.SALES_STATS)
+                if latest != original:
+                    raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+
+            def grant(feature):
+                current()
+                try:
+                    ctx, _, latest = binding(feature)
+                except AccessDenied as error:
+                    if error.code not in {"no_subscription", "plan_too_low", "feature_disabled", "feature_not_enabled"}:
+                        raise
+                    return None
+                if latest != original:
+                    raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+                return ctx
+
+            now = self.repo.clock()
+            start, end = iso(now - timedelta(days=30)), iso(now)
+            financial_ctx = grant(Feature.PROFIT)
+            stock_ctx = grant(Feature.AUTO_DELIVERY)
+            financial = {"status": "not_available"}
+            if financial_ctx is not None:
+                granted = grant(Feature.PROFIT)
+                if granted is None:
+                    raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+                try:
+                    rows = granted.scope.sku_period_rows(start, end, MAX_SOURCE_ROWS + 1)
+                    financial = observed_negative_sales(rows, start, end)
+                except Exception as error:  # never present a read error as absence of loss
+                    log.warning("business risk financial read: %s", type(error).__name__)
+                    financial = {"status": "unavailable"}
+                current()
+            stock = {"status": "not_available"}
+            if stock_ctx is not None:
+                # Recheck before reading inventory (features may have changed after the financial read).
+                granted = grant(Feature.AUTO_DELIVERY)
+                if granted is None:
+                    raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+                try:
+                    stock = granted.scope.business_risk_paid_pools(shop.playerok_account_id)
+                except Exception as error:
+                    log.warning("business risk stock read: %s", type(error).__name__)
+                    stock = {"status": "unavailable"}
+                current()
+            if ((grant(Feature.PROFIT) is not None) != (financial_ctx is not None)
+                    or (grant(Feature.AUTO_DELIVERY) is not None) != (stock_ctx is not None)):
+                raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+            current()
+            return {"version": 1, "connection_id": connection_id, "read_only": True,
+                    "coverage": "local_observations_only", "as_of": end, "period_start": start,
+                    "period_end": end, "currency": "RUB", "financial": financial, "inventory": stock}
+
+        return await asyncio.to_thread(read)
 
     async def miniapp_observed_deal_worklist(self, telegram_id: int, connection_id: int) -> dict:
         """Owner-only read of this store's saved active statuses, not an SLA calculator."""
