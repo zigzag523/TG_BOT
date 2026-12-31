@@ -30,7 +30,7 @@ class PaidTimestampTests(Base):
         self.assertEqual(snapshot["unverified_timestamp"], 1)
         self.assertEqual(snapshot["items"], [])
 
-    def test_paid_uses_completion_time_not_created_at(self):
+    def test_paid_completion_time_is_not_payment_evidence(self):
         ingest_deal(self.deal_scope, {
             "id": "d3", "direction": "OUT", "status": "PAID",
             "item_name": "С завершением", "item_price": 300,
@@ -38,8 +38,21 @@ class PaidTimestampTests(Base):
             "completed_at": "2026-12-10T08:00:00Z",
         })
         row = self.deal_scope.get_deal_by_playerok_id("d3")
-        self.assertTrue(row.paid_at_verified)
-        self.assertEqual(row.paid_at, "2026-12-10T08:00:00Z")
+        self.assertFalse(row.paid_at_verified)
+        self.assertIsNone(row.paid_at)
+        snapshot = build_deadline_snapshot(self.deal_scope.deadline_deals(), now=self.now)
+        self.assertEqual(snapshot["unverified_timestamp"], 1)
+        self.assertEqual(snapshot["items"], [])
+
+    def test_paid_malformed_or_naive_explicit_timestamp_is_unknown(self):
+        for i, value in enumerate(("not-a-time", "2026-12-10T08:00:00", "2026-12-10", True)):
+            with self.subTest(value=value):
+                deal_id = f"invalid-{i}"
+                ingest_deal(self.deal_scope, {"id": deal_id, "direction": "OUT", "status": "PAID",
+                            "paid_at": value, "completed_at": "2026-12-10T08:00:00Z"})
+                row = self.deal_scope.get_deal_by_playerok_id(deal_id)
+                self.assertFalse(row.paid_at_verified)
+                self.assertIsNone(row.paid_at)
 
     def test_paid_uses_paid_at_not_created_at(self):
         ingest_deal(self.deal_scope, {
