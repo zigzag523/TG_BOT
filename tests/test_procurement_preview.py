@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from aiohttp.test_utils import TestClient, TestServer
 
+from database.shared_catalog import SQLiteSharedCatalog
 from bot.miniapp.server import create_app
 from modules.procurement_preview import PRODUCTS, select_offer
 from modules.procurement_sandbox.contracts import Offer, Result, Rule
@@ -60,6 +61,7 @@ class Preview(Base, unittest.IsolatedAsyncioTestCase):
     body = dict(product="demo-60", ceiling=110)
 
     async def asyncSetUp(self):
+        SQLiteSharedCatalog(self.db).seed_isolated_demo()
         for user in (A, B):
             self.give(user, Plan.ULTRA)
             self.connect_test_account(user, str(user))
@@ -80,7 +82,7 @@ class Preview(Base, unittest.IsolatedAsyncioTestCase):
         data = await self.api(self.body)
         self.assertEqual((data["recommended"]["provider"], data["recommended"]["total"]), ("Demo-B", 100))
         self.assertEqual(data["alternatives"][0]["total"], 110)
-        self.assertEqual((data["eligible"], data["checked"], data["policy"]), (2, 3, "STOP"))
+        self.assertEqual((data["eligible"], data["checked"], data["policy"]), (2, 2, "STOP"))
         self.assertNotIn("sku", str(data))
         self.assertFalse(data["can_submit"])
         self.assertIsNone((await self.api(dict(self.body, ceiling=99)))["recommended"])

@@ -160,15 +160,91 @@ def _shop2topup_payload(response, legacy_field, expected_type):
     return fields[0]
 
 
-async def _shop2topup(client, game):
+_SHOP_CATALOG = "https://shop2topup.com/api/endpoints/v1/catalog"
+_SHOP_REQUIREMENT_LIMIT = 4
+
+
+async def _shop_metadata(client, path, key):
+    # Two short optional phases leave room for the list and parallel price reads.
+    try:
+        async with asyncio.timeout(3):
+            response = await _read(client, _SHOP_CATALOG + path)
+            return _shop2topup_payload(response, key, list)
+    except (httpx.HTTPError, TimeoutError, ValueError):
+        return None
+
+
+def _shop_fields(fields, category_id):
+    if fields is None or len(fields) > 20:
+        return None
+    names = []
+    for field in fields:
+        if not isinstance(field, dict):
+            return None
+        name = field.get("field_name")
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)
+                or name in names or field.get("data_type") not in ("text", "number", "single_select", "multi_select")
+                or type(field.get("category_id", category_id)) is not int
+                or field.get("category_id", category_id) != category_id):
+            return None
+        names.append(name)
+    return names
+
+
+async def _shop_enrich(client, rows):
+    ids = {row["category_id"] for row in rows if row["category_id"] is not None}
+    if not ids:
+        return False
+    categories = await _shop_metadata(client, "/categories", "categories")
+    if categories is None:
+        categories = []
+    by_id = {}
+    for category in categories:
+        if not isinstance(category, dict):
+            continue
+        key = category.get("id")
+        if type(key) is int and key in ids:
+            # Ambiguous category IDs cannot establish a regional restriction.
+            by_id[key] = category if key not in by_id else None
+    selected = {}
+    complete = True
+    for row in rows:
+        key = row["category_id"]
+        category = by_id.get(key)
+        if not category or category.get("name") != row["game"] or "region_note" not in category:
+            complete = False
+            row["category_id"] = None
+            continue
+        note = category["region_note"]
+        if note is not None and (not isinstance(note, str) or len(note) > 2000):
+            complete = False
+            continue
+        row["region_note"] = (note or "").strip() or None
+        if len(selected) < _SHOP_REQUIREMENT_LIMIT or key in selected:
+            selected.setdefault(key, []).append(row)
+    replies = await asyncio.gather(*(
+        _shop_metadata(client, f"/category/{key}/requirements", "requirements") for key in selected))
+    for (key, entries), reply in zip(selected.items(), replies):
+        names = _shop_fields(reply, key)
+        if names is None:
+            complete = False
+        for row in entries:
+            row["required_fields"] = names
+    return complete
+
+
+async def _shop2topup(client, game, prior_rows=()):
     from modules.provider_comparison import normalize_game
 
-    base = "https://shop2topup.com/api/endpoints/v1/catalog"
+    has_snapshot = bool(prior_rows)
+    base = _SHOP_CATALOG
     products = _shop2topup_payload(await _read(client, base + "/subcategories"), "subcategories", list)
-    rows, requested = [], set()
+    requested = {}
     inconsistent = False
     for item in products:
-        if not isinstance(item, dict) or normalize_game(item.get("category_name")) != game:
+        if (not isinstance(item, dict) or not isinstance(item.get("category_name"), str)
+                or not item["category_name"].strip()):
+            inconsistent = True
             continue
         identifier = item.get("item_id")
         name = item.get("name")
@@ -177,33 +253,57 @@ async def _shop2topup(client, game):
                 or ("id" in item and (type(item["id"]) is not int or item["id"] != identifier))):
             inconsistent = True
             continue
-        if identifier in requested:
+        if normalize_game(item["category_name"]) != game:
             continue
-        if len(requested) >= MAX_QUOTES:
-            break
-        requested.add(identifier)
+        if identifier in requested:
+            if requested[identifier] != item:
+                requested[identifier] = None
+                inconsistent = True
+        elif len(requested) < MAX_QUOTES:
+            requested[identifier] = item
+
+    async def fetch(identifier):
         response = await _read(client, f"{base}/subcategory/{identifier}/price")
-        try:
-            quote = _shop2topup_payload(response, "price", dict)
-        except ValueError:
+        return _shop2topup_payload(response, "price", dict)
+
+    rows = []
+    items = [(key, item) for key, item in requested.items() if item]
+    quotes = await asyncio.gather(*(fetch(key) for key, _ in items), return_exceptions=True)
+    for (identifier, item), quote in zip(items, quotes):
+        if isinstance(quote, (httpx.HTTPError, TimeoutError, ValueError)):
+            if has_snapshot or (len(items) == 1 and not isinstance(quote, ValueError)):
+                raise quote
             inconsistent = True
             continue
+        if isinstance(quote, BaseException):
+            raise quote
+        name = item["name"]
+        category_id = item.get("category_id")
+        if type(category_id) is not int or category_id <= 0:
+            category_id = None
         price = str(quote.get("unit_price"))
         if (type(quote.get("item_id")) is not int or quote["item_id"] != identifier
                 or quote.get("item_name") != name or quote.get("currency") != "USD"
+                or ("category_id" in quote and (type(quote["category_id"]) is not int
+                                                or quote["category_id"] != category_id))
                 or not re.fullmatch(r"[0-9]{1,13}(?:\.[0-9]{1,12})?", price)
                 or Decimal(price) <= 0):
             inconsistent = True
             continue
         delivery = {"topup": "direct_topup", "voucher": "redeem_code"}.get(item.get("product_type"))
-        rows.append(_row(identifier, item["category_name"], name, quote["unit_price"],
-                         quote["currency"], quote.get("in_stock"), item.get("region"),
-                         item.get("platform"), delivery, observed=quote.get("timestamp"),
-                         # Category-level region_note has not been read; a valid
-                         # price alone does not prove the customer's eligibility.
-                         preview=True))
-    if inconsistent and not rows:
+        rows.append(_row(identifier, item["category_name"], name, price, "USD", quote.get("in_stock"),
+                         item.get("region"), item.get("platform"), delivery, observed=quote.get("timestamp"),
+                         category_id=category_id, region_note=None, required_fields=None, preview=True))
+    if inconsistent and (not rows or has_snapshot):
         raise ValueError("quote_mismatch")
+    if not rows:
+        # No matching SKU in a valid list. Failed or inconsistent reads raised above.
+        return []
+    expects_metadata = any(row.get("category_id") is not None for row in (*prior_rows, *rows))
+    complete = await _shop_enrich(client, rows)
+    if has_snapshot and expects_metadata and not complete:
+        # Let manage_catalog mark the existing game snapshot stale without retiming it.
+        raise ValueError("incomplete_shop2topup_snapshot")
     return rows
 
 
@@ -681,6 +781,9 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
             options = {"headers": {"Authorization": token if provider == "gamesdrop" else f"Bearer {token}"}}
         if provider == "gamesdrop" and country_code:
             args = (country_code,)
+        if provider == "shop2topup":
+            _, prior = snapshot(scope, key, game)
+            args = (prior.get("payload", {}).get("rows") or [],)
         async with asyncio.timeout(23), httpx.AsyncClient(
                 **options, timeout=7, follow_redirects=False, trust_env=False) as client:
             rows = await _READERS[provider](client, game, *args)

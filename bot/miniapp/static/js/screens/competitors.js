@@ -22,7 +22,7 @@ export function renderCompetitors() {
       <div class="muted" data-own-search-result="single"></div>
       <select class="field" data-own-item="single"><option value="">Выберите свой товар</option></select>
       <input id="link-ref" class="field" maxlength="500" placeholder="ID или ссылка на товар конкурента">
-      <button class="btn" id="link-preview">Проверить пару</button><div id="link-result"></div>
+      <button class="btn" id="link-preview">Проверить пару</button><div id="link-result" aria-live="polite"></div>
     </details>
     <details class="panel competitor-compact studio-card-details" id="competitor-watch-setup"><summary class="section-title">Добавить публичную карточку</summary><p class="muted">Укажите ссылку Playerok. Система проверит только публичную карточку и сохранит её текущую цену.</p>
       <input id="competitor-url" class="field" maxlength="500" placeholder="https://playerok.com/products/..." aria-label="Ссылка конкурента">
@@ -31,6 +31,8 @@ export function renderCompetitors() {
 `;
   document.querySelector('[data-search-own-item="single"]').addEventListener("click", () => searchCompetitorOwnItems("single"));
   document.getElementById("link-preview").addEventListener("click", previewSingleLink);
+  document.getElementById("link-ref")?.addEventListener("input", invalidateSingleLinkPreview);
+  document.querySelector('[data-own-item="single"]')?.addEventListener("change", invalidateSingleLinkPreview);
   document.getElementById("competitor-add").addEventListener("click", addCompetitorWatch);
   document.getElementById("competitor-refresh").addEventListener("click", loadCompetitors);
   loadCompetitors();
@@ -151,6 +153,7 @@ export async function searchCompetitorOwnItems(watchId) {
       `<option value="${esc(item.id)}">${esc(item.name || `Товар ${item.id}`)} · ID ${esc(item.id)}</option>`
     ).join("");
     if (items.some((item) => String(item.id) === previous)) select.value = previous;
+    if (watchId === "single" && select.isConnected && select.value !== previous) invalidateSingleLinkPreview();
     resultBox.textContent = items.length
       ? `Найдено: ${items.length}. Источник: ${data.source === "cache" ? (data.stale ? "старый кэш (Playerok недоступен)" : "кэш полного каталога") : "Playerok"}.${data.truncated ? " Показаны первые совпадения; уточните запрос для более точного поиска." : ""} Выберите нужную карточку.`
       : data.truncated
@@ -220,28 +223,48 @@ export function renderCompetitorRecommendations(box, data) {
   }));
 }
 
+function invalidateSingleLinkPreview() {
+  const box = document.getElementById("link-result");
+  if (!box?.textContent) return;
+  beginRead(box);
+  box.textContent = "Пара изменилась. Проверьте пару заново.";
+}
+
 export async function previewSingleLink() {
   const box = document.getElementById("link-result");
-  const own = document.querySelector('[data-own-item="single"]').value;
-  const competitor = document.getElementById("link-ref").value.trim();
+  const ownField = document.querySelector('[data-own-item="single"]');
+  const competitorField = document.getElementById("link-ref");
+  const own = ownField.value;
+  const competitor = competitorField.value.trim();
+  const current = beginRead(box);
+  const matches = () => current() && ownField.value === own && competitorField.value.trim() === competitor;
   if (!own || !competitor) { box.textContent = "Выберите свой товар и укажите конкурента."; return; }
   box.textContent = "Проверяем обе карточки…";
   try {
     const data = await api("/api/competitors/link/preview", {
       method: "POST", body: { own_item_id: own, competitor }
     });
+    if (!matches()) return;
     const card = item => `${esc(item.name)} · ID ${esc(item.id)} · ${money(item.price)}`;
     box.innerHTML = `<p>Мой товар: ${card(data.own)}</p><p>Конкурент: ${card(data.competitor)}</p>
       <p class="muted">Только рекомендации по цене конкурента. Минимум — текущая цена своего товара.
       Автоснижение выключено. Цена на Playerok не изменится.</p>
       <button class="btn" id="link-confirm">Связать эти товары</button>`;
     document.getElementById("link-confirm").addEventListener("click", async () => {
+      if (!matches()) return;
       box.textContent = "Сохраняем…";
       try {
         await api("/api/competitors/link/confirm", { method: "POST", body: { confirmation_token: data.confirmation_token } });
-        box.textContent = "Связь сохранена. Автоснижение выключено.";
-        await loadCompetitors();
-      } catch (error) { box.textContent = error.message; }
+        const message = "Связь сохранена. Автоснижение выключено.";
+        if (current()) box.textContent = message;
+        else if (box.isConnected) toast(message);
+        if (box.isConnected) await loadCompetitors();
+      } catch (error) {
+        if (current()) box.textContent = error.message;
+        else if (box.isConnected) toast(error.message);
+      }
     });
-  } catch (error) { box.textContent = error.message; }
+  } catch (error) {
+    if (matches()) box.textContent = error.message;
+  }
 }

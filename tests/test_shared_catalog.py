@@ -59,9 +59,14 @@ class SharedCatalogTests(CatalogApiCase):
         await self.request(OWNER, SOURCE, 204, {**ENABLE, "price_minor": 12345})
         self.assertEqual(self.db.migrate(), [])
         for tid in (A, B):
-            self.assertEqual(await self.request(tid, PRICES), {"mock": True, "notice": notice, "items": [
-                {"mock": True, "source": "mock-a", "product": "demo-60",
-                 "currency": "TEST", "price_minor": 12345}]})
+            rows = (await self.request(tid, PRICES))["items"]
+            self.assertEqual([(r["source"], r["sku"], r["price_minor"]) for r in rows],
+                             [("mock-a", "a60", 12345), ("mock-a", "a120", 110)])
+            for row in rows:
+                self.assertEqual(set(row), {"mock", "source", "provider", "sku", "product",
+                                            "currency", "price_minor", "expires_at"})
+                self.assertEqual(row["currency"], "TEST")
+                self.assertTrue(row["mock"])
         await self.request(OWNER, SOURCE, 204, {"mock": True, "enabled": False})
         self.assertEqual(await self.request(B, PRICES), empty)
         self.assertEqual(self.repo.get_plugin_connection(uid, "demo"), original)

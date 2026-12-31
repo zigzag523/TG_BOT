@@ -62,7 +62,7 @@ def register_auto_demo(app, config, service, identity, check_write_origin, json_
                                   "daily_minor", "daily_count"), ("source", "fallback", "net_bps"))
                     if data["enabled"] is not True or data["consent"] is not True:
                         raise PermissionError("consent_required")
-                    await demo.configure(ctx, client, data["item_id"], make_rule(data), consent=True)
+                    await demo.configure(ctx, client, data["item_id"], make_rule(data, demo.offers()), consent=True)
             else:
                 fields(data, ("item_id",))
             item = fixture(data["item_id"])

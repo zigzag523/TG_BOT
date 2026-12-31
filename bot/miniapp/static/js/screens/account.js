@@ -334,9 +334,9 @@ export async function loadSellerAccount() {
     const data = await api("/api/seller/account");
     if (!current()) return; const account = data.account || {}; const balance = data.balance || account.balance || {};
     const flags = [
-      ["Блокировка", account.is_blocked === true ? "Обнаружена" : account.is_blocked === false ? "Нет" : "Неизвестно", account.is_blocked === true ? "bad" : "good"],
-      ["Замороженный баланс", account.has_frozen_balance === true ? "Есть" : account.has_frozen_balance === false ? "Нет" : "Неизвестно", account.has_frozen_balance === true ? "warn" : "good"],
-      ["Может продавать", account.can_publish_items === true ? "Да" : account.can_publish_items === false ? "Нет" : "Неизвестно", account.can_publish_items === false ? "bad" : "good"],
+      ["Блокировка", account.is_blocked === true ? "Обнаружена" : account.is_blocked === false ? "Нет" : "Неизвестно", account.is_blocked === true ? "bad" : account.is_blocked === false ? "good" : ""],
+      ["Замороженный баланс", account.has_frozen_balance === true ? "Есть" : account.has_frozen_balance === false ? "Нет" : "Неизвестно", account.has_frozen_balance === true ? "warn" : account.has_frozen_balance === false ? "good" : ""],
+      ["Может продавать", account.can_publish_items === true ? "Да" : account.can_publish_items === false ? "Нет" : "Неизвестно", account.can_publish_items === false ? "bad" : account.can_publish_items === true ? "good" : ""],
       ["Телефон", account.phone_linked === true ? "Привязан · номер скрыт" : "Привязка неизвестна", ""],
       ["Телефон подтверждён", account.has_confirmed_phone_number === true ? "Да" : account.has_confirmed_phone_number === false ? "Нет" : "Неизвестно", ""],
     ];

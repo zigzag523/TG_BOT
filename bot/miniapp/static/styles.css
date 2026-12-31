@@ -2534,3 +2534,52 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
 #provider-advanced-filters[open] { padding-bottom: 10px; }
 #provider-advanced-filters > summary { min-height: 44px; }
 .procurement-row.compare-offer-best { border-left: 3px solid var(--green); }
+
+/* Procurement disclosures and TEST actions share the same mobile touch area. */
+.supplier-nav .comparison-diagnostics { padding: 0 10px; margin-top: 8px; }
+.supplier-nav .comparison-diagnostics[open] { padding-bottom: 10px; }
+.supplier-nav summary {
+  min-height: 44px; padding-block: 5px; color: var(--accent-strong);
+  font-size: var(--text-md); font-weight: var(--weight-medium);
+}
+.supplier-nav summary::after {
+  content: ""; flex: 0 0 7px; height: 7px; margin: 0 5px 3px auto;
+  border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(45deg);
+}
+.supplier-nav details[open] > summary::after { transform: rotate(225deg); margin-bottom: -3px; }
+.supplier-nav .compare-offer-meta, .supplier-nav .compare-offer-sub,
+.supplier-nav .compare-offer-details { font-size: 13px; }
+.supplier-nav .compare-offer-top strong { font-size: var(--text-md); }
+.supplier-nav .compare-offer-price { font-size: var(--text-lg); }
+.supplier-nav .compare-offer-best { background: var(--green-soft); padding-bottom: 0; }
+.supplier-nav .compare-offer-best .compare-offer-price { color: var(--green-ink); }
+.supplier-nav .procurement-more { margin-top: 4px; }
+.supplier-nav .comparison-card { padding-block: 7px 0; }
+#supplier-orders .procurement-row { padding-bottom: 0; }
+.supplier-nav .procurement-more > summary { font-weight: var(--weight-bold); }
+.supplier-nav :is(summary, button, input, select, article, [data-quote], [data-manual-state], [role="status"]) {
+  scroll-margin-block: calc(72px + env(safe-area-inset-top)) calc(104px + env(safe-area-inset-bottom));
+}
+.supplier-nav .btn[hidden] { display: none; }
+#procurement-test, #supplier-orders { overflow-wrap: anywhere; }
+#procurement-test .btn, #supplier-orders .btn { width: 100%; margin-top: 8px; white-space: normal; }
+#procurement-test .bulk-form { margin: 8px 0 0; gap: 8px; }
+#procurement-test .bulk-form .btn { margin-top: 0; }
+#procurement-test h3, #procurement-test p, #procurement-test [role="status"]:not(:empty) { margin-block: 8px; }
+#procurement-test .muted, #procurement-test .field-label { font-size: 13px; }
+#procurement-test form.bulk-form { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+#procurement-test form > :not(.procurement-half) { grid-column: 1 / -1; }
+#procurement-test .procurement-half { align-content: end; }
+#procurement-test .field { width: 100%; padding-inline: 8px; }
+#procurement-test fieldset { min-width: 0; margin: 0; padding: 4px 8px; border: 1px solid var(--stroke); border-radius: var(--radius-sm); }
+#procurement-test legend { font-size: 13px; color: var(--muted); }
+#procurement-test .procurement-choice {
+  display: flex; align-items: center; min-height: 44px; color: var(--text); font-size: 13px; cursor: pointer;
+}
+.procurement-choice input { margin: 0; accent-color: var(--studio-primary); }
+.procurement-choice strong { margin-left: auto; font-variant-numeric: tabular-nums; }
+.procurement-total { background: var(--surface-raised); border-radius: var(--radius-sm); margin: 6px 0; padding: 8px 10px; }
+.procurement-total strong { display: block; font-size: var(--text-lg); font-variant-numeric: tabular-nums; }
+.procurement-notice, [data-manual-state]:not(:empty) {
+  color: var(--amber-ink); background: var(--amber-soft); border-radius: var(--radius-sm); margin-top: 8px; padding: 8px;
+}
