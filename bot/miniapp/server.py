@@ -388,6 +388,10 @@ def create_app(config: Config, service) -> web.Application:
 
     @web.middleware
     async def security_middleware(request: web.Request, handler):
+        if not config.mock_mode and request.path in {
+                "/api/procurement/mock/preview", "/api/procurement/mock/execute",
+                "/api/procurement/mock/status", "/api/procurement/mock/reconcile"}:
+            return web.Response(status=404)
         request[IDENTITY_KEY] = None
         response: web.StreamResponse
         if request.path.startswith("/api/"):
@@ -2812,6 +2816,42 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/actions/price", price_set)
     app.router.add_post("/api/actions/relist/preview", relist_preview)
     app.router.add_post("/api/actions/relist/run", relist_start)
+    if config.mock_mode:
+        from modules.procurement_preview import preview
+        from playerok.mock_procurement import MockProcurement
+        from playerok.manual_procurement import Conflict, manual_request, verified_client
+
+        async def procurement_preview(request: web.Request) -> web.Response:
+            check_write_origin(request)
+            body = await json_body(request, max_bytes=1024)
+            ctx = service.perms.authorize(identity(request).telegram_id, Feature.PLUGINS)
+            data = preview(ctx, body, int(service.perms.repo.clock().timestamp()))
+            if data["recommended"] and getattr(service, "connections", None):
+                try:
+                    client = verified_client(service, ctx)
+                    await MockProcurement(service.perms, service.connections, {}).balance(ctx, client)
+                except (AccessDenied, PermissionError):
+                    pass
+                else:
+                    data["can_submit"] = True
+            return web.json_response(data)
+
+        async def procurement_manual(request: web.Request) -> web.Response:
+            check_write_origin(request)
+            body = await json_body(request, max_bytes=1024)
+            ctx = service.perms.authorize(identity(request).telegram_id, Feature.PLUGINS)
+            try:
+                data = await manual_request(service, ctx, body, request.match_info["action"])
+            except Conflict as error:
+                return web.json_response({"error": "manual_conflict", "message": str(error)}, status=409)
+            except LookupError:
+                raise web.HTTPNotFound() from None
+            return web.json_response(data)
+
+        app.router.add_post("/api/procurement/mock/{action:execute|status|reconcile}", procurement_manual)
+
+        app.router.add_post("/api/procurement/mock/preview", procurement_preview)
+
     app.router.add_post("/api/actions/recreate/preview", recreate_preview)
     app.router.add_post("/api/actions/recreate/confirm", recreate_confirm)
     app.router.add_post("/api/actions/recreate/cancel", recreate_cancel)

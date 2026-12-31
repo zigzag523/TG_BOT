@@ -99,6 +99,8 @@ class MockProcurement:
 
     async def reconcile(self, ctx, client, deal: str) -> str:
         """Only status for the persisted supplier and attempt, even after a restart."""
+        if not identifier(deal):
+            return "ignored"
         order = await asyncio.to_thread(self._run, ctx, client, SandboxStore.order, deal)
         if not order or order["result"] != "UNKNOWN":
             return "ignored"
