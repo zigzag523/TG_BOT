@@ -139,6 +139,9 @@ test("inbox eliminates duplicate cursors and overlapping chat IDs",async()=>{
 test("listing wizard discards old category responses and downloads without asking for secrets",async()=>{
  setup();core.state.bootstrap.dashboard.features=["items_list","excel_import_listing"];
  items.renderItems();
+ assert.ok(core.view.innerHTML.indexOf('id="items-results"') < core.view.innerHTML.indexOf('class="panel section-spaced studio-import"'));
+ assert.match(core.view.innerHTML,/Поиск по всему сохранённому каталогу/);
+ assert.match(core.view.innerHTML,/Правила Playerok запрещают автоматическое создание и удаление карточек/);
  resolve("/api/items?status=ALL&page=1",{items:[],page:1});
  resolve("/api/items/organization",{folders:[]});
  await new Promise(r=>setTimeout(r,0));
@@ -305,9 +308,10 @@ test("tools entry keeps legacy deadline panel and loads observed worklist only o
   setup();core.state.bootstrap=worklistDashboard(1);
   toolsScreen.renderTools();
   assert.match(core.view.innerHTML,/В исторических данных источник времени оплаты не всегда подтверждён/);
-  assert.match(core.view.innerHTML,/Локальная очередь PAID\/SENT/);
+  assert.match(core.view.innerHTML,/Сохранённые заказы/);
   assert.deepEqual(pending.map(x=>x.path),["/api/seller-tools/deadlines"]);
   assert.match(core.view.innerHTML,/<details class="section-spaced" open>/);
+  assert.ok(core.view.innerHTML.indexOf('id="observed-worklist-load"') < core.view.innerHTML.indexOf('id="deadlines-content"'));
   assert.match(core.view.innerHTML,/<details class="panel studio-other-actions" id="tools-advanced">/);
   const heatmap=byId("tools-heatmap-details"), reviews=byId("tools-reviews-details");
   heatmap.open=true; heatmap.dispatchEvent(new Event("toggle"));
