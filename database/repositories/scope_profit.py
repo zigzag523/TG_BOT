@@ -13,6 +13,22 @@ from .support import DealCostScopeChanged, DealNotFound, redact
 class ScopeProfitMixin:
     """Прибыль, себестоимость и кеш каталога."""
 
+    def sku_period_rows(self, start: str, end: str, limit: int) -> list[dict]:
+        """Bounded exact-store slice for local item economics. Never aggregate NULL scope."""
+        if self.connection_id is None:
+            raise PermissionError("Выберите подтверждённый магазин.")
+        if type(limit) is not int or not 1 <= limit <= 10001:
+            raise ValueError("invalid_sku_limit")
+        with self._db.tx(write=False) as c:
+            return [dict(row) for row in c.execute(
+                "SELECT d.item_id,d.item_name,d.success_at,d.refund_at,d.price,d.transaction_fee,"
+                "d.amount_basis,p.cost_price FROM deals d LEFT JOIN profit_records p "
+                "ON p.user_id=d.user_id AND p.deal_id=d.id "
+                "WHERE d.user_id=? AND d.connection_id=? AND "
+                "((d.success_at>=? AND d.success_at<?) OR (d.refund_at>=? AND d.refund_at<?)) "
+                "ORDER BY d.id DESC LIMIT ?",
+                (self.user_id, self.connection_id, start, end, start, end, limit))]
+
     def _manual_cost_binding(self, c, actor: int, role: str | None, plan: str, service_owner: bool) -> dict:
         """Exact seller, actor and current store; no all-stores wildcard for writes."""
         owner = c.execute("SELECT id AS user_id,telegram_id FROM users WHERE id=? AND status='active'",

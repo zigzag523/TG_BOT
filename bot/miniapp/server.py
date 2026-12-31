@@ -892,6 +892,21 @@ def create_app(config: Config, service) -> web.Application:
             raise ValueError("invalid_period")
         return web.json_response(await service.miniapp_financials(current.telegram_id, days))
 
+    async def sku_economics(request: web.Request) -> web.Response:
+        actor = identity(request)
+        if set(request.query) - {"days", "connection_id", "compare"} or any(
+                len(request.query.getall(key, [])) != 1 for key in request.query):
+            raise ValueError("invalid_sku_query")
+        try:
+            days = int(request.query.get("days", "30"))
+            connection_id = int(request.query.get("connection_id", "0"))
+        except (TypeError, ValueError):
+            raise ValueError("invalid_sku_query") from None
+        compare = request.query.get("compare", "0")
+        if compare not in ("0", "1"):
+            raise ValueError("invalid_sku_query")
+        return web.json_response(await service.miniapp_sku_economics(actor.telegram_id, days, connection_id, compare=compare == "1"))
+
     async def account_analytics(request: web.Request) -> web.Response:
         current = identity(request)
         try:
@@ -2416,6 +2431,16 @@ def create_app(config: Config, service) -> web.Application:
             raise ValueError("invalid_test_notification_payload")
         return web.json_response(await service.miniapp_send_test_notification(current.telegram_id))
 
+    async def support_snapshot(request: web.Request) -> web.Response:
+        actor = identity(request)
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id", [])) != 1:
+            raise ValueError("invalid_support_query")
+        try:
+            connection_id = int(request.query["connection_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_support_query") from None
+        return web.json_response(await service.miniapp_support_snapshot(actor.telegram_id, connection_id))
+
     async def diagnostics(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(await service.miniapp_diagnostics(current.telegram_id))
@@ -2485,6 +2510,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/bootstrap", bootstrap)
     app.router.add_get("/api/operations", operations)
     app.router.add_get("/api/diagnostics", diagnostics)
+    app.router.add_get("/api/diagnostics/support", support_snapshot)
     app.router.add_post("/api/diagnostics/connection", connection_diagnostic)
     app.router.add_get("/api/notifications", notifications)
     app.router.add_post("/api/notifications", notifications_update)
@@ -2506,6 +2532,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/analytics", analytics)
     app.router.add_post("/api/analytics/jobs", analytics_start)
     app.router.add_get("/api/finance", finance)
+    app.router.add_get("/api/finance/sku", sku_economics)
     app.router.add_get("/api/analytics/accounts", account_analytics)
     app.router.add_get("/api/items/{item_id}/review", card_review)
     app.router.add_get("/api/items/{item_id}/testimonial-stats", item_testimonial_stats)

@@ -49,7 +49,7 @@ globalThis.window = {
   matchMedia: () => ({ matches: true }), setTimeout, clearTimeout,
 };
 const studio = await import("../../bot/miniapp/static/js/studio.js?v=147");
-const home = await import("../../bot/miniapp/static/js/screens/home.js?v=147");
+const home = await import("../../bot/miniapp/static/js/screens/home.js?v=149");
 const core = await import("../../bot/miniapp/static/js/core.js?v=144");
 
 test("theme toggles locally and updates Telegram chrome; no secret state", () => {
@@ -239,4 +239,30 @@ test("dynamic select observer refreshes server-loaded options and disabled state
     refresh();
     assert.equal(select.after,trigger);
   } finally { delete globalThis.MutationObserver; }
+});
+
+test("coverage labels old and incomplete metadata without exposing payloads", () => {
+  const html = home.renderDataCoverage([
+    { domain: "catalog", basis: "last_full_catalog_scan", status: "unknown", last_success: "2026-12-30T00:00:00Z" },
+    { domain: "wallet", basis: "first_wallet_page", status: "partial", error: "rate_limited" },
+    { domain: "constructor", status: "fresh", error: "<script>never</script>" },
+  ]);
+  assert.match(html, /Актуальность данных/);
+  assert.match(html, /Полнота не подтверждена/);
+  assert.match(html, /Только первая страница/);
+  assert.match(html, /Лимит запросов/);
+  assert.doesNotMatch(html, /<script>|constructor/);
+  assert.equal(home.renderDataCoverage([]), "");
+});
+
+test("data coverage works on WebViews without Object.hasOwn", () => {
+  const original = Object.hasOwn;
+  try {
+    Object.hasOwn = undefined;
+    const html = home.renderDataCoverage([{domain:"catalog", status:"unknown", basis:"last_full_catalog_scan"}]);
+    assert.match(html,/Полнота не подтверждена/);
+    assert.equal(home.renderDataCoverage([{domain:"constructor", status:"fresh"}]),"");
+  } finally {
+    Object.hasOwn = original;
+  }
 });

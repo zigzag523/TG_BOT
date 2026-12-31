@@ -37,6 +37,37 @@ function onboardingChecklist(data) {
     </section>`;
 }
 
+export async function loadSupportSnapshot(container, connection) {
+  if (!container || !Number.isInteger(connection) || connection <= 0) return;
+  const current = beginRead(container);
+  container.textContent = "Формируем локальный пакет без секретов…";
+  try {
+    const data = await api(`/api/diagnostics/support?connection_id=${connection}`);
+    if (!current()) return;
+    if (data.connection_id !== connection || data.schema !== 1 || typeof data.text !== "string") {
+      container.textContent = "Не удалось подтвердить область пакета. Повторите запрос.";
+      return;
+    }
+    container.innerHTML = '<label class="muted">Проверьте текст перед передачей поддержке<textarea readonly rows="9" class="field" data-support-preview></textarea></label><button type="button" class="btn btn-quiet" data-support-copy>Скопировать</button><div data-support-copy-status aria-live="polite" class="muted"></div>';
+    const field = container.querySelector("[data-support-preview]");
+    field.value = data.text;
+    const copy = container.querySelector("[data-support-copy]");
+    copy.addEventListener("click", async () => {
+      if (!current()) return;
+      const note = container.querySelector("[data-support-copy-status]");
+      try {
+        await window.navigator.clipboard.writeText(field.value);
+        if (current()) note.textContent = "Скопировано. Передайте текст поддержке вручную.";
+      } catch {
+        field.focus(); field.select();
+        if (current()) note.textContent = "Текст выделен. Скопируйте его вручную.";
+      }
+    });
+  } catch (error) {
+    if (current()) container.textContent = error.message || "Не удалось сформировать пакет.";
+  }
+}
+
 export function renderAccount() {
   const data = state.bootstrap.dashboard;
   const user = state.bootstrap.user;
@@ -80,13 +111,18 @@ export function renderAccount() {
     <div class="section-head"><div class="section-title">Центр уведомлений</div><div class="section-note">Продажи · сообщения · инциденты · дайджест</div></div>
     <section class="panel"><div id="notification-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем настройки уведомлений…</div></div></section>
     <div class="section-head"><div class="section-title">Диагностика</div><div class="section-note">Без торговых изменений</div></div>
-    <section class="panel"><div id="account-diagnostics"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Проверяем локальное состояние…</div></div></section>`;
+    <section class="panel"><div id="account-diagnostics"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Проверяем локальное состояние…</div></div></section>
+    ${data.support_snapshot_available === true ? '<section class="panel"><details><summary class="section-title">Пакет для поддержки</summary><p class="muted">Только владельцу: сохранённые категории состояния без ключей, реквизитов и сырых журналов. Никуда не отправляется автоматически.</p><button id="support-snapshot-load" type="button" class="btn btn-quiet">Подготовить пакет</button><div id="support-snapshot-content"></div></details></section>' : ""}`;
   const onboardingOverview = document.getElementById("onboarding-overview");
   onboardingOverview?.addEventListener("click", () => {
     if (onboardingOverview.isConnected && state.bootstrap?.dashboard === data) runAppAction("navigate", "home");
   });
   bindLowDataToggle(document.getElementById("low-data-toggle"));
   bindConnectionSwitch();
+  document.getElementById("support-snapshot-load")?.addEventListener("click", () => {
+    const store = state.bootstrap?.dashboard?.connections?.find(row => row.active);
+    loadSupportSnapshot(document.getElementById("support-snapshot-content"), store?.id);
+  });
   document.getElementById("save-key").addEventListener("click", async event => {
     const field = document.getElementById("playerok-key");
     const target = document.getElementById("key-target").value;
