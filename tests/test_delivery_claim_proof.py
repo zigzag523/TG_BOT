@@ -28,7 +28,10 @@ class DeliveryProofTests(StockFixture):
         self.now += timedelta(minutes=11)
         repo = Repository(Database(self.db.path), clock=lambda: self.now)
         ctx = replace(self.ctx, scope=repo.scope(self.uid, self.cid))
-        return asyncio.run(CustomerDelivery(self.store, repo, perms=PermissionService(repo, self.config), manager=self.delivery_manager(repo)).recover(ctx, self.client))
+        manager = self.delivery_manager(repo)
+        self.cache_delivery_client(manager, ctx, self.client)
+        service = CustomerDelivery(self.store, repo, perms=PermissionService(repo, self.config), manager=manager)
+        return asyncio.run(service.recover(ctx, self.client))
 
     def assert_held(self):
         row = self.current()
@@ -50,6 +53,148 @@ class DeliveryProofTests(StockFixture):
         self.assertEqual(self.restart()["sent"], 0)
         self.client.send_message.assert_awaited_once_with("chat", "synthetic-pool")
         self.assertEqual(self.current()["attempts"], 2)
+
+    def fail_before_send(self):
+        did, _ = self.reserve("order")
+        self.repo.finish_customer_delivery(did, self.uid, "failed", "interrupted_before_send", connection_id=self.cid)
+        return did
+
+    def assert_restart_held(self):
+        before = self.current()
+        with patch.object(self.store, "get") as read:
+            self.assertEqual(self.restart(), {"interrupted": 0, "sent": 0})
+            read.assert_not_called()
+        self.client.get_deal.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+        self.assertEqual(self.current(), before)
+        self.assertIsNone(self.repo.claim_customer_delivery(before["id"], self.uid, connection_id=self.cid))
+
+    def test_new_handle_cannot_infer_missing_fresh_deal_or_chat(self):
+        for field in ("id", "chat_id"):
+            with self.subTest(field=field):
+                self.client.get_deal.return_value = {**self.deal, field: None}
+                self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "stale")
+                self.assertIsNone(self.current())
+        self.client.send_message.assert_not_awaited()
+
+    def test_owner_does_not_recover_or_create_attempt_for_operator_pending(self):
+        invite = self.ctx.scope.team_member_add(771002, "operator")
+        self.accept_team_invite(771002, self.uid)
+        operator = self.perms.authorize(771002, Feature.AUTO_DELIVERY).for_connection(self.cid)
+        self.repo.begin_customer_delivery(self.uid, "order", "item", "chat", self.ref, "*", self.cid,
+                                          actor_telegram_id=operator.telegram_id)
+        self.assertTrue(self.ctx.scope.team_member_remove(invite["id"]))
+        with patch.object(self.repo, "claim_customer_delivery") as claim, \
+             patch.object(type(self.ctx.scope), "operation_attempt_begin") as audit:
+            self.assertEqual(self.restart(), {"interrupted": 0, "sent": 0})
+            claim.assert_not_called()
+            audit.assert_not_called()
+        self.assertEqual(self.current()["status"], "pending")
+        self.client.get_deal.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+
+    def test_durable_pending_account_replaced(self):
+        self.reserve("order")
+        self.ctx.scope.set_connection_status(self.cid, "active", "replacement")
+        self.assert_restart_held()
+
+    def test_durable_failed_rekey(self):
+        self.add("fixture")
+        self.fail_before_send()
+        self.rekey()
+        self.assert_restart_held()
+        self.assertEqual(self.ctx.scope.customer_delivery_stock_summary()[0]["reserved"], 1)
+
+    def test_durable_sent_rekey_is_not_current_evidence(self):
+        did, _ = self.reserve("order")
+        self.repo.finish_customer_delivery(did, self.uid, "sent", connection_id=self.cid)
+        self.rekey()
+        self.cache_delivery_client(self.delivery.manager, self.ctx, self.client)
+        self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
+        self.assertEqual(self.current()["status"], "sent")
+        self.client.send_message.assert_not_awaited()
+
+    def test_durable_failed_revoked_before_retry(self):
+        self.fail_before_send()
+        self.revoke_feature()
+        with patch.object(self.repo, "claim_customer_delivery") as claim:
+            self.assertEqual(asyncio.run(self.delivery.retry_failed(self.ctx, self.client)), 0)
+            claim.assert_not_called()
+        self.client.get_deal.assert_not_awaited()
+        self.assertEqual(self.current()["attempts"], 0)
+
+    def test_durable_failed_replaced_client(self):
+        self.fail_before_send()
+        self.cache_delivery_client(self.delivery.manager, self.ctx, AsyncMock())
+        self.assertEqual(asyncio.run(self.delivery.retry_failed(self.ctx, self.client)), 0)
+        self.client.get_deal.assert_not_awaited()
+        self.assertEqual(self.current()["attempts"], 0)
+
+    def test_durable_failed_revoked_during_read(self):
+        self.fail_before_send()
+        async def revoke(_):
+            self.revoke_feature()
+            return self.deal
+        self.client.get_deal.side_effect = revoke
+        with patch.object(self.store, "get") as read:
+            self.assertEqual(asyncio.run(self.delivery.retry_failed(self.ctx, self.client)), 0)
+            read.assert_not_called()
+        self.client.send_message.assert_not_awaited()
+
+    def test_durable_failed_rekey_after_secret(self):
+        self.fail_before_send()
+        def rotate(*args):
+            self.rekey()
+            return "fixture"
+        with patch.object(self.store, "get", side_effect=rotate) as read:
+            self.assertEqual(asyncio.run(self.delivery.retry_failed(self.ctx, self.client)), 0)
+            read.assert_called_once()
+        self.client.send_message.assert_not_awaited()
+
+    def test_durable_retry_revoked_operator_cannot_run_as_owner(self):
+        invite = self.ctx.scope.team_member_add(771001, "operator")
+        self.accept_team_invite(771001, self.uid)
+        operator = self.perms.authorize(771001, Feature.AUTO_DELIVERY).for_connection(self.cid)
+        did, _ = self.repo.begin_customer_delivery(
+            self.uid, "order", "item", "chat", self.ref, "*", self.cid, actor_telegram_id=operator.telegram_id)
+        self.repo.finish_customer_delivery(did, self.uid, "failed", "interrupted_before_send", connection_id=self.cid)
+        self.assertTrue(self.ctx.scope.team_member_remove(invite["id"]))
+        for ctx in (operator, self.ctx):
+            self.assertEqual(asyncio.run(self.delivery.retry_failed(ctx, self.client)), 0)
+        self.assertEqual(self.current()["attempts"], 0)
+        self.client.get_deal.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+
+    def test_durable_reconnect_same_shop_does_not_rebind_proof(self):
+        self.fail_before_send()
+        self.ctx.scope.disable_connection_and_take_credentials_ref(self.cid)
+        self.cid = self.connect_test_account(A, "dummy-shop")
+        self.ctx = self.ctx.for_connection(self.cid)
+        self.assertEqual(self.current()["connection_id"], self.cid)
+        self.assert_restart_held()
+
+    def test_durable_proof_captured_only_on_insert_and_kept_out_of_dto(self):
+        did, _ = self.reserve("order")
+        before = self.rows("SELECT delivery_id,user_id,connection_id,playerok_deal_id,playerok_account_id,"
+                           "credentials_ref,actor_telegram_id FROM customer_delivery_bindings")
+        connection = self.ctx.scope.get_connection(self.cid)
+        self.assertEqual(before, [(did, self.uid, self.cid, "order", "dummy-shop", connection.credentials_ref, A)])
+        self.assertNotIn(connection.credentials_ref, str(self.current()))
+        self.rekey()
+        self.assertEqual(self.reserve("order"), (did, False))
+        self.assertEqual(self.rows("SELECT * FROM customer_delivery_bindings"), before)
+
+    def test_durable_same_deal_retry_in_nonselected_store(self):
+        self.fail_before_send()
+        other = self.connect_test_account(A, "alternate")
+        other_ctx = self.ctx.for_connection(other)
+        ref = self.store.put(self.uid, "other-template")
+        other_ctx.scope.set_customer_delivery_item("*", ref)
+        self.repo.begin_customer_delivery(self.uid, "order", "item", "chat", ref, "*", other)
+        self.assertTrue(self.ctx.scope.set_active_connection(other))
+        self.assertEqual(self.restart(), {"interrupted": 0, "sent": 1})
+        self.client.send_message.assert_awaited_once_with("chat", "dummy-template")
+        self.assertEqual(self.repo.get_customer_delivery(self.uid, "order", other)["attempts"], 0)
 
     def test_static_pending_with_exact_template(self):
         self.reserve("order")
@@ -120,10 +265,10 @@ class DeliveryProofTests(StockFixture):
         before = self.current()
         claim = self.repo.claim_customer_delivery
 
-        def invalidate(*args):
+        def invalidate(*args, **kwargs):
             with self.db.tx() as c:
                 c.execute("UPDATE customer_delivery_stock_items SET history_id=NULL")
-            return claim(*args)
+            return claim(*args, **kwargs)
 
         with patch.object(self.repo, "claim_customer_delivery", side_effect=invalidate) as called:
             self.assertEqual(asyncio.run(self.delivery.retry_failed(self.ctx, self.client)), 0)

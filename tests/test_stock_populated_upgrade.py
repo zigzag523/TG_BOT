@@ -71,6 +71,11 @@ class TestPopulatedUpgrade(StockFixture):
             self.assertEqual(self.db.migrate(), [name])
             self.assertEqual(self.db.migrate(), [])
             self.assertEqual(self.snapshot(self.db), before)
+        # Exercise current recovery code only after the later additive migrations.
+        for source in sorted(MIGRATIONS_DIR.glob("*.sql")):
+            if "061" <= source.name[:3] <= "064":
+                (self.staged / source.name).write_bytes(source.read_bytes())
+        self.db.migrate()
         self.restored = Database(self.db.backup(self.staged / "after.db"))
         self.assertEqual(self.restored.migrate(), [])
         self.assertEqual(self.snapshot(self.restored), before)
@@ -162,3 +167,50 @@ class TestPopulatedUpgrade(StockFixture):
 
     def test_unverified_legacy_pending_must_not_auto_deliver(self):
         self.check_unverified_reservation("pending", 0)
+
+
+class TestDeliveryBindingUpgrade(StockFixture):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.staged = Path(folder.name)
+        for source in MIGRATIONS_DIR.glob("*.sql"):
+            if source.name[:3] <= "063":
+                (self.staged / source.name).write_bytes(source.read_bytes())
+        self.enterContext(patch("database.engine.MIGRATIONS_DIR", self.staged))
+        super().setUp()
+
+    def test_063_to_064_never_guesses_original_binding(self):
+        with self.db.tx() as c:
+            for status in ("pending", "failed", "sent", "unknown", "sending"):
+                c.execute(
+                    "INSERT INTO customer_deliveries(user_id,connection_id,playerok_deal_id,item_id,chat_id,"
+                    "secret_ref,status,error,created_at,updated_at,sent_at) VALUES(?,?,?,'item','chat',?,?,?,?,?,?)",
+                    (self.uid, self.cid, status, self.ref, status,
+                     "interrupted_before_send" if status == "failed" else "", self.repo.now_iso(),
+                     self.repo.now_iso(), self.repo.now_iso() if status == "sent" else None))
+        before = self.rows("SELECT * FROM customer_deliveries ORDER BY id")
+        source = MIGRATIONS_DIR / "064_customer_delivery_bindings.sql"
+        (self.staged / source.name).write_bytes(source.read_bytes())
+        self.assertEqual(self.db.migrate(), [source.stem])
+        self.assertEqual(self.db.migrate(), [])
+        self.assertEqual(self.db.integrity_problems(), [])
+        self.assertEqual(self.rows("SELECT * FROM customer_deliveries ORDER BY id"), before)
+        self.assertEqual(self.rows("SELECT b.playerok_account_id,b.credentials_ref FROM customer_deliveries d "
+                                   "LEFT JOIN customer_delivery_bindings b ON b.delivery_id=d.id"), [(None, None)] * 5)
+        self.now += timedelta(minutes=11)
+        client = AsyncMock()
+        self.cache_delivery_client(self.delivery.manager, self.ctx, client)
+        with patch.object(self.store, "get") as read:
+            self.assertEqual(asyncio.run(self.delivery.recover(self.ctx, client)), {"interrupted": 1, "sent": 0})
+            for status in ("pending", "failed", "sent"):
+                row = self.repo.get_customer_delivery(self.uid, status, self.cid)
+                self.assertEqual(row["status"], status)
+                self.assertIsNone(self.repo.claim_customer_delivery(row["id"], self.uid, connection_id=self.cid))
+                deal = dict(id=status, direction="OUT", status="PAID", item_id="item", chat_id="chat")
+                self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, client, deal)), "needs_review")
+            read.assert_not_called()
+        self.assertEqual(self.repo.get_customer_delivery(self.uid, "sending", self.cid)["status"], "unknown")
+        self.assertEqual(self.rows("SELECT count(*) FROM customer_delivery_bindings"), [(0,)])
+        client.get_deal.assert_not_awaited()
+        client.send_message.assert_not_awaited()

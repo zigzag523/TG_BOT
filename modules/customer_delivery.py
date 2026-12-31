@@ -332,6 +332,8 @@ class CustomerDelivery:
             live = self.perms.authorize(ctx.telegram_id, Feature.AUTO_DELIVERY, audit=False)
         except AccessDenied:
             return None
+        if ctx.scope.connection_id is None or ctx.scope.user_id != ctx.user_id:
+            return None
         if (live.user_id, live.telegram_id, live.team_role) != (ctx.user_id, ctx.telegram_id, ctx.team_role):
             return None
         # A background store need not be the one currently selected in the UI.
@@ -344,6 +346,11 @@ class CustomerDelivery:
         if not account or account.strip() != account or not ref or ref.strip() != ref:
             return None
         return store if self._cached(bound, store, client) else None
+
+    def _binding_current(self, ctx: UserContext, client: PlayerokWritePort, binding: Connection) -> bool:
+        live = self._delivery_binding(ctx, client)
+        return (live is not None and live.id == binding.id and live.playerok_account_id == binding.playerok_account_id
+                and live.credentials_ref == binding.credentials_ref)
 
     async def handle(self, ctx: UserContext, client: PlayerokWritePort, deal: dict[str, Any]) -> str:
         self._require(ctx)
@@ -361,20 +368,24 @@ class CustomerDelivery:
         if binding is None:
             return "needs_review"
 
-        def current_binding() -> bool:
-            live = self._delivery_binding(ctx, client)
-            return (live is not None and live.playerok_account_id == binding.playerok_account_id
-                    and live.credentials_ref == binding.credentials_ref)
+        current_binding = partial(self._binding_current, ctx, client, binding)
 
-        def duplicate_status(row: dict | None) -> str:
-            # A new event cannot authorize resuming a row with no durable account proof.
-            if row and row.get("status") in ("sent", "sending", "unknown", "abandoned"):
+        async def verified_result() -> str:
+            proven = await asyncio.to_thread(
+                self.repo.customer_delivery_sent_current, ctx.user_id, binding.id, deal_id,
+                item_id, chat_id, guard=current_binding)
+            return "sent" if proven and self._cached(ctx, binding, client) else "needs_review"
+
+        async def duplicate_status(row: dict | None) -> str:
+            if row and row.get("status") == "sent":
+                return await verified_result()
+            if row and row.get("status") in ("sending", "unknown", "abandoned"):
                 return str(row["status"])
             return "needs_review"
 
         prior = await asyncio.to_thread(self.repo.get_customer_delivery, ctx.user_id, deal_id, binding.id)
         if prior is not None:
-            return duplicate_status(prior)
+            return await duplicate_status(prior)
 
         details = deal
         if not deal.get("item_name"):
@@ -397,16 +408,16 @@ class CustomerDelivery:
             return "needs_review"
         if requires_manual_delivery(fresh):
             return "needs_review"
-        if ((fresh.get("id") and str(fresh["id"]) != deal_id)
+        if (str(fresh.get("id") or "") != deal_id
                 or fresh.get("direction") != "OUT" or fresh.get("status") not in ("PAID", "SENT")
                 or str(fresh.get("item_id") or "") != item_id
-                or (fresh.get("chat_id") and str(fresh["chat_id"]) != chat_id)):
+                or str(fresh.get("chat_id") or "") != chat_id):
             return "stale"
         try:
             delivery_id, created = await asyncio.to_thread(
                 self.repo.begin_customer_delivery, ctx.user_id, deal_id, item_id, chat_id, template["secret_ref"],
                 stock_key, connection_id=ctx.scope.connection_id, require_current_template=True,
-                guard=current_binding)
+                guard=current_binding, actor_telegram_id=ctx.telegram_id)
         except DeliveryBindingChanged:
             return "needs_review"
         except DeliveryTemplateChanged:
@@ -419,14 +430,15 @@ class CustomerDelivery:
             return "no_stock"
         if not created:  # A concurrent worker reserved it after the initial lookup.
             current = await asyncio.to_thread(self.repo.get_customer_delivery, ctx.user_id, deal_id, binding.id)
-            return duplicate_status(current if current and current["id"] == delivery_id else None)
+            return await duplicate_status(current if current and current["id"] == delivery_id else None)
         if template.get("stock_mode") == "pool":
             await self._after_consume(ctx, stock_key)
         record = await asyncio.to_thread(self.repo.claim_customer_delivery, delivery_id, ctx.user_id,
-                                         MAX_ATTEMPTS, ctx.scope.connection_id, guard=current_binding, new_only=True)
+                                         MAX_ATTEMPTS, ctx.scope.connection_id, guard=current_binding, new_only=True,
+                                         actor_telegram_id=ctx.telegram_id)
         if record is None:
             current = await asyncio.to_thread(self.repo.get_customer_delivery, ctx.user_id, deal_id, binding.id)
-            return duplicate_status(current if current and current["id"] == delivery_id else None)
+            return await duplicate_status(current if current and current["id"] == delivery_id else None)
         if (record["item_id"] != item_id or record["chat_id"] != chat_id
                 or record["playerok_deal_id"] != deal_id or record["claim_account"] != binding.playerok_account_id
                 or not await asyncio.to_thread(self.repo.customer_delivery_claim_current, record, guard=current_binding)):
@@ -452,7 +464,7 @@ class CustomerDelivery:
         if not await self._finish_send(ctx, record, "sent"):
             return "unknown"
         await asyncio.to_thread(ctx.scope.log, "customer_delivery", "ok", f"deal={deal_id};item={item_id}")
-        return "sent"
+        return await verified_result()
 
     async def _after_consume(self, ctx: UserContext, item_id: str, *, expected_ref: str | None = None) -> None:
         template = await asyncio.to_thread(ctx.scope.get_customer_delivery_item, item_id)
@@ -501,23 +513,49 @@ class CustomerDelivery:
         """После рестарта переводит прерванные отправки в unknown и повторяет только failed."""
         self._require(ctx)
         cutoff = iso(self.repo.clock() if force_stale else self.repo.clock() - timedelta(minutes=10))
-        interrupted = await asyncio.to_thread(ctx.scope.recover_stale_customer_sending, cutoff)
-        sent = await self.retry_failed(ctx, client)
+        if ctx.scope.connection_id is None or ctx.scope.user_id != ctx.user_id:
+            return {"interrupted": 0, "sent": 0}
+        ctx = ctx.for_connection(ctx.scope.connection_id)
+        binding = await asyncio.to_thread(self._delivery_binding, ctx, client)
+        # Interrupted sends remain unknown even when the cache was lost.
+        interrupted = await asyncio.to_thread(
+            ctx.scope.recover_stale_customer_sending, cutoff,
+            guard=lambda: binding is not None and self._binding_current(ctx, client, binding),
+            actor_telegram_id=ctx.telegram_id)
+        sent = await self.retry_failed(ctx, client) if binding is not None else 0
         return {"interrupted": interrupted, "sent": sent}
 
     async def retry_failed(self, ctx: UserContext, client: PlayerokWritePort) -> int:
         """Повторяет лишь failed после новой проверки сделки; unknown никогда не отправляет."""
         self._require(ctx)
+        if ctx.scope.connection_id is None or ctx.scope.user_id != ctx.user_id:
+            return 0
+        ctx = ctx.for_connection(ctx.scope.connection_id)
+        binding = await asyncio.to_thread(self._delivery_binding, ctx, client)
+        if binding is None:
+            return 0
+        guard = partial(self._binding_current, ctx, client, binding)
         ids = await asyncio.to_thread(self.repo.due_customer_deliveries, ctx.user_id, MAX_ATTEMPTS,
-                                      ctx.scope.connection_id)
+                                      ctx.scope.connection_id, actor_telegram_id=ctx.telegram_id)
         count = 0
         for delivery_id in ids:
             attempt_id = await asyncio.to_thread(ctx.scope.operation_attempt_begin,
                                                  "customer_delivery", str(delivery_id))
             record = await asyncio.to_thread(self.repo.claim_customer_delivery, delivery_id, ctx.user_id,
-                                             MAX_ATTEMPTS, ctx.scope.connection_id)
+                                             MAX_ATTEMPTS, ctx.scope.connection_id, guard=guard,
+                                             actor_telegram_id=ctx.telegram_id)
             if record is None:
                 await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "skipped", "already_claimed")
+                continue
+
+            async def still_current() -> bool:
+                if (await asyncio.to_thread(self.repo.customer_delivery_claim_current, record, guard=guard)
+                        and self._cached(ctx, binding, client)):
+                    return True
+                await self._finish_send(ctx, record, "unknown", "delivery_proof_lost", attempt_id=attempt_id)
+                return False
+
+            if not await still_current():
                 continue
             try:
                 fresh = await client.get_deal(str(record["playerok_deal_id"]))
@@ -532,6 +570,8 @@ class CustomerDelivery:
                 if type(error).__name__ in {"ClientAuthError", "ClientRateLimited"}:
                     break
                 continue
+            if not await still_current():
+                continue
             if requires_manual_delivery(fresh):
                 await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
                                         "unknown", QUANTITY_REVIEW, None, ctx.scope.connection_id,
@@ -539,20 +579,17 @@ class CustomerDelivery:
                 await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "skipped", QUANTITY_REVIEW)
                 continue
             valid = (
-                (not fresh.get("id") or str(fresh["id"]) == record["playerok_deal_id"])
+                str(fresh.get("id") or "") == record["playerok_deal_id"]
                 and fresh.get("direction") == "OUT"
                 and fresh.get("status") in ("PAID", "SENT")
                 and str(fresh.get("item_id") or "") == str(record.get("item_id") or "")
-                and (not fresh.get("chat_id") or str(fresh.get("chat_id")) == str(record.get("chat_id") or ""))
+                and str(fresh.get("chat_id") or "") == record["chat_id"]
             )
             if not valid:
                 await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
                                         "abandoned", "deal_changed_before_retry", None, ctx.scope.connection_id,
                                         expected_attempt=record["attempts"])
                 await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "skipped", "deal_changed")
-                continue
-            if not await asyncio.to_thread(self.repo.customer_delivery_claim_current, record):
-                await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "unknown", "claim_changed")
                 continue
             try:
                 payload = await asyncio.to_thread(self.secrets.get, record["secret_ref"], ctx.user_id)
@@ -562,8 +599,7 @@ class CustomerDelivery:
                                         expected_attempt=record["attempts"])
                 await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "failed", type(error).__name__)
                 continue
-            if not await asyncio.to_thread(self.repo.customer_delivery_claim_current, record):
-                await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "unknown", "claim_changed")
+            if not await still_current():
                 continue
             try:
                 await client.send_message(record["chat_id"], payload)

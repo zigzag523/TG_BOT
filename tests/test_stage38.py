@@ -53,7 +53,7 @@ class TestAgeSetting(ServiceBase):
 class TestDeliveryLimit(ServiceBase):
     class Client:
         async def get_item(self, item_id): return {"id": item_id}
-        async def get_deal(self, deal_id): return {"direction": "OUT", "status": "PAID", "item_id": "i1", "chat_id": "c"}
+        async def get_deal(self, deal_id): return {"id": deal_id, "direction": "OUT", "status": "PAID", "item_id": "i1", "chat_id": "c"}
         async def send_message(self, chat_id, text): self.sent.append(text)
         sent: list
 
