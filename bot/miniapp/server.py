@@ -23,6 +23,7 @@ from core.identifiers import is_uuid
 from core.permissions import AccessDenied, Feature
 from core.stock_identity import StockLot
 from modules.plugin_manager import PluginError, normalize_kosell_cap
+from modules.partner_catalogs import PartnerCatalogError
 from core.ratelimit import RateLimiter
 
 from .auth import MiniAppAuthError, validate_init_data
@@ -467,6 +468,8 @@ def create_app(config: Config, service) -> web.Application:
             return web.json_response({"error": "job_capacity_reached", "message": str(error)[:180]}, status=429)
         except MiniAppJobConflictError as error:
             return web.json_response({"error": "job_request_conflict", "message": str(error)[:180]}, status=409)
+        except PartnerCatalogError as error:
+            return web.json_response({"error": error.code, "message": str(error)}, status=error.status)
         except PluginError as error:
             status = error.status or (429 if error.code == "rate_limited" else 502)
             body = {"error": error.code, "message": str(error)[:240]}
