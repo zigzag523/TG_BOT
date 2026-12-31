@@ -103,15 +103,28 @@ async def _shop2topup(client, game):
     return rows
 
 
-async def _gamesdrop(client, game):
+async def _gamesdrop(client, game, country_code=""):
+    from modules.provider_comparison import normalize_game
+
     base = "https://partner.gamesdrop.io/api/v1/offers"
-    data = await _read(client, base + "/sync", {"search": game, "page": 1, "limit": MAX_QUOTES})
+    country = {"countryCode": country_code} if country_code else {}
+    # Sync supports up to 5000 groups, but stay bounded and quote only ten
+    # relevant, distinct groups. Search is by product text, not exact game.
+    catalogue_limit = 100
+    data = await _read(client, base + "/sync", {"search": game, "page": 1, "limit": catalogue_limit, **country})
     rows = []
-    for item in data["rows"][:MAX_QUOTES]:
-        identifier = item["offerGroupId"]
-        if type(identifier) is not int or identifier <= 0 or identifier == 999:
+    seen = set()
+    for item in data["rows"][:catalogue_limit]:
+        if (not isinstance(item, dict) or normalize_game(item.get("productName")) != game
+                or not isinstance(item.get("offerGroupName"), str) or not item["offerGroupName"].strip()):
             continue
-        quote = await _read(client, base + "/find-one", {"offerId": identifier, "quantity": 1})
+        identifier = item.get("offerGroupId")
+        if type(identifier) is not int or identifier <= 0 or identifier == 999 or identifier in seen:
+            continue
+        if len(seen) >= MAX_QUOTES:
+            break
+        seen.add(identifier)
+        quote = await _read(client, base + "/find-one", {"offerId": identifier, "quantity": 1, **country})
         # A group ID alone does not establish the sellable denomination.
         # Never label a different selected offer with the catalogue variant's name.
         if (type(quote.get("offerGroupId")) is not int or quote["offerGroupId"] != identifier
@@ -141,14 +154,32 @@ async def _gamesdrop(client, game):
                          ("regionCode", "platformCode", "productName", "isRequiredGameUserId"))
         # Server-specific top-ups are not interchangeable with server-free ones.
         server_free = all(row.get("isRequiredGameServerId") is False for row in (item, quote))
-        restricted = any(row.get("excludedCountryCodes") or row.get("countryCompatibility") not in (None, "allowed")
-                         or row.get("regionalLimitations") not in (None, "", "REGION FREE")
+        # A broad region label alone is not proof of unrestricted activation.
+        # Missing exclusions or limitations must not be interpreted as empty.
+        restricted = any(row.get("excludedCountryCodes") != []
+                         or row.get("regionalLimitations") != "REGION FREE"
+                         or row.get("countryCompatibility") not in (None, "allowed")
                          for row in (item, quote))
+        compatibility = None
+        if country_code:
+            checks = (item, quote)
+            if any(row.get("countryCompatibility") == "blocked"
+                   or (isinstance(row.get("excludedCountryCodes"), list)
+                       and country_code in row["excludedCountryCodes"]) for row in checks):
+                compatibility = "blocked"
+            elif all(row.get("countryCompatibility") == "allowed"
+                     and isinstance(row.get("excludedCountryCodes"), list)
+                     and all(isinstance(code, str) and re.fullmatch("[A-Z]{2}", code)
+                             for code in row["excludedCountryCodes"]) for row in checks):
+                compatibility = "allowed"
+            else:
+                compatibility = "unverified"
         rows.append(_row(identifier, item["productName"], item["offerGroupName"], quote["price"],
                          quote.get("currency"), quote.get("canFulfillQuantity"),
                          "GLOBAL" if region == "GLB" else region, quote.get("platformCode"), delivery,
                          observed=quote.get("quoteCheckedAt"), expires=quote.get("quoteExpiresAt"),
-                         preview=not exact_amount or not consistent or not server_free
+                         activation_country=country_code or None, country_compatibility=compatibility,
+                         preview=(bool(country_code) and compatibility != "allowed") or not exact_amount or not consistent or not server_free
                          or restricted or item.get("inStock") is not True
                          or quote.get("isPriceFresh") is not True or not quote.get("quoteExpiresAt")
                          or quote.get("isSettlementCompatible") is not True))
@@ -429,7 +460,7 @@ _READERS = {"ogpixelpay": _ogpixelpay, "shop2topup": _shop2topup, "gamesdrop": _
             "topix": _topix, "digiflazz": _digiflazz, "reloadly": _reloadly}
 
 
-async def manage_catalog(ctx, secrets, provider, game, action, token="", api_secret=""):
+async def manage_catalog(ctx, secrets, provider, game, action, token="", api_secret="", country_code=None):
     from modules.platform_vouchers import BRANDS
     from modules.provider_comparison import MOBILE_GAMES
 
@@ -439,6 +470,11 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
                        and provider == "reloadly" and ctx.team_role is None)
     if (game not in MOBILE_GAMES and not voucher_allowed) or action not in ("connect", "refresh", "disconnect"):
         raise ValueError("Недопустимая операция с каталогом.")
+    if country_code is not None:
+        if (provider != "gamesdrop" or action != "refresh" or ctx.team_role is not None
+                or not isinstance(country_code, str) or not re.fullmatch(r"[A-Za-z]{2}|", country_code)):
+            raise ValueError("Укажите двухбуквенный код страны или оставьте поле пустым.")
+        country_code = country_code.upper()
     if action != "refresh":
         if action == "connect":
             parts = [token, api_secret] if provider in _PAIRED else [token]
@@ -476,6 +512,10 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
             raise ValueError("Прайс Digiflazz можно обновить раз в 15 минут.")
         if age.total_seconds() < 60:
             raise ValueError("Обновление доступно раз в минуту.")
+    if provider == "gamesdrop" and country_code is None and ctx.team_role is None:
+        _, selected = snapshot(scope, key, game)
+        stored = selected.get("payload", {}).get("activation_country")
+        country_code = stored if isinstance(stored, str) and re.fullmatch("[A-Z]{2}", stored) else ""
     revision = connection["secret_ref"]
     cache_key = _cache_key(key, connection)
     game_key = _cache_key(key, connection, game)
@@ -501,6 +541,8 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
         else:
             parts = [token]
             options = {"headers": {"Authorization": token if provider == "gamesdrop" else f"Bearer {token}"}}
+        if provider == "gamesdrop" and country_code:
+            args = (country_code,)
         async with asyncio.timeout(23), httpx.AsyncClient(
                 **options, timeout=7, follow_redirects=False, trust_env=False) as client:
             rows = await _READERS[provider](client, game, *args)
@@ -519,6 +561,8 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
     if scope.get_plugin_connection(key) != connection:
         raise ValueError("Подключение изменилось.")
     payload = {"game": game, "rows": rows}
+    if provider == "gamesdrop":
+        payload["activation_country"] = country_code or None
     scope.save_provider_catalog_cache(game_key, payload)
     # Preserve the previous reader's latest-game record for compatibility.
     scope.save_provider_catalog_cache(cache_key, payload)

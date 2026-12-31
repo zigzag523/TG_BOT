@@ -332,7 +332,9 @@ def _price_and_currency(row: dict[str, Any], default_currency: str | None, *, pr
     if not price.is_finite() or price <= 0 or price.adjusted() > 12:
         return None, currency or None
     supported = currency in {"USD", "RUB"} or (reference and currency == "?")
-    if provider == PARTNERS["gtd"]:
+    if provider == PARTNERS["gamesdrop"]:
+        supported = currency in {"USD", "RUB", "EUR", "KZT"}
+    elif provider == PARTNERS["gtd"]:
         supported = currency == "USDT"
     elif provider == PARTNERS["digiflazz"]:
         supported = currency == "IDR"
@@ -740,6 +742,17 @@ def _partner_offers(candidates, diag, provider, cache, game):
                 # do not establish the same country.
                 offer.update(product_key=f"opaque:{provider}:{row['source_id']}",
                              region=None, quantity="", unit="", nominal=row["title"])
+        if provider == PARTNERS["gamesdrop"] and row.get("activation_country"):
+            country = row.get("activation_country")
+            compatibility = row.get("country_compatibility")
+            if isinstance(country, str) and re.fullmatch("[A-Z]{2}", country):
+                offer.update(activation_country=country,
+                             country_compatibility=compatibility if compatibility in ("allowed", "blocked") else "unverified")
+                preview = preview or compatibility != "allowed" or country != payload.get("activation_country")
+            else:
+                preview = True
+        elif provider == PARTNERS["gamesdrop"] and payload.get("activation_country"):
+            preview = True
         offer.update(partner=True, supplier_type=row.get("supplier_type"), preview=bool(preview),
                      category=row["game"], basis=row.get("basis"),
                      updated_at=observed or "", expires_at=expires or "")
@@ -1223,6 +1236,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
             **({"snapshot_game": (cache.get("payload") or {}).get("game"),
                 "last_attempt_at": cache.get("last_attempt_at")}
                if provider in PARTNERS.values() else {}),
+            **({"activation_country": (cache.get("payload") or {}).get("activation_country")}
+               if provider == PARTNERS["gamesdrop"] else {}),
         }
 
     selected_candidates = [row for row in candidates if row["game"] == selected_game]
@@ -1236,7 +1251,10 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
             return None
         fields = ("provider", "catalog_id", "catalog_family", "category", "category_slug", "source_id",
                   "game", "product_key", "region", "delivery", "variant", "platform", "currency", "title")
-        identity = json.dumps([offer.get(key) for key in fields], ensure_ascii=False)
+        values = [offer.get(key) for key in fields]
+        if offer.get("activation_country"):
+            values.append(offer["activation_country"])
+        identity = json.dumps(values, ensure_ascii=False)
         return "v1-" + hashlib.sha256(identity.encode()).hexdigest()
 
     refs = Counter(ref for row in selected_candidates if (ref := link_ref(row)))
@@ -1280,6 +1298,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                 "stock_known": row.get("stock_known"), "available": row.get("available"),
                                 "category": row.get("category"), "product_type": row.get("product_type"), "variant": row.get("variant"),
                                 "basis": row.get("basis"), "expires_at": row.get("expires_at"),
+                                "activation_country": row.get("activation_country"),
+                                "country_compatibility": row.get("country_compatibility"),
                                 "cache_loaded_at": row.get("cache_loaded_at"), "price": row["price"], "currency": row["currency"], "title": row["title"], "nominal": row["nominal"],
                                 "reason": "Нет подтверждённой пары или не проверены условия цены.",
                                 "region": row["region"], "delivery": row["delivery"]}
@@ -1298,6 +1318,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
     }
     return {
         "vouchers": selected_game in BRANDS,
+        "gamesdrop_country_supported": ctx.team_role is None and selected_game in MOBILE_GAMES,
         "partners": ({"reloadly": PARTNERS["reloadly"]} if ctx.team_role is None else {})
         if selected_game in BRANDS else PARTNERS, "shop": str(ctx.scope.connection_id or 0),
         "game": selected_game, "groups": groups, "standalone_offers": standalone,

@@ -459,7 +459,7 @@ test("all local Mini App module imports agree on their cache version", async () 
 });
 
 test("new supplier expenses survive returning to the comparison screen", async () => {
-  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=219");
+  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=221");
   byId("provider-usd-rub-rate").value = "80";
   byId("provider-ogpixelpay-fee").value = "6.5";
   byId("provider-shop2topup-fixed").value = "12";
@@ -473,7 +473,7 @@ test("new supplier expenses survive returning to the comparison screen", async (
 });
 
 test("supplier comparison shows expired USDT quotes without ranking or USD conversion", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=219");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=221");
   const game = "PUBG Mobile";
   const data = core.state.providerComparisonData;
   const offer = { title: "60 UC", currency: "USDT", price: "0.96", provider: "Game TopUp Distribution",
@@ -494,7 +494,7 @@ test("supplier comparison shows expired USDT quotes without ranking or USD conve
 });
 
 test("supplier comparison preserves opaque Topix units, IDR and gift-card face currency", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=219");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=221");
   const previous = core.state.providerComparisonData;
   const partners = { topix: "Topix", digiflazz: "Digiflazz", reloadly: "Reloadly" };
   const offers = [
@@ -521,8 +521,8 @@ test("supplier comparison preserves opaque Topix units, IDR and gift-card face c
 });
 
 test("supplier rates change the confirmed minimum and expire independently of fees and quotes", async () => {
-  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=219");
-  const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=211");
+  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=221");
+  const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=221");
   const old = core.state.providerComparisonData;
   const now = Date.now();
   const quote = { title: "60 UC", price: "1", stock_known: true, available: true,
@@ -587,8 +587,8 @@ test("supplier comparison comes first, expenses and secondary actions remain ava
 });
 
 test("reference search filters single offers, adds their countries, and never ranks them", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=219");
-  const { filterReferenceOffers } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=219");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=221");
+  const { filterReferenceOffers } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=220");
   const previous = { ...core.state };
   const regionSelect = byId("provider-comparison-region");
   const previousOptions = regionSelect.options;
@@ -627,4 +627,19 @@ test("reference search filters single offers, adds their countries, and never ra
     regionSelect.dataset = previousDataset;
     regionSelect.innerHTML = previousHTML;
   }
+});
+
+test("GamesDrop KZT and EUR use distinct explicit rates, never USD parity", async () => {
+  const { supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=221");
+  const now = Date.now();
+  const quote = { price: "450", currency: "KZT", cache_fresh: true, stock_known: true, available: true,
+    cache_loaded_at: new Date(now).toISOString() };
+  const entries = { USD: { value: 100, enteredAt: now, source: "manual" },
+    KZT: { value: 0.2, enteredAt: now, source: "manual" },
+    EUR: { value: 110, enteredAt: now, source: "manual" } };
+  assert.equal(supplierCost(quote, 0, 0, now, { USD: entries.USD }).eligible, false);
+  assert.equal(supplierCost(quote, 0, 0, now, entries).comparablePrice, 90);
+  assert.equal(supplierCost({ ...quote, price: "1", currency: "EUR" }, 0, 0, now, entries).comparablePrice, 110);
+  assert.equal(supplierCost(quote, 0, 0, now,
+    { ...entries, KZT: { ...entries.KZT, enteredAt: now - 86400001 } }).eligible, false);
 });
