@@ -1684,7 +1684,7 @@ textarea.field { min-height: 84px; }
 }
 
 @media (min-width: 761px) {
-  .more-menu, .more-backdrop { display: none; }
+  .more-menu, .more-menu.open, .more-backdrop { display: none; }
   .toast { bottom: 24px; }
 }
 
