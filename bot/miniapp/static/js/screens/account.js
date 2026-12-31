@@ -37,6 +37,40 @@ function onboardingChecklist(data) {
     </section>`;
 }
 
+// The exact UTC intervals are persisted locally; no estimate or renewal action.
+function subscriptionTimeline(data) {
+  const timeline = data.subscription_timeline;
+  if (!timeline || timeline.version !== 1 || timeline.source !== "local_subscription_records") return "";
+  const stamp = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(value)
+    && Number.isFinite(Date.parse(value)) ? value.replace("T", " ").replace("Z", " UTC") : null;
+  const valid = row => row && ["START", "PRO", "ULTRA"].includes(row.plan)
+    && stamp(row.starts_at) && stamp(row.expires_at) && row.starts_at < row.expires_at;
+  const states = ["active", "none", "owner", "unknown"];
+  const asOf = stamp(timeline.as_of);
+  if (!states.includes(timeline.state) || !asOf || !Array.isArray(timeline.queued)
+      || timeline.queued.length > 20 || typeof timeline.has_more !== "boolean") return "";
+  const rowMarkup = (row, label) => `<div class="metric-row"><div><strong>${esc(row.plan)}</strong><div class="muted">${esc(label)}</div>
+      <div class="muted">С ${esc(stamp(row.starts_at))}<br>До ${esc(stamp(row.expires_at))} (не включительно)</div></div></div>`;
+  const validRows = timeline.queued.every(valid)
+    && (timeline.state === "active" ? valid(timeline.current) : timeline.current === null);
+  let content = "";
+  if (!validRows || timeline.state === "unknown") {
+    content = '<div class="muted">Периоды не подтверждены по локальным записям.</div>';
+  } else if (timeline.state === "owner") {
+    content = '<div class="muted">Служебный доступ OWNER не зависит от срока подписки.</div>';
+  } else {
+    content = timeline.state === "active" ? rowMarkup(timeline.current, "Действующий период")
+      : '<div class="muted">На момент снимка действующей подписки нет.</div>';
+    content += timeline.queued.length ? timeline.queued.map(row => rowMarkup(row, "Записанный будущий период")).join("")
+      : '<div class="muted">Других записанных будущих периодов нет.</div>';
+    if (timeline.has_more) content += '<div class="muted">Показаны первые 20 будущих периодов; список ограничен.</div>';
+  }
+  return `<details class="panel"><summary class="section-title">Периоды подписки</summary>
+    <p class="muted">Локальные записи на ${esc(asOf)}. Границы указаны в UTC.</p>
+    ${content}
+    <p class="muted">Будущий период не обещает автоматическое продление или неизменные права. Доступные сейчас функции указаны ниже; права проверяются отдельно при каждом действии. Этот список ничего не меняет и не оплачивает.</p></details>`;
+}
+
 export async function loadSupportSnapshot(container, connection) {
   if (!container || !Number.isInteger(connection) || connection <= 0) return;
   const current = beginRead(container);
@@ -80,6 +114,7 @@ export function renderAccount() {
       <div class="metric-row"><div class="metric-name">Часовой пояс</div><div class="metric-value">${esc(data.stats_timezone)}</div></div>
       <div class="metric-row"><div class="metric-name">Отчёты</div><div class="metric-value">${data.stats_visible ? "Включены" : "Отключены"}</div></div>
     </section>
+    ${subscriptionTimeline(data)}
     <section class="panel">
       <div class="section-title">Отображение</div>
       <label class="muted" style="display:flex;align-items:center;gap:8px;margin:8px 0"><input type="checkbox" id="low-data-toggle"> Экономить трафик</label>
