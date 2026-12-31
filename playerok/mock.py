@@ -466,6 +466,8 @@ class MockPlayerokClient(PlayerokReadPort):
 
     async def publish_item(self, item_id: str, priority_status_id: str, *, keep_in_sale: bool = False) -> None:
         self._check()
+        if keep_in_sale is not False or priority_status_id != "mock-free":
+            raise ClientValidationError("Доступна только бесплатная публикация без keepInSale.")
         if not self.store.publish_item(self.user_id, item_id):
             raise ValueError("Демо-товар не найден.")
 

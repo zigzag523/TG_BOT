@@ -163,7 +163,7 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(QuantityItemError):
                 await self.client.free_priority_status("i", 5)
             with self.assertRaises(QuantityItemError):
-                await self.client.publish_item("i", "free", keep_in_sale=True)
+                await self.client.publish_item("i", "free")
             with self.assertRaisesRegex(ClientValidationError, "правила"):
                 await self.client.remove_item("i", expected_status="APPROVED")
             download.assert_not_called()

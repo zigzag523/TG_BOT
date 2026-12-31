@@ -1564,7 +1564,13 @@ class PlayerokClient:
             raise ClientTransientError("Товар не найден.")
         fields = ("id", "name", "price", "raw_price", "prev_price", "status", "created_at",
                   "approval_date", "description", "quantity", "views_counter", "deals_counter", "photo_url")
-        return {key: d[key] for key in fields if key in d}
+        result = {key: d[key] for key in fields if key in d}
+        # SDK 0.6.1 also sets keep_in_sale=False when the field was omitted.
+        source = _value(raw, "raw", raw)
+        keep = _value(source, "keepInSale")
+        if isinstance(keep, bool):
+            result["keep_in_sale"] = keep
+        return result
 
     async def get_public_item_summary(self, item_id: str, *, require_competitor: bool = False) -> dict[str, Any]:
         """Минимальные публичные поля товара конкурента; приватные данные и поля выдачи не читаются."""
@@ -1861,34 +1867,60 @@ class PlayerokClient:
             raise ClientTransientError("Playerok вернул неожиданный результат редактирования.")
         return {k: result[k] for k in ("id", "name", "price", "status", "quantity") if k in result}
 
-    async def free_priority_status(self, item_id: str, price) -> str | None:
-        """Бесплатный обычный тариф (is_free и type=DEFAULT), как good37 pick_free_priority_status. Иначе None."""
+    async def _free_relist_status(self, item_id: str) -> str | None:
+        item = await self.get_item(item_id)
+        require_standard_item(item)
+        if (not item_id or item.get("id") != item_id or item.get("status") != "EXPIRED"
+                or item.get("keep_in_sale") is not False):
+            return None
         try:
-            require_standard_item(await self.get_item(item_id))
-            statuses = await self._api_call(self._account.items.priority_statuses, float(price), item_id=item_id)
-        except Exception as error:   # noqa: BLE001
+            price = Decimal(str(item.get("price")))
+            if not price.is_finite() or price <= 0 or Decimal(str(float(price))) != price:
+                return None
+        except (InvalidOperation, ValueError, OverflowError):
+            return None
+        statuses = await self._api_call(self._account.items.priority_statuses, float(price), item_id=item_id)
+        # The SDK defaults missing/malformed prices to zero, including in is_free.
+        # Only a unique DEFAULT with an explicit zero in the response is admissible.
+        defaults = [st for st in statuses or [] if _enum(_value(st, "type")) == "DEFAULT"]
+        if len(defaults) != 1:
+            return None
+        status = defaults[0]
+        status_id = _value(status, "id")
+        if (not isinstance(status_id, str) or not status_id.strip() or status_id.strip() != status_id
+                or sum(_value(st, "id") == status_id for st in statuses) != 1
+                or _value(status, "is_free") is not True):
+            return None
+        amount = _value(_value(status, "raw", status), "price")
+        if not re.fullmatch(r"0(?:[.]0+)?", str(amount)):
+            return None
+        return status_id
+
+    async def free_priority_status(self, item_id: str, price) -> str | None:
+        """Use the current owned item price, never the caller's cached price."""
+        try:
+            return await self._free_relist_status(item_id)
+        except Exception as error:
             raise _translate(error) from None
-        for st in statuses or []:
-            if getattr(st, "id", None) and getattr(st, "is_free", False) is True and _enum(getattr(st, "type", None)) == "DEFAULT":
-                return str(st.id)
-        return None
 
     async def publish_item(self, item_id: str, priority_status_id: str, *, keep_in_sale: bool = False) -> None:
-        """Публикует черновик; keepInSale меняется отдельным документированным items.update."""
+        """Only relist an existing expired item. Never enable recurring charges."""
+        if keep_in_sale is not False:
+            raise ClientValidationError("Включение keepInSale недоступно. Проверьте настройки в Playerok.")
+        if not isinstance(priority_status_id, str) or not priority_status_id.strip():
+            raise ClientValidationError("Не указан тариф публикации.")
         try:
-            require_standard_item(await self.get_item(item_id))
-            # PlayerokAPI 0.6.1 документирует keepInSale в items.update, не как
-            # параметр publish. Сначала фиксируем настройку идемпотентным update,
-            # затем один раз запускаем публикацию — без повторов POST.
-            if keep_in_sale:
-                await self._api_call(
-                    self._account.items.update, item_id, {"keepInSale": True}, retry_on_rate_limit=False
+            # Recheck immediately before the single write, even after a free preview.
+            free_id = await self._free_relist_status(item_id)
+            if free_id is None or priority_status_id != free_id:
+                raise ClientValidationError(
+                    "Бесплатное перевыставление не подтверждено. Проверьте карточку, тариф и keepInSale в Playerok."
                 )
             await self._api_call(
                 self._account.items.publish, item_id,
-                priority_statuses=[priority_status_id], retry_on_rate_limit=False,
+                priority_statuses=[free_id], retry_on_rate_limit=False,
             )
-        except Exception as error:   # noqa: BLE001
+        except Exception as error:
             raise _translate(error) from None
 
     async def list_my_deals(self, cursor: str | None = None, first: int = 20) -> dict:
