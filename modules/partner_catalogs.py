@@ -3,7 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
+import re
+import time
+import uuid
+from urllib.parse import urlencode
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -122,10 +127,263 @@ async def _gamesdrop(client, game):
     return rows
 
 
-_READERS = {"ogpixelpay": _ogpixelpay, "shop2topup": _shop2topup, "gamesdrop": _gamesdrop}
+def _identifier(value):
+    if type(value) not in (str, int) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,56}", str(value)):
+        raise ValueError("invalid_catalog_id")
+    return str(value)
 
 
-async def manage_catalog(ctx, secrets, provider, game, action, token=""):
+async def _bulkepin(client, game):
+    """GET /offers supplies account USD prices. No recipient validation or quote."""
+    from modules.provider_comparison import normalize_game
+
+    base = "https://bulkepin.com/api/public/v1"
+    query = urlencode({"kind": "topups", "search": game, "limit": MAX_QUOTES})
+    products = await _read(client, f"{base}/products?{query}")
+    if products.get("ok") is not True or products.get("kind") != "topups":
+        raise ValueError("invalid_products")
+    rows = []
+    for item in products["items"][:MAX_QUOTES]:
+        # Fields vary by kind. Never use the search term as proof of identity.
+        name = item.get("name") or item.get("title")
+        if normalize_game(name) != game or not item.get("category_id"):
+            continue
+        category = _identifier(item["category_id"])
+        response = await _read(client, f"{base}/offers?kind=topups&id={category}")
+        if response.get("ok") is not True or response.get("kind") != "topups":
+            raise ValueError("invalid_offers")
+        for offer in response["offers"]:
+            if str(offer.get("category_id", category)) != category:
+                raise ValueError("category_mismatch")
+            if not offer.get("offer_id") or offer.get("price_usd") is None:
+                continue
+            source = category + ":" + _identifier(offer["offer_id"])
+            # Dynamic offer metadata does not guarantee stock or a specific platform.
+            rows.append(_row(source, name, offer.get("name") or offer.get("title"), offer["price_usd"],
+                             "USD", None, offer.get("region"), offer.get("platform"), "direct_topup",
+                             basis="offers", preview=True))
+            if len(rows) >= MAX_QUOTES:
+                return rows
+    return rows
+
+
+async def _gtd(client, game):
+    """Use variant prices for services requiring player data. Never fabricate fields."""
+    from modules.provider_comparison import normalize_game
+
+    async def read(path, body):
+        response = await _read(client, "https://api.gametopupdistribution.com/api/v1/" + path, body)
+        if response.get("success") is not True:
+            raise ValueError("invalid_gtd_response")
+        return response["data"]
+
+    products = await read("catalogue", {"type": "services", "q": game, "page": 1, "per_page": MAX_QUOTES})
+    rows = []
+    for item in products["products"][:MAX_QUOTES]:
+        if item.get("type") != "services" or normalize_game(item.get("title")) != game:
+            continue
+        product_id = _identifier(item["id"])
+        product = await read("product", {"product": product_id})
+        if (product.get("id") != product_id or product.get("type") != "services"
+                or product.get("title") != item["title"]):
+            raise ValueError("product_mismatch")
+        for variant in product["variants"]:
+            if variant.get("price") is None or variant.get("currency") != "USDT":
+                continue
+            variant_id = _identifier(variant["id"])
+            amount, expiry, basis = variant["price"], None, "variant"
+            fields = variant.get("fields")
+            available = variant.get("available")
+            if fields == [] and available is True and item.get("available") is True:
+                quote = await read("quote", {"product": product_id, "variant": variant_id,
+                                             "fields": {}, "client_ref": uuid.uuid4().hex})
+                if (quote.get("product") != product["title"] or quote.get("variant") != variant["title"]
+                        or quote.get("currency") != "USDT" or not quote.get("expires_at")):
+                    raise ValueError("quote_mismatch")
+                amount, expiry, basis = quote["total"], quote["expires_at"], "quote"
+            delivery = "direct_topup" if isinstance(fields, list) and any(
+                field.get("key") == "player_id" and field.get("required") is True for field in fields
+            ) else None
+            rows.append(_row(product_id + ":" + variant_id, product["title"], variant["title"], amount,
+                             "USDT", available, variant.get("region"), None, delivery,
+                             basis=basis, expires=expiry, preview=True))
+            if len(rows) >= MAX_QUOTES:
+                return rows
+    return rows
+
+
+class _SteamAuth(httpx.Auth):
+    """Sign the exact serialized request target, including the ordered query."""
+    def __init__(self, key, secret):
+        self.key = key
+        self.secret = secret.encode()
+
+    def auth_flow(self, request):
+        stamp, nonce = str(int(time.time())), str(uuid.uuid4())
+        message = "\n".join((request.method, request.url.raw_path.decode("ascii"), stamp, nonce,
+                             hashlib.sha256(request.content).hexdigest()))
+        request.headers.update({
+            "X-Reseller-Key": self.key, "X-Reseller-Timestamp": stamp, "X-Reseller-Nonce": nonce,
+            "X-Reseller-Signature": hmac.new(self.secret, message.encode(), hashlib.sha256).hexdigest(),
+        })
+        yield request
+
+
+async def _steamru(client, game):
+    from modules.provider_comparison import normalize_game
+
+    base = "https://api.steam.ru/api/reseller/v1/catalog/services"
+    query = urlencode({"search": game, "per_page": MAX_QUOTES})
+    response = await _read(client, f"{base}?{query}")
+    if response.get("ok") is not True:
+        raise ValueError("invalid_services")
+    rows = []
+    for service in response["data"]["services"][:MAX_QUOTES]:
+        if normalize_game(service.get("name")) != game:
+            continue
+        slug = _identifier(service["id"])
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", slug):
+            raise ValueError("invalid_service")
+        result = await _read(client, f"{base}/{slug}/products")
+        data = result["data"]
+        if (result.get("ok") is not True or data.get("service") != slug
+                or data.get("service_name") != service["name"] or data.get("type") != service["type"]):
+            raise ValueError("service_mismatch")
+        delivery = {"topup": "direct_topup", "code": "redeem_code"}.get(data["type"])
+        for product in data["products"]:
+            if product.get("min_count") != 1 or product.get("max_count") != 1:
+                continue
+            source = slug + ":" + _identifier(product["product_id"])
+            rows.append(_row(source, service["name"], product["name"], product["price_usd"],
+                             "USD", None, None, None, delivery, basis="fixed", preview=True))
+            if len(rows) >= MAX_QUOTES:
+                return rows
+    return rows
+
+
+async def _topix(client, game, key, origin):
+    base = "https://api.topix.one/"
+    client.headers["Origin"] = origin
+    data = await _read(client, base + "topix_games_data", {"api_key": key})
+    if str(data.get("code")) != "200":
+        raise ValueError("invalid_games")
+    rows = []
+    codes = [code for code, info in data["info"].items()
+             if info.partition("|")[0].strip().casefold() == game.casefold()]
+    for code in codes[:3]:
+        prices = await _read(client, base + "topix_api_denominations",
+                             {"api_key": key, "game": code, "currency": "USD"})
+        if "code" in prices or "message" in prices:
+            raise ValueError("invalid_prices")
+        for denom, price in prices.items():
+            if not denom.strip() or not isinstance(price, (int, Decimal)) or isinstance(price, bool):
+                continue
+            # A numeric denomination is an opaque vendor key, not evidence of a unit.
+            rows.append(_row(f"{code}:{denom}", game, denom, price, "USD", None, None, None,
+                             None, basis="topix", preview=True))
+            if len(rows) >= MAX_QUOTES:
+                return rows
+    return rows
+
+
+async def _digiflazz(client, game, username, key):
+    # Digiflazz's prescribed signature is sent only to the buyer price-list route.
+    signature = hashlib.md5((username + key + "pricelist").encode()).hexdigest()
+    data = await _read(client, "https://api.digiflazz.com/v1/price-list",
+                       {"cmd": "prepaid", "username": username, "brand": game, "sign": signature})
+    if not isinstance(data.get("data"), list):
+        raise ValueError("invalid_price_list")
+    rows = []
+    for item in data["data"]:
+        if item.get("brand", "").strip().casefold() != game.casefold() or not item.get("buyer_sku_code"):
+            continue
+        statuses = (item.get("buyer_product_status"), item.get("seller_product_status"))
+        stock = None
+        if any(flag is False for flag in statuses):
+            stock = False
+        elif all(flag is True for flag in statuses):
+            if item.get("unlimited_stock") is True:
+                stock = True
+            elif item.get("unlimited_stock") is False and type(item.get("stock")) is int:
+                stock = item["stock"] > 0
+        # The prepaid product type describes the supplier's variant, not delivery.
+        rows.append(_row(item["buyer_sku_code"], game, item["product_name"], item["price"],
+                         "IDR", stock, None, None, None, basis="digiflazz", preview=True,
+                         supplier_type=str(item.get("type") or "")[:64]))
+        if len(rows) >= MAX_QUOTES:
+            break
+    return rows
+
+
+async def _reloadly(client, game, client_id, secret):
+    from modules.provider_comparison import normalize_game
+
+    base = "https://giftcards.reloadly.com"
+    auth = await _read(client, "https://auth.reloadly.com/oauth/token", {
+        "client_id": client_id, "client_secret": secret, "audience": base, "grant_type": "client_credentials",
+    })
+    access = auth["access_token"]
+    if not isinstance(access, str) or not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", access):
+        raise ValueError("invalid_access_token")
+    response = await client.get(base + "/products", params={
+        "productName": game, "includeRange": "false", "includeFixed": "true", "size": MAX_QUOTES, "page": 1,
+    }, headers={"Authorization": "Bearer " + access, "Accept": "application/com.reloadly.giftcards-v1+json"})
+    response.raise_for_status()
+    products = response.json(parse_float=Decimal)
+    if isinstance(products, dict):
+        products = products["content"]
+    if not isinstance(products, list):
+        raise ValueError("invalid_products")
+    rows = []
+    for item in products[:MAX_QUOTES]:
+        if item.get("denominationType") != "FIXED" or normalize_game(item.get("productName")) != game:
+            continue
+        recipient = item["recipientCurrencyCode"]
+        sender = item["senderCurrencyCode"]
+        if not all(re.fullmatch("[A-Z]{3}", code) for code in (recipient, sender)):
+            continue
+        country = (item.get("country") or {}).get("isoName")
+        region = "GLOBAL" if item.get("global") is True else country
+        if region != "GLOBAL" and not re.fullmatch("[A-Z]{2}", region or ""):
+            region = None
+        mapping = item.get("fixedRecipientToSenderDenominationsMap")
+        if isinstance(mapping, dict):
+            mapping = [mapping]
+        if not isinstance(mapping, list):
+            continue
+        for entry in mapping:
+            for raw, amount in entry.items():
+                # Do not pair separate arrays by index or infer the cost from FX, fees or discounts.
+                if not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,6})?", raw):
+                    continue
+                face = Decimal(raw)
+                if face <= 0 or face not in item.get("fixedRecipientDenominations", []):
+                    continue
+                title = f"{face.normalize():f} {recipient}"
+                rows.append(_row(f"{_identifier(item['productId'])}:{title}", item["productName"], title,
+                                 amount, sender, False if item.get("status") != "ACTIVE" else None,
+                                 region, None, "gift_card_code", basis="reloadly", preview=True,
+                                 face_currency=recipient))
+                if len(rows) >= MAX_QUOTES:
+                    break
+            if len(rows) >= MAX_QUOTES:
+                break
+        if len(rows) >= MAX_QUOTES:
+            break
+    if access in json.dumps(rows, ensure_ascii=False):
+        raise ValueError("unexpected_response")
+    return rows
+
+
+_PAIRED = {"steamru", "topix", "digiflazz", "reloadly"}
+
+
+_READERS = {"ogpixelpay": _ogpixelpay, "shop2topup": _shop2topup, "gamesdrop": _gamesdrop,
+            "bulkepin": _bulkepin, "gtd": _gtd, "steamru": _steamru,
+            "topix": _topix, "digiflazz": _digiflazz, "reloadly": _reloadly}
+
+
+async def manage_catalog(ctx, secrets, provider, game, action, token="", api_secret=""):
     from modules.provider_comparison import SUPPORTED_GAMES
 
     scope = ctx.scope
@@ -134,11 +392,18 @@ async def manage_catalog(ctx, secrets, provider, game, action, token=""):
         raise ValueError("Недопустимая операция с каталогом.")
     if action != "refresh":
         if action == "connect":
-            if (not isinstance(token, str) or not 8 <= len(token) <= 512
-                    or not token.isascii() or not token.isprintable() or " " in token):
+            parts = [token, api_secret] if provider in _PAIRED else [token]
+            if any(not isinstance(part, str) or not 1 <= len(part) <= 512
+                   or not part.isascii() or not part.isprintable() or " " in part for part in parts):
                 raise ValueError("Проверьте формат ключа.")
+            if provider != "digiflazz" and len(token) < 8:
+                raise ValueError("Проверьте длину ключа.")
+            if provider in {"steamru", "digiflazz", "reloadly"} and len(api_secret) < 8:
+                raise ValueError("Проверьте длину секрета.")
+            if provider == "topix" and not re.fullmatch(r"https://[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", api_secret):
+                raise ValueError("Укажите зарегистрированный Origin в формате https://example.org.")
             previous = scope.get_plugin_connection(key)
-            ref = secrets.put(ctx.user_id, token)
+            ref = secrets.put(ctx.user_id, json.dumps(parts) if provider in _PAIRED else token)
             try:
                 scope.save_plugin_connection(key, ref)
             except Exception:
@@ -158,6 +423,8 @@ async def manage_catalog(ctx, secrets, provider, game, action, token=""):
         raise ValueError("Сначала подключите поставщика.")
     if cache.get("last_attempt_at"):
         age = datetime.now(timezone.utc) - datetime.fromisoformat(cache["last_attempt_at"])
+        if provider == "digiflazz" and age.total_seconds() < 900:
+            raise ValueError("Прайс Digiflazz можно обновить раз в 15 минут.")
         if age.total_seconds() < 60:
             raise ValueError("Обновление доступно раз в минуту.")
     revision = connection["secret_ref"]
@@ -166,11 +433,23 @@ async def manage_catalog(ctx, secrets, provider, game, action, token=""):
     scope.mark_provider_catalog_sync_error(cache_key, "refresh_pending")
     try:
         token = secrets.get(revision, ctx.user_id)
-        auth = token if provider == "gamesdrop" else f"Bearer {token}"
+        args = ()
+        if provider in _PAIRED:
+            parts = json.loads(token)
+            if provider == "steamru":
+                options = {"auth": _SteamAuth(*parts)}
+            else:
+                options = {}
+                args = tuple(parts)
+        else:
+            parts = [token]
+            options = {"headers": {"Authorization": token if provider == "gamesdrop" else f"Bearer {token}"}}
         async with asyncio.timeout(23), httpx.AsyncClient(
-                headers={"Authorization": auth}, timeout=7, follow_redirects=False, trust_env=False) as client:
-            rows = await _READERS[provider](client, game)
-        if token in json.dumps(rows, ensure_ascii=False):
+                **options, timeout=7, follow_redirects=False, trust_env=False) as client:
+            rows = await _READERS[provider](client, game, *args)
+        encoded = json.dumps(rows, ensure_ascii=False)
+        protected = parts[1:] if provider == "digiflazz" and len(parts[0]) < 8 else parts
+        if any(json.dumps(part, ensure_ascii=False)[1:-1] in encoded for part in protected):
             raise ValueError("unexpected_response")
     except (SecretStoreError, httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
         scope.mark_provider_catalog_sync_error(cache_key, "catalog_unavailable")

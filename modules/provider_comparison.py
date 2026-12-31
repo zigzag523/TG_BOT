@@ -222,7 +222,7 @@ def normalize_variant(value: Any) -> str | None:
     return None
 
 
-def _price_and_currency(row: dict[str, Any], default_currency: str | None) -> tuple[Decimal | None, str | None]:
+def _price_and_currency(row: dict[str, Any], default_currency: str | None, *, provider=None) -> tuple[Decimal | None, str | None]:
     raw = row.get("price")
     currency = row.get("currency") or default_currency
     if isinstance(raw, dict):
@@ -240,7 +240,16 @@ def _price_and_currency(row: dict[str, Any], default_currency: str | None) -> tu
     except (InvalidOperation, TypeError, ValueError):
         return None, str(currency or "").upper() or None
     currency = str(currency or "").upper()
-    if not price.is_finite() or price <= 0 or price.adjusted() > 12 or currency not in {"USD", "RUB"}:
+    if not price.is_finite() or price <= 0 or price.adjusted() > 12:
+        return None, currency or None
+    supported = currency in {"USD", "RUB"}
+    if provider == PARTNERS["gtd"]:
+        supported = currency == "USDT"
+    elif provider == PARTNERS["digiflazz"]:
+        supported = currency == "IDR"
+    elif provider == PARTNERS["reloadly"]:
+        supported = bool(re.fullmatch("[A-Z]{3}", currency))
+    if not supported:
         return None, currency or None
     return price, currency
 
@@ -315,12 +324,21 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
     delivery_context = f"{delivery_context or ''} {category_text or ''}"
     delivery = normalize_delivery(delivery_value, delivery_context)
     identity = _product_identity(game, title, extra_context, delivery=delivery)
+    if provider == PARTNERS["reloadly"]:
+        face = price_row["face_currency"].lower()
+        quantity = title.split()[0]
+        identity = {"product_type": "gift_card", "product_key": f"gift_card:{face}:{quantity}",
+                    "unit": face, "quantity": quantity, "nominal": title}
+    if identity is None and provider in (PARTNERS["topix"], PARTNERS["digiflazz"]):
+        # Show opaque vendor denominations, never join them to other providers by number.
+        identity = {"product_type": "unknown", "product_key": f"opaque:{provider}:{source_id}",
+                    "unit": "", "quantity": "", "nominal": title}
     if identity is None:
         diagnostic["unparsed_denomination"] += 1
         if len(diagnostic.setdefault("unparsed_samples", [])) < 12:
             diagnostic["unparsed_samples"].append(str(title or source_id or "—")[:120])
         return
-    price, currency = _price_and_currency(price_row, default_currency)
+    price, currency = _price_and_currency(price_row, default_currency, provider=provider)
     if price is None or currency is None:
         diagnostic["invalid_price"] += 1
         if not currency:
@@ -602,7 +620,11 @@ def _partner_offers(candidates, diag, provider, cache, game):
                     preview = True
             except (TypeError, ValueError, OverflowError):
                 preview = True
-        offer.update(partner=True, preview=bool(preview), category=row["game"],
+        if provider == PARTNERS["reloadly"]:
+            # ISO country codes are not interchangeable with wider regional groups.
+            offer["region"] = row["region"] or None
+        offer.update(partner=True, supplier_type=row.get("supplier_type"), preview=bool(preview),
+                     category=row["game"], basis=row.get("basis"),
                      updated_at=observed or "", expires_at=expires or "")
 
 
@@ -1001,10 +1023,13 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         stats[provider]["recognized_nominals"] = [row["nominal"] for row in provider_rows[:12]]
         unpaired = [row for row in provider_rows if (provider, row["source_id"]) not in paired_sources]
         stats[provider]["unpaired_candidates"] = len(unpaired)
-        unmatched[provider] = [{"price": row["price"], "currency": row["currency"], "title": row["title"], "nominal": row["nominal"],
+        unmatched[provider] = [{"supplier_type": row.get("supplier_type"), "source_id": row.get("source_id"),
+                                "stock_known": row.get("stock_known"), "available": row.get("available"),
+                                "category": row.get("category"), "basis": row.get("basis"), "expires_at": row.get("expires_at"),
+                                "cache_loaded_at": row.get("cache_loaded_at"), "price": row["price"], "currency": row["currency"], "title": row["title"], "nominal": row["nominal"],
                                 "reason": "Нет подтверждённой пары или не проверены условия цены.",
                                 "region": row["region"], "delivery": row["delivery"]}
-                               for row in unpaired[:8]]
+                               for row in unpaired[:10]]
 
     # Rentals are time-based products; report their status separately instead of
     # silently omitting them from a consumables comparison.
