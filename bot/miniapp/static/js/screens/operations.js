@@ -23,9 +23,8 @@ export function renderOperations() {
     ${canRelist || canRecreate || canListingRules ? `<details class="panel studio-other-actions" id="operations-advanced"><summary class="section-title">Разовые действия и прежние правила</summary>
     ${canRelist ? `<details class="panel section-spaced studio-other-actions"><summary class="section-title">Разовое автоподнятие истёкших карточек</summary><p class="muted">Автоподнятие здесь означает повторную публикацию только товаров со статусом «истёк», а не покупку платного продвижения. Можно выбрать до 20 карточек за запуск (для первого пробного запуска — 1); перед каждой операцией проверяется статус и доступность бесплатного тарифа. Для регулярного запуска используйте раздел «Создать новое правило».</p><label class="field-label">Лимит за запуск (1–20, сохранится при проверке)<input id="relist-limit" class="field" type="number" min="1" max="20" step="1" required value="${esc(state.bootstrap.dashboard.relist_limit ?? 20)}"></label><button id="relist-preview" class="btn">Проверить истёкшие</button><div id="relist-box" class="operation-result"></div></details>` : ""}
     ${canRecreate ? `<details class="panel section-spaced studio-other-actions"><summary class="section-title">Замена старой карточки вручную</summary><p class="muted">Автоматическая замена запрещена правилами Playerok. Подготовьте данные в Excel и проверьте карточки вручную на playerok.com.</p><div class="action-row"><button id="recreate-preview" class="btn">Условия замены</button><button id="recreate-manual" class="btn btn-quiet">Шаблон Excel</button></div><div id="recreate-box" class="operation-result"></div></details>` : ""}
-    ${canListingRules ? `<details class="panel section-spaced studio-other-actions" id="listing-rules-details"><summary class="section-title">Шаблоны и прежние правила</summary><p class="muted">Правила Playerok запрещают автоматическое создание карточек, включая черновики. Прежние расписания не выполняются. Проверьте карточки вручную на playerok.com.</p>
-      <div id="listing-rule-list" class="operation-result"><div class="loader"></div></div>
-      <div id="listing-rule-builder" class="automation-create"></div></details>` : ""}
+    ${canListingRules ? `<details class="panel section-spaced studio-other-actions" id="listing-rules-details"><summary class="section-title">Прежние правила выставления</summary><p class="muted">Правила Playerok запрещают автоматическое создание карточек, включая черновики. Прежние расписания не выполняются. Проверьте карточки вручную на playerok.com.</p>
+      <div id="listing-rule-list" class="operation-result"><div class="loader"></div></div></details>` : ""}
     </details>` : ""}`;
 
   const controlRefresh = document.getElementById("control-refresh");
@@ -181,8 +180,6 @@ export async function loadListingRules() {
   const list = document.getElementById("listing-rule-list");
   if (!list) return;
   const current = beginRead(list);
-  const builder = document.getElementById("listing-rule-builder");
-  if (!list || !builder) return;
   try {
     const data = await api("/api/listing-rules");
     if (!current()) return;
@@ -205,92 +202,7 @@ export async function loadListingRules() {
       try { const result = await api(`/api/listing-rules/${button.dataset.listingDelete}`, { method: "DELETE" }); toast(result.message || "Правило удалено."); await loadListingRules(); }
       catch (error) { toast(error.message); button.disabled = false; }
     }));
-    renderListingRuleBuilder(builder);
   } catch (error) { if (!current()) return; list.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
-}
-
-export function renderListingRuleBuilder(container) {
-  container.innerHTML = `
-    <div class="section-title" style="margin:15px 0 9px">Предпросмотр шаблона</div>
-    <p class="muted">Проверьте категорию и примеры названий без сохранения правила. В названии используйте {n:03} для номера товара, {total} для общего числа, {run} для номера запуска. Пример: «UC пакет {n:03}».</p>
-    <div class="toolbar"><input id="rule-key" class="field" maxlength="32" placeholder="Метка правила, например keys-30" aria-label="Метка правила"><input id="rule-name" class="field" maxlength="200" placeholder="Название, например Ключ {n:03}" aria-label="Шаблон названия"></div>
-    <div class="bulk-form"><label>Найти игру Playerok<input id="rule-game-search" class="field" maxlength="100" placeholder="Начните вводить название игры"></label><button id="rule-game-search-btn" class="btn btn-quiet">Найти игру</button><select id="rule-game" class="field select-field"><option value="">Сначала найдите и выберите игру</option></select></div>
-    <div class="bulk-form"><label>Категория<select id="rule-category" class="field select-field" disabled><option value="">Сначала выберите игру</option></select></label><label>Способ получения<select id="rule-obtaining" class="field select-field" disabled><option value="">Сначала выберите категорию</option></select></label></div>
-    <div id="rule-catalog-hint" class="muted">Выбор по названиям. Служебные ID подставляются автоматически и не требуют ручного ввода.</div>
-    <div class="toolbar"><input id="rule-price" class="field" type="number" min="1" max="1000000000000" step="1" placeholder="Цена, ₽" aria-label="Цена"><input id="rule-quantity" class="field" type="number" min="1" max="50" step="1" value="1" aria-label="Количество примеров"></div>
-    <textarea id="rule-description" class="field" rows="3" maxlength="5000" placeholder="Описание. Подстановки: {n}, {total}, {run}, {date}, {time}." aria-label="Описание"></textarea>
-    <button id="rule-preview" class="btn">Проверить шаблон</button><div id="rule-preview-result" class="operation-result"></div>`;
-  const gameSearch = container.querySelector("#rule-game-search");
-  const gameSelect = container.querySelector("#rule-game");
-  const categorySelect = container.querySelector("#rule-category");
-  const obtainingSelect = container.querySelector("#rule-obtaining");
-  const catalogHint = container.querySelector("#rule-catalog-hint");
-  const searchGames = async () => {
-    const query = gameSearch.value.trim();
-    if (query.length < 2) { toast("Введите минимум 2 символа названия игры."); return; }
-    const current = beginRead(gameSelect);
-    catalogHint.textContent = "Загружаем игры из каталога Playerok…";
-    gameSelect.innerHTML = `<option value="">Ищем игры…</option>`; gameSelect.disabled = true;
-    categorySelect.innerHTML = `<option value="">Сначала выберите игру</option>`; categorySelect.disabled = true;
-    obtainingSelect.innerHTML = `<option value="">Сначала выберите категорию</option>`; obtainingSelect.disabled = true;
-    try {
-      const data = await api(`/api/listing-catalog/games?q=${encodeURIComponent(query)}`);
-      if (!current()) return;
-      const rows = data.items || [];
-      gameSelect.innerHTML = `<option value="">${rows.length ? "Выберите игру" : "Игры не найдены"}</option>${rows.map((row) => `<option value="${esc(row.id)}">${esc(row.name)}</option>`).join("")}`;
-      gameSelect.disabled = !rows.length;
-      catalogHint.textContent = rows.length ? `Найдено игр: ${rows.length}. Выберите нужную.` : "Игры по запросу не найдены.";
-    } catch (error) { if (!current()) return;
-      gameSelect.innerHTML = `<option value="">Не удалось выполнить поиск</option>`;
-      catalogHint.textContent = error.message;
-    }
-  };
-  container.querySelector("#rule-game-search-btn").addEventListener("click", searchGames);
-  gameSearch.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); searchGames(); } });
-  gameSelect.addEventListener("change", async () => {
-    const current = beginRead(gameSelect);
-    categorySelect.innerHTML = `<option value="">Загружаем категории…</option>`; categorySelect.disabled = true;
-    obtainingSelect.innerHTML = `<option value="">Сначала выберите категорию</option>`; obtainingSelect.disabled = true;
-    if (!gameSelect.value) return;
-    try {
-      const data = await api(`/api/listing-catalog/games/${encodeURIComponent(gameSelect.value)}/categories`);
-      if (!current()) return;
-      categorySelect.innerHTML = `<option value="">Выберите категорию</option>${(data.items || []).map((row) => `<option value="${esc(row.id)}">${esc(row.label || row.name)}</option>`).join("")}`;
-      categorySelect.disabled = !(data.items || []).length;
-      catalogHint.textContent = (data.items || []).length ? `Категорий: ${(data.items || []).length}. Выберите категорию.` : "Для этой игры не вернулись категории.";
-    } catch (error) { if (!current()) return; categorySelect.innerHTML = `<option value="">Не удалось загрузить</option>`; catalogHint.textContent = error.message; }
-  });
-  categorySelect.addEventListener("change", async () => {
-    const current = beginRead(gameSelect);
-    obtainingSelect.innerHTML = `<option value="">Загружаем способы…</option>`; obtainingSelect.disabled = true;
-    if (!categorySelect.value) return;
-    try {
-      const data = await api(`/api/listing-catalog/categories/${encodeURIComponent(categorySelect.value)}/obtaining`);
-      if (!current()) return;
-      obtainingSelect.innerHTML = `<option value="">Выберите способ получения</option>${(data.items || []).map((row) => `<option value="${esc(row.id)}">${esc(row.name)}</option>`).join("")}`;
-      obtainingSelect.disabled = !(data.items || []).length;
-      catalogHint.textContent = (data.items || []).length ? `Способов получения: ${(data.items || []).length}. ID выбраны автоматически.` : "Для этой категории Playerok не вернул способы получения.";
-    } catch (error) { if (!current()) return; obtainingSelect.innerHTML = `<option value="">Не удалось загрузить</option>`; catalogHint.textContent = error.message; }
-  });
-  container.querySelector("#rule-preview").addEventListener("click", async (event) => {
-    const button = event.currentTarget; const resultBox = container.querySelector("#rule-preview-result");
-    const value = (id) => container.querySelector(`#${id}`).value.trim();
-    const payload = {
-      key: value("rule-key"), name: value("rule-name"), category_id: value("rule-category"),
-      obtaining_id: value("rule-obtaining"), price: Number(value("rule-price")),
-      quantity: Number(value("rule-quantity")), description: value("rule-description"),
-    };
-    if (!Number.isSafeInteger(payload.price) || !Number.isSafeInteger(payload.quantity)) {
-      toast("Проверьте цену и количество."); return;
-    }
-    button.disabled = true; resultBox.innerHTML = `<div class="muted">Проверяем параметры и права доступа…</div>`;
-    try {
-      const preview = await api("/api/listing-rules/preview", { method: "POST", body: payload });
-      const samples = (preview.sample_names || []).map((name) => `<div class="metric-row"><span class="metric-name">${esc(name)}</span></div>`).join("");
-      resultBox.innerHTML = `<div class="success-panel"><strong>Предпросмотр шаблона</strong><div>${number(preview.quantity)} шт. · ${money(preview.price)}</div><div>${esc(preview.message)}</div></div>${samples}`;
-    } catch (error) { resultBox.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
-    finally { button.disabled = false; }
-  });
 }
 
 export async function loadRelistPreview() {
