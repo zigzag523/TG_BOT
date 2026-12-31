@@ -2437,3 +2437,8 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
   .wallet-summary-grid .wallet-fees-kpi .kpi-value { margin:0; text-align:right; max-width:60%; }
   .wallet-summary-grid .wallet-fees-kpi .kpi-label { text-align:left; }
 }
+
+/* The two-line chat label stays inside its slot on narrow phones. */
+@media (max-width:350px) {
+  .bottom-nav .nav-item[data-view="crm"] span:last-child { font-size:10px;letter-spacing:-.035em; }
+}

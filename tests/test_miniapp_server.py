@@ -432,7 +432,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="delivery"', body)
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
-        self.assertIn("styles.css?v=152", body)
+        self.assertIn("styles.css?v=153", body)
         self.assertIn('type="module" src="/static/app.js?v=197"', body)
         self.assertIn("app.js?v=197", body)
         self.assertIn('data-view="wallet"', body)
