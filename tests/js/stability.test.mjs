@@ -15,7 +15,7 @@ const core=await import("../../bot/miniapp/static/js/core.js?v=145");
 const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=144");
 const items=await import("../../bot/miniapp/static/js/screens/items.js?v=144");
 const wallet=await import("../../bot/miniapp/static/js/screens/wallet.js?v=144");
-const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=153");
+const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=154");
 const response=data=>({ok:true,status:200,json:async()=>data});
 function resolve(path,data) {const i=pending.findIndex(x=>x.path===path);assert.notEqual(i,-1,"Missing "+path);pending.splice(i,1)[0].resolve(response(data));}
 function setup(){pending=[];core.state.bootstrap={dashboard:{features:[],connections:[{id:1,active:true}]}};core.state.selectedItemIds.clear();core.state.items=[];core.state.itemPage=1;core.state.itemStatus="ALL";core.state.itemQuery="";core.state.itemFolders=[];core.state.itemFavoritesOnly=false;core.state.itemFolderFilter="";nodes.clear();}
@@ -1030,4 +1030,24 @@ test("cohort query is opt-in, scoped, and stale account response cannot render",
   resolve("/api/buyers/cohorts?connection_id=1",{connection_id:1,status:"history_too_large"});
   await new Promise(r=>setTimeout(r,0));
   assert.doesNotMatch(byId("buyer-cohorts-result").innerHTML,/предел расчёта/);
+});
+
+test("cohort monetary coverage preserves explicit zero and CSV is aggregate-only", () => {
+  const entry = {buyers:5, observed_repeat_buyers:2, median_repeat_days:null,
+    windows:[{days:7,mature_buyers:5,repeat_buyers:2,repeat_percent:40}]};
+  const snapshot = {status:"observed",sample_sales:9,sample_buyers:5,summary:entry,min_sample:5,
+    older_cohorts_omitted:1,monetary:{currency:"RUB",known_credit_rows:3,unknown_credit_rows:6,
+      known_credit_total:"0.00",complete_credit_buyers:2,median_complete_buyer_credit:null},
+    cohorts:[{month:"2026-11",...entry},{month:"=HYPERLINK()",...entry}],private_buyer:"private-customer"};
+  const html=crm.buyerCohortCard(snapshot);
+  assert.match(html,/0\.00 ₽/);
+  assert.match(html,/Неизвестно: 6/);
+  assert.match(html,/не расходы покупателя, прибыль/);
+  const csv=crm.buyerCohortCsv(snapshot);
+  assert.match(csv,/known_credit_rub/);
+  assert.match(csv,/partial;total;5;2;/);
+  assert.match(csv,/;9;3;6;0\.00;2;;1/);
+  assert.match(csv,/partial;2026-11;/);
+  assert.doesNotMatch(csv,/HYPERLINK|private-customer/);
+  assert.equal(crm.buyerCohortCsv({status:"history_too_large"}), null);
 });

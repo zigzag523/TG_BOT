@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import NamedTuple
+from core.sale_amounts import SaleAmounts, sale_amounts
 
 from database.repository import UserScope, iso
 from modules.statistics import _timezone_for
@@ -25,26 +25,6 @@ def commission_rate(settings: dict, item_id: str | None) -> int | None:
     default = settings.get("commission_default")
     return int(default) if default in COMMISSION_RATES else None
 
-
-class SaleAmounts(NamedTuple):
-    gross: Decimal | None
-    fee: Decimal | None
-    credit: Decimal | None
-
-
-def sale_amounts(row: dict) -> SaleAmounts:
-    """Decode stored amounts without guessing the basis or applying today's rates."""
-    if row.get("price") is None:
-        return SaleAmounts(None, None, None)
-    price = Decimal(str(row["price"]))
-    if row.get("transaction_fee") is not None:  # Also covers verified pre-055 pairs.
-        fee = Decimal(str(row["transaction_fee"]))
-        return SaleAmounts(price, fee, price - fee)
-    if row.get("amount_basis") == "net":
-        return SaleAmounts(None, None, price)
-    if row.get("amount_basis") == "gross":
-        return SaleAmounts(price, None, None)
-    return SaleAmounts(None, None, None)
 
 
 def net_summary(rows: list[dict], settings: dict, *, estimate_fees: bool = False) -> dict:

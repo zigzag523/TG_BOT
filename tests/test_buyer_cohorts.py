@@ -55,6 +55,31 @@ class CohortMetricTests(unittest.TestCase):
         self.assertEqual(result["summary"]["observed_repeat_buyers"], 1)
         self.assertTrue(all(w["repeat_percent"] is None for w in result["summary"]["windows"]))
 
+    def test_monetary_uses_only_known_net_and_complete_buyers(self):
+        rows = [
+            {**event(f"known-{i}", 90), "price": i * 10, "amount_basis": "net"}
+            for i in range(5)
+        ]
+        rows += [
+            {**event("mixed", 90), "price": 100, "transaction_fee": 25, "amount_basis": "gross"},
+            {**event("mixed", 80), "price": 99, "amount_basis": "gross"},
+            {**event("invalid", 90), "price": 10, "transaction_fee": 20, "amount_basis": "gross"},
+            {**event("excluded", 90), "price": 10000, "amount_basis": "net"},
+            {**event("excluded", 80, False), "price": 10000, "amount_basis": "net"},
+            {**event("nonfinite", 90), "price": "NaN", "amount_basis": "net"},
+        ]
+        report = observed_buyer_cohorts(rows, NOW)
+        self.assertEqual(report["monetary"], {
+            "currency": "RUB", "known_credit_rows": 6, "unknown_credit_rows": 3,
+            "known_credit_total": "175.00", "complete_credit_buyers": 5,
+            "median_complete_buyer_credit": "20.00",
+        })
+        zero = observed_buyer_cohorts([rows[0]], NOW)["monetary"]
+        self.assertEqual(zero["known_credit_total"], "0.00")
+        self.assertIsNone(zero["median_complete_buyer_credit"])
+        self.assertIsNone(observed_buyer_cohorts([event("unknown", 90)], NOW)["monetary"]["known_credit_total"])
+        self.assertNotIn("known-", json.dumps(report))
+
     def test_median_and_months_are_observed_not_lifetime(self):
         rows = []
         for i in range(5):
@@ -86,7 +111,7 @@ class CohortServiceTests(ServiceBase, unittest.IsolatedAsyncioTestCase):
                          (self.foreign, self.repo.find_user_by_telegram_id(B).id)):
             scope = self.repo.scope(uid, cid)
             scope.record_deal("sale", "CONFIRMED", "Item", 100, buyer_id="same-buyer",
-                              paid_at=NOW-timedelta(days=90))
+                              paid_at=NOW-timedelta(days=90), amount_basis="net")
             if cid != self.cid:
                 scope.record_deal("repeat", "CONFIRMED", "Item", 100, buyer_id="same-buyer",
                                   paid_at=NOW-timedelta(days=80))
@@ -100,6 +125,7 @@ class CohortServiceTests(ServiceBase, unittest.IsolatedAsyncioTestCase):
         data = await self.svc.miniapp_buyer_cohorts(A, self.cid)
         self.assertEqual(data["confirmed_count"], 1)
         self.assertEqual(data["sample_sales"], 1)
+        self.assertEqual(data["monetary"]["known_credit_total"], "100.00")
         self.assertEqual(data["summary"]["observed_repeat_buyers"], 0)
         self.assertNotIn("same-buyer", json.dumps(data))
         for cid in (self.other, self.foreign):

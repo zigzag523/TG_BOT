@@ -7,11 +7,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, localcontext, ROUND_HALF_UP
 from math import ceil
 from statistics import median
 
 from core.deal_safety import explicit_payment_time
 from core.identifiers import normalize_buyer_id
+from core.sale_amounts import verified_credit
 
 MAX_COHORT_ROWS = 20_000
 MIN_COHORT_SAMPLE = 5
@@ -26,6 +28,7 @@ def observed_buyer_cohorts(rows: list[dict], now: datetime) -> dict:
                 "confirmed_count_at_least": MAX_COHORT_ROWS + 1,
                 "cohorts": [], "summary": None}
     dates: dict[str, list[datetime]] = defaultdict(list)
+    credits: dict[str, list[Decimal | None]] = defaultdict(list)
     impaired: set[str] = set()
     missing_buyer = missing_paid = 0
     for row in rows:
@@ -43,6 +46,7 @@ def observed_buyer_cohorts(rows: list[dict], now: datetime) -> dict:
             continue
         if buyer:
             dates[buyer].append(paid)
+            credits[buyer].append(verified_credit(row))
     # A buyer with any undated confirmed row has no reliable first/second
     # observed date. Exclude the entire buyer rather than silently shifting it.
     groups: dict[str, list[tuple[datetime, datetime | None]]] = defaultdict(list)
@@ -50,11 +54,23 @@ def observed_buyer_cohorts(rows: list[dict], now: datetime) -> dict:
     recencies: list[float] = []
     frequencies: list[int] = []
     repeating: list[tuple[float, float]] = []
+    known_credit_rows = 0
+    known_credits: list[Decimal] = []
+    complete_buyer_credits: list[Decimal] = []
     for buyer, values in dates.items():
         if buyer in impaired:
             continue
         values.sort()
         sample_sales += len(values)
+        known = [credit for credit in credits[buyer] if credit is not None]
+        known_credit_rows += len(known)
+        known_credits.extend(known)
+        if len(known) == len(values):
+            # SQLite prices are finite numeric values; a wide context also
+            # preserves exact decimal accumulation for large aggregates.
+            with localcontext() as ctx:
+                ctx.prec = 400
+                complete_buyer_credits.append(sum(known, Decimal(0)))
         recency = (now - values[-1]).total_seconds() / 86400
         recencies.append(recency)
         frequencies.append(len(values))
@@ -95,10 +111,24 @@ def observed_buyer_cohorts(rows: list[dict], now: datetime) -> dict:
         "repeat_buyers_without_observed_purchase": sum(age >= threshold for _, age in repeating)
         if threshold is not None else None,
     }
+    with localcontext() as ctx:
+        ctx.prec = 400
+        def money_text(value: Decimal) -> str:
+            return format(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f")
+        monetary = {
+            "currency": "RUB",
+            "known_credit_rows": known_credit_rows,
+            "unknown_credit_rows": sample_sales - known_credit_rows,
+            "known_credit_total": money_text(sum(known_credits, Decimal(0))) if known_credit_rows else None,
+            "complete_credit_buyers": len(complete_buyer_credits),
+            "median_complete_buyer_credit": money_text(median(complete_buyer_credits))
+            if len(complete_buyer_credits) >= MIN_COHORT_SAMPLE else None,
+        }
+
     return {"status": "observed", "coverage": "partial",
             "confirmed_count": len(rows), "missing_buyer_count": missing_buyer,
             "missing_paid_count": missing_paid, "excluded_undated_buyers": len(impaired),
             "sample_sales": sample_sales, "sample_buyers": len(sample),
-            "min_sample": MIN_COHORT_SAMPLE, "summary": metrics(sample), "cadence": cadence,
+            "min_sample": MIN_COHORT_SAMPLE, "summary": metrics(sample), "cadence": cadence, "monetary": monetary,
             "cohorts": [{"month": month, **metrics(groups[month])} for month in months[:12]],
             "older_cohorts_omitted": max(0, len(months) - 12)}
