@@ -810,6 +810,21 @@ def create_app(config: Config, service) -> web.Application:
             result = await service.miniapp_catalog_saved_views(current.telegram_id, connection_id)
         return web.json_response(result)
 
+    async def cost_package(request: web.Request) -> web.Response:
+        actor = identity(request)
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_connection_id")
+        connection_id = int(request.query["connection_id"])
+        text = None
+        if request.method == "POST":
+            check_write_origin(request)
+            payload = await json_body(request, max_bytes=65536)
+            if set(payload) != {"package_text"} or not isinstance(payload["package_text"], str):
+                raise ValueError("invalid_cost_package")
+            text = payload["package_text"]
+        result = await service.miniapp_cost_package(actor.telegram_id, connection_id, text)
+        return web.json_response(result, headers={"Cache-Control":"no-store, private"})
+
     async def cached_items(request: web.Request) -> web.Response:
         current = identity(request)
         if set(request.query) != {"q", "connection_id"} or len(request.query) != 2:
@@ -2620,6 +2635,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/items/saved-views", catalog_saved_views)
     app.router.add_post("/api/items/saved-views", catalog_saved_views)
 
+    app.router.add_get("/api/items/cost-package", cost_package)
+    app.router.add_post("/api/items/cost-package", cost_package)
     app.router.add_get("/api/items/cached-search", cached_items)
     app.router.add_get("/api/items/organization", item_organization)
     app.router.add_patch("/api/items/{item_id}/organization", item_organization_save)

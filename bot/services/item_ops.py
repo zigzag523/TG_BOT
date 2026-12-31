@@ -352,6 +352,40 @@ class ItemOpsMixin:
                 "loaded_count": len(raw), "has_next": data["has_next"],
                 "coverage": "first_page_only", "read_only": True}
 
+    async def miniapp_cost_package(self, telegram_id: int, connection_id: int, package_text: str | None = None) -> dict:
+        """Read-only local portability; never calls Playerok or applies changes."""
+        from modules.cost_package import build_cost_package, parse_cost_package, preview_cost_package
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+
+        def binding():
+            ctx = self.perms.authorize(telegram_id, Feature.PROFIT, audit=False)
+            # Reuse the verified selected-store binding added for peer comparison.
+            selection = ctx.scope.competitor_comparison_binding() if ctx.team_role is None else None
+            if selection is None or ctx.scope.connection_id != connection_id or selection[0] != connection_id:
+                raise AccessDenied("cost_package_scope_changed", "Выберите проверенный собственный магазин.")
+            row=ctx.scope.get_connection(connection_id)
+            if (row is None or row.status!="active" or row.playerok_account_id!=selection[1]
+                    or row.credentials_ref!=selection[2]):
+                raise AccessDenied("cost_package_scope_changed", "Выберите проверенный собственный магазин.")
+            return ctx, (ctx.user_id,ctx.telegram_id,ctx.plan,selection,row.updated_at)
+
+        def read():
+            ctx, original = binding()
+            if package_text is None:
+                result = build_cost_package(ctx.scope.cost_package_rows(), self.repo.now_iso())
+            else:
+                items = parse_cost_package(package_text)
+                cached, defaults = ctx.scope.cost_package_preview_rows([row["item_id"] for row in items])
+                result = {"items":preview_cost_package(items,cached,defaults),
+                          "coverage":"local_cache_unknown", "read_only":True}
+            _, current = binding()
+            if current != original:
+                raise AccessDenied("cost_package_scope_changed","Магазин или права изменились. Повторите запрос.")
+            return {"connection_id":connection_id,**result}
+
+        return await asyncio.to_thread(read)
+
     @staticmethod
     def _rub_cost(value) -> float:
         text = str(value).strip().replace(",", ".")

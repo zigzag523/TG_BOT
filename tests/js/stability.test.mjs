@@ -777,3 +777,36 @@ test("seller intelligence request is pinned to the selected shop and rejects mis
   await screen.loadSellerIntelligence();
   assert.equal(pending.length,0);
 });
+
+const costPackage=await import("../../bot/miniapp/static/js/cost-package.js?v=2");
+test("cost portability UI only for active owner feature and renders preview inertly",()=>{
+  const data={support_snapshot_available:true,features:["profit"],connections:[{active:true,status:"active",id:1}]};
+  assert.match(costPackage.costPackageCard(data),/Перенос себестоимости/);
+  assert.match(costPackage.costPackageCard(data),/Предпросмотр не изменяет/);
+  assert.equal(costPackage.costPackageCard({...data,support_snapshot_available:false}),"");
+  assert.equal(costPackage.costPackageCard({...data,features:[]}),"");
+  const markup=costPackage.previewMarkup([{item_id:"<x>",status:"different",current_cost_rub:"1.00",proposed_cost_rub:"2.00"}]);
+  assert.match(markup,/&lt;x&gt;/);assert.match(markup,/1.00 ₽/);assert.match(markup,/Изменений нет/);
+  assert.doesNotMatch(markup,/button|<x>/);
+});
+
+test("cost package clipboard never writes from stale store or detached field",async()=>{
+  setup();
+  const data={support_snapshot_available:true,features:["profit"],connections:[{active:true,status:"active",id:1}]};
+  core.state.bootstrap={dashboard:data};
+  const copied=[];window.navigator={clipboard:{writeText:async value=>copied.push(value)}};
+  costPackage.bindCostPackage(data);
+  byId("cost-package-export").dispatchEvent(new Event("click"));
+  resolve("/api/items/cost-package?connection_id=1",{connection_id:1,exported:0,omitted:0,truncated:false,
+    package:{schema:"playerok-assistant-cost-defaults",version:1,items:[]}});
+  await new Promise(r=>setTimeout(r,0));
+  const button=byId("cost-package-copy"),field=byId("cost-package-export-text");
+  button.dispatchEvent(new Event("click"));await new Promise(r=>setTimeout(r,0));
+  assert.equal(copied.length,1);
+  field.isConnected=false;button.dispatchEvent(new Event("click"));await new Promise(r=>setTimeout(r,0));
+  assert.equal(copied.length,1);
+  field.isConnected=true;
+  core.applyBootstrap({dashboard:{support_snapshot_available:true,features:["profit"],connections:[{active:true,status:"active",id:2}]}});
+  button.dispatchEvent(new Event("click"));await new Promise(r=>setTimeout(r,0));
+  assert.equal(copied.length,1);
+});

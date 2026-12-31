@@ -2,6 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
+import { bindCostPackage, costPackageCard } from "../cost-package.js?v=2";
 import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js?v=144";
 
 import { bindLowDataToggle } from "../display-prefs.js?v=1";
@@ -205,6 +206,7 @@ export function renderAccount() {
     <section class="panel"><div id="notification-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем настройки уведомлений…</div></div></section>
     <div class="section-head"><div class="section-title">Диагностика</div><div class="section-note">Без торговых изменений</div></div>
     <section class="panel"><div id="account-diagnostics"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Проверяем локальное состояние…</div></div></section>
+    ${costPackageCard(data)}
     ${data.support_snapshot_available === true ? '<section class="panel"><details><summary class="section-title">Пакет для поддержки</summary><p class="muted">Только владельцу: сохранённые категории состояния без ключей, реквизитов и сырых журналов. Никуда не отправляется автоматически.</p><button id="support-snapshot-load" type="button" class="btn btn-quiet">Подготовить пакет</button><div id="support-snapshot-content"></div></details></section>' : ""}`;
   const onboardingOverview = document.getElementById("onboarding-overview");
   onboardingOverview?.addEventListener("click", () => {
@@ -212,6 +214,7 @@ export function renderAccount() {
   });
   bindLowDataToggle(document.getElementById("low-data-toggle"));
   bindConnectionSwitch();
+  bindCostPackage(data);
   document.getElementById("key-lifecycle-load")?.addEventListener("click",()=>{
     const connection=state.bootstrap?.dashboard?.connections?.find(row=>row.active)?.id;
     loadKeyLifecycle(document.getElementById("key-lifecycle-content"),connection);
