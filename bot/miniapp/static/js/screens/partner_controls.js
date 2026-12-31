@@ -30,6 +30,13 @@ export function partnerSetupStatus(stats, game, now = Date.now()) {
     : "Каталог прочитан · нет подходящих предложений";
 }
 
+export function activationLabel(offer) {
+  const country = offer?.activation_country;
+  if (!/^[A-Z]{2}$/.test(country || "")) return "";
+  const label = { allowed: "разрешена по API", blocked: "заблокирована", unverified: "не подтверждена" };
+  return `Активация ${country}: ${label[offer.country_compatibility] || label.unverified}`;
+}
+
 export function partnerControls(data) {
   const hints = { ogpixelpay: "Read-only ключ", shop2topup: "KEY_ID.KEY_SECRET", gamesdrop: "Shop Token",
     bulkepin: "API Key", gtd: "GTD API Key", steamru: "X-Reseller-Key",
@@ -39,17 +46,19 @@ export function partnerControls(data) {
   const rows = Object.entries(data.partners || {}).map(([key, name]) => {
     const stats = data.stats[name];
     const connected = stats?.connected;
+    const country = key === "gamesdrop" && data.gamesdrop_country_supported
+      ? `<label class="field-label">Страна активации (необязательно)<input class="field" data-country maxlength="2" autocomplete="off" placeholder="US, DE, KG…" value="${esc(stats?.activation_country || "")}"><small class="muted">Введите код страны и обновите цены. Общая кнопка обновления повторяет сохранённый выбор.</small></label>` : "";
     const controls = connected
-      ? '<button class="btn" data-action="refresh">Обновить цены</button><button class="btn btn-quiet" data-action="disconnect">Отключить</button>'
+      ? `${country}<button class="btn" data-action="refresh">Обновить цены</button><button class="btn btn-quiet" data-action="disconnect">Отключить</button>`
       : `<input class="field" type="password" autocomplete="off" maxlength="512" placeholder="${esc(hints[key])}">${second[key]
-          ? `<input class="field" data-secret type="${key === "topix" ? "url" : "password"}" autocomplete="off" maxlength="512" placeholder="${esc(second[key])}">` : ""}<button class="btn" data-action="connect">Сохранить и проверить каталог</button>`;
+          ? `<input class="field" data-secret type="${key === "topix" ? "url" : "password"}" autocomplete="off" maxlength="512" placeholder="${esc(second[key])}">` : ""}${country}<button class="btn" data-action="connect">Сохранить и проверить каталог</button>`;
     return `<div class="toolbar" data-partner="${esc(key)}"><strong>${esc(name)}</strong>
       <span class="muted">${esc(partnerSetupStatus(stats, data.game))}</span>
       ${documentation[key] ? `<a class="muted" href="${esc(documentation[key])}" target="_blank" rel="noopener noreferrer">Где взять API-ключ</a>` : ""}
       ${controls}<span role="status"></span></div>`;
   });
   return `<details class="comparison-diagnostics"><summary>Каталоги партнёров · только чтение</summary>
-    <p class="muted">Ключ сохраняется для текущего магазина. Проверка читает только каталог, ничего не покупает. Ручное обновление заменяет снимок выбранной игрой. Интервал для Digiflazz — 15 минут, для остальных — минута. Для Topix нужны зарегистрированный Origin и разрешённый IP сервера. Кроме OGPixelPay, каждый каталог показывает до 10 позиций. Справочные цены можно пересчитать в рубли без участия в рейтинге.</p>
+    <p class="muted">Ключ сохраняется для текущего магазина. Проверка читает только каталог, ничего не покупает. Снимки цен каждой игры сохраняются отдельно. Интервал для Digiflazz — 15 минут, для остальных — минута. Для Topix нужны зарегистрированный Origin и разрешённый IP сервера. Кроме OGPixelPay, каждый каталог показывает до 10 позиций. Справочные цены можно пересчитать в рубли без участия в рейтинге.</p>
     ${rows.join("")}</details>`;
 }
 
@@ -61,6 +70,14 @@ export function bindPartners(box, data, reloadComparison) {
       const status = row.querySelector("[role=status]");
       const input = row.querySelector("input");
       const body = { action, provider: row.dataset.partner, game: data.game, shop: data.shop };
+      const countryInput = body.provider === "gamesdrop" && data.gamesdrop_country_supported
+        ? row.querySelector("[data-country]") : null;
+      const countryCode = countryInput && action !== "disconnect" ? countryInput.value.trim().toUpperCase() : null;
+      if (countryCode !== null && !/^(?:[A-Z]{2})?$/.test(countryCode)) {
+        status.textContent = "Введите двухбуквенный код страны.";
+        return;
+      }
+      if (action === "refresh" && countryCode !== null) body.country_code = countryCode;
       if (action === "connect" && input) {
         const secret = row.querySelector("[data-secret]");
         if (!input.value.trim() || (secret && !secret.value.trim())) {
@@ -87,7 +104,8 @@ export function bindPartners(box, data, reloadComparison) {
               || state.providerComparisonData?.game !== data.game) return;
           status.textContent = "Ключ сохранён. Читаем каталог…";
           await api("/api/plugins/comparison/catalog", { method: "POST",
-            body: { action: "refresh", provider: body.provider, game: body.game, shop: body.shop } });
+            body: { action: "refresh", provider: body.provider, game: body.game, shop: body.shop,
+              ...(countryCode !== null ? { country_code: countryCode } : {}) } });
         }
         await reloadComparison(true);
         const panel = box.querySelector("[data-partner]")?.closest("details");

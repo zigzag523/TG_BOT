@@ -4,7 +4,7 @@ globalThis.document = { getElementById: () => ({}) };
 globalThis.window = { Telegram: { WebApp: { initData: "mock" } },
   localStorage: { getItem: () => null, setItem() {} }, setTimeout, clearTimeout };
 const { state } = await import("../../bot/miniapp/static/js/core.js?v=202");
-const { partnerControls, partnerSetupStatus, bindPartners } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=208");
+const { partnerControls, partnerSetupStatus, bindPartners } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=220");
 test("supplier setup distinguishes stored credentials, unverified catalog, stale snapshot and success", async () => {
   const now = Date.now();
   const game = "PUBG Mobile";
@@ -40,4 +40,34 @@ test("supplier setup distinguishes stored credentials, unverified catalog, stale
   assert.equal(input.value, "");
   assert.match(status.textContent, /Ключ сохранён/);
   assert.equal(reloaded, 1);
+});
+
+test("GamesDrop country is optional, owner-only and passed to refresh", async () => {
+  const { activationLabel } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=220");
+  const data = { shop: "17", game: "PUBG Mobile", partners: { gamesdrop: "GamesDrop" },
+    gamesdrop_country_supported: true, stats: { GamesDrop: { connected: true, activation_country: "DE" } } };
+  assert.match(partnerControls(data), /data-country[^>]+value="DE"/);
+  assert.doesNotMatch(partnerControls({ ...data, gamesdrop_country_supported: false }), /data-country/);
+  assert.match(activationLabel({ activation_country: "DE", country_compatibility: "blocked" }), /DE: заблокирована/);
+  assert.equal(activationLabel({ country_compatibility: "allowed" }), "");
+  state.providerComparisonData = data;
+  const country = { value: "us" }, status = {};
+  let handler, requests = [];
+  const row = { dataset: { partner: "gamesdrop" }, isConnected: true,
+    querySelector: sel => sel === "[data-country]" ? country : sel === "[role=status]" ? status : null,
+    addEventListener(_event, cb) { handler = cb; }, closest: () => ({}) };
+  const box = { querySelectorAll: () => [row], querySelector: () => row };
+  globalThis.fetch = async (_url, options) => {
+    requests.push(JSON.parse(options.body));
+    return { ok: true, json: async () => ({ count: 1 }) };
+  };
+  bindPartners(box, data, async () => {});
+  await handler({ target: { dataset: { action: "refresh" } } });
+  assert.equal(requests[0].country_code, "US");
+  country.value = "";
+  await handler({ target: { dataset: { action: "refresh" } } });
+  assert.equal(requests[1].country_code, "");
+  country.value = "USA";
+  await handler({ target: { dataset: { action: "refresh" } } });
+  assert.equal(requests.length, 2);
 });

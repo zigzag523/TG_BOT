@@ -17,6 +17,7 @@ from core.connections import ConnectionNotFound
 from core.permissions import Feature, UserContext
 from modules.comparison_refresh import refresh_prices
 from modules.partner_catalogs import manage_catalog
+from modules.plugin_manager import PluginError, kosell_connection_revision, normalize_kosell_cap
 from modules.supplier_item import comparison_item, item_scope
 from modules.provider_comparison import compare_cached_provider_catalogs
 
@@ -64,7 +65,7 @@ class PluginOpsMixin:
         return found
 
     def _kosell_store_confirmation(self, telegram_id: int, ctx: UserContext, action: str,
-                                   binding: dict, prices: dict[str, str]) -> str:
+                                   binding: dict, prices: dict[str, str], revision: str) -> str:
         pending = self._kosell_pending()
         now = time.monotonic()
         for old_token, old in list(pending.items()):
@@ -73,7 +74,7 @@ class PluginOpsMixin:
         token = secrets.token_hex(16)
         pending[token] = {
             "telegram_id": int(telegram_id), "user_id": int(ctx.user_id),
-            "action": action, "binding": binding, "prices": dict(prices),
+            "action": action, "binding": binding, "prices": dict(prices), "revision": revision,
             "expires": now + 300,
         }
         while len(pending) > 100:
@@ -138,13 +139,13 @@ class PluginOpsMixin:
         return await self.plugin_manager.g2bulk_catalog(self._plugin_ctx(telegram_id), force_refresh=force_refresh)
     async def miniapp_comparison_catalog(self, telegram_id: int, body: dict) -> dict:
         ctx = self._plugin_ctx(telegram_id)
-        if not isinstance(body, dict) or set(body) - {"provider", "game", "action", "token", "shop", "api_secret"}:
+        if not isinstance(body, dict) or set(body) - {"provider", "game", "action", "token", "shop", "api_secret", "country_code"}:
             raise ValueError("Некорректный запрос каталога.")
         if body.get("shop") != str(ctx.scope.connection_id or 0):
             raise ValueError("Магазин изменился. Обновите сравнение.")
         return await manage_catalog(ctx, self.plugin_manager.secrets, body.get("provider"),
                                     body.get("game"), body.get("action"), body.get("token", ""),
-                                    body.get("api_secret", ""))
+                                    body.get("api_secret", ""), body.get("country_code"))
 
     async def miniapp_refresh_prices(self, telegram_id: int, body: dict) -> dict:
         return await refresh_prices(self, telegram_id, body)
@@ -308,17 +309,21 @@ class PluginOpsMixin:
                 or currency not in {"RUB", "USD"}):
             raise ValueError("invalid_kosell_rent_preview")
         ctx = self._plugin_ctx(telegram_id)
+        revision = kosell_connection_revision(ctx)
         quote = await self.plugin_manager.kosell_quote(ctx, product_id, hours)
+        if kosell_connection_revision(self._plugin_ctx(telegram_id)) != revision:
+            raise ValueError("kosell_confirmation_stale")
         prices = self._kosell_quote_prices(quote)
         binding = {"product_id": int(product_id), "hours": int(hours), "currency": currency}
-        token = self._kosell_store_confirmation(telegram_id, ctx, "rent", binding, prices)
+        token = self._kosell_store_confirmation(telegram_id, ctx, "rent", binding, prices, revision)
         return {"ready": True, "confirmation_token": token, "expires_in": 300,
                 "product_id": int(product_id), "hours": int(hours), "currency": currency,
                 "prices": prices, "quote": quote,
                 "message": "Проверьте стоимость. Баланс KOSell спишется только после подтверждения."}
 
     async def miniapp_plugin_kosell_rent(self, telegram_id: int, confirmation_token: str,
-                                         operation_key: str) -> dict:
+                                         operation_key: str, max_price: str) -> dict:
+        cap = normalize_kosell_cap(max_price)
         token = str(confirmation_token or "").strip()
         # Parse binding only after finding the pending row (token lookup is user-bound).
         pending_row = self._kosell_pending().get(token)
@@ -331,15 +336,19 @@ class PluginOpsMixin:
             raise ValueError("kosell_confirmation_mismatch")
         ctx = self._plugin_ctx(telegram_id)
         row = self._kosell_take_confirmation(telegram_id, token, "rent", binding)
-        if int(ctx.user_id) != int(row.get("user_id", -1)):
+        revision = kosell_connection_revision(ctx)
+        if int(ctx.user_id) != int(row.get("user_id", -1)) or row.get("revision") != revision:
             raise ValueError("kosell_confirmation_stale")
         quote = await self.plugin_manager.kosell_quote(
             ctx, int(binding["product_id"]), int(binding["hours"]))
         if self._kosell_quote_prices(quote) != row.get("prices"):
             raise ValueError("kosell_price_changed: стоимость изменилась после расчёта. Ничего не списано; создайте расчёт заново.")
+        ctx = self._plugin_ctx(telegram_id)
+        if kosell_connection_revision(ctx) != revision:
+            raise ValueError("kosell_confirmation_stale")
         return await self.plugin_manager.kosell_rent(
             ctx, int(binding["product_id"]), int(binding["hours"]),
-            str(binding["currency"]), str(operation_key))
+            str(binding["currency"]), str(operation_key), expected_revision=revision, max_price=cap)
 
     async def miniapp_plugin_kosell_operation_retry(self, telegram_id: int, operation_key: str) -> dict:
         return await self.plugin_manager.kosell_retry_operation(self._plugin_ctx(telegram_id), operation_key)
@@ -360,17 +369,22 @@ class PluginOpsMixin:
                 or currency not in {"RUB", "USD"}):
             raise ValueError("invalid_kosell_extend_preview")
         ctx = self._plugin_ctx(telegram_id)
+        revision = kosell_connection_revision(ctx)
         quote = await self.plugin_manager.kosell_extend_quote(ctx, rental_uid, hours)
+        if kosell_connection_revision(self._plugin_ctx(telegram_id)) != revision:
+            raise ValueError("kosell_confirmation_stale")
         prices = self._kosell_quote_prices(quote)
         binding = {"rental_uid": rental_uid, "hours": int(hours), "currency": currency}
-        token = self._kosell_store_confirmation(telegram_id, ctx, "extend", binding, prices)
+        token = self._kosell_store_confirmation(telegram_id, ctx, "extend", binding, prices, revision)
         return {"ready": True, "confirmation_token": token, "expires_in": 300,
                 "rental_uid": rental_uid, "hours": int(hours), "currency": currency,
                 "prices": prices, "quote": quote,
                 "message": "Проверьте стоимость. Баланс KOSell спишется только после подтверждения."}
 
     async def miniapp_plugin_kosell_extend(self, telegram_id: int, confirmation_token: str,
-                                           operation_key: str) -> dict:
+                                           operation_key: str, max_price: str,
+                                           *, expected_rental_uid: str | None = None) -> dict:
+        cap = normalize_kosell_cap(max_price)
         token = str(confirmation_token or "").strip()
         pending_row = self._kosell_pending().get(token)
         if not pending_row or pending_row.get("telegram_id") != int(telegram_id):
@@ -378,19 +392,24 @@ class PluginOpsMixin:
         if not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", str(operation_key or "")):
             raise ValueError("invalid_kosell_extend")
         binding = dict(pending_row.get("binding") or {})
-        if set(binding) != {"rental_uid", "hours", "currency"}:
+        if (set(binding) != {"rental_uid", "hours", "currency"}
+                or (expected_rental_uid is not None and binding["rental_uid"] != expected_rental_uid)):
             raise ValueError("kosell_confirmation_mismatch")
         ctx = self._plugin_ctx(telegram_id)
         row = self._kosell_take_confirmation(telegram_id, token, "extend", binding)
-        if int(ctx.user_id) != int(row.get("user_id", -1)):
+        revision = kosell_connection_revision(ctx)
+        if int(ctx.user_id) != int(row.get("user_id", -1)) or row.get("revision") != revision:
             raise ValueError("kosell_confirmation_stale")
         quote = await self.plugin_manager.kosell_extend_quote(
             ctx, str(binding["rental_uid"]), int(binding["hours"]))
         if self._kosell_quote_prices(quote) != row.get("prices"):
             raise ValueError("kosell_price_changed: стоимость изменилась после расчёта. Ничего не списано; создайте расчёт заново.")
+        ctx = self._plugin_ctx(telegram_id)
+        if kosell_connection_revision(ctx) != revision:
+            raise ValueError("kosell_confirmation_stale")
         return await self.plugin_manager.kosell_extend(
             ctx, str(binding["rental_uid"]), int(binding["hours"]),
-            str(binding["currency"]), str(operation_key))
+            str(binding["currency"]), str(operation_key), expected_revision=revision, max_price=cap)
 
     async def miniapp_plugin_kosell_terminate(self, telegram_id: int, rental_uid: str,
                                               operation_key: str) -> dict:
@@ -414,7 +433,31 @@ class PluginOpsMixin:
         return await self.plugin_manager.kosell_guard_code(self._plugin_ctx(telegram_id), rental_uid, operation_key)
     def miniapp_plugin_operations(self, telegram_id: int, limit: int = 30) -> dict:
         ctx = self._plugin_ctx(telegram_id)
-        return {"operations": self.repo.list_plugin_operations(ctx.user_id, "kosell_rentals", limit)}
+        try:
+            revision = kosell_connection_revision(ctx)
+        except PluginError:
+            revision = None
+        result = []
+        for operation in self.repo.list_plugin_operations(ctx.user_id, "kosell_rentals", limit):
+            row = dict(operation)
+            action, separator, tail = str(row["action"]).rpartition(":")
+            bound = bool(separator and re.fullmatch(r"[a-f0-9]{64}", tail)
+                         and action.startswith(("rent:", "extend:")))
+            capped = False
+            if not bound and separator:
+                base, _, fingerprint = action.rpartition(":")
+                if re.fullmatch(r"[a-f0-9]{64}", fingerprint) and base.startswith(("rent:", "extend:")):
+                    try:
+                        row["max_price"] = normalize_kosell_cap(tail)
+                        action, tail, bound, capped = base, fingerprint, True, True
+                    except ValueError:
+                        pass
+            if bound:
+                row["action"] = action
+            row["retryable"] = bool(capped and tail == revision and action.startswith("rent:")
+                                    and row["status"] in {"started", "unknown"})
+            result.append(row)
+        return {"operations": result}
     def miniapp_plugin_disconnect(self, telegram_id: int, plugin_key: str) -> dict:
         ctx = self._plugin_ctx(telegram_id)
         if plugin_key not in {"kosell_rentals", "yupay_reseller", "foxreload_rest", "resellcodes_rest"}:

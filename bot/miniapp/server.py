@@ -22,7 +22,7 @@ from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited
 from core.identifiers import is_uuid
 from core.permissions import AccessDenied, Feature
 from core.stock_identity import StockLot
-from modules.plugin_manager import PluginError
+from modules.plugin_manager import PluginError, normalize_kosell_cap
 from core.ratelimit import RateLimiter
 
 from .auth import MiniAppAuthError, validate_init_data
@@ -2137,15 +2137,16 @@ def create_app(config: Config, service) -> web.Application:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if set(body) != {"confirmation_token", "request_id"}:
+        if set(body) != {"confirmation_token", "request_id", "max_price"}:
             raise ValueError("invalid_kosell_rent")
         if (not isinstance(body["confirmation_token"], str)
                 or not re.fullmatch(r"[a-f0-9]{32}", body["confirmation_token"])
                 or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_rent")
+        cap = normalize_kosell_cap(body["max_price"])
         return web.json_response(await start_job(request, current.telegram_id, "plugin_kosell_rent",
             lambda: service.miniapp_plugin_kosell_rent(current.telegram_id, body["confirmation_token"],
-                                                       body["request_id"]),
+                                                       body["request_id"], cap),
             idempotency_key=body["request_id"]), status=202)
 
     async def plugin_kosell_fulfillment_retry(request: web.Request) -> web.Response:
@@ -2348,16 +2349,17 @@ def create_app(config: Config, service) -> web.Application:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if set(body) != {"confirmation_token", "request_id"}:
+        if set(body) != {"confirmation_token", "request_id", "max_price"}:
             raise ValueError("invalid_kosell_extend")
         if (not isinstance(body["confirmation_token"], str)
                 or not re.fullmatch(r"[a-f0-9]{32}", body["confirmation_token"])
                 or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_extend")
         rental_uid = valid_rental_uid(request)
+        cap = normalize_kosell_cap(body["max_price"])
         return web.json_response(await start_job(request, current.telegram_id, "plugin_kosell_extend",
             lambda: service.miniapp_plugin_kosell_extend(current.telegram_id, body["confirmation_token"],
-                                                          body["request_id"]),
+                                                          body["request_id"], cap, expected_rental_uid=rental_uid),
             idempotency_key=body["request_id"]), status=202)
 
     async def plugin_kosell_terminate(request: web.Request) -> web.Response:

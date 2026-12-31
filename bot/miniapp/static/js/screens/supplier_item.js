@@ -1,5 +1,5 @@
 /** Explicit, device-local links. Only opaque versioned references are persisted. */
-import { priceChangeLabel } from "./supplier_price_history.js?v=212";
+import { priceChangeLabel } from "./supplier_price_history.js?v=221";
 import { api, esc, state } from "../core.js?v=202";
 
 const sessions = new WeakMap();

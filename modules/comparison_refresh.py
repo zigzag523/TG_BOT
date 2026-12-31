@@ -23,6 +23,21 @@ def _recent(value, seconds):
         return False
 
 
+def _gamesdrop_quote_current(cache):
+    rows = cache.get("payload", {}).get("rows", [])
+    if not rows:
+        return True
+    # Quotes expire much sooner than the general catalogue snapshot.
+    now = datetime.now(timezone.utc)
+    for row in rows:
+        try:
+            if not row.get("preview") and datetime.fromisoformat(row["expires"]) > now:
+                return True
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    return False
+
+
 def _selection(payload, game, fox, chosen):
     """A tree by itself isn't a selection. Reuse only price pages already opened."""
     pages = payload.get("products_by_category" if fox else "offers_by_category", {})
@@ -88,15 +103,18 @@ async def _source(service, actor, ctx, key, body, report):
         except asyncio.CancelledError:
             ctx.scope.mark_provider_catalog_sync_error(key, "refresh_cancelled")
             raise
-    if game in BRANDS and key not in {"resellcodes_rest", "yupay_reseller"}:
+    if game in BRANDS and key not in {"resellcodes_rest", "yupay_reseller", "reloadly"}:
         return "unsupported"
     if key in PROVIDERS:
-        connection, cache = snapshot(ctx.scope, scoped_key(ctx.scope, key))
+        partner_key = scoped_key(ctx.scope, key)
+        connection, cache = snapshot(ctx.scope, partner_key)
         if not connection:
             return "disconnected"
         if _recent(cache.get("last_attempt_at"), 900 if key == "digiflazz" else 60):
-            if cache.get("sync_status") == "ok" and cache["payload"].get("game") == game:
-                return "cached"
+            _, selected = snapshot(ctx.scope, partner_key, game)
+            if selected.get("sync_status") == "ok" and _recent(selected.get("last_success_at"), 1800):
+                if key != "gamesdrop" or _gamesdrop_quote_current(selected):
+                    return "cached"
             return "limited"
         await manage_catalog(ctx, manager.secrets, key, game, "refresh")
         return "updated"

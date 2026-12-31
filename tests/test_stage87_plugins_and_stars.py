@@ -206,7 +206,8 @@ class TestPluginManagerStage87(Base):
             calls = 0
             rent = fake_rent
         fake = Fake()
-        self.plugins._kosell = lambda ctx: fake
+        self.ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
+        self.plugins._kosell = lambda ctx, **kwargs: fake
         first = asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "11111111-1111-4111-8111-111111111111"))
         second = asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "11111111-1111-4111-8111-111111111111"))
         self.assertEqual(fake.calls, 1)
@@ -315,18 +316,20 @@ class TestPluginManagerStage87(Base):
     def test_unknown_rent_retries_with_same_provider_idempotency_key(self):
         class Fake:
             calls = 0
-            async def rent(self, product_id, hours, currency, operation_key):
+            async def rent(self, product_id, hours, currency, operation_key, *, max_price):
+                assert max_price == "100"
                 self.calls += 1
                 if self.calls == 1:
                     raise PluginError("network_unknown")
                 return {"rental_uid": "r-123", "status": "ready"}
         fake = Fake()
-        self.plugins._kosell = lambda ctx: fake
+        self.ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
+        self.plugins._kosell = lambda ctx, **kwargs: fake
         key = "22222222-2222-4222-8222-222222222222"
         with self.assertRaises(PluginError):
-            asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", key))
+            asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", key, max_price="100"))
         with self.assertRaises(PluginError) as unresolved:
-            asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "44444444-4444-4444-8444-444444444444"))
+            asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "44444444-4444-4444-8444-444444444444", max_price="100"))
         self.assertEqual(unresolved.exception.code, "unresolved_same_rent")
         result = asyncio.run(self.plugins.kosell_retry_operation(self.ctx, key))
         self.assertEqual(fake.calls, 2)

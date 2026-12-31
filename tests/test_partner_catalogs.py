@@ -2,13 +2,16 @@ import asyncio
 import hashlib
 import hmac
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
 from bot.services.plugin_ops import PluginOpsMixin
+from modules.comparison_refresh import _source
+from modules.partner_catalogs import _cache_key, _row, manage_catalog, scoped_key, snapshot
 from modules.provider_comparison import compare_cached_provider_catalogs
 from tests.base import Base, OWNER
 
@@ -34,7 +37,7 @@ class PartnerCatalogTests(Base):
             ]}}}
         })
 
-    def exercise(self, provider, name, responses):
+    def exercise(self, provider, name, responses, country_code=None):
         calls = []
         nonces = set()
         secret = "https://store.example.org" if provider == "topix" else "fixture-secret"
@@ -69,6 +72,8 @@ class PartnerCatalogTests(Base):
 
         def act(action):
             body = dict(provider=provider, game=self.game, action=action, shop="0")
+            if action == "refresh" and country_code is not None:
+                body["country_code"] = country_code
             if action == "connect":
                 body["token"] = self.token
                 if paired:
@@ -115,6 +120,88 @@ class PartnerCatalogTests(Base):
         group, = result["groups"]
         return calls, group, next(row for row in group["offers"] if row["provider"] == name)
 
+    def test_partner_snapshots_per_game_keep_shared_cooldown(self):
+        scope = self.service._plugin_ctx(OWNER).scope
+        provider = "ogpixelpay"
+        key = scoped_key(scope, provider)
+        scope.save_plugin_connection(key, "a" * 32)
+        connection = scope.get_plugin_connection(key)
+        latest_key = _cache_key(key, connection)
+        first, second = self.game, "Mobile Legends"
+        first_row = _row("uc60", first, "60 UC", "0.98", "USD", True, "GLOBAL", "mobile",
+                         "direct_topup", preview=True)
+        second_row = _row("dia86", second, "86 Diamonds", "1.2", "USD", True, "GLOBAL", "mobile",
+                          "direct_topup", preview=True)
+        # Start from a legacy single-game store; migrating must preserve its timestamp.
+        first_payload = {"game": first, "rows": [first_row]}
+        scope.save_provider_catalog_cache(latest_key, first_payload)
+
+        def age_latest():
+            with self.db.tx() as c:
+                c.execute("UPDATE provider_catalog_cache SET last_attempt_at='2020-01-01T00:00:00+00:00' "
+                          "WHERE provider_key=?", (latest_key,))
+
+        def refresh(game):
+            return asyncio.run(self.service.miniapp_comparison_catalog(OWNER, {
+                "provider": provider, "game": game, "action": "refresh", "shop": "0",
+            }))
+
+        legacy = snapshot(scope, key, first)[1]
+        self.assertEqual(legacy["payload"], first_payload)
+        reader = AsyncMock(side_effect=[[second_row], ValueError("mock unavailable")])
+        with patch.dict("modules.partner_catalogs._READERS", {provider: reader}):
+            with self.assertRaisesRegex(ValueError, "минут"):
+                refresh(second)
+            reader.assert_not_awaited()
+            age_latest()
+            self.assertEqual(refresh(second), {"count": 1})
+            before = snapshot(scope, key, first)[1]
+            self.assertEqual(before["last_success_at"], legacy["last_success_at"])
+            self.assertEqual(before["payload"], first_payload)
+            for game in (second, first):
+                result = self.service.miniapp_plugin_provider_comparison(OWNER, game)
+                self.assertTrue(result["stats"]["OGPixelPay"]["loaded"])
+                self.assertEqual(result["stats"]["OGPixelPay"]["snapshot_game"], game)
+            self.assertEqual(reader.await_count, 1)
+            ctx = self.service._plugin_ctx(OWNER)
+            self.assertEqual(asyncio.run(_source(self.service, OWNER, ctx, provider,
+                                                {"game": first}, {})), "cached")
+            self.assertEqual(reader.await_count, 1)
+            with self.assertRaisesRegex(ValueError, "минут"):
+                refresh(first)
+            age_latest()
+            with self.assertRaisesRegex(ValueError, "Каталог недоступен"):
+                refresh(second)
+            self.assertEqual(snapshot(scope, key, first)[1], before)
+            failed = snapshot(scope, key, second)[1]
+            self.assertEqual(failed["sync_status"], "error")
+            self.assertEqual(failed["payload"]["rows"], [second_row])
+            self.assertEqual(reader.await_count, 2)
+
+        ctx = self.service._plugin_ctx(OWNER).for_connection(99)
+        other_key = scoped_key(ctx.scope, provider)
+        ctx.scope.save_plugin_connection(other_key, "a" * 32)
+        self.assertEqual(snapshot(ctx.scope, other_key, first)[1], {})
+        scope.save_plugin_connection(key, "b" * 32)
+        self.assertEqual(snapshot(scope, key, first)[1], {})
+        self.assertEqual(snapshot(scope, key, second)[1], {})
+
+    def test_gamesdrop_expired_quote_not_reported_cached(self):
+        ctx = self.service._plugin_ctx(OWNER)
+        provider = "gamesdrop"
+        key = scoped_key(ctx.scope, provider)
+        ctx.scope.save_plugin_connection(key, "a" * 32)
+        cache_key = _cache_key(key, ctx.scope.get_plugin_connection(key))
+        with patch("modules.comparison_refresh.manage_catalog", new_callable=AsyncMock) as reader:
+            for expires, status in ((self.now - timedelta(seconds=1), "limited"),
+                                    (self.now + timedelta(seconds=45), "cached")):
+                ctx.scope.save_provider_catalog_cache(cache_key, {
+                    "game": self.game, "rows": [{"expires": expires.isoformat(), "preview": False}],
+                })
+                self.assertEqual(asyncio.run(_source(self.service, OWNER, ctx, provider,
+                                                    {"game": self.game}, {})), status)
+            reader.assert_not_awaited()
+
     def test_ogpixelpay_debit_without_delivery_is_preview(self):
         calls, group, offer = self.exercise("ogpixelpay", "OGPixelPay", [
             {"mode": "live", "balance": 123, "items": [
@@ -140,18 +227,164 @@ class PartnerCatalogTests(Base):
 
     def test_gamesdrop_exact_group_and_expiry(self):
         common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
-                      currency="USD", isRequiredGameUserId=True)
+                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False,
+                      regionalLimitations="REGION FREE", excludedCountryCodes=[])
         calls, group, offer = self.exercise("gamesdrop", "GamesDrop", [
             {"rows": [dict(common, offerGroupName="60 UC", productOfferId=987, price=1.2, inStock=True)]},
-            dict(common, offerId=101, price=0.92, isReturnDataForCustomer=False, canFulfillQuantity=True,
+            dict(common, offerId=101, offerName="60 UC", quantity=1, price=0.92, unitPrice=0.92,
+                 totalPrice=0.92, isReturnDataForCustomer=False, canFulfillQuantity=True,
                  isPriceFresh=True, isSettlementCompatible=True, quoteCheckedAt=self.now.isoformat(),
                  quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
         ])
         base = "https://partner.gamesdrop.io/api/v1/offers/"
-        self.assertEqual(calls, [("POST", base + "sync", {"search": self.game, "page": 1, "limit": 10}),
+        self.assertEqual(calls, [("POST", base + "sync", {"search": self.game, "page": 1, "limit": 100}),
                                  ("POST", base + "find-one", {"offerId": 101, "quantity": 1})])
         self.assertEqual((offer["source_id"], offer["price"]), ("101", "0.92"))
         self.assertTrue(group["confirmed"])
+
+    def test_gamesdrop_wrong_variant_does_not_hide_other_offers(self):
+        common = dict(productName=self.game, regionCode="GLB", platformCode="mobile",
+                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False,
+                      regionalLimitations="REGION FREE", excludedCountryCodes=[])
+        quote = dict(common, quantity=1, unitPrice=0.92, totalPrice=0.92, price=0.92,
+                     isReturnDataForCustomer=False, canFulfillQuantity=True,
+                     isPriceFresh=True, isSettlementCompatible=True, quoteCheckedAt=self.now.isoformat(),
+                     quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
+        _, group, offer = self.exercise("gamesdrop", "GamesDrop", [
+            {"rows": [dict(common, offerGroupId=101, offerGroupName="120 UC", inStock=True),
+                      dict(common, offerGroupId=102, offerGroupName="60 UC", inStock=True)]},
+            dict(quote, offerGroupId=101, offerId=101, offerName="60 UC"),
+            dict(quote, offerGroupId=102, offerId=102, offerName="60 UC"),
+        ])
+        self.assertEqual(offer["source_id"], "102")
+        self.assertTrue(group["confirmed"])
+
+    def test_gamesdrop_incomplete_quote_reference_only(self):
+        common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
+                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False,
+                      regionalLimitations="REGION FREE", excludedCountryCodes=[])
+        quote = dict(common, offerId=101, offerName="60 UC", quantity=1, price=0.92,
+                     unitPrice=0.92, totalPrice=0.92, isReturnDataForCustomer=False,
+                     canFulfillQuantity=True, isPriceFresh=True, isSettlementCompatible=True,
+                     quoteCheckedAt=self.now.isoformat(),
+                     quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
+        for index, change in enumerate(({"quantity": None}, {"quantity": True}, {"quantity": 2},
+                                        {"unitPrice": None}, {"totalPrice": 1.84},
+                                        {"isRequiredGameServerId": True}, {"excludedCountryCodes": None},
+                                        {"regionalLimitations": None})):
+            with self.subTest(change=change):
+                self.service.plugin_manager.secrets.put.return_value = f"{index:032x}"
+                _, group, _ = self.exercise("gamesdrop", "GamesDrop", [
+                    {"rows": [dict(common, offerGroupName="60 UC", inStock=True)]},
+                    dict(quote, **change),
+                ])
+                self.assertFalse(group["confirmed"])
+
+    def _gamesdrop_country_result(self, change, expected, confirmed):
+        common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
+                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False,
+                      regionalLimitations="REGION FREE", excludedCountryCodes=[], countryCompatibility="allowed")
+        quote = dict(common, offerId=101, offerName="60 UC", quantity=1, price=0.92, unitPrice=0.92,
+                     totalPrice=0.92, isReturnDataForCustomer=False, canFulfillQuantity=True,
+                     isPriceFresh=True, isSettlementCompatible=True, quoteCheckedAt=self.now.isoformat(),
+                     quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
+        quote.update(change)
+        calls, group, offer = self.exercise("gamesdrop", "GamesDrop", [
+            {"rows": [dict(common, offerGroupName="60 UC", inStock=True)]}, quote,
+        ], country_code="de")
+        self.assertEqual([call[2]["countryCode"] for call in calls], ["DE", "DE"])
+        self.assertEqual((offer["activation_country"], offer["country_compatibility"]), ("DE", expected))
+        self.assertEqual(group["confirmed"], confirmed)
+
+    def test_gamesdrop_explicit_country_allowed_on_both_reads(self):
+        self._gamesdrop_country_result({}, "allowed", True)
+
+    def test_gamesdrop_excluded_country_blocks_even_if_status_allowed(self):
+        self._gamesdrop_country_result({"excludedCountryCodes": ["DE"]}, "blocked", False)
+
+    def test_gamesdrop_country_missing_status_remains_reference(self):
+        self._gamesdrop_country_result({"countryCompatibility": None}, "unverified", False)
+
+    def test_gamesdrop_country_selection_is_scoped_and_reused(self):
+        ctx = self.service._plugin_ctx(OWNER)
+        scope = ctx.scope
+        key = scoped_key(scope, "gamesdrop")
+        scope.save_plugin_connection(key, "a" * 32)
+        latest_key = _cache_key(key, scope.get_plugin_connection(key))
+        reader = AsyncMock(return_value=[])
+
+        def refresh(country=None):
+            return asyncio.run(manage_catalog(ctx, self.service.plugin_manager.secrets, "gamesdrop",
+                                              self.game, "refresh", country_code=country))
+
+        def age_latest():
+            with self.db.tx() as c:
+                c.execute("UPDATE provider_catalog_cache SET last_attempt_at='2020-01-01T00:00:00+00:00' "
+                          "WHERE provider_key=?", (latest_key,))
+
+        with patch.dict("modules.partner_catalogs._READERS", {"gamesdrop": reader}):
+            with self.assertRaisesRegex(ValueError, "код страны"):
+                refresh("USA")
+            with self.assertRaisesRegex(ValueError, "код страны"):
+                asyncio.run(manage_catalog(replace(ctx, team_role="operator"), self.service.plugin_manager.secrets,
+                                           "gamesdrop", self.game, "refresh", country_code="US"))
+            reader.assert_not_awaited()
+            refresh("us")
+            self.assertEqual(reader.await_args.args[2:], ("US",))
+            self.assertEqual(snapshot(scope, key, self.game)[1]["payload"]["activation_country"], "US")
+            self.assertEqual(self.service.miniapp_plugin_provider_comparison(OWNER, self.game)
+                             ["stats"]["GamesDrop"]["activation_country"], "US")
+            age_latest()
+            refresh()  # Combined or item-specific refresh reuses this choice.
+            self.assertEqual(reader.await_args.args[2:], ("US",))
+            age_latest()
+            refresh("")
+            self.assertEqual(reader.await_args.args[2:], ())
+            self.assertIsNone(snapshot(scope, key, self.game)[1]["payload"]["activation_country"])
+            scope.save_plugin_connection(key, "b" * 32)
+            refresh()
+            self.assertEqual(reader.await_args.args[2:], ())
+
+    def test_gamesdrop_quotes_relevant_group_after_unrelated_catalogue_rows(self):
+        common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
+                      currency="KZT", isRequiredGameUserId=True, isRequiredGameServerId=False,
+                      regionalLimitations="REGION FREE", excludedCountryCodes=[])
+        item = dict(common, offerGroupName="60 UC", price=470, inStock=True)
+        wrong = [dict(item, offerGroupId=200 + index, productName="Free Fire") for index in range(15)]
+        quote = dict(common, offerId=101, offerName="60 UC", quantity=1, price=450, unitPrice=450,
+                     totalPrice=450, isReturnDataForCustomer=False, canFulfillQuantity=True,
+                     isPriceFresh=True, isSettlementCompatible=True, quoteCheckedAt=self.now.isoformat(),
+                     quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
+        calls, group, offer = self.exercise("gamesdrop", "GamesDrop", [
+            {"rows": wrong + [item, item, dict(item, offerGroupId=999)]}, quote,
+        ])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][2]["limit"], 100)
+        self.assertEqual(calls[1][2]["offerId"], 101)
+        self.assertEqual((offer["currency"], offer["price"]), ("KZT", "450"))
+        self.assertTrue(group["confirmed"])
+
+    def test_gamesdrop_quotes_at_most_ten_distinct_groups(self):
+        from modules.partner_catalogs import _gamesdrop
+
+        common = dict(productName=self.game, regionCode="GLB", platformCode="mobile", currency="EUR",
+                      isRequiredGameUserId=True, isRequiredGameServerId=False, offerGroupName="60 UC", inStock=True)
+        requested = []
+
+        def respond(request):
+            body = json.loads(request.content)
+            if request.url.path.endswith("/sync"):
+                return httpx.Response(200, json={"rows": [dict(common, offerGroupId=index) for index in range(1, 101)]})
+            identifier = body["offerId"]
+            requested.append(identifier)
+            # Invalid quotes still count toward the request budget.
+            return httpx.Response(200, json=dict(common, offerId=identifier, offerGroupId=identifier, offerName="wrong"))
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                return await _gamesdrop(client, self.game)
+        self.assertEqual(asyncio.run(run()), [])
+        self.assertEqual(requested, list(range(1, 11)))
 
     def test_bulkepin_exact_category_without_stock(self):
         calls, group, offer = self.exercise("bulkepin", "Bulk Epin", [
@@ -255,3 +488,50 @@ class PartnerCatalogTests(Base):
         ])
         self.assertEqual((card["title"], card["region"], card["delivery"]), ("10 GBP", "GB", "gift_card_code"))
         self.assertEqual((card["price"], card["currency"]), ("17500", "NGN"))
+
+    def test_reloadly_steam_wallet_is_reference_only(self):
+        self.game = "Steam"
+        item = {"denominationType": "FIXED", "productId": 42, "productName": "Steam Wallet US",
+                "global": False, "country": {"isoName": "US"}, "status": "ACTIVE",
+                "recipientCurrencyCode": "USD", "senderCurrencyCode": "EUR", "senderFee": 0.3,
+                "fixedRecipientDenominations": [10], "fixedRecipientToSenderDenominationsMap": [{"10.00": 9.4}]}
+        calls, _, card = self.exercise("reloadly", "Reloadly", [
+            {"access_token": "mock-access"},
+            [dict(item, productId=41, productName="Steam Game Key"), item],
+        ])
+        self.assertIn("productName=Steam", calls[1][1])
+        self.assertEqual((card["title"], card["region"], card["price"], card["currency"]),
+                         ("10 USD", "US", "9.4", "EUR"))
+        self.assertFalse(card["stock_known"])
+        self.assertEqual(card["product_type"], "gift_card")
+        ctx = self.service._plugin_ctx(OWNER)
+        operator = replace(ctx, team_role="operator")
+        self.assertFalse(compare_cached_provider_catalogs(operator, self.game)["partners"])
+        with self.assertRaisesRegex(ValueError, "Недопустимая"):
+            asyncio.run(manage_catalog(operator, self.service.plugin_manager.secrets,
+                                      "reloadly", self.game, "refresh"))
+
+    def test_reloadly_psn_aliases_deduplicate_and_exclude_subscription(self):
+        self.game = "PSN"
+        item = {"denominationType": "FIXED", "productId": 42, "productName": "PlayStation Store UK",
+                "global": False, "country": {"isoName": "GB"}, "status": "ACTIVE",
+                "recipientCurrencyCode": "GBP", "senderCurrencyCode": "USD",
+                "fixedRecipientDenominations": [10], "fixedRecipientToSenderDenominationsMap": [{"10.00": 12.8}]}
+        calls, _, card = self.exercise("reloadly", "Reloadly", [
+            {"access_token": "mock-access"},
+            [dict(item, productId=41, productName="PlayStation Plus"), item],
+            {"content": [item]},
+        ])
+        self.assertIn("productName=PSN", calls[1][1])
+        self.assertIn("productName=PlayStation", calls[2][1])
+        self.assertEqual((card["title"], card["region"], card["price"], card["currency"]),
+                         ("10 GBP", "GB", "12.8", "USD"))
+
+    def test_reloadly_global_voucher_cannot_become_us_offer(self):
+        self.game = "Steam"
+        item = {"denominationType": "FIXED", "productId": 42, "productName": "Steam Wallet US",
+                "global": True, "country": {"isoName": "US"}, "status": "ACTIVE",
+                "recipientCurrencyCode": "USD", "senderCurrencyCode": "USD",
+                "fixedRecipientDenominations": [10], "fixedRecipientToSenderDenominationsMap": [{"10.00": 9.8}]}
+        _, _, card = self.exercise("reloadly", "Reloadly", [{"access_token": "mock-access"}, [item]])
+        self.assertIsNone(card["region"])

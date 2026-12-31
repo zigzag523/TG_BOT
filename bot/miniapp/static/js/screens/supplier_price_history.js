@@ -7,7 +7,7 @@ const quoteTtl = 30 * 60 * 1000;
 const limit = 300;
 const validScope = value => /^v1-[a-f0-9]{64}$/.test(value || "");
 const validRef = value => /^v1-[a-f0-9]{64}$/.test(value || "");
-const currencyOK = value => /^(RUB|USD|USDT|IDR)$/.test(value || "");
+const currencyOK = value => /^(RUB|USD|USDT|IDR|EUR|KZT)$/.test(value || "");
 function canonicalPrice(value) {
   const text = String(value ?? "");
   if (!/^\d{1,13}(?:\.\d{1,12})?$/.test(text) || !(Number(text) > 0)) return null;
