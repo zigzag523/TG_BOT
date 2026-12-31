@@ -299,7 +299,8 @@ test("tools entry keeps legacy deadline panel and loads observed worklist only o
   assert.match(html,/Первое локальное сохранение \(в т.ч. импорт\)/);
   assert.match(html,/список ограничен/);
   assert.match(html,/SENT · отмечены отправленными/);
-  assert.doesNotMatch(html,/<button|Просрочен|Осталось|data-confirm/);
+  assert.match(html,/data-checklist-deal="d1" data-checklist-status="PAID"/);
+  assert.doesNotMatch(html,/Просрочен|Осталось|data-confirm|data-refund|data-send/);
 });
 
 test("observed worklist rejects old-store or mismatched responses and hides ungranted entry",async()=>{
@@ -476,6 +477,62 @@ test("deal evidence is explicit, exact-store and copies only after owner click",
   assert.deepEqual(copied,["local observed d2"]);
   await mod.loadDealEvidence("bad&ref");
   assert.equal(pending.length,0);
+});
+
+test("manual checklist reuses exact read, requires unchanged observed PAID/SENT, and has no action API", async () => {
+  setup(); core.state.bootstrap=worklistDashboard(1);
+  const mod=await import("../../bot/miniapp/static/js/deal-worklist.js?v=3");
+  const box=byId("manual-checklist-result");
+  let fields=Array.from({length:5},()=>new Element()), progress=new Element();
+  box.querySelectorAll=key=>key==="[data-manual-step]"?fields:[];
+  box.querySelector=key=>key==="[data-manual-progress]"?progress:null;
+  const read=mod.loadManualChecklist("d1","PAID");
+  assert.equal(pending.length,1);
+  assert.equal(pending[0].opts.method,"GET");
+  assert.equal(pending[0].path,"/api/seller-tools/deal-evidence?connection_id=1&deal_id=d1");
+  resolve(pending[0].path,{version:1,connection_id:1,deal_id:"d1",read_only:true,observed_status:"PAID"});
+  await read;
+  assert.match(box.innerHTML,/Сохранённый статус: PAID/);
+  assert.match(box.innerHTML,/не актуальный статус Playerok/);
+  assert.match(box.innerHTML,/type="checkbox"/);
+  for(const field of fields) { field.checked=true; field.dispatchEvent(new Event("change")); }
+  assert.match(progress.textContent,/Отмечено 5 из 5. Не подтверждает выполнение/);
+  assert.equal(pending.length,0);
+  const changed=mod.loadManualChecklist("d1","PAID");
+  resolve(pending[0].path,{version:1,connection_id:1,deal_id:"d1",read_only:true,observed_status:"CONFIRMED"});
+  await changed;
+  assert.match(box.textContent,/статус изменились/);
+  await mod.loadManualChecklist("d1","UNKNOWN");
+  assert.equal(pending.length,0);
+});
+
+test("manual checklist drops stale read on store switch/refresh and never uses wrong record", async () => {
+  setup(); core.state.bootstrap=worklistDashboard(1);
+  const mod=await import("../../bot/miniapp/static/js/deal-worklist.js?v=3");
+  const box=byId("manual-checklist-result");
+  const data=(cid,deal,observed_status="SENT")=>({version:1,connection_id:cid,deal_id:deal,read_only:true,observed_status});
+  const older=mod.loadManualChecklist("d1","SENT");
+  const newer=mod.loadManualChecklist("d2","SENT");
+  resolve("/api/seller-tools/deal-evidence?connection_id=1&deal_id=d2",data(1,"d2"));
+  await newer;
+  resolve("/api/seller-tools/deal-evidence?connection_id=1&deal_id=d1",data(1,"d1"));
+  await older;
+  assert.match(box.innerHTML,/проверка сделки d2/);
+  assert.doesNotMatch(box.innerHTML,/проверка сделки d1/);
+  const mismatch=mod.loadManualChecklist("d3","SENT");
+  resolve("/api/seller-tools/deal-evidence?connection_id=1&deal_id=d3",data(1,"d2"));
+  await mismatch;
+  assert.match(box.textContent,/Запись или локальный статус изменились/);
+  const late=mod.loadManualChecklist("d1","SENT");
+  const refresh=mod.loadObservedWorklist();
+  resolve("/api/seller-tools/deal-evidence?connection_id=1&deal_id=d1",data(1,"d1")); await late;
+  resolve("/api/seller-tools/worklist?connection_id=1",worklistPage(1,"example")); await refresh;
+  assert.equal(box.textContent,"");
+  const switchRead=mod.loadManualChecklist("d1","SENT");
+  core.applyBootstrap(worklistDashboard(2));
+  resolve("/api/seller-tools/deal-evidence?connection_id=1&deal_id=d1",data(1,"d1"));
+  await switchRead;
+  assert.doesNotMatch(box.innerHTML,/проверка сделки d1/);
 });
 
 test("manual key expiry distinguishes unknown and past date without remote validity claims", async () => {
