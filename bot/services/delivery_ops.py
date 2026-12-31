@@ -30,10 +30,15 @@ class DeliveryOpsMixin:
         """Read-only stock planning snapshot; no Playerok calls or mutations."""
         def current():
             ctx = self.perms.authorize(telegram_id, Feature.AUTO_DELIVERY, audit=False)
-            if ctx.team_role is not None or ctx.scope.connection_id != connection_id:
+            if (ctx.team_role is not None or ctx.telegram_id != telegram_id
+                    or ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id != connection_id):
                 raise PermissionError()
             shop = ctx.scope.get_connection(connection_id)
-            if not shop or shop.status != "active" or not shop.playerok_account_id:
+            if (not shop or shop.id != connection_id or shop.user_id != ctx.user_id
+                    or shop.status != "active" or not shop.credentials_ref
+                    or not shop.credentials_ref.strip()
+                    or not shop.playerok_account_id
+                    or shop.playerok_account_id != shop.playerok_account_id.strip()):
                 raise PermissionError()
             return ctx, shop
 
@@ -43,9 +48,10 @@ class DeliveryOpsMixin:
             start, end = iso(now - timedelta(days=30)), iso(now)
             data = ctx.scope.customer_delivery_stock_observed(start, end, shop.playerok_account_id)
             latest, latest_shop = current()
-            if (latest.user_id, latest.telegram_id, latest_shop.playerok_account_id, latest_shop.credentials_ref) != (
-                ctx.user_id, ctx.telegram_id, shop.playerok_account_id, shop.credentials_ref
-            ):
+            if (latest.user_id, latest.telegram_id, latest.team_role, latest.scope.connection_id,
+                    latest_shop.playerok_account_id, latest_shop.credentials_ref) != (
+                    ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.scope.connection_id,
+                    shop.playerok_account_id, shop.credentials_ref):
                 raise PermissionError()
             return {**data, "connection_id": connection_id, "period_start": start, "period_end": end,
                     "coverage": "partial", "automatic_runway": None}

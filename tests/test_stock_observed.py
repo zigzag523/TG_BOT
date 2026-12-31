@@ -121,3 +121,30 @@ class StockObservedTests(StockFixture):
         self.assertEqual(result["unverified"], 1)
         self.assertEqual(result["pools"], [{"item_id": "*", "available": 1, "observed_sent": 0}])
         self.assertIsNone(result["automatic_runway"])
+
+    def test_active_but_unverified_connection_does_not_label_counts_verified(self):
+        self.add("dummy-verified")
+        with self.db.tx() as c:
+            c.execute("UPDATE playerok_connections SET encrypted_credentials_reference=NULL "
+                      "WHERE user_id=? AND id=?", (self.uid, self.cid))
+        with self.assertRaises(PermissionError):
+            self.read()
+        for account in (" ", " dummy-shop", "dummy-shop "):
+            with self.db.tx() as c:
+                c.execute("UPDATE playerok_connections SET encrypted_credentials_reference='synthetic-ref', "
+                          "playerok_account_id=? WHERE user_id=? AND id=?", (account, self.uid, self.cid))
+            with self.assertRaises(PermissionError):
+                self.read()
+
+    def test_credential_rotation_during_snapshot_denies_stale_counts(self):
+        self.add("dummy-verified")
+        original = type(self.ctx.scope).customer_delivery_stock_observed
+        def changed(scope, *args):
+            data = original(scope, *args)
+            old = scope.get_connection(self.cid).credentials_ref
+            self.assertTrue(scope.replace_connection_credentials_ref(
+                self.cid, old, "new-synthetic-ref", verified_id="dummy-shop"))
+            return data
+        with patch.object(type(self.ctx.scope), "customer_delivery_stock_observed", changed):
+            with self.assertRaises(PermissionError):
+                self.read()
