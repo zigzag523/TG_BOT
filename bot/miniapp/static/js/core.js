@@ -275,20 +275,7 @@ export async function uploadListingWorkbook() {
     const result = await apiUpload("/api/listings/upload", form);
     if (!current()) return;
     const rows = (result.preview || []).map((row) => `<div class="metric-row"><span>${esc(row.name || `Строка ${row.row}`)} ${row.old_item_id ? `· старый ID ${esc(row.old_item_id)}` : ""}</span><strong>${row.price == null ? "Цена из файла" : money(row.price)}</strong></div>`).join("");
-    box.innerHTML = `<div class="success-panel">${esc(result.message)}<br>Позиций: ${number(result.count)}</div>${rows}<div class="action-row"><button id="listing-upload-confirm" class="btn">Подтвердить операцию</button><button id="listing-upload-cancel" class="btn btn-quiet">Отмена</button></div><div class="muted">Токен одноразовый: данные хранятся в зашифрованном виде и действуют 15 минут.</div>`;
-    document.getElementById("listing-upload-confirm").addEventListener("click", async () => {
-      const confirmButton = document.getElementById("listing-upload-confirm"); confirmButton.disabled = true;
-      try {
-        const job = await api("/api/listings/confirm", { method: "POST", body: { confirmation_token: result.confirmation_token } });
-        await pollJob(job.job_id, box, mode === "recreate" ? "Пересоздание из Excel" : "Создание черновиков из Excel");
-        if (fileInput?.isConnected !== false && fileInput?.files?.[0] === file) fileInput.value = "";
-      } catch (error) { confirmButton.disabled = false; toast(error.message); }
-    });
-    document.getElementById("listing-upload-cancel").addEventListener("click", async (event) => {
-      event.currentTarget.disabled = true;
-      try { const cancelled = await api("/api/listings/cancel", { method: "POST", body: { confirmation_token: result.confirmation_token } }); box.innerHTML = `<div class="muted">${esc(cancelled.message)}</div>`; }
-      catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
-    });
+    box.innerHTML = `<div class="success-panel">${esc(result.message)}<br>Позиций: ${number(result.count)}</div>${rows}`;
   } catch (error) { if (current()) box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
   finally { button.disabled = false; }
 }

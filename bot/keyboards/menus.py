@@ -53,10 +53,10 @@ HUBS: dict[str, Hub] = {
     )),
     "listing": Hub(
         "🛒 Выставление товаров\n"
-        "Создавайте товары прямо в Telegram: выберите карточку, задайте число копий и период. Excel нужен для сложных случаев и нескольких правил.", (
+        "Подготовьте локальный черновик или проверьте Excel. Создайте карточку вручную на playerok.com.", (
             (_b("📚 Каталог Playerok: поиск и категории", "listing", "catalog", "", F.EXCEL_IMPORT_LISTING),),
-            (_b("📝 Выставить один товар", "listing", "wizard", "", F.EXCEL_IMPORT_LISTING),),
-            (_b("📋 Дублировать товар", "listing", "copy", "", F.EXCEL_IMPORT_LISTING),),
+            (_b("📝 Подготовить черновик", "listing", "wizard", "", F.EXCEL_IMPORT_LISTING),),
+            (_b("📋 Скопировать в черновик", "listing", "copy", "", F.EXCEL_IMPORT_LISTING),),
             (_b("▶️ Продолжить черновик", "listing", "resume", "", F.EXCEL_IMPORT_LISTING),),
             (_b("➕ Новый черновик", "listing", "new", "", F.EXCEL_IMPORT_LISTING),),
             (_b("📄 Массовые правила из Excel", "listing", "rules_template", "", F.EXCEL_IMPORT_LISTING),),
@@ -83,10 +83,10 @@ HUBS: dict[str, Hub] = {
             (_b("⛔ Заблокированные", "excel", "export", "BLOCKED", F.EXCEL_EXPORT),
              _b("🔎 Сверка с Playerok", "excel", "reconcile", "", F.RECONCILE)),
             (_b("⬆️ Шаблон для импорта", "excel", "tpl_new", "", F.EXCEL_IMPORT_LISTING),
-             _b("🔁 Пересоздать из Excel", "recreate", "tpl", "", F.RECREATE_ITEMS)),
+             _b("🔁 Шаблон пересоздания", "recreate", "tpl", "", F.RECREATE_ITEMS)),
             (_b("✏️ Правка из Excel", "excel", "edit_select", "", F.EDIT_ITEMS),
              _b("🧩 Шаблон из моей карточки", "excel", "hint", "import_from", F.EXCEL_IMPORT_LISTING)),
-            (_b("🔢 Серия товаров по расписанию", "excel", "tpl_rules", "", F.EXCEL_IMPORT_LISTING),
+            (_b("🔢 Проверка правил из Excel", "excel", "tpl_rules", "", F.EXCEL_IMPORT_LISTING),
              _b("📋 Мои правила", "excel", "rules_status", "", F.EXCEL_IMPORT_LISTING)),
             (_b("💰 Сделки за месяц", "excel", "sales_export", "month_ALL", F.PROFIT),
              _b("🗓 Сделки за неделю", "excel", "sales_export", "week_ALL", F.PROFIT)),
@@ -107,10 +107,8 @@ HUBS: dict[str, Hub] = {
         (_b("🏦 Комиссии и вывод", "profit", "fees", "", F.PROFIT), _b("💵 Общая себестоимость", "profit", "dlg", "costdef", F.PROFIT)),
     )),
     "recreate": Hub("🔁 Пересоздание\n"
-                    "Бот берёт карточки, у которых по расчётной модели осталось не больше заданного числа дней (30 дней с даты одобрения — это оценка, а не гарантия истечения). Сначала покажет предпросмотр, а старую карточку удалит только после проверки новой.", (
-        tuple(_b(f"🔍 За {n} дн.", "recreate", "scan", str(n), F.RECREATE_ITEMS) for n in (1, 5, 10, 15)),
+                    "Пересоздание и удаление карточек доступны только вручную на playerok.com.", (
         (_b("📄 Шаблон из Excel", "recreate", "tpl", "", F.RECREATE_ITEMS),),
-        (_b("🔄 Повторить неудачные", "recreate", "retry", "", F.RECREATE_ITEMS),),
         (_b("⚠️ Закрыть неизвестную операцию", "recreate", "dlg", "recreate_ack", F.RECREATE_ITEMS),),
         (_b("⏳ Порог до окончания", "recreate", "dlg", "age", F.RECREATE_ITEMS), _b("🗓 Автопересоздание", "recreate", "auto", "", F.RECREATE_ITEMS)),
     )),

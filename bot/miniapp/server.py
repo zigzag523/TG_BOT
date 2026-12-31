@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from config import Config
-from core.listing_safety import PROMOTION_NOTICE, QUANTITY_ITEM_NOTICE, QuantityItemError
+from core.listing_safety import LISTING_POLICY_NOTICE, ListingPolicyError, PROMOTION_NOTICE, QUANTITY_ITEM_NOTICE, QuantityItemError
 from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited, ConnectionNotFound
 from core.identifiers import is_uuid
 from core.permissions import AccessDenied, Feature
@@ -76,6 +76,11 @@ class MiniAppJobConflictError(Exception):
     """A previous request key cannot safely be interpreted as this request."""
 
 
+def _blocked_listing_job(action: str, required_features: str | None) -> bool:
+    # Legacy Excel jobs without an exact edit scope cannot safely be replayed.
+    return action == "recreate" or (action == "excel_listing" and required_features != Feature.EDIT_ITEMS.value)
+
+
 class MiniAppJobManager:
     """Manage long-running background tasks with per-user/global concurrency and memory bounds.
 
@@ -131,6 +136,8 @@ class MiniAppJobManager:
               required_features: str | None = None) -> dict:
         telegram_id = int(telegram_id)
         action = str(action).strip()
+        if _blocked_listing_job(action, required_features):
+            raise ListingPolicyError()
         idempotency_key = str(idempotency_key or "")
         if telegram_id <= 0 or not action or len(action) > 64 or not callable(runner):
             raise ValueError("Invalid background job parameters")
@@ -242,6 +249,14 @@ class MiniAppJobManager:
                 log.warning("miniapp_job_heartbeat_failed exception=%s", type(error).__name__)
 
     async def _execute(self, job_id: str, runner, timeout_seconds: float | None = None) -> None:
+        job = self._jobs.get(job_id)
+        if not job or job.get("status") != "running":
+            return
+        if _blocked_listing_job(job["action"], job.get("required_features")):
+            # Do not turn an unknown historical outcome into a known failure.
+            job.update(status="interrupted", result=job.get("result") or {"message": LISTING_POLICY_NOTICE})
+            self._persist(job_id, "interrupted", job["result"], error_code="listing_policy")
+            return
         heartbeat = (asyncio.create_task(self._heartbeat(job_id), name=f"miniapp-heartbeat:{job_id[:8]}")
                      if self.store is not None else None)
         try:
@@ -654,6 +669,8 @@ def create_app(config: Config, service) -> web.Application:
                              sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         request_hash = hmac.new(config.telegram_bot_token.encode("utf-8"), encoded, hashlib.sha256).hexdigest()
         if getattr(service, "repo", None) is None:
+            if _blocked_listing_job(action, None):
+                raise ListingPolicyError()
             return jobs.start(telegram_id, action, runner, idempotency_key=idempotency_key,
                               timeout_seconds=timeout_seconds, request_hash=request_hash)
         if jobs.store is None:
@@ -683,6 +700,8 @@ def create_app(config: Config, service) -> web.Application:
         if (owner_id, connection_id) != (basic.user_id, basic.scope.connection_id):
             raise AccessDenied("job_scope_changed", "Активный аккаунт изменился.")
         required_text = ",".join(feature.value for feature in required)
+        if _blocked_listing_job(action, required_text):
+            raise ListingPolicyError()
 
         async def scoped_runner():
             # No await between this recheck and entry into the existing service

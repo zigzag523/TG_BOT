@@ -839,7 +839,7 @@ async def excel_write_confirm(message: Message, command: CommandObject, service:
         await answer_text(message, "Укажите TOKEN из предпросмотра.")
         return
     reply = await _tracked_reply(
-        message, "Проверяю и применяю изменения",
+        message, "Проверяю подтверждение",
         lambda progress: service.excel_write_confirm(message.from_user.id, token, progress=progress),
     )
     await _send(message, reply)
@@ -908,10 +908,7 @@ async def recreate_old(message: Message, command: CommandObject, service: BotSer
     if not message.from_user:
         return
     try:
-        reply = await _tracked_reply(
-            message, "Ищу старые активные карточки",
-            lambda progress: service.recreate_old_preview(message.from_user.id, command.args or 1, progress=progress),
-        )
+        reply = await service.recreate_old_preview(message.from_user.id, command.args or 1)
     except Exception as error:   # noqa: BLE001 — раньше необработанное исключение давало тишину
         log.error("recreate_old: %s", type(error).__name__)
         reply = Reply(GENERIC_ERROR)
@@ -921,10 +918,7 @@ async def recreate_old(message: Message, command: CommandObject, service: BotSer
 @router.message(Command("recreate_old_confirm"))
 async def recreate_old_confirm(message: Message, service: BotService) -> None:
     if message.from_user:
-        reply = await _tracked_reply(
-            message, "Пересоздаю карточки",
-            lambda _progress: service.recreate_old_confirm(message.from_user.id),
-        )
+        reply = await service.recreate_old_confirm(message.from_user.id)
         await _send(message, reply)
 
 

@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { bindCostPackage, costPackageCard } from "../cost-package.js?v=2";
-import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js?v=144";
+import { bindCostPackage, costPackageCard } from "../cost-package.js?v=3";
+import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js?v=145";
 
 import { bindLowDataToggle } from "../display-prefs.js?v=1";
 

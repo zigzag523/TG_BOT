@@ -11,7 +11,7 @@ globalThis.document={body:new Element(),documentElement:new Element(),getElement
 globalThis.window={Telegram:{WebApp:{initData:"test",ready(){},expand(){},setHeaderColor(){},setBackgroundColor(){}}},localStorage:{getItem(){return null;},setItem(){}},matchMedia:()=>({matches:false}),setTimeout:(fn,ms)=>ms===1800?setTimeout(fn,0):setTimeout(fn,ms),clearTimeout,scrollTo(){}};
 let pending=[];
 globalThis.fetch=(path,opts)=>new Promise(resolve=>pending.push({path,opts,resolve}));
-const core=await import("../../bot/miniapp/static/js/core.js?v=144");
+const core=await import("../../bot/miniapp/static/js/core.js?v=145");
 const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=144");
 const items=await import("../../bot/miniapp/static/js/screens/items.js?v=144");
 const wallet=await import("../../bot/miniapp/static/js/screens/wallet.js?v=144");

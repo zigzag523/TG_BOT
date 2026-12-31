@@ -13,8 +13,8 @@ globalThis.window = {
 };
 globalThis.document = { getElementById: (id) => (id === "view" ? viewEl : stub()), querySelector: () => stub(), querySelectorAll: () => [] };
 
-const core = await import(pathToFileURL(here.pathname + "../bot/miniapp/static/js/core.js").href + "?v=144");
-const { renderHome } = await import(pathToFileURL(here.pathname + "../bot/miniapp/static/js/screens/home.js").href + "?v=144");
+const core = await import(pathToFileURL(here.pathname + "../bot/miniapp/static/js/core.js").href + "?v=145");
+const { renderHome } = await import(pathToFileURL(here.pathname + "../bot/miniapp/static/js/screens/home.js").href + "?v=152");
 
 function renderWith(state) {
   core.state.bootstrap = {

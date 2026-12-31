@@ -487,7 +487,15 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         self.assertIn("не редактировал", reply.text)
         self.assertEqual(len(self.client.calls), 1)
 
-    async def test_import_requires_preview_confirm_and_blocks_semantic_reupload(self):
+    async def legacy_confirmation(self, mode="create"):
+        ctx = self.perms.authorize_basic(A)
+        token = "legacy-token-" + mode
+        await self.svc._excel_store_pending(ctx, token, {
+            "mode": mode, "telegram_id": A, "user_id": ctx.user_id,
+            "connection_id": ctx.scope.connection_id, "items": [{"name": "old", "price": 100}]})
+        return token
+
+    async def test_import_preview_and_semantic_reupload_are_read_only(self):
         from database.models import Plan
         import openpyxl
         from io import BytesIO
@@ -501,71 +509,52 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         out = BytesIO(); wb.save(out)
         preview = await self.svc.excel_process_upload(A, out.getvalue())
         self.assertIn("Предпросмотр", preview.text)
-        token = preview.menu[0][1].split(":")[-1]
+        self.assertFalse(preview.menu)
+        self.assertIn("вручную", preview.text)
+        await self.svc.excel_write_template(A)
+        duplicate_preview = await self.svc.excel_process_upload(A, out.getvalue())
+        self.assertEqual(preview.text, duplicate_preview.text)
+        self.assertFalse(duplicate_preview.menu)
+        self.assertFalse(self.scope(A).get_settings().get("excel_pending_confirmations"))
         self.assertEqual(self.client.create_calls, 0)
 
-        # Новая инстанция сервиса имитирует перезапуск бота: pending payload остаётся в SecretStore/БД.
-        from bot.service import BotService
-        restarted = BotService(self.repo, self.perms, self.users, self.lic, self.connections, self.config)
-        result = await restarted.excel_write_confirm(A, token)
-        self.assertIn("создано и проверено 1", result.text)
-        self.assertEqual(self.client.create_calls, 1)
-        self.assertEqual(self.client.created_items["created-1"]["status"], "DRAFT")
-        self.assertIn("уже использовано", (await self.svc.excel_write_confirm(A, token)).text)
-
-        await self.svc.excel_write_template(A)
-        duplicate_preview = await self.svc.excel_process_upload(A, out.getvalue())
-        duplicate_token = duplicate_preview.menu[0][1].split(":")[-1]
-        duplicate_result = await self.svc.excel_write_confirm(A, duplicate_token)
-        self.assertIn("ранее обработано 1", duplicate_result.text.lower())
-        self.assertEqual(self.client.create_calls, 1)
-
-    async def test_import_stops_after_unknown_create_result_and_blocks_retry(self):
+    async def test_unknown_create_survives_restart_and_legacy_confirmations(self):
         from database.models import Plan
-        import openpyxl
-        from io import BytesIO
-        import re
+        from unittest.mock import patch
+        self.give(A, Plan.ULTRA)
+        ctx = self.perms.authorize_basic(A)
+        scope, cid = ctx.scope, ctx.scope.connection_id
+        scope.claim_excel_import_row(cid, "old", 1, "old")
+        scope.update_excel_import_row(cid, "old", "unknown", "saved-copy", "TimeoutError")
+        before = scope.get_excel_import_row(cid, "old")
+        restarted = type(self.svc)(self.repo, self.perms, self.users, self.lic, self.connections, self.config)
+        for mode in ("create", "recreate", "rules"):
+            token = await self.legacy_confirmation(mode)
+            refs = scope.get_settings()["excel_pending_confirmations"]
+            with (patch.object(self.connections, "get_client") as acquire,
+                  patch.object(self.secrets, "get") as decrypt,
+                  patch.object(type(scope), "claim_event") as claim,
+                  patch.object(type(scope), "claim_excel_import_row") as claim_row):
+                first, second = await asyncio.gather(
+                    restarted.excel_write_confirm(A, token), self.svc.miniapp_excel_listing_confirm(A, token))
+                self.assertIn("вручную", first.text)
+                self.assertFalse(second["success"])
+                self.assertIn("вручную", second["message"])
+                for spy in (acquire, decrypt, claim, claim_row):
+                    spy.assert_not_called()
+            self.assertEqual(scope.get_settings()["excel_pending_confirmations"], refs)
+            self.assertEqual(scope.get_excel_import_row(cid, "old"), before)
+        self.assertEqual(self.client.create_calls, 0)
+        self.assertFalse(scope.claim_excel_import_row(cid, "old", 1, "old"))
 
-        self.give(A, Plan.PRO)
-        self.svc.api_pause = 0
-        self.client.raise_after_create = True
-        template = await self.svc.excel_write_template(A)
-        wb = openpyxl.load_workbook(BytesIO(template.document))
-        ws = wb["Импорт"]
-        ws.append(["cat-1", "obt-1", "Товар один", 350, "Описание", "[]", "[]"])
-        ws.append(["cat-1", "obt-1", "Товар два", 450, "Описание", "[]", "[]"])
-        out = BytesIO(); wb.save(out)
-        preview = await self.svc.excel_process_upload(A, out.getvalue())
-        token = preview.menu[0][1].split(":")[-1]
-        result = await self.svc.excel_write_confirm(A, token)
-        self.assertIn("неопределённый результат 1", result.text.lower())
-        self.assertEqual(self.client.create_calls, 1)  # второй товар не отправляли
-        self.assertEqual(len(self.client.created_items), 1)  # первый мог создаться, хотя ответ потерян
-        await self.svc.excel_write_template(A)
-        duplicate_preview = await self.svc.excel_process_upload(A, out.getvalue())
-        duplicate_token = duplicate_preview.menu[0][1].split(":")[-1]
-        duplicate = await self.svc.excel_write_confirm(A, duplicate_token)
-        self.assertIn("неопределённый результат 1", duplicate.text.lower())
-        import openpyxl
-        report_wb = openpyxl.load_workbook(BytesIO(duplicate.document), data_only=True)
-        report_values = [report_wb["Результат импорта"].cell(row, 3).value
-                         for row in range(2, report_wb["Результат импорта"].max_row + 1)]
-        self.assertIn("Не выполнялось", report_values)
-        self.assertEqual(self.client.create_calls, 1)
-
-    async def test_expired_import_confirmation_is_rejected(self):
+    async def test_expired_import_confirmation_is_rejected_without_consumption(self):
         from database.models import Plan
-        import openpyxl
         self.give(A, Plan.PRO)
-        template = await self.svc.excel_write_template(A)
-        wb = openpyxl.load_workbook(BytesIO(template.document))
-        wb["Импорт"].append(["cat-1", "obt-1", "С истёкшим подтверждением", 350, "", "[]", "[]"])
-        output = BytesIO(); wb.save(output)
-        preview = await self.svc.excel_process_upload(A, output.getvalue())
-        token = preview.menu[0][1].split(":")[-1]
+        token = await self.legacy_confirmation()
         self.now += timedelta(minutes=16)
         expired = await self.svc.excel_write_confirm(A, token)
-        self.assertIn("истекло", expired.text)
+        self.assertIn("вручную", expired.text)
+        self.assertIn(token, self.scope(A).get_settings()["excel_pending_confirmations"])
         self.assertEqual(self.client.create_calls, 0)
 
     async def test_upload_mode_expires_and_cancel_clears_it(self):
@@ -581,32 +570,10 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         self.assertIn("отменён", cancelled.text)
         self.assertIsNone(self.scope(A).get_settings().get("excel_upload_mode"))
 
-    async def test_import_confirmation_is_atomically_single_use(self):
-        from database.models import Plan
-        import openpyxl
-        self.give(A, Plan.PRO)
-        template = await self.svc.excel_write_template(A)
-        wb = openpyxl.load_workbook(BytesIO(template.document))
-        wb["Импорт"].append(["cat-1", "obt-1", "Один раз", 100, "", "[]", "[]"])
-        output = BytesIO(); wb.save(output)
-        preview = await self.svc.excel_process_upload(A, output.getvalue())
-        token = preview.menu[0][1].split(":")[-1]
-        confirm_1 = await self.svc.excel_write_confirm(A, token)
-        confirm_2 = await self.svc.excel_write_confirm(A, token)
-        self.assertIn("создано и проверено 1", confirm_1.text)
-        self.assertIn("не найдено", confirm_2.text.lower())
-        self.assertEqual(self.client.create_calls, 1)
-
     async def test_cancel_confirmation_atomically_blocks_confirm(self):
         from database.models import Plan
-        import openpyxl
         self.give(A, Plan.PRO)
-        template = await self.svc.excel_write_template(A)
-        wb = openpyxl.load_workbook(BytesIO(template.document))
-        wb["Импорт"].append(["cat-1", "obt-1", "Отменённый", 100, "", "[]", "[]"])
-        output = BytesIO(); wb.save(output)
-        preview = await self.svc.excel_process_upload(A, output.getvalue())
-        token = preview.menu[0][1].split(":")[-1]
+        token = await self.legacy_confirmation()
         cancelled = await self.svc.excel_write_cancel(A, token)
         self.assertIn("Предпросмотр отменён", cancelled.text)
         restarted = type(self.svc)(self.repo, self.perms, self.users, self.lic, self.connections, self.config)
@@ -616,6 +583,33 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         # И отмена, и подтверждение используют один атомарный ключ действия.
         self.assertFalse(self.scope(A).claim_event(
             "excel_action", f"{self.scope(A).list_connections()[0].id}:{token}"))
+
+    async def test_excel_name_edit_confirmation_is_single_use(self):
+        from database.models import Plan
+        from modules.excel import build_items_workbook
+        import openpyxl
+        self.give(A, Plan.PRO)
+        original = {"id": "x", "name": "Старое имя", "price": 100, "status": "APPROVED"}
+        self.client.own_items["x"] = dict(original)
+        payload = build_items_workbook([original], status="APPROVED", integrity_key=self.config.license_pepper,
+                                       user_id=self.repo.find_user_by_telegram_id(A).id,
+                                       connection_id=self.scope(A).list_connections()[0].id)
+        wb = openpyxl.load_workbook(BytesIO(payload))
+        wb["Товары"]["B2"] = "Новое имя"
+        output = BytesIO(); wb.save(output)
+        await self.svc.excel_select_edit(A)
+        preview = await self.svc.excel_process_upload(A, output.getvalue())
+        self.assertIn("Предпросмотр правок", preview.text)
+        token = preview.menu[0][1].split(":")[-1]
+        self.assertEqual(self.client.own_items["x"]["name"], "Старое имя")
+        from unittest.mock import patch
+        with patch.object(self.client, "edit_item", wraps=self.client.edit_item) as edit:
+            result = await self.svc.excel_write_confirm(A, token)
+            replay = await self.svc.excel_write_confirm(A, token)
+            edit.assert_awaited_once_with("x", {"name": "Новое имя"})
+        self.assertIn("названия изменены 1", result.text)
+        self.assertIn("не найдено", replay.text.lower())
+        self.assertEqual(self.client.own_items["x"]["name"], "Новое имя")
 
     async def test_edit_excel_preview_queues_price_and_verifies_name(self):
         from database.models import Plan
@@ -734,7 +728,7 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         self.assertIn("🚫", reply.text)
         self.assertIsNone(reply.document)
 
-    async def test_listing_wizard_autosaves_and_creates_one_draft_with_photo(self):
+    async def test_listing_wizard_autosaves_local_draft_with_photo(self):
         from database.models import Plan
         self.give(A, Plan.PRO)
         source_id = "2f4d9026e442"
@@ -760,13 +754,18 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         preview = await self.svc.listing_photos_done(A)
         self.assertIn("ПРЕДПРОСМОТР", preview.text)
         self.assertEqual(preview.photo, photo)
-        self.assertTrue(any("Создать черновик" in label for label, _ in preview.menu))
-        self.assertFalse(any("опубликовать" in label.lower() for label, _ in preview.menu))
-        result = await self.svc.listing_confirm(A)
-        self.assertIn("Черновик подготовлен", result.text)
-        self.assertEqual(self.client.create_calls, 1)
-        draft = self.scope(A).listing_draft_latest(("created",))
-        self.assertEqual(draft["status"], "created")
+        self.assertIn("вручную", preview.text)
+        self.assertFalse(any(":confirm:" in cb or ":publish:" in cb for _, cb in preview.menu))
+        draft = self.scope(A).listing_draft_latest(("draft",))
+        from unittest.mock import patch
+        with patch.object(self.connections, "get_client") as acquire:
+            for force in (True, False):
+                for publish in (True, False):
+                    result = await self.svc.listing_confirm(A, force_duplicate=force, publish=publish)
+                    self.assertIn("вручную", result.text)
+            acquire.assert_not_called()
+        self.assertEqual(self.client.create_calls, 0)
+        self.assertEqual(self.scope(A).listing_draft_latest(("draft",)), draft)
         self.assertEqual(draft["source_item_id"], source_id)
 
 
@@ -782,13 +781,13 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
             await self.svc.dialog_input(A, value)
         preview = await self.svc.listing_photos_done(A)
         labels = " ".join(label.lower() for label, _ in preview.menu)
-        self.assertIn("создать черновик", labels)
+        self.assertNotIn("создать черновик", labels)
         self.assertNotIn("опубликовать", labels)
         self.assertNotIn("publish", labels)
         result = await self.svc.listing_confirm(A)
-        self.assertIn("Черновик подготовлен", result.text)
-        self.assertEqual(self.client.create_calls, 1)
-        self.assertEqual(self.client.created_items["created-1"]["status"], "DRAFT")
+        self.assertIn("вручную", result.text)
+        self.assertEqual(self.client.create_calls, 0)
+        self.assertFalse(self.client.created_items)
 
     async def test_discount_telegram_wizard_adds_lists_and_deletes_rule(self):
         from database.models import Plan
@@ -850,7 +849,7 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         self.assertIn("Цена уже изменилась", result.text)
         self.assertEqual(self.scope(A).price_list(10), [])
 
-    async def test_listing_duplicate_guard_blocks_second_create_without_force(self):
+    async def test_listing_duplicate_guard_denies_even_forced_confirmation(self):
         from database.models import Plan
         self.give(A, Plan.PRO)
         self.client.own_items["a1b2c3d4e5f6"] = {
@@ -866,13 +865,11 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
             return await self.svc.listing_confirm(A)
 
         first = await create_same_listing()
-        self.assertIn("Черновик подготовлен", first.text)
         second = await create_same_listing()
-        self.assertIn("уже создавался", second.text)
-        self.assertEqual(self.client.create_calls, 1)
         forced = await self.svc.listing_confirm(A, force_duplicate=True)
-        self.assertIn("Черновик подготовлен", forced.text)
-        self.assertEqual(self.client.create_calls, 2)
+        for reply in (first, second, forced):
+            self.assertIn("вручную", reply.text)
+        self.assertEqual(self.client.create_calls, 0)
 
     async def test_listing_copy_uses_owned_snapshot_and_creates_copy_draft(self):
         from database.models import Plan
@@ -909,8 +906,10 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         self.assertIn("КАРТОЧКИ", preview.text)
         self.assertNotIn("secret-value", preview.text)
         result = await self.svc.listing_confirm(A)
-        self.assertIn("Копируемый товар", result.text)
-        self.assertIn("copy-001", result.text)
+        self.assertIn("Копируемый товар", preview.text)
+        self.assertIn("вручную", result.text)
+        self.assertEqual(self.client.create_calls, 0)
+        self.assertIsNotNone(self.scope(A).listing_draft_latest(("draft",)))
 
     async def test_telegram_bulk_copy_denies_remote_drafts(self):
         from database.models import Plan
@@ -937,10 +936,9 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         await self.svc.listing_copy_bulk_start(A)
         await self.svc.listing_bulk_input(A, "3")
         settings = await self.svc.listing_bulk_interval(A, "0")
-        self.assertIn("Что делать с каждой созданной карточкой", settings.text)
+        self.assertIn("вручную", settings.text)
         confirmation = await self.svc.listing_bulk_publish(A, "0")
-        self.assertIn("ПРОВЕРЬТЕ НАСТРОЙКИ", confirmation.text)
-        self.assertIn("Опция «Оставлять при продаже»: выключено", confirmation.text)
+        self.assertFalse(confirmation.menu)
         result = await self.svc.listing_bulk_confirm(A)
         self.assertIn("вручную", result.text)
         self.assertEqual(self.client.create_calls, 0)
@@ -977,7 +975,7 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.create_calls, 0)
         self.assertFalse(self.client.created_items)
 
-    async def test_telegram_bulk_copy_exposes_keep_in_sale_choice_before_confirmation(self):
+    async def test_telegram_bulk_copy_denies_stale_keep_in_sale_choice(self):
         from database.models import Plan
         self.give(A, Plan.ULTRA)
         item_id = "1234567890ab"
@@ -1002,13 +1000,11 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         await self.svc.listing_bulk_input(A, "2")
         await self.svc.listing_bulk_interval(A, "0")
         publish_prompt = await self.svc.listing_bulk_publish(A, "1")
-        self.assertIn("После продажи оставлять эту карточку активной", publish_prompt.text)
-        self.assertIn("m:listing:bulk_keep_sale:1", [callback for _label, callback in publish_prompt.menu])
-        self.assertIn("m:listing:bulk_keep_sale:0", [callback for _label, callback in publish_prompt.menu])
-
+        self.assertFalse(publish_prompt.menu)
         confirmation = await self.svc.listing_bulk_keep_sale(A, "1")
-        self.assertIn("Опция «Оставлять при продаже»: включено", confirmation.text)
-        self.assertIn("bulk_confirm", [callback for _label, callback in confirmation.menu][0])
+        self.assertIn("вручную", confirmation.text)
+        self.assertFalse(confirmation.menu)
+        self.assertEqual(self.client.create_calls, 0)
 
     async def test_telegram_bulk_confirmation_doubletap_starts_no_batch(self):
         from database.models import Plan
@@ -1036,7 +1032,16 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         await self.svc.listing_bulk_interval(A, "0")
         await self.svc.listing_bulk_publish(A, "0")
 
-        first, second = await asyncio.gather(self.svc.listing_bulk_confirm(A), self.svc.listing_bulk_confirm(A))
+        from unittest.mock import patch
+        state = self.svc._dialog[A]
+        state.kind, state.step = "listing_bulk", "confirm"
+        state.data.update(interval=30, count=3, publish=True, keep_in_sale=True)
+        with (patch.object(self.connections, "get_client") as acquire,
+              patch.object(self.svc.listing_schedule, "apply") as apply):
+            first, second = await asyncio.gather(self.svc.listing_bulk_confirm(A), self.svc.listing_bulk_confirm(A))
+            acquire.assert_not_called()
+            apply.assert_not_called()
+        self.assertEqual(state.step, "confirm")
         self.assertTrue(any("вручную" in r.text for r in (first, second)))
         self.assertFalse(any("настроено" in r.text for r in (first, second)))
         self.assertEqual(self.client.create_calls, 0)

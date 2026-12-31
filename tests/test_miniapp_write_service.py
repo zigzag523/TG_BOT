@@ -832,26 +832,24 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
             await service.miniapp_change_automation(777, 7, enabled=False)
         self.assertEqual(service.automation.calls, [])
 
-    async def test_recreate_confirm_token_is_single_use(self):
+    async def test_recreate_confirmation_never_issued_or_consumed(self):
         service = object.__new__(BotService)
-        service._recreate_old_pending = {777: {"user_id": 10, "connection_id": 3}}
-        service._miniapp_recreate_pending = {}
-        confirmed = []
-
-        async def preview(_telegram_id, _limit):
-            return Reply("Preview", (("Confirm", "confirm"),))
-
-        async def confirm(_telegram_id):
-            confirmed.append(True)
-            return Reply("♻️ Пересоздание старых товаров завершено.\n✅ Новая карточка проверена, старая удалена: 1.\n⚠️ Не завершено: 0.\n⏭ Пропущено: 0.")
-
-        service.recreate_old_preview = preview
-        service.recreate_old_confirm = confirm
+        ctx = SimpleNamespace(user_id=10, scope=SimpleNamespace(connection_id=3))
+        service.perms = Mock()
+        service.perms.authorize.return_value = ctx
+        service._miniapp_recreate_pending = {777: {"user_id": 10, "connection_id": 3, "token": "stale"}}
+        service.recreate_old_preview = AsyncMock(return_value=Reply("Preview", (("Confirm", "confirm"),)))
+        service.recreate_old_confirm = AsyncMock()
         result = await service.miniapp_recreate_preview(777)
-        self.assertTrue(result["can_confirm"])
-        self.assertTrue(result["confirmation_token"])
-        completed = await service.miniapp_recreate_confirm(777, result["confirmation_token"])
-        self.assertTrue(completed["success"])
-        self.assertEqual(confirmed, [True])
-        with self.assertRaises(ValueError):
-            await service.miniapp_recreate_confirm(777, result["confirmation_token"])
+        self.assertFalse(result["can_confirm"])
+        self.assertFalse(result["confirmation_token"])
+        for _ in range(2):
+            blocked = await service.miniapp_recreate_confirm(777, "stale")
+            self.assertFalse(blocked["success"])
+            self.assertIn("вручную", blocked["message"])
+        service.perms.authorize.assert_called_with(777, Feature.RECREATE_ITEMS)
+        ctx.scope.connection_id = 4
+        switched = await service.miniapp_recreate_confirm(777, "stale")
+        self.assertIn("недоступны", switched["message"])
+        self.assertEqual(service._miniapp_recreate_pending[777]["token"], "stale")
+        service.recreate_old_confirm.assert_not_called()

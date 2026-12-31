@@ -312,7 +312,7 @@ class FakeService:
 
     async def miniapp_recreate_preview(self, telegram_id: int):
         self.calls.append(("recreate_preview", telegram_id))
-        return {"can_confirm": True, "confirmation_token": "recreate-token-for-tests-long-enough", "message": "Preview"}
+        return {"can_confirm": False, "confirmation_token": "", "message": "Preview"}
 
     async def miniapp_recreate_confirm(self, telegram_id: int, confirmation_token: str):
         self.calls.append(("recreate_confirm", telegram_id, confirmation_token))
@@ -433,8 +433,8 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
         self.assertIn("styles.css?v=150", body)
-        self.assertIn('type="module" src="/static/app.js?v=181"', body)
-        self.assertIn("app.js?v=181", body)
+        self.assertIn('type="module" src="/static/app.js?v=182"', body)
+        self.assertIn("app.js?v=182", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
 
@@ -449,7 +449,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn("export const state", body)
         entry = await (await self.client.get("/static/app.js")).text()
         operations = await (await self.client.get("/static/js/screens/operations.js")).text()
-        self.assertIn("screens/operations.js?v=149", entry)
+        self.assertIn("screens/operations.js?v=150", entry)
         self.assertIn("workflow-preview.js?v=1", operations)
 
     async def test_workspace_navigation_covers_every_rendered_section(self):
@@ -616,7 +616,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
             return {"success": True, "secret": "must-not-leak"}
 
         started = manager.start(777, "relist", runner)
-        manager.start(888, "recreate", runner)
+        manager.start(888, "analytics", runner)
         rows = manager.recent_for_user(777)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["job_id"], started["job_id"])
@@ -1188,34 +1188,44 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.calls[-1], ("relist_run", 777, token))
 
 
-    async def test_recreate_confirm_requires_preview_token_and_is_idempotent(self):
+    async def test_recreate_confirm_denies_stale_token_without_job(self):
         origin = str(self.client.make_url("/").origin())
         headers = {"Authorization": "tma " + signed_init_data(), "Origin": origin}
         preview = await self.client.post("/api/actions/recreate/preview", headers=headers, json={})
         self.assertEqual(preview.status, 200)
-        token = (await preview.json())["confirmation_token"]
+        self.assertFalse((await preview.json())["confirmation_token"])
+        token = "recreate-token-for-tests-long-enough"
 
         invalid = await self.client.post("/api/actions/recreate/confirm", headers=headers, json={"confirm": True})
         self.assertEqual(invalid.status, 400)
         self.assertEqual(self.service.calls, [("recreate_preview", 777)])
 
-        first = await self.client.post("/api/actions/recreate/confirm", headers=headers,
-                                       json={"confirmation_token": token})
-        self.assertEqual(first.status, 202)
-        first_job = (await first.json())["job_id"]
-        second = await self.client.post("/api/actions/recreate/confirm", headers=headers,
-                                        json={"confirmation_token": token})
-        self.assertEqual(second.status, 202)
-        self.assertEqual((await second.json())["job_id"], first_job)
+        for _ in range(2):
+            response = await self.client.post("/api/actions/recreate/confirm", headers=headers,
+                                              json={"confirmation_token": token})
+            self.assertEqual(response.status, 403)
+            self.assertIn("вручную", (await response.json())["message"])
+        self.assertEqual(self.service.calls, [("recreate_preview", 777)])
 
-        for _ in range(20):
-            result = await self.client.get(f"/api/jobs/{first_job}", headers={"Authorization": "tma " + signed_init_data()})
-            body = await result.json()
-            if body.get("status") != "running":
-                break
-            await asyncio.sleep(0.01)
-        self.assertEqual(body["status"], "succeeded")
-        self.assertEqual(self.service.calls[-1], ("recreate_confirm", 777, token))
+    async def test_legacy_listing_jobs_cannot_start_or_replay(self):
+        from unittest.mock import AsyncMock
+        from core.permissions import Feature
+        for action, feature in (("excel_listing", Feature.EXCEL_IMPORT_LISTING.value),
+                                ("excel_listing", Feature.RECREATE_ITEMS.value),
+                                ("excel_listing", None), ("recreate", Feature.RECREATE_ITEMS.value)):
+            jobs = MiniAppJobManager()
+            runner = AsyncMock()
+            with self.assertRaises(ListingPolicyError):
+                jobs.start(777, action, runner, required_features=feature)
+            self.assertFalse(jobs._jobs)
+            job = {"action": action, "required_features": feature, "status": "running",
+                   "result": {"message": "unknown"}}
+            jobs._jobs["old"] = job
+            for _ in range(2):
+                await jobs._execute("old", runner)
+            self.assertEqual(job["status"], "interrupted")
+            self.assertEqual(job["result"], {"message": "unknown"})
+            runner.assert_not_called()
 
     async def test_listing_rule_api_uses_signed_identity_and_requires_same_origin_for_writes(self):
         signed = {"Authorization": "tma " + signed_init_data()}
@@ -1489,7 +1499,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         first = manager.start(777, "relist", runner)
         second = manager.start(777, "bulk", runner)
         with self.assertRaises(MiniAppJobLimitError):
-            manager.start(777, "recreate", runner)
+            manager.start(777, "analytics", runner)
         third = manager.start(888, "relist", runner)
         with self.assertRaises(MiniAppJobLimitError):
             manager.start(999, "relist", runner)
@@ -1499,6 +1509,29 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager.get(777, first["job_id"])["status"], "succeeded")
         self.assertEqual(manager.get(777, second["job_id"])["status"], "succeeded")
         self.assertEqual(manager.get(888, third["job_id"])["status"], "succeeded")
+        await manager.close()
+
+    async def test_job_manager_rejects_remote_listing_before_capacity_or_runner(self):
+        from core.listing_safety import ListingPolicyError
+        from core.permissions import Feature
+        manager = MiniAppJobManager(max_active_per_user=1, max_active_global=1)
+        calls = []
+        async def runner():
+            calls.append("runner")
+            return {"success": True}
+        for action, features in (("recreate", Feature.RECREATE_ITEMS.value),
+                                 ("excel_listing", None),
+                                 ("excel_listing", Feature.EXCEL_IMPORT_LISTING.value),
+                                 ("excel_listing", Feature.EDIT_ITEMS.value + "," + Feature.RECREATE_ITEMS.value)):
+            with self.assertRaises(ListingPolicyError):
+                manager.start(777, action, runner, required_features=features)
+        self.assertEqual(manager.recent_for_user(777), [])
+        self.assertEqual(calls, [])
+        # Explicit edit scope is independent; the synthetic job runs once.
+        job = manager.start(777, "excel_listing", runner, required_features=Feature.EDIT_ITEMS.value)
+        await asyncio.sleep(0.02)
+        self.assertEqual(manager.get(777, job["job_id"])["status"], "succeeded")
+        self.assertEqual(calls, ["runner"])
         await manager.close()
 
     async def test_job_manager_prunes_old_history_and_idempotency_together(self):

@@ -41,19 +41,26 @@ class TestRecreateOldPreviewAndConfirm(ServiceBase):
         ], 1, False))
         result = self.run_(self.svc.miniapp_recreate_preview(B))
         self.assertFalse(result["can_confirm"])
-        self.assertIn("скрыл данные", result["message"])
+        self.assertIn("вручную", result["message"])
         self.assertNotIn("SECRET_DO_NOT_RETURN", result["message"])
         self.assertNotIn(B, self.svc._recreate_old_pending)
-        client.get_recreate_snapshot.assert_awaited_once_with("old")
+        self.svc._api.assert_not_called()
+        self.svc.recreate.find_older_than.assert_not_called()
+        client.get_recreate_snapshot.assert_not_called()
 
-    def test_confirm_is_single_shot_and_log_never_raises(self):
+    def test_confirm_and_retry_block_before_acquisition_and_preserve_pending(self):
+        from unittest.mock import AsyncMock
         self.give(B, Plan.ULTRA)
-        self.svc._recreate_old_pending[B] = {"user_id": 0, "connection_id": 0, "items": [], "expires_at": time.monotonic() + 60}
-
-        async def twice():
-            return await asyncio.gather(self.svc.recreate_old_confirm(B), self.svc.recreate_old_confirm(B))
-        first, second = self.run_(twice())
-        self.assertEqual(sum("Предпросмотр не найден" in r.text for r in (first, second)), 1)   # второй тап не получил pending
+        self.connect_test_account(B)
+        ctx = self.svc.perms.authorize(B, Feature.RECREATE_ITEMS)
+        pending = {"user_id": ctx.user_id, "connection_id": ctx.scope.connection_id,
+                   "items": [{"id": "old"}], "expires_at": time.monotonic() + 60}
+        self.svc._recreate_old_pending[B] = dict(pending)
+        self.svc._api = AsyncMock()
+        for method in (self.svc.recreate_old_confirm, self.svc.recreate_retry, self.svc.recreate_old_confirm):
+            self.assertIn("вручную", self.run_(method(B)).text)
+        self.assertEqual(self.svc._recreate_old_pending[B], pending)
+        self.svc._api.assert_not_called()
 
     def test_repo_log_coerces_invalid_result(self):
         self.give(B, Plan.ULTRA)

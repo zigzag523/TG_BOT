@@ -60,12 +60,8 @@ HELP_TOPICS: dict[str, tuple[str, str]] = {
               "💲 Цены и скидки — очередь изменений и временные скидки. Перед записью бот показывает предпросмотр."),
     "recreate": ("🔁 Пересоздание и истёкшие",
                  "♻️ «Истёкшие» — повторная публикация просроченных карточек.\n"
-                 "• «Пересоздание» создаёт копию старой одобренной карточки и удаляет старую только после проверки новой. "
-                 "Выберите, сколько карточек взять; сначала будет предпросмотр.\n"
-                 "• «Порог до окончания» — за сколько дней до истечения начинать пересоздание (1–29).\n"
-                 "• «Автопересоздание» — то же самое по расписанию и понемногу; при любой ошибке останавливается. "
-                 "Включайте после одного успешного ручного пересоздания.\n"
-                 "• «Исход неизвестен» — Playerok не ответил. Проверьте черновики на сайте и нажмите «Повторить неудачные»."),
+                 "Правила Playerok запрещают автоматическое пересоздание и удаление карточек. "
+                 "Если исход старой операции неизвестен, проверьте карточки и черновики вручную на playerok.com."),
     "operations": ("🛡 Состояние операций",
                    "/start → «🛡 Состояние операций» показывает очереди, незавершённые действия и ошибки за сутки. "
                    "«📜 Журнал событий» выводит только тип действия и результат — без технических деталей и секретов. "
@@ -280,11 +276,11 @@ RUN: dict[tuple[str, str], Run] = {
 }
 TICK_EVERY = 4.0          # обновление прогресса не чаще одного раза в четыре секунды
 ACTIVITY_FRAMES = ("🔄", "⏳", "✨", "⌛")
-TITLES = {("profit", "sales"): "Загружаю продажи", ("recreate", "retry"): "Повторяю публикации",
+TITLES = {("profit", "sales"): "Загружаю продажи", ("recreate", "retry"): "Проверяю доступ",
           ("items", "list"): "Читаю список товаров", ("items", "dups"): "Ищу дубли",
           ("relist", "open"): "Ищу просроченные товары", ("excel", "reconcile"): "Сверяю товары",
           ("settings", "digest_set"): "Собираю дайджест", ("settings", "read_all"): "Отмечаю чаты прочитанными", ("recreate", "auto"): "Проверяю расписание",
-          ("excel", "confirm"): "Записываю изменения на Playerok", ("excel", "edit_confirm"): "Записываю изменения на Playerok"}
+          ("excel", "confirm"): "Проверяю подтверждение", ("excel", "edit_confirm"): "Проверяю подтверждение"}
 
 
 async def track_reply(
@@ -497,14 +493,8 @@ async def admin(message: Message, service: BotService) -> None:
 
 
 async def _recreate_confirm(call: CallbackQuery, service: BotService) -> None:
-    msg = call.message
-    stop = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-        **button_visuals("⏹ Остановить", style="danger"),
-        callback_data=MenuCb(section="recreate", action="stop").pack())]])
-    await safe_edit(msg, "⏳ Пересоздание запущено. Это может занять много минут, итог пришлю отдельным сообщением.", stop)
-    reply = await _ticker(msg, "Пересоздание идёт, итог пришлю отдельным сообщением", _guard(service.recreate_old_confirm(call.from_user.id)), stop)
-    await answer_text(msg, reply.text[:4000], reply_markup=nav_markup("recreate"))     # итог долгой операции — новое сообщение
-    await safe_edit(msg, "ℹ️ Итог — в сообщении ниже.", nav_markup("recreate"))
+    reply = await _guard(service.recreate_old_confirm(call.from_user.id))
+    await safe_edit(call.message, reply.text, nav_markup("recreate"))
 
 
 @router.callback_query(MenuCb.filter())
@@ -530,10 +520,7 @@ async def on_menu(call: CallbackQuery, callback_data: MenuCb, service: BotServic
         if key == ("conn", "connect"):
             await clear_prompts(tg)
         if key == ("recreate", "scan"):
-            result = await track_reply(
-                msg, TITLES.get(key, "Сканирую карточки"),
-                lambda progress: _guard(service.recreate_old_preview(tg, cb.arg or 1, progress=progress)),
-            )
+            result = await _guard(service.recreate_old_preview(tg, cb.arg or 1))
         elif key == ("excel", "export"):
             result = await track_reply(
                 msg, TITLES.get(key, "Выгружаю товары"),

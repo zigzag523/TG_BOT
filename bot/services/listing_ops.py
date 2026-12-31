@@ -5,7 +5,6 @@ import asyncio
 import base64
 import json
 import logging
-import secrets
 
 from bot.dialog_state import DialogState as _Dialog
 from bot.replies import CANCEL_BUTTONS as _CANCEL, Reply
@@ -285,21 +284,17 @@ class ListingOpsMixin:
                     raise ValueError(QUANTITY_ITEM_NOTICE)
                 if str((existing or {}).get("id") or "") != old_id:
                     raise ValueError("Одна из старых карточек не найдена в активном аккаунте.")
-        token = secrets.token_hex(8)
-        pending = {"telegram_id": int(telegram_id), "user_id": int(ctx.user_id), "connection_id": int(connection_id),
-                   "mode": mode, "items": items, "created_at": self.repo.now_iso()}
-        await self._excel_store_pending(ctx, token, pending)
         preview = []
         for index, row in enumerate(items, 1):
             preview.append({"row": index, "name": str(row.get("name") or "")[:120],
                             "price": row.get("price"),
                             "old_item_id": str(row.get("old_item_id") or "")[:128] if mode == "recreate" else None})
-        return {"ready": True, "mode": mode, "count": len(items), "preview": preview,
-                "confirmation_token": token, "expires_in_seconds": int(self.EXCEL_UPLOAD_TTL.total_seconds()),
-                "message": "Импорт новых товаров создаёт черновики. Пересоздание удаляет старую карточку только после проверки, что новая прошла модерацию и стала активной."}
+        return {"ready": False, "can_confirm": False, "mode": mode, "count": len(items),
+                "preview": preview, "message": "Только предпросмотр. " + LISTING_POLICY_NOTICE}
+
     async def miniapp_excel_listing_confirm(self, telegram_id: int, token: str) -> dict:
         reply = await self.excel_write_confirm(telegram_id, token)
-        return {"success": reply.text.startswith("Пересоздано:") or reply.text.startswith("📄 Импорт завершён:"),
+        return {"success": reply.text.startswith("✏️ Правки завершены:") and "⚠️" not in reply.text and "⏭" not in reply.text,
                 "message": reply.text[:3500]}
     async def miniapp_excel_listing_cancel(self, telegram_id: int, token: str) -> dict:
         reply = await self.excel_write_cancel(telegram_id, token)
@@ -351,7 +346,7 @@ class ListingOpsMixin:
             + (f"Закупка: {payload.get('catalog_cost_display') or 'не задана'}\n" if payload.get("catalog_source") else "")
             + (f"Описание: {description}{'…' if len(str(payload.get('description') or '')) > 320 else ''}\n" if description else "")
             + "\nСекретные значения полей не выводятся в чат.\n"
-            "Бот не публикует новое объявление автоматически: завершите размещение вручную на Playerok."
+            + LISTING_POLICY_NOTICE
         )
         photo = None
         if photos and isinstance(photos[0], str):
@@ -359,9 +354,7 @@ class ListingOpsMixin:
                 photo = base64.b64decode(photos[0], validate=True)
             except (ValueError, TypeError):
                 photo = None
-        menu = (("📝 Создать черновик", "m:listing:confirm:"),
-                ("🚀 Выставить сейчас", "m:listing:publish:"),
-                ("📷 Добавить фото", "m:listing:photos:"))
+        menu = (("📷 Добавить фото", "m:listing:photos:"),)
         return self._dialog_reply(text, menu) if photo is None else Reply(
             text, menu + _CANCEL, photo=photo,
         )
@@ -379,9 +372,8 @@ class ListingOpsMixin:
         )
         urls = snapshot.get("photo_urls") or []
         photo = str(urls[0]) if urls and isinstance(urls[0], str) and urls[0].startswith(("https://", "http://")) else None
-        menu = (("📝 Создать черновик", "m:listing:confirm:"),
-                ("🚀 Выставить сейчас", "m:listing:publish:"))
-        return Reply(text, menu + _CANCEL, photo=photo)
+        return Reply(text + "\n" + LISTING_POLICY_NOTICE, _CANCEL, photo=photo)
+
     def _listing_picker_reply(self, state: _Dialog) -> Reply:
         items = list(state.data.get("items") or [])
         if not items:
