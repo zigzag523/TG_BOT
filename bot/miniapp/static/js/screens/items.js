@@ -404,7 +404,7 @@ export function paintItems() {
     if (!raw && !window.confirm("Удалить себестоимость этой карточки?")) return;
     const cost = raw === "" ? null : Number(raw);
     if (cost !== null && (!Number.isFinite(cost) || cost < 0)) { toast("Введите себестоимость в рублях — неотрицательное число."); return; }
-    if (cost !== null && !window.confirm("Сохранить сумму для новых продаж и применить к прошлым продажам этой карточки без себестоимости или с общей настройкой? Ручные и зафиксированные по дате суммы сохранятся.")) return;
+    if (cost !== null && !window.confirm("Сохранить сумму для новых продаж и применить к прошлым продажам этой карточки без себестоимости или с общей настройкой? Ручные суммы и суммы по версии товара сохранятся.")) return;
     button.disabled = true;
     try {
       const saved = await api(`/api/items/${encodeURIComponent(button.dataset.costSave)}/cost`, { method: "PATCH", body: { cost_price: cost } });
@@ -638,7 +638,7 @@ export async function previewCosts(fromFile) {
     const data = await api("/api/items/costs/preview", { method: "POST", body: { items }, timeoutMs: 60000 });
     box.innerHTML = data.items.map(row => `<p>${esc(row.name)} · ID ${esc(row.id)}<br>
       ${row.old_cost == null ? "Не задана" : money(row.old_cost)} → ${money(row.cost_price)}</p>`).join("") +
-      `<p class="muted">Суммы действуют для новых продаж с подтверждённой датой и исправляют прошлые продажи выбранных карточек без себестоимости или с общей настройкой. Ручные и зафиксированные по дате суммы сохранятся.</p><button id="cost-apply" class="btn">Сохранить себестоимость · ${number(data.items.length)}</button>`;
+      `<p class="muted">Суммы действуют для новых продаж с подтверждённой датой и исправляют прошлые продажи выбранных карточек без себестоимости или с общей настройкой. Ручные суммы и суммы по версии товара сохранятся.</p><button id="cost-apply" class="btn">Сохранить себестоимость · ${number(data.items.length)}</button>`;
     document.getElementById("cost-apply").addEventListener("click", async () => {
       box.textContent = "Сохраняем…";
       try {

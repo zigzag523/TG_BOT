@@ -1721,17 +1721,39 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         return Reply(report, menu)
 
     def set_default_cost(self, telegram_id: int, raw: str) -> Reply:
-        """Current pricing preference; historical costs can change only by explicit correction."""
+        """Keep the legacy price floor separate from explicit shop sale costs."""
         try:
             ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
         text = str(raw).strip().lower()
+        parts = text.split(maxsplit=1)
+        if parts and parts[0] == "sales":
+            if ctx.team_role is not None or not ctx.scope.connection_id:
+                return Reply("Только владелец может задать себестоимость продаж. Выберите магазин в /accounts.")
+            arg = parts[1] if len(parts) == 2 else ""
+            if arg != "off" and not re.fullmatch(r"[0-9]{1,10}([.,][0-9]{1,2})?", arg):
+                return Reply("Для новых продаж выбранного магазина: /cost_default sales 150 или /cost_default sales off.")
+            amount = None if arg == "off" else float(arg.replace(",", "."))
+            if amount is not None and amount > 1e9:
+                return Reply("Сумма не должна превышать 1 000 000 000 ₽.")
+            shop = ctx.scope.get_connection(ctx.scope.connection_id)
+            if not shop or shop.status != "active" or not (shop.playerok_account_id or "").strip():
+                return Reply("Выберите активный магазин в /accounts.")
+            try:
+                ctx.scope.set_shop_sale_cost(telegram_id, shop.playerok_account_id, amount)
+            except ValueError:
+                return Reply("Сумма не сохранена. Выберите магазин здесь или в /accounts, затем повторите команду.",
+                             ((f"Выбрать магазин …{shop.playerok_account_id[-4:]}", f"m:acc:switch:{shop.id}"),))
+            state = "отключена" if amount is None else f"{_fmt_money(amount)} для новых продаж с подтверждённой датой"
+            return Reply(f"✅ Магазин …{shop.playerok_account_id[-4:]}. Общая себестоимость {state}. "
+                         "Настройки товара имеют приоритет. История и защитная цена не изменены.")
         if text in ("off", "нет", "-", "убрать"):
             ctx.scope.update_settings({"cost_default": None})
             ctx.scope.log("cost_default_set", "ok", "off")
             return Reply("✅ Общая себестоимость убрана из настроек защитной цены. "
-                         "Записанная себестоимость продаж сохранена.")
+                         "Записанная себестоимость продаж сохранена. Для отключения общей суммы новых продаж "
+                         "выбранного магазина: /cost_default sales off.")
         try:
             value = Decimal(text.replace(",", ".").replace(" ", ""))
             if not value.is_finite() or value < 0 or value > Decimal("1000000000"):
@@ -1741,8 +1763,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         ctx.scope.update_settings({"cost_default": float(value)})
         ctx.scope.log("cost_default_set", "ok", "preference_only")
         return Reply(f"✅ Общая себестоимость {_fmt_money(float(value))} сохранена для расчёта защитной цены.\n"
-                     "История продаж не изменена. Пока автоматическая фиксация себестоимости на дату продажи "
-                     "не доступна, укажите её отдельно для сделки или выбранного товара.")
+                     "История продаж не изменена. Для новых продаж выберите магазин в /accounts "
+                     "и отдельно укажите сумму, например /cost_default sales 150.")
 
     def profit_sales(self, telegram_id: int) -> Reply:
         """Показывает только собственные подтверждённые сделки, чтобы пользователь мог указать себестоимость."""
