@@ -1,12 +1,13 @@
 import asyncio
 import json
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 
+from bot.services.plugin_ops import PluginOpsMixin
 from core.permissions import Feature
-from modules.plugin_manager import G2BulkPublicProviderPlugin
+from modules.plugin_manager import G2BulkPublicProviderPlugin, PluginManager
 from modules.provider_comparison import compare_cached_provider_catalogs
 from tests.base import Base, OWNER
 
@@ -100,3 +101,60 @@ class G2BulkFieldsTests(Base):
             self.assertEqual((row["price"], row["currency"]), ("0.85", "USD"))
             self.assertIsNone(row["topup_info"])
             self.assertIsNone(row["region"])
+
+    def _service(self, handler):
+        service = PluginOpsMixin()
+        service.perms = self.perms
+        service.plugin_manager = PluginManager(self.repo, Mock())
+        service.plugin_manager.g2bulk_provider = G2BulkPublicProviderPlugin(
+            fields_transport=httpx.MockTransport(handler))
+        return service
+
+    def test_refresh_preserves_prices_with_little_time_left(self):
+        async def scenario():
+            started = asyncio.Event()
+
+            async def slow_fields(request):
+                started.set()
+                await asyncio.Event().wait()
+
+            service = self._service(slow_fields)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(self.handler)) as client:
+                with patch("modules.plugin_manager._shared_http_client", return_value=client), \
+                        patch("modules.comparison_refresh.SOURCE_SECONDS", 1.25):
+                    result = await service.miniapp_refresh_prices(OWNER, {"game": "PUBG Mobile", "shop": "0"})
+            self.assertTrue(started.is_set())
+            self.assertEqual(next(r["status"] for r in result["results"] if r["provider"] == "G2Bulk"), "updated")
+            cache = self.ctx.scope.get_provider_catalog_cache("g2bulk_public")
+            self.assertEqual(cache["payload"]["games"][0]["catalogues"][0]["amount"], "0.85")
+        asyncio.run(scenario())
+
+    def test_refresh_skips_fields_inside_save_reserve(self):
+        async def scenario():
+            service = self._service(self.handler)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(self.handler)) as client:
+                with patch("modules.plugin_manager._shared_http_client", return_value=client), \
+                        patch("modules.comparison_refresh.SOURCE_SECONDS", 0.8):
+                    result = await service.miniapp_refresh_prices(OWNER, {"game": "PUBG Mobile", "shop": "0"})
+            self.assertEqual(next(r["status"] for r in result["results"] if r["provider"] == "G2Bulk"), "updated")
+            self.assertEqual(self.posts, [])
+        asyncio.run(scenario())
+
+    def test_external_cancellation_propagates(self):
+        async def scenario():
+            started = asyncio.Event()
+
+            async def slow_fields(request):
+                started.set()
+                await asyncio.Event().wait()
+
+            service = self._service(slow_fields)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(self.handler)) as client:
+                with patch("modules.plugin_manager._shared_http_client", return_value=client):
+                    task = asyncio.create_task(service.miniapp_refresh_prices(
+                        OWNER, {"game": "PUBG Mobile", "shop": "0"}))
+                    await asyncio.wait_for(started.wait(), 2)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+        asyncio.run(scenario())

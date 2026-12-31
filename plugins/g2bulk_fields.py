@@ -1,9 +1,13 @@
 """Optional public read-only metadata from https://g2bulk.com/docs/game-top-up/get-game-fields."""
 import asyncio
+from contextvars import ContextVar
 import json
 import re
 
 import httpx
+
+catalog_deadline: ContextVar[float | None] = ContextVar("g2bulk_catalog_deadline", default=None)
+_SAVE_RESERVE = 1.0
 
 
 def verified_fields(info):
@@ -24,10 +28,13 @@ def verified_fields(info):
 async def enrich_topups(games, transport=None):
     # One shared deadline. No retries, no requests for vouchers or empty catalogues.
     targets = [game for game in games if game["catalogues"]][:5]
-    if not targets:
+    now = asyncio.get_running_loop().time()
+    deadline = catalog_deadline.get()
+    until = now + 3 if deadline is None else min(now + 3, deadline - _SAVE_RESERVE)
+    if not targets or until <= now:
         return
     try:
-        async with asyncio.timeout(3), httpx.AsyncClient(
+        async with asyncio.timeout_at(until), httpx.AsyncClient(
                 transport=transport, timeout=1.0, trust_env=False, follow_redirects=False,
                 headers={"Accept-Encoding": "identity"}) as client:
             for game in targets:
