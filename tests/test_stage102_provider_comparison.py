@@ -440,6 +440,23 @@ class ProviderComparisonStage102Tests(Base):
         self.assertIn("UC", result["recognized_units"])
         self.assertEqual(result["candidate_count"], 1)
 
+    def test_g2bulk_legacy_wrong_edition_and_failed_snapshot_are_not_ranked(self):
+        self.ctx.scope.save_provider_catalog_cache("g2bulk_public", {
+            "games": [
+                {"target_game":"Mobile Legends", "name":"Mobile Legends Adventure", "currency":"USD",
+                 "catalogues":[{"id": 7, "name":"60 Diamonds", "amount":"0.20"}]},
+                {"target_game":"Mobile Legends", "name":"Mobile Legends", "currency":"USD",
+                 "catalogues":[{"id": 8, "name":"60 Diamonds", "amount":"1.20", "region":"GLOBAL",
+                                "platform":"mobile", "stock":True, "deliveryType":"direct_topup"}]},
+            ],
+        })
+        self.ctx.scope.mark_provider_catalog_sync_error("g2bulk_public", "game_mismatch")
+        result = compare_cached_provider_catalogs(self.ctx, "Mobile Legends")
+        self.assertEqual(result["stats"]["G2Bulk"]["candidates"], 1)
+        self.assertFalse(any(group["confirmed"] for group in result["groups"]))
+        self.assertFalse(any(row["provider"]=="G2Bulk" for row in result["standalone_offers"]))
+        self.assertNotIn("0.20", str(result["unmatched"]["G2Bulk"]))
+
     def test_g2bulk_without_currency_is_reported_not_guessed(self):
         self.ctx.scope.save_provider_catalog_cache("g2bulk_public", {
             "games": [{"target_game": "PUBG Mobile", "code": "pubgm", "catalogues": [
