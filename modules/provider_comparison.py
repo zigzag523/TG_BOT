@@ -1296,6 +1296,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         stats[provider]["unpaired_candidates"] = len(unpaired)
         unmatched[provider] = [{"supplier_type": row.get("supplier_type"), "source_id": row.get("source_id"),
                                 "stock_known": row.get("stock_known"), "available": row.get("available"),
+                                "stock_mode": row.get("stock_mode"), "stock_value": row.get("stock_value"),
+                                "quantity": row.get("quantity"), "unit": row.get("unit"),
                                 "category": row.get("category"), "product_type": row.get("product_type"), "variant": row.get("variant"),
                                 "basis": row.get("basis"), "expires_at": row.get("expires_at"),
                                 "activation_country": row.get("activation_country"),
