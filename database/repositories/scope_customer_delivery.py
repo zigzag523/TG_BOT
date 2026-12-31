@@ -61,7 +61,7 @@ class ScopeCustomerDeliveryMixin:
         with self._db.tx(write=False) as c:
             return self._stock_unverified(c)
 
-    def customer_delivery_stock_add(self, item_id: str, batch: StockBatch) -> int:
+    def customer_delivery_stock_add(self, item_id: str, batch: StockBatch, *, on_publish=None) -> int:
         """Publish the entire encrypted batch and its permanent history together."""
         if (not isinstance(batch, StockBatch) or self.connection_id is None or batch.user_id != self.user_id
                 or not batch.refs or len(batch.refs) != len(batch.values)):
@@ -195,6 +195,9 @@ class ScopeCustomerDeliveryMixin:
                 "WHERE user_id=? AND item_id=? AND connection_id=?",
                 (now, self.user_id, item_id, self.connection_id),
             )
+            # Link a receipt or reserve its unit before the new pool becomes visible.
+            if on_publish is not None:
+                on_publish(c, lot_id)
             # A failure after this point can mean an ambiguous commit. Prefer
             # orphaned encrypted files over removing a possibly published ref.
             batch.committing = True
