@@ -1,6 +1,22 @@
 /** Browse reference/standalone prices without making them eligible for ranking. */
 import { esc, number } from "../core.js?v=202";
 
+const topupFieldLabels = new Map([
+  ["userid", "ID игрока"], ["serverid", "ID сервера"], ["charname", "имя персонажа"]
+]);
+
+export function renderTopupRequirements(provider, row, vouchers) {
+  if (provider !== "G2Bulk" || vouchers || row.product_type === "gift_card" || row.delivery !== "direct_topup") return "";
+  const info = row.topup_info;
+  if (!Array.isArray(info?.fields) || !info.fields.length || !info.fields.every(key => topupFieldLabels.has(key))) {
+    return '<div class="compare-offer-sub">Требования к пополнению не подтверждены.</div>';
+  }
+  const fields = info.fields.map(key => topupFieldLabels.get(key)).join(", ");
+  const note = typeof info.notes === "string" ? info.notes.trim().slice(0, 240) : "";
+  return `<div class="compare-offer-sub">Для пополнения нужны: ${fields}.</div>
+    ${note ? `<div class="compare-offer-sub">Примечание поставщика: ${esc(note)}</div>` : ""}`;
+}
+
 export function referenceRegions(data) {
   return Object.values(data.unmatched || {}).flatMap(rows =>
     Array.isArray(rows) ? rows.map(row => row.region).filter(Boolean) : []);
@@ -56,7 +72,7 @@ export function renderReferenceOffers(data, filters, labels) {
       const coverage = visible.length < matches.length || loaded < total
         ? `<p class="muted">Показано ${number(visible.length)} из ${number(matches.length)} совпадений в загруженной части. Всего без пары: ${number(total)}. Уточните поиск.</p>` : "";
       return `<details class="comparison-diagnostics" open><summary>${esc(provider)} · справочно (${count})</summary>${coverage}<div class="comparison-reference-list">${visible.map(row =>
-        `<article class="comparison-reference-row"><div><strong>${esc(row.title || row.nominal)}</strong><div class="compare-offer-meta">${esc(labels.regionLabel(row.region))} · ${esc(labels.deliveryLabel(row.delivery))} · ${esc(labels.stockLabel(row))}</div><div class="compare-offer-sub">${esc(explain(row))}</div>${previewReason(row) && previewReason(row) !== explain(row) ? `<div class="compare-offer-sub">${esc(previewReason(row))}</div>` : ""}</div><div class="reference-price">${labels.referenceTotal(provider, row)}<div class="compare-offer-sub">${esc(labels.apiPrice(row))}</div></div><details class="compare-reasons"><summary>Детали цены</summary><div class="compare-offer-sub">${labels.unmatchedPrice(provider, row)} · ${esc(labels.priceBasis(row))}${!previewReason(row) && row.reason ? " · " + esc(row.reason) : ""}${row.category ? " · " + esc(row.category) : ""}${row.source_id ? " · SKU: " + esc(row.source_id) : ""}${labels.activationLabel(row) ? " · " + esc(labels.activationLabel(row)) : ""}</div></details></article>`).join("")}</div></details>`;
+        `<article class="comparison-reference-row"><div><strong>${esc(row.title || row.nominal)}</strong><div class="compare-offer-meta">${esc(labels.regionLabel(row.region))} · ${esc(labels.deliveryLabel(row.delivery))} · ${esc(labels.stockLabel(row))}</div><div class="compare-offer-sub">${esc(explain(row))}</div>${previewReason(row) && previewReason(row) !== explain(row) ? `<div class="compare-offer-sub">${esc(previewReason(row))}</div>` : ""}${renderTopupRequirements(provider, row, data.vouchers)}</div><div class="reference-price">${labels.referenceTotal(provider, row)}<div class="compare-offer-sub">${esc(labels.apiPrice(row))}</div></div><details class="compare-reasons"><summary>Детали цены</summary><div class="compare-offer-sub">${labels.unmatchedPrice(provider, row)} · ${esc(labels.priceBasis(row))}${!previewReason(row) && row.reason ? " · " + esc(row.reason) : ""}${row.category ? " · " + esc(row.category) : ""}${row.source_id ? " · SKU: " + esc(row.source_id) : ""}${labels.activationLabel(row) ? " · " + esc(labels.activationLabel(row)) : ""}</div></details></article>`).join("")}</div></details>`;
     }).join("");
   return { hasMatches, html: html + (narrowed && truncated
     ? '<p class="muted">Поиск охватывает до 40 сохранённых отдельных предложений каждого поставщика, не весь его каталог.</p>' : "") };
