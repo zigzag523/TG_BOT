@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import Counter
 import hashlib
 import json
+import unicodedata
 import re
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
@@ -427,6 +428,9 @@ def _catalog_freshness(raw_timestamp: Any, *, max_age_minutes: int = 30) -> tupl
     return age_minutes <= max_age_minutes, age_minutes
 
 
+_TITLE_LIMIT = 180
+
+
 def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provider: str,
                game_value: Any, title: Any, price_row: dict[str, Any], default_currency: str | None,
                region_text: str = "", delivery_value: Any = None, delivery_context: str = "",
@@ -498,7 +502,7 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
     out.append({
         "provider": provider, "game": game, **identity,
         "platform": str(price_row.get("platform") or price_row.get("platformCode") or "").strip().lower() or None,
-        "title": str(title or "")[:180], "price": format(price, "f"), "currency": currency,
+        "title": str(title or "")[:_TITLE_LIMIT], "price": format(price, "f"), "currency": currency,
         "region": region, "delivery": delivery,
         "raw_delivery": str((delivery_value if raw_delivery_value is None else raw_delivery_value) or "")[:80],
         "delivery_evidence": str(delivery_evidence or "")[:120],
@@ -611,14 +615,50 @@ def _metadata_similarity(left: dict[str, Any], right: dict[str, Any]) -> int:
                for field in ("region", "delivery", "variant"))
 
 
+def _g2bulk_topup(row):
+    return row.get("provider") == "G2Bulk" and row.get("catalog_family") == "topups"
+
+
+def _g2bulk_topup_id(code, name):
+    """Keep the full exact route even when the display title is truncated."""
+    if (not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", code)
+            or not isinstance(name, str) or not name.strip() or not name.isprintable()):
+        return ""
+    route = json.dumps([code, name], ensure_ascii=True, separators=(",", ":"))
+    return "topup:" + hashlib.sha256(route.encode()).hexdigest()
+
+
+def _g2bulk_comparison_routes(offers):
+    """Select a peer per equivalent route set without removing catalog rows."""
+    best = {}
+    for row in offers:
+        if not _g2bulk_topup(row) or not row.get("topup_info"):
+            yield row
+            continue
+        if (not row.get("region") or row.get("delivery") != "direct_topup"
+                or not row.get("currency") or row.get("currency_assumed")
+                or row.get("preview") or row.get("cache_fresh") is not True
+                or not row.get("stock_known") or not row.get("available")):
+            yield row
+            continue
+        info = row["topup_info"]
+        key = (row["region"], row["delivery"], row.get("variant"), row.get("platform"),
+               row["currency"], tuple(sorted(info["fields"])), info["notes"])
+        current = best.get(key)
+        if current is None or (Decimal(row["price"]), row["source_id"]) < (
+                Decimal(current["price"]), current["source_id"]):
+            best[key] = row
+    yield from best.values()
+
+
 def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, int]:
     """Build one comparison row per compatible SKU cluster, supporting 2+ providers.
 
     Known metadata conflicts never get merged. Missing metadata may be grouped as a
     candidate, but such a group is never price-ranked. A comparable group requires an
     explicit matching region and fulfilment method; Auto/Fast must match when present.
-    Duplicate offers from the same
-    provider and exact variant are reduced to the lower price in that provider's currency.
+    Duplicate offers for the same provider and variant usually keep the lower
+    price. G2Bulk game routes remain separate even at the same denomination.
     """
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for offer in candidates:
@@ -636,9 +676,10 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
             continue
 
         clusters: list[list[dict[str, Any]]] = []
-        ordered = sorted(offers, key=lambda row: (
+        ordered = sorted(_g2bulk_comparison_routes(offers), key=lambda row: (
             -_metadata_specificity(row), row["provider"], row["region"] or "",
             row["delivery"] or "", row["variant"] or "", row["title"],
+            row.get("source_id", "") if _g2bulk_topup(row) else "",
         ))
         for offer in ordered:
             compatible: list[tuple[int, int, list[dict[str, Any]]]] = []
@@ -649,6 +690,9 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
                 same_provider = next((existing for existing in cluster
                                       if existing["provider"] == offer["provider"]), None)
                 if same_provider is not None:
+                    # Matching denominations do not make two G2Bulk routes interchangeable.
+                    if _g2bulk_topup(offer) or _g2bulk_topup(same_provider):
+                        continue
                     same_variant = all(same_provider.get(field) == offer.get(field)
                                        for field in ("region", "delivery", "variant"))
                     explicit_service_match = (
@@ -1181,6 +1225,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         diag["categories"] += sum(1 for row in categories if isinstance(row, dict)
                                    and normalize_game(row.get("title") or row.get("name")) == selected_game)
     games = payload.get("games", [])
+    visible_routes = {}
+    ambiguous_routes = {""}
     for game_entry in games if isinstance(games, list) else []:
         if not isinstance(game_entry, dict):
             continue
@@ -1201,6 +1247,19 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
             if not isinstance(item, dict):
                 continue
             diag["raw_offers"] += 1
+            code = game_entry.get("code")
+            route = _g2bulk_topup_id(code, item.get("name"))
+            title = _first_text(item, "name", "title", "sku", "code")
+            if route:
+                # The seller sees the game code and shortened title, never the
+                # full route hash. Count collisions before filtering by price.
+                label = unicodedata.normalize("NFKC", title[:_TITLE_LIMIT])
+                visible = (code, " ".join(label.split()).casefold())
+                if visible in visible_routes:
+                    ambiguous_routes.update((route, visible_routes[visible]))
+                visible_routes[visible] = route
+                if len(title) > _TITLE_LIMIT:
+                    ambiguous_routes.add(route)
             item_currency = item.get("currency") or game_currency
             currency_assumed = False
             if not item_currency and currency_override:
@@ -1223,11 +1282,12 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
             ) if value)
             before = len(candidates)
             _candidate(candidates, diag, provider="G2Bulk", game_value=game_value,
-                       title=_first_text(item, "name", "title", "sku", "code"), price_row=price_row,
+                       title=title, price_row=price_row,
                        default_currency=None, region_text=item.get("region"),
                        delivery_value=item.get("deliveryType") or "direct_topup",
                        delivery_context=context, variant_text=item.get("variant") or "",
-                       extra_context=product_context, source_id=item.get("id") or item.get("code"),
+                       extra_context=product_context, source_id=route,
+                       catalog_family="topups", catalog_id=code if route else None,
                        category_text=game_entry.get("name") or game_entry.get("code"),
                        currency_assumed=currency_assumed,
                        cache_loaded_at=cached.get("last_success_at"))
@@ -1331,7 +1391,15 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         }
 
     selected_candidates = [row for row in candidates if row["game"] == selected_game]
-    groups, single_source_groups, incompatible_pairs = _build_pairs(selected_candidates)
+    # Keep indistinguishable routes in unmatched prices only. They must not
+    # consume a peer, receive a link or replace a selectable offer.
+    pair_candidates = []
+    for offer in selected_candidates:
+        if _g2bulk_topup(offer) and offer["source_id"] in ambiguous_routes:
+            offer.update(region=None, preview=True)
+        else:
+            pair_candidates.append(offer)
+    groups, single_source_groups, incompatible_pairs = _build_pairs(pair_candidates)
     # The same opaque ID identifies a SKU with or without a comparison peer.
     # No price, client-supplied URL, or guessed currency is part of the identity.
     def link_ref(offer):
@@ -1372,7 +1440,14 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                 or not (provider["connected"] or provider["available"])):
             continue
         standalone.append({**offer, "link_ref": ref})
-    paired_sources = {(offer["provider"], offer["source_id"]) for group in groups for offer in group["offers"]}
+    def paired_key(row):
+        # Groups retain the original candidate objects. Even malformed top-ups
+        # without a route must not hide one another or a voucher with the same ID.
+        if _g2bulk_topup(row):
+            return ("g2bulk_topup", id(row))
+        return (row["provider"], row["source_id"])
+
+    paired_sources = {paired_key(offer) for group in groups for offer in group["offers"]}
     unmatched: dict[str, list[dict[str, Any]]] = {}
     for provider in provider_cache_keys:
         provider_rows = [row for row in selected_candidates if row["provider"] == provider]
@@ -1382,7 +1457,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         })
         stats[provider]["recognized_units"] = recognized_units
         stats[provider]["recognized_nominals"] = [row["nominal"] for row in provider_rows[:12]]
-        unpaired = [row for row in provider_rows if (provider, row["source_id"]) not in paired_sources]
+        unpaired = [row for row in provider_rows if paired_key(row) not in paired_sources]
         stats[provider]["unpaired_candidates"] = len(unpaired)
         unmatched[provider] = [{"supplier_type": row.get("supplier_type"), "source_id": row.get("source_id"),
                                 "stock_known": row.get("stock_known"), "available": row.get("available"),
@@ -1397,7 +1472,9 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                    {"reason": row.get("reason") or "Нет подтверждённой пары или не проверены условия цены.",
                                     "preview": bool(row.get("preview"))} if provider == PARTNERS["gamesdrop"] else
                                    {"reason": "Нет подтверждённой пары или не проверены условия цены."}),
-                                **({"topup_info": row["topup_info"]} if "topup_info" in row else {}),
+                                **({"topup_info": row["topup_info"], "catalog_id": row["catalog_id"],
+                                    "catalog_family": "topups", "preview": bool(row.get("preview"))}
+                                   if _g2bulk_topup(row) else {}),
                                 "region": row["region"], "delivery": row["delivery"]}
                                for row in unpaired[:40]]
 
