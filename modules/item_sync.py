@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+from decimal import Decimal, InvalidOperation
 from typing import Awaitable, Callable
 
 from core.connections import ClientTransientError
@@ -12,6 +14,63 @@ ALL_STATUSES = ("APPROVED", "EXPIRED", "DRAFT", "SOLD")
 PAGE_DELAY = 0.15
 APPROVAL_CONCURRENCY = 3
 MAX_PAGES = 60               # защита от бесконечного курсора
+
+# Details are opt-in only for fresh metric snapshots, never ordinary catalog pages.
+METRIC_DETAIL_LIMIT = 8
+METRIC_DETAIL_TIMEOUT = 12
+_METRIC_ITEM_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
+
+
+def _observed_metric(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        count = Decimal(str(value).strip())
+        if not count.is_finite() or count < 0 or count != count.to_integral_value() or count > 2**63 - 1:
+            return None
+        return int(count)
+    except (InvalidOperation, TypeError, ValueError, OverflowError):
+        return None
+
+
+async def enrich_missing_metric_pairs(client, items: list[dict]) -> None:
+    """Bounded enrichment of a *fresh* own-catalog pass; no guesses or cache backfill.
+
+    SDK list profiles may omit counters while full owned-item reads expose them.
+    Both counters must be observed together on the exact same detail. No public
+    slug searches, no retry here, no new reads for complete rows. Every run is
+    bounded even if every card lacks counters or Playerok is unavailable.
+    """
+    detail = getattr(client, "get_item", None)
+    if not callable(detail):
+        return
+    missing = [row for row in items if isinstance(row, dict)
+               and _METRIC_ITEM_ID.fullmatch(str(row.get("id") or ""))
+               and any(_observed_metric(row.get(key)) is None
+                       for key in ("views_counter", "deals_counter"))]
+    # Active cards are the most relevant to sellers; avoid starting with
+    # drafts/sold cards where the fields may legitimately be unavailable.
+    missing.sort(key=lambda row: row.get("status") != "APPROVED")
+    seen = set()
+    attempts = 0
+    try:
+        async with asyncio.timeout(METRIC_DETAIL_TIMEOUT):
+            for row in missing:
+                item_id = str(row["id"])
+                if item_id in seen:
+                    continue
+                seen.add(item_id)
+                attempts += 1
+                fresh = await detail(item_id)
+                if isinstance(fresh, dict) and str(fresh.get("id")) == item_id:
+                    views = _observed_metric(fresh.get("views_counter"))
+                    deals = _observed_metric(fresh.get("deals_counter"))
+                    if views is not None and deals is not None:
+                        row.update(views_counter=views, deals_counter=deals)
+                if attempts >= METRIC_DETAIL_LIMIT:
+                    break
+    except Exception as error:  # noqa: BLE001 — retain genuinely observed partial data
+        log.debug("item_metric_details: %s", type(error).__name__)
 
 
 class ItemSync:
@@ -124,9 +183,9 @@ class ItemSync:
                 # Playerok page on each open.
                 if complete_catalog:
                     try:
-                        await asyncio.to_thread(
-                            ctx.scope.save_item_metric_snapshots, list(complete_catalog.values())
-                        )
+                        items = list(complete_catalog.values())
+                        await enrich_missing_metric_pairs(client, items)
+                        await asyncio.to_thread(ctx.scope.save_item_metric_snapshots, items)
                     except Exception as error:  # noqa: BLE001 — cache warming must not fail item sync
                         log.warning("item_sync_metric_snapshot: %s", type(error).__name__)
                 synced_at = await asyncio.to_thread(ctx.scope.items_cache_clock)

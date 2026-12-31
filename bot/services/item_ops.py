@@ -25,6 +25,7 @@ from core.connections import (ClientAuthError, ClientError, ClientForbidden, Cli
 from core.permissions import AccessDenied, Feature
 from database.repository import DealCostScopeChanged
 from modules.customer_delivery import norm_name
+from modules.item_sync import enrich_missing_metric_pairs
 from modules.excel import MAX_ROWS as EXCEL_MAX_ROWS, ITEM_STATUSES
 
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
@@ -1079,6 +1080,7 @@ class ItemOpsMixin:
                 client = await self.connections.get_client(ctx, connection_id)
                 items = await self._fetch_all_items(client, None)
                 if items:
+                    await enrich_missing_metric_pairs(client, items)
                     await asyncio.to_thread(ctx.scope.save_item_metric_snapshots, items)
             except asyncio.CancelledError:
                 raise
