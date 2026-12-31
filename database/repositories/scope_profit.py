@@ -375,6 +375,33 @@ class ScopeProfitMixin:
                     raise ValueError("invalid_cost")
                 self._write_item_cost(c, row["id"], value, value, "RUB", None)
 
+    def cost_package_rows(self, limit: int = 201) -> list[dict]:
+        if self.connection_id is None or type(limit) is not int or not 1 <= limit <= 201:
+            raise ValueError("invalid_cost_package")
+        with self._db.tx(write=False) as c:
+            return [dict(row) for row in c.execute(
+                "SELECT item_id,cost_price_rub,source_amount,source_currency,fx_rate "
+                "FROM playerok_item_cost_defaults WHERE user_id=? AND connection_id=? ORDER BY item_id LIMIT ?",
+                (self.user_id,self.connection_id,limit),
+            )]
+
+    def cost_package_preview_rows(self, item_ids: list[str]) -> tuple[set[str],dict[str,dict]]:
+        if (self.connection_id is None or not isinstance(item_ids,list) or len(item_ids)>200
+                or not all(isinstance(v,str) and 1<=len(v)<=128 for v in item_ids)
+                or len(set(item_ids))!=len(item_ids)):
+            raise ValueError("invalid_cost_package")
+        if not item_ids:
+            return set(), {}
+        params=(self.user_id,self.connection_id,json.dumps(item_ids))
+        with self._db.tx(write=False) as c:
+            ids={row["item_id"] for row in c.execute(
+                "SELECT item_id FROM items_cache WHERE user_id=? AND connection_id=? "
+                "AND item_id IN (SELECT value FROM json_each(?))",params)}
+            defaults={row["item_id"]:dict(row) for row in c.execute(
+                "SELECT item_id,cost_price_rub,source_amount,source_currency,fx_rate FROM playerok_item_cost_defaults "
+                "WHERE user_id=? AND connection_id=? AND item_id IN (SELECT value FROM json_each(?))",params)}
+        return ids, defaults
+
     def catalog_item_cost_defaults(self) -> dict[str, float]:
         if self.connection_id is None:
             return {}

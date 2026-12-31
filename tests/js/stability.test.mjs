@@ -777,3 +777,15 @@ test("seller intelligence request is pinned to the selected shop and rejects mis
   await screen.loadSellerIntelligence();
   assert.equal(pending.length,0);
 });
+
+const costPackage=await import("../../bot/miniapp/static/js/cost-package.js?v=1");
+test("cost portability UI only for active owner feature and renders preview inertly",()=>{
+  const data={support_snapshot_available:true,features:["profit"],connections:[{active:true,status:"active",id:1}]};
+  assert.match(costPackage.costPackageCard(data),/Перенос себестоимости/);
+  assert.match(costPackage.costPackageCard(data),/Предпросмотр не изменяет/);
+  assert.equal(costPackage.costPackageCard({...data,support_snapshot_available:false}),"");
+  assert.equal(costPackage.costPackageCard({...data,features:[]}),"");
+  const markup=costPackage.previewMarkup([{item_id:"<x>",status:"different",current_cost_rub:"1.00",proposed_cost_rub:"2.00"}]);
+  assert.match(markup,/&lt;x&gt;/);assert.match(markup,/1.00 ₽/);assert.match(markup,/Изменений нет/);
+  assert.doesNotMatch(markup,/button|<x>/);
+});
