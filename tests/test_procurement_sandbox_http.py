@@ -3,6 +3,7 @@ import asyncio
 from dataclasses import replace
 import unittest
 from uuid import uuid4
+from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -56,6 +57,67 @@ class AutoHTTP(ServiceBase, unittest.IsolatedAsyncioTestCase):
         self.assertIn("no-store", response.headers["Cache-Control"])
         return await response.json()
 
+    async def publish(self, key, enabled, **fields):
+        response = await self.http.put("/api/shared-catalog/sources/" + key, headers=self.headers,
+                                       json=dict(mock=True, enabled=enabled, **fields))
+        self.assertEqual(response.status, 204, await response.text())
+
+    async def manual(self, action, body, status=200):
+        response = await self.http.post("/api/procurement/mock/" + action, headers=self.headers, json=body)
+        self.assertEqual(response.status, status, await response.text())
+        return await response.json()
+
+    async def test_catalog_reprice_invalidates_preview_and_binds_both_flows(self):
+        await self.post("setup", {})
+        await self.post("rule", self.rule)
+        params = dict(product="demo-60", ceiling=120, policy="STOP")
+        old = await self.manual("preview", params)
+        order = dict(**params, confirm=True, request_id=uuid4().hex, version=old["version"])
+        await self.publish("mock-a", True, price_minor=95)
+        await self.manual("execute", order, 409)
+        self.assertEqual((await self.get("balance"))["balance"]["available"], 1000)
+        prices = await self.http.get("/api/shared-catalog/prices", headers=self.headers)
+        rows = (await prices.json())["items"]
+        self.assertEqual({r["sku"]: r["price_minor"] for r in rows}, {"a60": 95, "b60": 100, "a120": 110})
+        fresh = await self.manual("preview", params)
+        self.assertEqual(fresh["recommended"]["total"], 95)
+        result = await self.manual("execute", dict(order, version=fresh["version"]))
+        self.assertEqual((result["provider"], result["total"]), ("Demo-A", 95))
+        self.assertEqual((await self.post("paid", self.event))["status"], "delivered")
+        self.assertEqual((await self.get("balance"))["balance"]["spent"], 190)
+
+    async def test_changed_after_supplier_quote_before_reserve(self):
+        await self.post("setup", {})
+        await self.post("rule", dict(self.rule, routes=[["Demo-B", "b60"]]))
+        account = self.engine._accounts["Demo-B"]
+        quote = account.quote
+
+        async def change(sku):
+            old = await quote(sku)
+            await self.publish("mock-b", True, price_minor=115)
+            return old
+
+        with patch.object(account, "quote", change):
+            self.assertEqual((await self.post("paid", self.event))["status"], "no_verified_offer")
+        self.assertFalse(account.orders)
+        self.assertEqual((await self.get("balance"))["balance"]["available"], 1000)
+
+    async def test_withdrawn_source_no_new_reserve(self):
+        await self.post("setup", {})
+        rule = dict(self.rule, routes=[["Demo-B", "b60"]])
+        await self.post("rule", rule)
+        await self.publish("mock-b", False)
+        await self.post("rule", rule, 400)
+        self.assertEqual((await self.get("capabilities", {}))["items"][0]["routes"], [["Demo-A", "a60"]])
+        self.assertEqual((await self.post("paid", self.event))["status"], "no_verified_offer")
+        await self.publish("mock-a", False)
+        self.assertFalse((await self.get("capabilities", {}))["available"])
+        for product in ("demo-60", "demo-120"):
+            data = await self.manual("preview", dict(product=product, ceiling=120))
+            self.assertIsNone(data["recommended"])
+            self.assertFalse(data["can_submit"])
+        self.assertEqual((await self.get("balance"))["balance"]["available"], 1000)
+
     async def test_signed_full_cycle_duplicate_and_reconcile(self):
         caps = await self.get("capabilities", {})
         self.assertIs(caps["available"], True)
@@ -76,6 +138,8 @@ class AutoHTTP(ServiceBase, unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual([r["status"] for r in twin], ["UNKNOWN", "duplicate"])
         self.assertEqual((await self.get("balance"))["balance"]["held"], 100)
         self.assertEqual((await self.post("setup", {}))["balance"]["available"], 900)
+        await self.publish("mock-b", False)
+        self.assertEqual((await self.post("paid", self.event))["status"], "duplicate")
         case = {**self.shop, "deal_id": twin[0]["deal_id"]}
         self.assertEqual((await self.post("reconcile", case))["status"], "delivered")
         self.assertEqual((await self.post("reconcile", case))["status"], "ignored")

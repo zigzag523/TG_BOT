@@ -2834,6 +2834,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/actions/relist/preview", relist_preview)
     app.router.add_post("/api/actions/relist/run", relist_start)
     if config.mock_mode:
+        from database.shared_catalog import SQLiteSharedCatalog
         from modules.procurement_preview import preview
         from playerok.mock_procurement import MockProcurement
         from playerok.manual_procurement import Conflict, manual_request, verified_client
@@ -2842,7 +2843,8 @@ def create_app(config: Config, service) -> web.Application:
             check_write_origin(request)
             body = await json_body(request, max_bytes=1024)
             ctx = service.perms.authorize(identity(request).telegram_id, Feature.PLUGINS)
-            data = preview(ctx, body, int(service.perms.repo.clock().timestamp()))
+            published = SQLiteSharedCatalog(service.perms.repo.db).snapshot()
+            data = preview(ctx, body, int(service.perms.repo.clock().timestamp()), published)
             if data["recommended"] and getattr(service, "connections", None):
                 try:
                     client = verified_client(service, ctx)

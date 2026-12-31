@@ -4,8 +4,9 @@ from dataclasses import asdict
 import re
 
 from core.connections import ConnectionNotFound
+from database.shared_catalog import SQLiteSharedCatalog
 from database.procurement_sandbox import Balance, ManualOrders
-from modules.procurement_preview import PRODUCTS, SHARED_SKUS, _fixtures, preview, select_offer
+from modules.procurement_preview import PRODUCTS, SHARED_SKUS, catalog_offers, preview, select_offer
 from modules.procurement_sandbox import outcome
 from modules.procurement_sandbox.contracts import MockSupplier, Result, Rule
 from playerok.mock_procurement import MockProcurement
@@ -41,8 +42,9 @@ def _reserve(store, ctx, body, offers, previous):
     elif previous or manual.blocked(name, version):
         raise Conflict("Проверьте состояние предыдущего заказа.")
     params = dict(product=name, ceiling=cap, policy=policy)
-    current = preview(ctx, params, store.now)
-    if current["version"] != version or offers != _fixtures(name, store.now):
+    published = SQLiteSharedCatalog.published(store.c)
+    current = preview(ctx, params, store.now, published)
+    if current["version"] != version or offers != catalog_offers(name, store.now, published):
         if previous:
             return None
         raise Conflict("Обновите котировку.")
@@ -108,8 +110,12 @@ async def manual_request(service, ctx, body, action):
         raise ValueError
     client = verified_client(service, ctx)
     now = int(service.perms.repo.clock().timestamp())
-    offers = _fixtures(body.get("product", "demo-60"), now)
-    suppliers = {o.provider: MockSupplier({o.sku: o}) for o in offers}
+    published = SQLiteSharedCatalog(service.perms.repo.db).snapshot()
+    offers = catalog_offers(body.get("product", "demo-60"), now, published)
+    # Status remains available after an operator withdraws a quote.
+    suppliers = {provider: MockSupplier({}) for provider, _ in SHARED_SKUS["demo-60"]}
+    for offer in offers:
+        suppliers[offer.provider].offers[offer.sku] = offer
     engine = MockProcurement(service.perms, service.connections, suppliers)
 
     async def run(fn, *args):

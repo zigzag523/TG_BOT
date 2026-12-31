@@ -6,7 +6,10 @@ from dataclasses import asdict
 
 from core.identifiers import is_uuid
 from core.permissions import Feature
-from modules.procurement_sandbox.contracts import MockSupplier, Offer, Product, Rule
+from database.shared_catalog import SQLiteSharedCatalog
+from modules.procurement_preview import PRODUCTS, catalog_offers
+from modules.procurement_sandbox import reserve
+from modules.procurement_sandbox.contracts import MockSupplier, Product, Rule
 from playerok.mock_procurement import MockProcurement
 from playerok.mock_ui import IsolatedMockClient, IsolatedMockManager
 
@@ -15,25 +18,19 @@ OPENING_TEST = 1000
 DEAL_PREFIX = "auto-demo-"
 
 
-def fixture(item: str) -> dict:
+def fixture(item: str, offers=()) -> dict:
     if type(item) is not str or item not in ITEMS:
         raise ValueError("unknown_demo_item")
-    amount = ITEMS[item]
-    # Same approved public test fixtures as the manual preview (#220).
-    product = Product("Demo", "voucher", amount, "points", "GLOBAL", "Web", "code",
-                      "standard" if amount == 60 else "fast", "single")
-    offers = [dict(provider="Demo-A", sku=f"a{amount}", base=80, fee=28, markup=2)]
-    if amount == 60:
-        offers.append(dict(provider="Demo-B", sku="b60", base=90, fee=8, markup=2))
-    for offer in offers:
-        offer["total"] = offer["base"] + offer["fee"] + offer["markup"]
-    return dict(item_id=item, product=f"demo-{amount}", identity=asdict(product),
-                routes=[[o["provider"], o["sku"]] for o in offers], offers=offers,
+    name = f"demo-{ITEMS[item]}"
+    rows = [dict(provider=o.provider, sku=o.sku, base=o.base, fee=o.fee, markup=o.markup,
+                 total=o.total, expires_at=o.expires_at) for o in offers if o.product == PRODUCTS[name]]
+    return dict(item_id=item, product=name, identity=asdict(PRODUCTS[name]),
+                routes=[[o["provider"], o["sku"]] for o in rows], offers=rows,
                 gross=200, fee=40, net=160)
 
 
-def make_rule(data: dict) -> Rule:
-    item = fixture(data["item_id"])
+def make_rule(data: dict, offers) -> Rule:
+    item = fixture(data["item_id"], offers)
     routes = data["routes"]
     if (data["product"] != item["product"] or not isinstance(routes, list)
             or not 1 <= len(routes) <= len(item["routes"]) or any(r not in item["routes"] for r in routes)):
@@ -72,9 +69,22 @@ class AutoDemo(MockProcurement):
             raise PermissionError("shop_changed")
         return ctx, self.connections.verified_cached_client(ctx, shop)
 
+    def offers(self):
+        published = SQLiteSharedCatalog(self.perms.repo.db).snapshot()
+        now = int(self.perms.repo.clock().timestamp())
+        return [o for name in PRODUCTS for o in catalog_offers(name, now, published)]
+
+    @staticmethod
+    def _reserve(store, plan, quotes):
+        # Recheck under the same write lock as the durable UNKNOWN barrier.
+        name = fixture(plan.sale.item)["product"]
+        current = catalog_offers(name, store.now, SQLiteSharedCatalog.published(store.c))
+        return reserve(store, plan, [(route, o) for route, o in quotes if o in current])
+
     async def capabilities(self, ctx, client):
         balance = await self.balance(ctx, client)
-        return dict(available=True, balance=asdict(balance), items=[fixture(item) for item in ITEMS])
+        offers = self.offers()
+        return dict(available=bool(offers), balance=asdict(balance), items=[fixture(item, offers) for item in ITEMS])
 
     async def setup(self, ctx, client):
         await self.open_demo(ctx, client, OPENING_TEST)
@@ -101,12 +111,10 @@ class AutoDemo(MockProcurement):
         item = fixture(item_id)
         async with self._events:
             await asyncio.to_thread(self._run, ctx, client, self._new_event, deal, item)
-            now = int(self.perms.repo.clock().timestamp())
-            for row in item["offers"]:
-                provider, sku = row["provider"], row["sku"]
-                self._accounts[provider].offers[sku] = Offer(
-                    provider, sku, Product(**item["identity"]), row["base"], row["fee"], row["markup"],
-                    "RUB", True, True, True, now, now + 60, "fixture-v1")
+            for account in self._accounts.values():
+                account.offers.clear()
+            for offer in self.offers():
+                self._accounts[offer.provider].offers[offer.sku] = offer
             event = await client.get_deal(deal)
             status = await listener.handle_mock_procurement(ctx, client, event)
             return dict(deal_id=deal, status=status)

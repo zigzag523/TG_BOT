@@ -12,6 +12,7 @@ from typing import Mapping
 
 from core.connections import ClientValidationError, ConnectionManager
 from core.permissions import AccessDenied
+from database.shared_catalog import SQLiteSharedCatalog
 from playerok.mock import MockPlayerokClient
 
 
@@ -101,6 +102,8 @@ class IsolatedMockManager(ConnectionManager):
         if ctx.scope.list_connections(include_disabled=True):
             raise ValueError("Isolated UI must start with an empty connection registry.")
         self.mock.seed_demo(ctx)
+        if self.config.mock_mode is True:
+            SQLiteSharedCatalog(self.repo.db).seed_isolated_demo()
         cid = await super().verify_and_save(ctx, self.test_factory.marker, None)
         scope = ctx.for_connection(cid).scope
         if not scope.set_active_connection(cid):

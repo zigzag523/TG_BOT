@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
+from database.shared_catalog import SQLiteSharedCatalog
 from bot.miniapp.server import create_app
 from modules.procurement_sandbox.contracts import MockSupplier
 from playerok.mock import MockPlayerokClient, MockPlayerokStore
@@ -21,6 +22,7 @@ class Manual(Base, unittest.IsolatedAsyncioTestCase):
     config_overrides = dict(mock_mode=True, telegram_bot_token=TOKEN, rate_limit_requests=100)
 
     async def asyncSetUp(self):
+        SQLiteSharedCatalog(self.db).seed_isolated_demo()
         manager = self.delivery_manager()
         for user in (A, B):
             self.give(user, Plan.ULTRA)

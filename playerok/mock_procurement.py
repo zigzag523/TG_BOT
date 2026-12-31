@@ -82,6 +82,8 @@ class MockProcurement:
             rule.validate()
         await asyncio.to_thread(self._run, ctx, client, SandboxStore.configure, item, asdict(rule) if rule else None)
 
+    _reserve = staticmethod(flow.reserve)
+
     async def handle_deal(self, ctx, client, event: dict) -> str:
         if not isinstance(event, dict) or event.get("direction") != "OUT" or not identifier(event.get("id")):
             return "ignored"
@@ -90,7 +92,7 @@ class MockProcurement:
             return plan
         while True:
             quotes = await flow.compare(plan, self._suppliers)
-            decision = await asyncio.to_thread(self._run, ctx, client, flow.reserve, plan, quotes)
+            decision = await asyncio.to_thread(self._run, ctx, client, self._reserve, plan, quotes)
             if isinstance(decision, str):
                 return decision
             attempt, offer = decision
