@@ -4,7 +4,7 @@ globalThis.document = { getElementById: () => ({}) };
 globalThis.window = { Telegram: { WebApp: { initData: "mock" } },
   localStorage: { getItem: () => null, setItem() {} }, setTimeout, clearTimeout };
 const { state } = await import("../../bot/miniapp/static/js/core.js?v=202");
-const { partnerControls, partnerSetupStatus, bindPartners } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=220");
+const { partnerControls, partnerSetupStatus, bindPartners } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=221");
 test("supplier setup distinguishes stored credentials, unverified catalog, stale snapshot and success", async () => {
   const now = Date.now();
   const game = "PUBG Mobile";
@@ -43,7 +43,7 @@ test("supplier setup distinguishes stored credentials, unverified catalog, stale
 });
 
 test("GamesDrop country is optional, owner-only and passed to refresh", async () => {
-  const { activationLabel } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=220");
+  const { activationLabel } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=221");
   const data = { shop: "17", game: "PUBG Mobile", partners: { gamesdrop: "GamesDrop" },
     gamesdrop_country_supported: true, stats: { GamesDrop: { connected: true, activation_country: "DE" } } };
   assert.match(partnerControls(data), /data-country[^>]+value="DE"/);
@@ -70,4 +70,20 @@ test("GamesDrop country is optional, owner-only and passed to refresh", async ()
   country.value = "USA";
   await handler({ target: { dataset: { action: "refresh" } } });
   assert.equal(requests.length, 2);
+});
+
+test("failed save retains the unsaved credential, explicit disconnect requires confirmation", async () => {
+  const data = {shop:"17",game:"PUBG Mobile",partners:{ogpixelpay:"OGPixelPay"},stats:{OGPixelPay:{connected:false}}};
+  const input={value:"synthetic-key-keep"}, status={};
+  let handler, calls=0;
+  const row={dataset:{partner:"ogpixelpay"},isConnected:true,querySelector:sel=>sel==="input"?input:sel==="[role=status]"?status:null,addEventListener(_event,cb){handler=cb;}};
+  const box={querySelectorAll:()=>[row]};
+  globalThis.fetch=async()=>{calls++;return {ok:false,status:400,json:async()=>({error:"format_invalid"})};};
+  bindPartners(box,data,async()=>{});
+  await handler({target:{dataset:{action:"connect"}}});
+  assert.equal(input.value,"synthetic-key-keep");
+  assert.equal(calls,1);
+  window.confirm=()=>false;
+  await handler({target:{dataset:{action:"disconnect"}}});
+  assert.equal(calls,1);
 });
