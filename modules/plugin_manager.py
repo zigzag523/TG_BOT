@@ -85,6 +85,16 @@ def kosell_connection_revision(ctx: UserContext, row: dict | None = None) -> str
     return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
 
 
+def normalize_kosell_cap(value: str) -> str:
+    """Explicit maximum debit in the selected wallet. Never round up."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,4})?", value):
+        raise ValueError("Укажите максимальное списание (до 4 десятичных знаков).")
+    amount = Decimal(value)
+    if amount <= 0:
+        raise ValueError("Максимальное списание должно быть больше нуля.")
+    return format(amount.normalize(), "f")
+
+
 def _catalog_entry_fresh(entry: Any, *, minutes: int) -> bool:
     if not isinstance(entry, dict):
         return False
@@ -1073,6 +1083,13 @@ class KOSellClient:
         except ValueError:
             data = {}
         if response.status_code >= 400:
+            if response.status_code == 409 and isinstance(data, dict):
+                detail = data.get("detail")
+                remote = data.get("code") or (detail.get("code") if isinstance(detail, dict) else detail)
+                if remote == "price_changed":
+                    raise PluginError("price_changed", "Цена превысила подтверждённый лимит. По контракту KOSell списания нет.", status=409)
+                if remote == "idempotency_conflict":
+                    raise PluginError("idempotency_conflict", "UUID уже использован. Сверьте операцию в KOSell.", status=409)
             code = data.get("detail", data.get("code", "request_rejected")) if isinstance(data, dict) else "request_rejected"
             code = re.sub(r"[^A-Za-z0-9_.-]", "_", str(code))[:80] or "request_rejected"
             raise PluginError(code, "KOSell отклонил запрос.", status=response.status_code)
@@ -1107,14 +1124,18 @@ class KOSellClient:
             raise ValueError("Некорректный товар или длительность аренды.")
         return await self._request("POST", "/rental/calculate-price", body={"product_id": int(product_id), "hours": int(hours)})
 
-    async def rent(self, product_id: int, hours: int, currency: str, operation_key: str) -> dict:
+    async def rent(self, product_id: int, hours: int, currency: str, operation_key: str, *, max_price: str | None = None) -> dict:
         if currency not in {"RUB", "USD"} or int(product_id) <= 0 or not 1 <= int(hours) <= 720:
             raise ValueError("Некорректные параметры аренды.")
         if not is_uuid(operation_key):
             raise ValueError("operation_key должен быть UUID.")
-        return await self._request("POST", "/rental/rent", body={"product_id": int(product_id),
-            "duration_hours": int(hours), "currency": currency, "verify_before_issue": True},
-            idempotency_key=operation_key)
+        body = {"product_id": int(product_id), "duration_hours": int(hours),
+                "currency": currency, "verify_before_issue": True}
+        if max_price is not None:
+            body["max_price"] = normalize_kosell_cap(max_price)
+            return await self._request("POST", "/rental/rent-capped", body=body, idempotency_key=operation_key)
+        # Legacy auto-rental path is unchanged by the manual cap feature.
+        return await self._request("POST", "/rental/rent", body=body, idempotency_key=operation_key)
 
     async def active_rentals(self) -> dict:
         return await self._request("GET", "/rental/active")
@@ -1130,11 +1151,18 @@ class KOSellClient:
             raise ValueError("Продление должно быть от 1 до 720 часов.")
         return await self._request("POST", "/rental/calculate-extend-price", body={"rental_uid": str(rental_uid), "hours": int(hours)})
 
-    async def extend(self, rental_uid: str, hours: int, currency: str) -> dict:
+    async def extend(self, rental_uid: str, hours: int, currency: str, *,
+                     max_price: str | None = None, operation_key: str | None = None) -> dict:
         if currency not in {"RUB", "USD"} or not 1 <= int(hours) <= 720:
             raise ValueError("Некорректные параметры продления.")
-        return await self._request("POST", f"/rental/{quote(str(rental_uid), safe='')}/extend",
-                                   body={"hours": int(hours), "currency": currency})
+        body = {"hours": int(hours), "currency": currency}
+        path = f"/rental/{quote(str(rental_uid), safe='')}"
+        if max_price is not None or operation_key is not None:
+            if not is_uuid(operation_key):
+                raise ValueError("Для продления с лимитом нужен UUID.")
+            body["max_price"] = normalize_kosell_cap(max_price)
+            return await self._request("POST", f"{path}/extend-once", body=body, idempotency_key=operation_key)
+        return await self._request("POST", f"{path}/extend", body=body)
 
     async def terminate(self, rental_uid: str) -> dict:
         return await self._request("POST", f"/rental/{quote(str(rental_uid), safe='')}/terminate")
@@ -1813,14 +1841,16 @@ class PluginManager:
         return await self._kosell(ctx).quote(product_id, hours)
 
     async def kosell_rent(self, ctx: UserContext, product_id: int, hours: int, currency: str,
-                           operation_key: str, *, expected_revision: str | None = None) -> dict:
+                           operation_key: str, *, expected_revision: str | None = None,
+                           max_price: str | None = None) -> dict:
+        cap = normalize_kosell_cap(max_price) if max_price is not None else None
         if not is_uuid(operation_key):
             raise ValueError("operation_key должен быть UUID.")
         revision = kosell_connection_revision(ctx)
         if expected_revision is not None and revision != expected_revision:
             raise PluginError("connection_changed", "Подключение KOSell или магазин изменились.")
         base_action = f"rent:{int(product_id)}:{int(hours)}:{currency}"
-        action = f"{base_action}:{revision}"
+        action = f"{base_action}:{revision}" + (f":{cap}" if cap is not None else "")
         pending = await asyncio.to_thread(self.repo.list_plugin_operations, ctx.user_id, "kosell_rentals", 100)
         if any((op.get("action") == base_action or str(op.get("action")).startswith(base_action + ":"))
                and op.get("status") in {"started", "unknown"}
@@ -1832,9 +1862,12 @@ class PluginManager:
         if not created and row["status"] == "failed":
             raise PluginError("previous_failed", "Эта попытка завершилась ошибкой. Создайте новый UUID для новой аренды.")
         try:
-            result = await self._kosell(ctx, expected_revision=revision).rent(product_id, hours, currency, operation_key)
+            provider = self._kosell(ctx, expected_revision=revision)
+            result = await provider.rent(product_id, hours, currency, operation_key,
+                                         **({"max_price": cap} if cap is not None else {}))
         except PluginError as exc:
-            state = "unknown" if exc.code in {"network_unknown", "upstream_error", "rate_limited"} else "failed"
+            state = "unknown" if exc.code in {"network_unknown", "upstream_error", "rate_limited",
+                                             "idempotency_conflict", "invalid_response"} else "failed"
             self.repo.finish_plugin_operation(ctx.user_id, "kosell_rentals", operation_key, state,
                                              {"error_code": exc.code, "status": exc.status})
             raise
@@ -1852,12 +1885,12 @@ class PluginManager:
         if row is None or row["status"] not in {"started", "unknown"}:
             raise PluginError("operation_not_retryable", "Повторная проверка доступна только для started/unknown операции.")
         parts = str(row["action"]).split(":")
-        if len(parts) != 5 or parts[0] != "rent":
-            raise PluginError("operation_not_supported", "Старая операция не привязана к версии ключа. Сверьте её в KOSell вручную.")
+        if len(parts) != 6 or parts[0] != "rent":
+            raise PluginError("operation_not_supported", "Старая операция без проверенного лимита. Сверьте её в KOSell вручную.")
         if parts[4] != kosell_connection_revision(ctx):
             raise PluginError("connection_changed", "Подключение KOSell или магазин изменились; не повторяйте старую операцию.")
         return await self.kosell_rent(ctx, int(parts[1]), int(parts[2]), parts[3], operation_key,
-                                     expected_revision=parts[4])
+                                     expected_revision=parts[4], max_price=normalize_kosell_cap(parts[5]))
 
     async def kosell_active(self, ctx: UserContext) -> dict:
         return await self._kosell(ctx).active_rentals()
@@ -1874,14 +1907,16 @@ class PluginManager:
         return await self._kosell(ctx).extend_quote(rental_uid, hours)
 
     async def kosell_extend(self, ctx: UserContext, rental_uid: str, hours: int, currency: str,
-                            operation_key: str, *, expected_revision: str | None = None) -> dict:
+                            operation_key: str, *, expected_revision: str | None = None,
+                            max_price: str | None = None) -> dict:
+        cap = normalize_kosell_cap(max_price) if max_price is not None else None
         if not is_uuid(operation_key):
             raise ValueError("operation_key должен быть UUID.")
         revision = kosell_connection_revision(ctx)
         if expected_revision is not None and revision != expected_revision:
             raise PluginError("connection_changed", "Подключение KOSell или магазин изменились.")
         base_action = f"extend:{rental_uid}:{int(hours)}:{currency}"
-        action = f"{base_action}:{revision}"
+        action = f"{base_action}:{revision}" + (f":{cap}" if cap is not None else "")
         pending = await asyncio.to_thread(self.repo.list_plugin_operations, ctx.user_id, "kosell_rentals", 100)
         if any((op.get("action") == base_action or str(op.get("action")).startswith(base_action + ":"))
                and op.get("status") in {"started", "unknown"}
@@ -1893,12 +1928,19 @@ class PluginManager:
         if not created and row["status"] in {"started", "unknown"}:
             raise PluginError("unknown_operation", "Продление уже запущено или имеет неизвестный исход. Сверьте аренду в KOSell.")
         try:
-            result = await self._kosell(ctx, expected_revision=revision).extend(rental_uid, hours, currency)
+            provider = self._kosell(ctx, expected_revision=revision)
+            result = await provider.extend(rental_uid, hours, currency,
+                                           **({"max_price": cap, "operation_key": operation_key} if cap is not None else {}))
         except PluginError as exc:
             await asyncio.to_thread(self.repo.finish_plugin_operation, ctx.user_id, "kosell_rentals", operation_key,
-                                    "unknown" if exc.code in {"network_unknown", "upstream_error", "rate_limited"} else "failed",
+                                    "unknown" if exc.code in {"network_unknown", "upstream_error", "rate_limited",
+                                                              "idempotency_conflict", "invalid_response"} else "failed",
                                     {"error_code": exc.code, "status": exc.status})
             raise
+        if cap is not None and str(result.get("rental_uid") or result.get("uid") or "") != str(rental_uid):
+            await asyncio.to_thread(self.repo.finish_plugin_operation, ctx.user_id, "kosell_rentals", operation_key,
+                                    "unknown", {"error_code": "rental_uid_missing_or_changed"})
+            raise PluginError("invalid_response", "KOSell не подтвердил аренду при продлении. Сверьте статус вручную.")
         safe = {key: result[key] for key in ("rental_uid", "rental_number", "status", "expires_at", "price", "currency") if key in result}
         await asyncio.to_thread(self.repo.finish_plugin_operation, ctx.user_id, "kosell_rentals", operation_key, "succeeded", safe)
         return safe

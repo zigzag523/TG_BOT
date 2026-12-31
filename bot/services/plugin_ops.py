@@ -17,7 +17,7 @@ from core.connections import ConnectionNotFound
 from core.permissions import Feature, UserContext
 from modules.comparison_refresh import refresh_prices
 from modules.partner_catalogs import manage_catalog
-from modules.plugin_manager import PluginError, kosell_connection_revision
+from modules.plugin_manager import PluginError, kosell_connection_revision, normalize_kosell_cap
 from modules.supplier_item import comparison_item, item_scope
 from modules.provider_comparison import compare_cached_provider_catalogs
 
@@ -322,7 +322,8 @@ class PluginOpsMixin:
                 "message": "Проверьте стоимость. Баланс KOSell спишется только после подтверждения."}
 
     async def miniapp_plugin_kosell_rent(self, telegram_id: int, confirmation_token: str,
-                                         operation_key: str) -> dict:
+                                         operation_key: str, max_price: str) -> dict:
+        cap = normalize_kosell_cap(max_price)
         token = str(confirmation_token or "").strip()
         # Parse binding only after finding the pending row (token lookup is user-bound).
         pending_row = self._kosell_pending().get(token)
@@ -347,7 +348,7 @@ class PluginOpsMixin:
             raise ValueError("kosell_confirmation_stale")
         return await self.plugin_manager.kosell_rent(
             ctx, int(binding["product_id"]), int(binding["hours"]),
-            str(binding["currency"]), str(operation_key), expected_revision=revision)
+            str(binding["currency"]), str(operation_key), expected_revision=revision, max_price=cap)
 
     async def miniapp_plugin_kosell_operation_retry(self, telegram_id: int, operation_key: str) -> dict:
         return await self.plugin_manager.kosell_retry_operation(self._plugin_ctx(telegram_id), operation_key)
@@ -381,7 +382,9 @@ class PluginOpsMixin:
                 "message": "Проверьте стоимость. Баланс KOSell спишется только после подтверждения."}
 
     async def miniapp_plugin_kosell_extend(self, telegram_id: int, confirmation_token: str,
-                                           operation_key: str) -> dict:
+                                           operation_key: str, max_price: str,
+                                           *, expected_rental_uid: str | None = None) -> dict:
+        cap = normalize_kosell_cap(max_price)
         token = str(confirmation_token or "").strip()
         pending_row = self._kosell_pending().get(token)
         if not pending_row or pending_row.get("telegram_id") != int(telegram_id):
@@ -389,7 +392,8 @@ class PluginOpsMixin:
         if not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", str(operation_key or "")):
             raise ValueError("invalid_kosell_extend")
         binding = dict(pending_row.get("binding") or {})
-        if set(binding) != {"rental_uid", "hours", "currency"}:
+        if (set(binding) != {"rental_uid", "hours", "currency"}
+                or (expected_rental_uid is not None and binding["rental_uid"] != expected_rental_uid)):
             raise ValueError("kosell_confirmation_mismatch")
         ctx = self._plugin_ctx(telegram_id)
         row = self._kosell_take_confirmation(telegram_id, token, "extend", binding)
@@ -405,7 +409,7 @@ class PluginOpsMixin:
             raise ValueError("kosell_confirmation_stale")
         return await self.plugin_manager.kosell_extend(
             ctx, str(binding["rental_uid"]), int(binding["hours"]),
-            str(binding["currency"]), str(operation_key), expected_revision=revision)
+            str(binding["currency"]), str(operation_key), expected_revision=revision, max_price=cap)
 
     async def miniapp_plugin_kosell_terminate(self, telegram_id: int, rental_uid: str,
                                               operation_key: str) -> dict:
@@ -439,9 +443,18 @@ class PluginOpsMixin:
             action, separator, tail = str(row["action"]).rpartition(":")
             bound = bool(separator and re.fullmatch(r"[a-f0-9]{64}", tail)
                          and action.startswith(("rent:", "extend:")))
+            capped = False
+            if not bound and separator:
+                base, _, fingerprint = action.rpartition(":")
+                if re.fullmatch(r"[a-f0-9]{64}", fingerprint) and base.startswith(("rent:", "extend:")):
+                    try:
+                        row["max_price"] = normalize_kosell_cap(tail)
+                        action, tail, bound, capped = base, fingerprint, True, True
+                    except ValueError:
+                        pass
             if bound:
-                row["action"] = action  # The internal key fingerprint is not a seller-facing field.
-            row["retryable"] = bool(bound and tail == revision and action.startswith("rent:")
+                row["action"] = action
+            row["retryable"] = bool(capped and tail == revision and action.startswith("rent:")
                                     and row["status"] in {"started", "unknown"})
             result.append(row)
         return {"operations": result}
