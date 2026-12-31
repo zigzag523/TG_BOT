@@ -40,6 +40,55 @@ class AnalyticsOpsMixin:
             log.debug("dashboard_metrics: %s", type(error).__name__)
             return None
 
+    def _dashboard_data_coverage(self, telegram_id, ctx, active, settings, now):
+        """Expose only authorized metadata from the same verified shop."""
+        if (active is None or getattr(ctx.scope, "connection_id", None) != active.id
+                or not getattr(active, "credentials_ref", None)
+                or not str(getattr(active, "playerok_account_id", None) or "").strip()):
+            return []
+        domains = set()
+        for feature, names in (
+            (Feature.ITEMS_LIST, {"catalog"}),
+            (Feature.SALES_STATS, {"sales", "reviews", "wallet"}),
+            (Feature.NEW_SALES, {"buyers"}),
+        ):
+            try:
+                authorized = self.perms.authorize(telegram_id, feature, audit=False)
+            except AccessDenied:
+                continue
+            if (authorized.user_id != ctx.user_id or authorized.team_role != ctx.team_role
+                    or authorized.scope.connection_id != active.id):
+                # The selected store/identity changed while the dashboard was built.
+                return []
+            if feature == Feature.SALES_STATS:
+                names = set(names)
+                if settings.get("stats_visible", True) is False:
+                    names.discard("sales")
+                if authorized.team_role not in (None, "operator"):
+                    names.discard("wallet")
+            domains.update(names)
+        # Scope and entitlement may have changed since the first settings read.
+        try:
+            latest = self.perms.authorize_basic(telegram_id)
+        except AccessDenied:
+            return []
+        if (latest.user_id != ctx.user_id or latest.team_role != ctx.team_role
+                or latest.scope.connection_id != active.id):
+            return []
+        current = next((row for row in latest.scope.list_connections() if row.id == active.id), None)
+        if (current is None or current.playerok_account_id != active.playerok_account_id
+                or current.credentials_ref != active.credentials_ref):
+            return []
+        for feature, names in (
+            (Feature.ITEMS_LIST, {"catalog"}),
+            (Feature.SALES_STATS, {"sales", "reviews", "wallet"}),
+            (Feature.NEW_SALES, {"buyers"}),
+        ):
+            if not self.perms.allows(latest, feature):
+                domains.difference_update(names)
+        from modules.data_coverage import build_data_coverage
+        return build_data_coverage(settings, now, domains, current.status)
+
     async def miniapp_analytics(self, telegram_id: int) -> dict:
         """Live-метрики карточек и финансовая история активного аккаунта пользователя."""
         ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
