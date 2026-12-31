@@ -6,6 +6,37 @@ import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, dat
 
 import { bindLowDataToggle } from "../display-prefs.js?v=1";
 
+// The server returns this owner-only projection from the signed bootstrap.
+function onboardingChecklist(data) {
+  const step = data.onboarding_readiness;
+  if (!step || step.version !== 1 || !Array.isArray(data.connections)) return "";
+  const selected = data.connections.filter(row => row?.active);
+  if (selected.length > 1 || (selected[0]?.id ?? null) !== step.connection_id) return "";
+  const connLabels = { missing: "Нет подключения", disabled: "Подключения отключены",
+    pending: "Не подтверждено", unverified: "Нет локального подтверждения",
+    auth_failed: "Последняя авторизация отклонена", error: "Последняя проверка с ошибкой",
+    recorded: "Подтверждение записано локально", unknown: "Неизвестно" };
+  const accessLabels = { allowed: "Разрешён", no_subscription: "Нет действующей подписки",
+    disabled: "Недоступен на текущем тарифе или отключён", unknown: "Неизвестно" };
+  const localSnapshot = step.connection === "recorded" && step.catalog_access === "allowed"
+    && step.first_snapshot === "observed" && selected[0]?.status === "active";
+  const next = localSnapshot
+    ? "Откройте обзор и посмотрите имеющийся снимок каталога без торговых изменений."
+    : step.connection !== "recorded"
+      ? "Сначала уточните допустимый способ подключения и проверьте его состояние."
+      : step.catalog_access !== "allowed"
+        ? "Сначала проверьте текущий тариф и доступ к просмотру каталога."
+        : "Дождитесь первого локального снимка. Пока нельзя сделать вывод о наличии товаров.";
+  return `<section class="panel"><div class="section-title">Первый результат · проверочный список</div>
+    <div class="metric-row"><span class="metric-name">Подключение</span><span>${esc(connLabels[step.connection] || "Неизвестно")}</span></div>
+    <div class="metric-row"><span class="metric-name">Доступ к каталогу</span><span>${esc(accessLabels[step.catalog_access] || "Неизвестно")}</span></div>
+    <div class="metric-row"><span class="metric-name">Первый локальный снимок</span><span>${localSnapshot ? "Получен ранее" : "Неизвестно"}</span></div>
+    <p class="muted">${esc(next)}</p>
+    ${localSnapshot ? '<button id="onboarding-overview" type="button" class="btn btn-quiet">Открыть обзор</button>' : ""}
+    <p class="muted">Только локальная проверка. Полнота каталога, текущая авторизация Playerok и разрешение на хранение ключей в облаке не подтверждаются; ключ здесь не запрашивается.</p>
+    </section>`;
+}
+
 export function renderAccount() {
   const data = state.bootstrap.dashboard;
   const user = state.bootstrap.user;
@@ -23,6 +54,7 @@ export function renderAccount() {
       <label class="muted" style="display:flex;align-items:center;gap:8px;margin:8px 0"><input type="checkbox" id="low-data-toggle"> Экономить трафик</label>
       <p class="muted">В этой сессии фото товаров и следующие страницы кошелька и отзывов загружаются только по запросу. Не меняет работу магазина и автоматизаций.</p>
     </section>
+    ${onboardingChecklist(data)}
     <div class="section-head"><div class="section-title">Подключения Playerok</div><div class="section-note">${(data.connections || []).length} шт.</div></div>
     <section class="panel">${connectionRows(data.connections, true)}</section>
     <section class="panel" ${data.active_connection_status === "not_available" ? "hidden" : ""}>
@@ -49,6 +81,10 @@ export function renderAccount() {
     <section class="panel"><div id="notification-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем настройки уведомлений…</div></div></section>
     <div class="section-head"><div class="section-title">Диагностика</div><div class="section-note">Без торговых изменений</div></div>
     <section class="panel"><div id="account-diagnostics"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Проверяем локальное состояние…</div></div></section>`;
+  const onboardingOverview = document.getElementById("onboarding-overview");
+  onboardingOverview?.addEventListener("click", () => {
+    if (onboardingOverview.isConnected && state.bootstrap?.dashboard === data) runAppAction("navigate", "home");
+  });
   bindLowDataToggle(document.getElementById("low-data-toggle"));
   bindConnectionSwitch();
   document.getElementById("save-key").addEventListener("click", async event => {

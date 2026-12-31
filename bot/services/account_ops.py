@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime
 
 from bot.login_flow import (CONNECT_MAX_FAILURES, CONNECT_WINDOW, LOGIN_TTL,
                             LoginState as _Login)
@@ -23,6 +24,77 @@ log = logging.getLogger("bot.service")   # единый канал BotService (�
 
 
 class AccountOpsMixin:
+    def _miniapp_onboarding_readiness(self, telegram_id: int, ctx) -> dict | None:
+        """First-value checklist from local evidence; never a live auth or policy check."""
+        def own_scope(candidate, connection_id):
+            return (getattr(candidate, "team_role", None) is None
+                    and getattr(candidate, "telegram_id", None) == telegram_id
+                    and getattr(candidate, "user_id", None) == getattr(ctx, "user_id", None)
+                    and getattr(candidate.scope, "user_id", None) == getattr(ctx, "user_id", None)
+                    and getattr(candidate.scope, "connection_id", None) == connection_id)
+
+        connection_id = getattr(ctx.scope, "connection_id", None)
+        if not own_scope(ctx, connection_id):
+            return None
+        if connection_id is not None and (type(connection_id) is not int or connection_id <= 0):
+            return None
+
+        def connection_state():
+            if connection_id is None:
+                rows = ctx.scope.list_connections(include_disabled=True)
+                state = ("missing" if not rows else "disabled"
+                         if all(row.status == "disabled" for row in rows) else "unknown")
+                return None, state
+            row = ctx.scope.get_connection(connection_id)
+            if row is None or row.id != connection_id or row.user_id != ctx.user_id:
+                return None, "unknown"
+            if row.status == "active":
+                state = ("recorded" if row.credentials_ref and (row.playerok_account_id or "").strip()
+                         else "unverified")
+            else:
+                state = row.status if row.status in {"pending", "auth_failed", "error", "disabled"} else "unknown"
+            return row, state
+
+        try:
+            row, connection = connection_state()
+            try:
+                catalog_ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST, audit=False)
+            except AccessDenied as error:
+                access = ("no_subscription" if error.code == "no_subscription" else "disabled"
+                          if error.code in {"feature_disabled", "feature_not_enabled", "plan_too_low"} else "unknown")
+                catalog_ctx = None
+            else:
+                access = "allowed" if own_scope(catalog_ctx, connection_id) else "unknown"
+
+            snapshot = "unknown"
+            if connection == "recorded" and access == "allowed":
+                batch = catalog_ctx.scope.latest_metric_totals()
+                # Presence of an observed batch is not proof of full or current catalog coverage.
+                if isinstance(batch, dict) and type(batch.get("items")) is int and batch["items"] > 0:
+                    try:
+                        observed = datetime.fromisoformat(batch["collected_at"])
+                        if observed.tzinfo is not None and observed <= self.repo.clock():
+                            snapshot = "observed"
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        pass
+
+            current = self.perms.authorize_basic(telegram_id)
+            if (not own_scope(current, connection_id)
+                    or current.plan != ctx.plan or current.enabled_features != ctx.enabled_features
+                    or connection_state() != (row, connection)):
+                return None
+            if access == "allowed":
+                current_catalog = self.perms.authorize(telegram_id, Feature.ITEMS_LIST, audit=False)
+                if not own_scope(current_catalog, connection_id):
+                    return None
+            return {"version": 1, "connection_id": connection_id, "connection": connection,
+                    "catalog_access": access, "first_snapshot": snapshot}
+        except AccessDenied:
+            return None
+        except Exception as error:  # optional checklist cannot break the existing dashboard
+            log.warning("onboarding readiness: %s", type(error).__name__)
+            return None
+
     def accounts(self, telegram_id: int) -> Reply:
         """/accounts: список аккаунтов, выбор активного, добавление и отключение."""
         try:
