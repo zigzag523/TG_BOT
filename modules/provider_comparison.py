@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from core.identifiers import is_uuid
+from plugins.g2bulk_fields import verified_fields
 from core.permissions import UserContext
 from modules.partner_catalogs import PROVIDERS as PARTNERS, scoped_key, snapshot
 from modules.platform_vouchers import BRANDS, COUNTRY as CARD_COUNTRY, REGION as CARD_REGION, EXCLUDED as CARD_EXCLUDED, brand_of, identify
@@ -1194,6 +1195,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         catalogues = game_entry.get("catalogues", [])
         if isinstance(catalogues, list) and catalogues:
             diag["offer_categories"] += 1
+        info = verified_fields(game_entry.get("topup_info"))
         game_currency = game_entry.get("currency") or payload.get("currency")
         for item in catalogues if isinstance(catalogues, list) else []:
             if not isinstance(item, dict):
@@ -1229,6 +1231,19 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                        category_text=game_entry.get("name") or game_entry.get("code"),
                        currency_assumed=currency_assumed,
                        cache_loaded_at=cached.get("last_success_at"))
+            if len(candidates) > before:
+                offer = candidates[-1]
+                offer["topup_info"] = info
+                # Free text can restrict a region. Never derive a positive match
+                # from it, or interpret an exclusion as an allowed country.
+                note = info["notes"] if info else ""
+                region = item.get("region")
+                if (not info or not isinstance(region, str)
+                        or not re.fullmatch(r"[a-zA-Z]{2,24}", region)
+                        or (note and note.casefold() != region.casefold())
+                        or any(normalize_region(label) not in (None, offer["region"])
+                               for label in (game_entry.get("name"), offer["title"]))):
+                    offer["region"] = None
             if len(candidates) > before and cached.get("sync_status") == "error":
                 candidates[-1].update(cache_fresh=False, preview=True, cache_refresh_failed=True)
 
@@ -1382,6 +1397,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                    {"reason": row.get("reason") or "Нет подтверждённой пары или не проверены условия цены.",
                                     "preview": bool(row.get("preview"))} if provider == PARTNERS["gamesdrop"] else
                                    {"reason": "Нет подтверждённой пары или не проверены условия цены."}),
+                                **({"topup_info": row["topup_info"]} if "topup_info" in row else {}),
                                 "region": row["region"], "delivery": row["delivery"]}
                                for row in unpaired[:40]]
 
