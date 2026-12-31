@@ -6,7 +6,7 @@ import { api, beginRead, esc, money, number, pageHeader, state, view } from "../
 import { calculatePremium, checkComplianceText, loadDealDeadlines, loadSalesHeatmap, loadSellerReviews } from "./wallet.js?v=148";
 
 import { enhancePeriodSelect } from "../studio.js?v=147";
-import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=2";
+import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=3";
 import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=1";
 
 // Exact kopecks, not binary floating point. Blank is unknown, never zero.
@@ -78,10 +78,61 @@ export function bindBusinessScenarios() {
   clearOnEdit(["scenario-hour-contribution", "scenario-hours-minutes"], hourResult);
 }
 
+function reviewDate(text) {
+  if (typeof text !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(text)) return null;
+  const date = new Date(`${text}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0,10) === text
+    && date.getUTCFullYear() >= 2000 && date.getUTCFullYear() <= 2100 ? date : null;
+}
+
+export function promotionRefundReview(event, eventDate, exclusion, evidence, today) {
+  const at=reviewDate(eventDate), now=reviewDate(today);
+  if (!["admin_block","deal_refund"].includes(event) || !at || !now || at>now)
+    return {status:"unknown"};
+  if (exclusion==="yes") return {status:"excluded"};
+  if (exclusion!=="no" || evidence!=="confirmed") return {status:"unknown"};
+  const elapsed=Math.floor((now-at)/86400000);
+  const reviewBy=new Date(at.getTime()+29*86400000).toISOString().slice(0,10);
+  return {status:elapsed>=30?"window_check":"manual_review",review_by:reviewBy,elapsed_days:elapsed};
+}
+
+function promotionRefundReviewMarkup() {
+  return `<section class="panel"><details><summary class="section-title">Возмещение расходов на продвижение</summary>
+    <p class="muted">Ручная проверка по <a href="https://playerok.com/terms-of-sale" target="_blank" rel="noopener noreferrer">условиям Playerok</a> (проверены 31.12.2026). Не подтверждает право на возврат и ничего не отправляет.</p>
+    <div class="bulk-form">
+      <label>Событие<select id="promo-review-event" class="field select-field"><option value="unknown">Неизвестно</option><option value="admin_block">Блокировка администратором</option><option value="deal_refund">Возврат по сделке</option></select></label>
+      <label>Подтверждённая дата события<input id="promo-review-date" class="field" type="date" min="2000-01-01" max="2100-12-31"></label>
+      <label>Намеренная правка или возврат по инициативе продавца?<select id="promo-review-exclusion" class="field select-field"><option value="unknown">Неизвестно</option><option value="yes">Да</option><option value="no">Нет, проверено</option></select></label>
+      <label>Есть подтверждение оплаты именно этого продвижения?<select id="promo-review-proof" class="field select-field"><option value="unknown">Не подтверждено</option><option value="confirmed">Да, проверено мной</option></select></label>
+    </div>
+    <button type="button" class="btn btn-quiet" id="promo-review-calculate">Проверить сценарий</button><div class="operation-result" id="promo-review-result" aria-live="polite"></div>
+    <p class="muted">Если событие и оплата подтверждены, продавец самостоятельно сверяет доказательства, точные сроки и условия и обращается через официальный процесс. Не провоцируйте блокировки или возвраты.</p>
+  </details></section>`;
+}
+
+export function bindPromotionRefundReview() {
+  const result=document.getElementById("promo-review-result");
+  const val=id=>document.getElementById(id)?.value || "";
+  document.getElementById("promo-review-calculate")?.addEventListener("click",()=>{
+    const now=new Date();
+    const today=[now.getFullYear(),String(now.getMonth()+1).padStart(2,"0"),String(now.getDate()).padStart(2,"0")].join("-");
+    const r=promotionRefundReview(val("promo-review-event"),val("promo-review-date"),val("promo-review-exclusion"),val("promo-review-proof"),today);
+    result.textContent=r.status==="excluded"?"По введённым данным срабатывает исключение из правила. Возмещение не подтверждено."
+      :r.status==="unknown"?"Недостаточно проверенных сведений. Уточните событие, дату, оплату и отсутствие исключений."
+      :r.status==="window_check"?"30-дневное окно могло истечь. Уточните точную дату и условия у Playerok; право на возврат не подтверждено."
+      :`Проверьте возможность ручного обращения. Консервативный ориентир проверки: ${r.review_by}. Условия предусматривают 30-дневное окно; точный срок зависит от подтверждённого события. Размер и право на возмещение не установлены.`;
+  });
+  ["promo-review-event","promo-review-date","promo-review-exclusion","promo-review-proof"].forEach(id=>{
+    const field=document.getElementById(id); const clear=()=>{if(result) result.textContent="";};
+    field?.addEventListener("input",clear);field?.addEventListener("change",clear);
+  });
+}
+
 export function renderTools() {
   view.innerHTML = `${pageHeader("Инструменты продавца", "Помощники продавца", "Дополнительные инструменты для ежедневной работы: сроки заказов, расчёты, продажи и проверка текста.")}
     <section class="panel"><div class="section-head"><div class="section-title">Сроки выполнения заказов</div><button id="deadlines-refresh" class="btn btn-quiet">Обновить</button></div><p class="wallet-intro-copy">Показываем стандартный ориентир для оплаченных заказов. В исторических данных источник времени оплаты не всегда подтверждён. Фактический срок проверяйте в сделке. Время первого локального сохранения не равно времени оплаты.</p><div id="deadlines-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем активные заказы…</div></div>${observedWorklistMarkup()}</section>
     <section class="panel"><details><summary class="section-title">Калькулятор Premium и продвижения</summary><p class="muted">Расчёт примерный и ничего не покупает: он помогает оценить комиссию, себестоимость и расходы на продвижение до изменения карточки.</p><div class="bulk-form"><label>Цена товара<input id="premium-price" class="field" type="number" min="1" step="1" value="1000"></label><label>Комиссия<select id="premium-fee" class="field select-field"><option value="10">10%</option><option value="20" selected>20%</option></select></label><label>Себестоимость<input id="premium-cost" class="field" type="number" min="0" step="1" value="0"></label><label>Доп. комиссия вывода, %<input id="premium-withdrawal" class="field" type="number" min="0" max="50" step="0.1" value="0"></label><label>Тариф Premium<select id="premium-enabled" class="field select-field"><option value="false">Без Premium</option><option value="true">С Premium / «Оставить в продаже»</option></select></label><label>Ожидаемые продажи по «Оставить в продаже»<input id="premium-sales" class="field" type="number" min="1" max="100" step="1" value="1"></label><label>Количество поднятий<input id="premium-boosts" class="field" type="number" min="0" max="100" step="1" value="0"></label></div><button id="premium-calculate" class="btn">Рассчитать</button><div id="premium-result" class="operation-result"></div></details></section>
+    ${promotionRefundReviewMarkup()}
     ${renderBusinessScenarios()}
     <section class="panel"><div class="section-head"><div class="section-title">Когда чаще происходят продажи</div><label class="wallet-period-label" for="heatmap-days">Период<select id="heatmap-days" class="field select-field"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option><option value="all">Всё время</option></select></label></div><div id="heatmap-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем статистику продаж…</div></div></section>
     <section class="panel"><div class="section-title">Проверка текста перед публикацией</div><p class="muted">Проверьте описание товара или сообщение покупателю на спорные формулировки. Результат — подсказка, а не гарантия модерации.</p><label class="wallet-period-label" for="compliance-kind">Что проверяем<select id="compliance-kind" class="field select-field"><option value="listing">Описание товара</option><option value="message">Сообщение покупателю</option></select></label><textarea id="compliance-text" class="field" rows="5" maxlength="12000" placeholder="Вставьте сюда текст для проверки"></textarea><button id="compliance-check" class="btn">Проверить текст</button><div id="compliance-result" class="operation-result"></div></section>
@@ -101,5 +152,6 @@ export function renderTools() {
   enhancePeriodSelect(heatmapPeriod, "Период активности продаж");
   document.getElementById("premium-calculate").addEventListener("click", calculatePremium);
   bindBusinessScenarios();
+  bindPromotionRefundReview();
   document.getElementById("compliance-check").addEventListener("click", checkComplianceText);
 }

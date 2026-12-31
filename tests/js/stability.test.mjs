@@ -299,7 +299,8 @@ test("tools entry keeps legacy deadline panel and loads observed worklist only o
   assert.match(html,/Первое локальное сохранение \(в т.ч. импорт\)/);
   assert.match(html,/список ограничен/);
   assert.match(html,/SENT · отмечены отправленными/);
-  assert.doesNotMatch(html,/<button|Просрочен|Осталось|data-confirm/);
+  assert.match(html,/data-checklist-deal="d1" data-checklist-status="PAID"/);
+  assert.doesNotMatch(html,/Просрочен|Осталось|data-confirm|data-refund|data-send/);
 });
 
 test("observed worklist rejects old-store or mismatched responses and hides ungranted entry",async()=>{
@@ -551,4 +552,125 @@ test("owner local portfolio is accessible before the existing live analytics job
   assert.match(byId("accounts-analytics-content").innerHTML,/Итоги неизвестны/);
   assert.match(core.view.innerHTML,/id="accounts-analytics-section"/);
   assert.equal(pending.length,0);
+});
+
+test("manual checklist reuses exact read, requires unchanged observed PAID/SENT, and has no action API", async () => {
+  setup(); core.state.bootstrap=worklistDashboard(1);
+  const mod=await import("../../bot/miniapp/static/js/deal-worklist.js?v=3");
+  const box=byId("manual-checklist-result");
+  let fields=Array.from({length:5},()=>new Element()), progress=new Element();
+  box.querySelectorAll=key=>key==="[data-manual-step]"?fields:[];
+  box.querySelector=key=>key==="[data-manual-progress]"?progress:null;
+  const read=mod.loadManualChecklist("d1","PAID");
+  assert.equal(pending.length,1);
+  assert.equal(pending[0].opts.method,"GET");
+  assert.equal(pending[0].path,"/api/seller-tools/deal-evidence?connection_id=1&deal_id=d1");
+  resolve(pending[0].path,{version:1,connection_id:1,deal_id:"d1",read_only:true,observed_status:"PAID"});
+  await read;
+  assert.match(box.innerHTML,/Сохранённый статус: PAID/);
+  assert.match(box.innerHTML,/не актуальный статус Playerok/);
+  assert.match(box.innerHTML,/type="checkbox"/);
+  for(const field of fields) { field.checked=true; field.dispatchEvent(new Event("change")); }
+  assert.match(progress.textContent,/Отмечено 5 из 5. Не подтверждает выполнение/);
+  assert.equal(pending.length,0);
+  const changed=mod.loadManualChecklist("d1","PAID");
+  resolve(pending[0].path,{version:1,connection_id:1,deal_id:"d1",read_only:true,observed_status:"CONFIRMED"});
+  await changed;
+  assert.match(box.textContent,/статус изменились/);
+  await mod.loadManualChecklist("d1","UNKNOWN");
+  assert.equal(pending.length,0);
+});
+
+test("manual checklist drops stale read on store switch/refresh and never uses wrong record", async () => {
+  setup(); core.state.bootstrap=worklistDashboard(1);
+  const mod=await import("../../bot/miniapp/static/js/deal-worklist.js?v=3");
+  const box=byId("manual-checklist-result");
+  const data=(cid,deal,observed_status="SENT")=>({version:1,connection_id:cid,deal_id:deal,read_only:true,observed_status});
+  const older=mod.loadManualChecklist("d1","SENT");
+  const newer=mod.loadManualChecklist("d2","SENT");
+  resolve("/api/seller-tools/deal-evidence?connection_id=1&deal_id=d2",data(1,"d2"));
+  await newer;
+  resolve("/api/seller-tools/deal-evidence?connection_id=1&deal_id=d1",data(1,"d1"));
+  await older;
+  assert.match(box.innerHTML,/проверка сделки d2/);
+  assert.doesNotMatch(box.innerHTML,/проверка сделки d1/);
+  const mismatch=mod.loadManualChecklist("d3","SENT");
+  resolve("/api/seller-tools/deal-evidence?connection_id=1&deal_id=d3",data(1,"d2"));
+  await mismatch;
+  assert.match(box.textContent,/Запись или локальный статус изменились/);
+  const late=mod.loadManualChecklist("d1","SENT");
+  const refresh=mod.loadObservedWorklist();
+  resolve("/api/seller-tools/deal-evidence?connection_id=1&deal_id=d1",data(1,"d1")); await late;
+  resolve("/api/seller-tools/worklist?connection_id=1",worklistPage(1,"example")); await refresh;
+  assert.equal(box.textContent,"");
+  const switchRead=mod.loadManualChecklist("d1","SENT");
+  core.applyBootstrap(worklistDashboard(2));
+  resolve("/api/seller-tools/deal-evidence?connection_id=1&deal_id=d1",data(1,"d1"));
+  await switchRead;
+  assert.doesNotMatch(box.innerHTML,/проверка сделки d1/);
+});
+
+test("manual key expiry distinguishes unknown and past date without remote validity claims", async () => {
+  const account=await import("../../bot/miniapp/static/js/screens/account.js?v=155");
+  assert.match(account.keyLifecycleNote({mode:"unknown"}), /неизвестен/);
+  assert.match(account.keyLifecycleNote({mode:"no_expiry"}), /бессрочный.*не подтверждал/);
+  assert.match(account.keyLifecycleNote({mode:"date",days_remaining:-1}), /дата уже прошла/);
+  assert.match(account.keyLifecycleNote({mode:"date",days_remaining:4}), /4 дн.*не проверка/);
+});
+
+test("key lifecycle fetch is read only and saving exact manual metadata requires a click", async () => {
+  setup();const mod=await import("../../bot/miniapp/static/js/screens/account.js?v=155");
+  const box=new Element(), nodesLocal=new Map();
+  box.querySelector=key=>{if(!nodesLocal.has(key))nodesLocal.set(key,new Element());return nodesLocal.get(key);};
+  const token="a".repeat(64);
+  const loading=mod.loadKeyLifecycle(box,1);
+  assert.deepEqual(pending.map(x=>[x.path,x.opts.method]),[["/api/accounts/key-lifecycle?connection_id=1","GET"]]);
+  resolve("/api/accounts/key-lifecycle?connection_id=1",{connection_id:1,actual_expiry_verified:false,mode:"unknown",
+    expiry_date:null,generation:token,revision:0});
+  await loading;
+  assert.equal(pending.length,0);
+  nodesLocal.get("[data-key-mode]").value="date";
+  nodesLocal.get("[data-key-date]").value="2026-12-31";
+  nodesLocal.get("[data-key-save]").dispatchEvent(new Event("click"));
+  assert.equal(pending[0].opts.method,"POST");
+  assert.deepEqual(JSON.parse(pending[0].opts.body),{connection_id:1,generation:token,revision:0,mode:"date",expiry_date:"2026-12-31"});
+  resolve("/api/accounts/key-lifecycle",{connection_id:1,actual_expiry_verified:false,mode:"date",
+    expiry_date:"2026-12-31",generation:token,revision:1,days_remaining:2});
+  await new Promise(r=>setImmediate(r));
+  assert.equal(pending.length,0);
+});
+
+test("promotion manual review never treats unknown, excluded or old events as eligible", async () => {
+  const tools=await import("../../bot/miniapp/static/js/screens/tools.js?v=153");
+  const review=tools.promotionRefundReview;
+  assert.deepEqual(review("admin_block","2026-12-01","no","confirmed","2026-12-10"),
+    {status:"manual_review",review_by:"2026-12-30",elapsed_days:9});
+  assert.equal(review("deal_refund","2026-12-01","yes","confirmed","2026-12-10").status,"excluded");
+  assert.equal(review("unknown","2026-12-01","no","confirmed","2026-12-10").status,"unknown");
+  assert.equal(review("deal_refund","2026-12-01","unknown","confirmed","2026-12-10").status,"unknown");
+  assert.equal(review("admin_block","2026-12-01","no","unknown","2026-12-10").status,"unknown");
+  assert.equal(review("admin_block","2026-02-30","no","confirmed","2026-12-10").status,"unknown");
+  assert.equal(review("admin_block","2026-12-20","no","confirmed","2026-12-10").status,"unknown");
+  assert.equal(review("admin_block","2026-12-01","no","confirmed","2026-12-31").status,"window_check");
+  setup();
+  tools.bindPromotionRefundReview();
+  byId("promo-review-event").value="admin_block";
+  byId("promo-review-calculate").dispatchEvent(new Event("click"));
+  assert.match(byId("promo-review-result").textContent,/Недостаточно/);
+  assert.equal(pending.length,0);
+});
+
+test("exact cached card comparison shows observed records, no currency or current-event claim", () => {
+  const data={items:[{id:"abc",name:"Item",status:"APPROVED",price:25}],cached_count:1,
+    record_comparison:{item_id:"abc",source:"local_raw_snapshots",state:"compared",
+      previous_at:"2026-12-01T12:00:00Z",latest_at:"2026-12-01T13:00:00Z",
+      price:{state:"changed",previous:0,latest:25},status:{state:"unknown"}}};
+  const markup=items.renderCachedSearch(data);
+  assert.match(markup,/Сравнить две сохранённые записи/);
+  assert.match(markup,/0 → 25 · отличается/);
+  assert.match(markup,/нет сопоставимых данных/);
+  assert.match(markup,/Валюта в этих снимках не записана/);
+  assert.doesNotMatch(markup,/data-item-select|<button/);
+  data.record_comparison.item_id="different";
+  assert.doesNotMatch(items.renderCachedSearch(data),/Сравнить две/);
 });

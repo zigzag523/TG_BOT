@@ -1330,6 +1330,21 @@ def create_app(config: Config, service) -> web.Application:
             idempotency_key=request_id,
         ), status=202)
 
+    async def key_lifecycle_get(request: web.Request) -> web.Response:
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_key_lifecycle")
+        actor=identity(request)
+        return web.json_response(await service.miniapp_key_lifecycle(actor.telegram_id,int(request.query["connection_id"])))
+
+    async def key_lifecycle_set(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        actor=identity(request)
+        body=await json_body(request)
+        if set(body) != {"connection_id","generation","revision","mode","expiry_date"}:
+            raise ValueError("invalid_key_lifecycle")
+        cid=body.pop("connection_id")
+        return web.json_response(await service.miniapp_key_lifecycle(actor.telegram_id,cid,body))
+
     async def account_key(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
@@ -2620,6 +2635,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/bulk/preview", bulk_preview)
     app.router.add_post("/api/bulk/confirm", bulk_confirm)
     app.router.add_post("/api/accounts/key", account_key)
+    app.router.add_get("/api/accounts/key-lifecycle", key_lifecycle_get)
+    app.router.add_post("/api/accounts/key-lifecycle", key_lifecycle_set)
     app.router.add_post("/api/accounts/active", account_switch)
     app.router.add_get("/api/team", team_state)
     app.router.add_get("/api/team/invites", team_invites)
