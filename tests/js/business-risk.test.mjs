@@ -38,7 +38,7 @@ globalThis.fetch=(path,opts)=>{
   return Promise.resolve({ok:false,status:403,json:async()=>({message:"fixture denied"})});
 };
 const core=await import("../../bot/miniapp/static/js/core.js?v=191");
-const {renderTools}=await import("../../bot/miniapp/static/js/screens/tools.js?v=191");
+const {renderTools}=await import("../../bot/miniapp/static/js/screens/tools.js?v=193");
 const {renderBusinessRisks}=await import("../../bot/miniapp/static/js/business-risk.js?v=191");
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const fixture=(cid=1,available=true)=>({dashboard:{features:["sales_stats","profit","auto_delivery"],

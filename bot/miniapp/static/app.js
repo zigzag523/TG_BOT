@@ -12,8 +12,8 @@ import { renderHome } from "./js/screens/home.js?v=191";
 import { loadItems, renderItems } from "./js/screens/items.js?v=191";
 import { renderOperations } from "./js/screens/operations.js?v=191";
 import { renderPlugins } from "./js/screens/plugins.js?v=191";
-import { renderTools } from "./js/screens/tools.js?v=191";
-import { renderWallet } from "./js/screens/wallet.js?v=191";
+import { renderTools } from "./js/screens/tools.js?v=193";
+import { renderWallet } from "./js/screens/wallet.js?v=193";
 
 import { takeNotificationRef, loadNotificationTarget } from "./js/notification-target.js?v=191";
 import { initStudioSelects, initStudioTheme } from "./js/studio.js?v=191";

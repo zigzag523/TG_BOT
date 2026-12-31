@@ -260,7 +260,7 @@ test("generic choices keep actual select authority, reject removed options and p
 });
 
 test("review pagination deduplicates across pages, filters unpublished reviews and halts cursor loops", async () => {
-  const { reviewPageProgress } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=191");
+  const { reviewPageProgress } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=193");
   const session={items:[],seen:new Set(),total:null};
   reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"hidden",status:"PENDING",rating:1}],has_next:true,end_cursor:"a"},null);
   reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"b",rating:3}],has_next:true,end_cursor:"b"},"a");

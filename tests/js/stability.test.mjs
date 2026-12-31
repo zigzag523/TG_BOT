@@ -14,7 +14,7 @@ globalThis.fetch=(path,opts)=>new Promise(resolve=>pending.push({path,opts,resol
 const core=await import("../../bot/miniapp/static/js/core.js?v=191");
 const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=191");
 const items=await import("../../bot/miniapp/static/js/screens/items.js?v=191");
-const wallet=await import("../../bot/miniapp/static/js/screens/wallet.js?v=191");
+const wallet=await import("../../bot/miniapp/static/js/screens/wallet.js?v=193");
 const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=191");
 const response=data=>({ok:true,status:200,json:async()=>data});
 function resolve(path,data) {const i=pending.findIndex(x=>x.path===path);assert.notEqual(i,-1,"Missing "+path);pending.splice(i,1)[0].resolve(response(data));}
@@ -235,6 +235,20 @@ test("economy is opt-in session state and produces no automatic image src",()=>{
   assert.doesNotMatch(items.productMark({...item,photo_url:"https://playerok.com.evil.example/p.png"}),/<img/);
 });
 
+test("wallet uses compact read-only heading and keeps fee summary above actual transactions",async()=>{
+  walletSetup(); core.state.bootstrap.dashboard.wallet_history_available=true;
+  wallet.renderWallet();
+  assert.match(core.view.innerHTML,/Только просмотр операций Playerok: без платежей, вывода и изменения баланса/);
+  assert.doesNotMatch(core.view.innerHTML,/class="wallet-intro panel"/);
+  assert.equal(pending[0].path,"/api/seller/transactions");
+  resolve("/api/seller/transactions",{items:[{id:"tx",direction:"IN",status:"CONFIRMED",operation:"SELL",value:250,fee:12}],has_next:false});
+  await tick();
+  const html=byId("seller-transactions-content").innerHTML;
+  assert.match(html,/wallet-fees-kpi/);
+  assert.match(html,/12 ₽/);
+  assert.ok(html.indexOf("wallet-fees-kpi")<html.indexOf("wallet-transaction-main"));
+  assert.equal(pending.length,0);
+});
 test("economy wallet defaults to one page and manual continuation loads one more",async()=>{
   walletSetup();displayPrefs.setLowData(true);
   try {
@@ -337,7 +351,7 @@ test("automation tab exposes existing rules first; history and legacy rules load
   await new Promise(r=>setImmediate(r));
 });
 
-const toolsScreen=await import("../../bot/miniapp/static/js/screens/tools.js?v=191");
+const toolsScreen=await import("../../bot/miniapp/static/js/screens/tools.js?v=193");
 const worklist=await import("../../bot/miniapp/static/js/deal-worklist.js?v=191");
 const worklistDashboard=cid=>({dashboard:{features:["sales_stats"],deal_worklist_available:true,connections:[{id:cid,active:true,status:"active"}]}});
 const worklistPage=(cid,name)=>({version:1,connection_id:cid,read_only:true,as_of:"2026-12-01T12:00:00Z",coverage:"local_history_unknown",
@@ -434,7 +448,7 @@ test("late buyer conversation cannot overwrite a new conversation", async () => 
 });
 
 test("seller-entered scenario calculates exact break-even and weighted hourly contribution", async () => {
-  const tools = await import("../../bot/miniapp/static/js/screens/tools.js?v=191");
+  const tools = await import("../../bot/miniapp/static/js/screens/tools.js?v=193");
   assert.deepEqual(tools.breakEvenScenario("3000", "150", "1500"), {status:"ok", break_even_orders:20, goal_orders:30});
   assert.deepEqual(tools.breakEvenScenario("0", "0,01", "0"), {status:"ok", break_even_orders:0, goal_orders:0});
   assert.deepEqual(tools.breakEvenScenario("0.3", "0.10", "0.01"), {status:"ok",break_even_orders:3,goal_orders:4});
@@ -453,7 +467,7 @@ test("seller-entered scenario calculates exact break-even and weighted hourly co
 
 test("scenario UI calculates locally and clears stale results when assumptions change", async () => {
   setup();
-  const tools = await import("../../bot/miniapp/static/js/screens/tools.js?v=191");
+  const tools = await import("../../bot/miniapp/static/js/screens/tools.js?v=193");
   tools.bindBusinessScenarios();
   byId("scenario-fixed").value = "3000";
   byId("scenario-contribution").value = "150";
@@ -727,7 +741,7 @@ test("key lifecycle fetch is read only and saving exact manual metadata requires
 });
 
 test("promotion manual review never treats unknown, excluded or old events as eligible", async () => {
-  const tools=await import("../../bot/miniapp/static/js/screens/tools.js?v=191");
+  const tools=await import("../../bot/miniapp/static/js/screens/tools.js?v=193");
   const review=tools.promotionRefundReview;
   assert.deepEqual(review("admin_block","2026-12-01","no","confirmed","2026-12-10"),
     {status:"manual_review",review_by:"2026-12-30",elapsed_days:9});
