@@ -183,7 +183,7 @@ class ItemOpsMixin:
 
     async def miniapp_cached_items(self, telegram_id: int, *, query: str, connection_id: int) -> dict:
         """Local-only results never participate in live catalog mutations."""
-        if (type(connection_id) is not int or connection_id <= 0
+        if (type(connection_id) is not int or not 1 <= connection_id < 2**63
                 or not isinstance(query, str) or len(query) > 128
                 or len(" ".join(query.split())) < 2 or any(ord(ch) < 32 for ch in query)):
             raise ValueError("invalid_catalog_query")
@@ -192,21 +192,24 @@ class ItemOpsMixin:
             ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST, audit=False)
             connection = ctx.scope.get_connection(connection_id)
             if (ctx.scope.connection_id != connection_id or connection is None
-                    or connection.status != "active" or not connection.playerok_account_id):
+                    or connection.user_id != ctx.user_id or connection.status != "active"
+                    or not connection.credentials_ref or not str(connection.playerok_account_id or "").strip()):
                 raise AccessDenied("catalog_connection_changed", "Выберите проверенный аккаунт Playerok.")
-            return ctx
+            return ctx, connection
 
-        ctx = scope()
-        result = await asyncio.to_thread(ctx.scope.items_cache_search_snapshot, query)
-        settings = await asyncio.to_thread(ctx.scope.get_settings)
-        current = scope()
-        if (current.user_id, current.scope.connection_id) != (ctx.user_id, connection_id):
+        ctx, connection = await asyncio.to_thread(scope)
+        # Staff still see the existing authorized search projection. The new
+        # store-wide observation breakdown awaits explicit staff store grants.
+        result = await asyncio.to_thread(ctx.scope.items_cache_search_snapshot, query,
+                                         include_observations=ctx.team_role is None)
+        current, current_connection = await asyncio.to_thread(scope)
+        if ((current.user_id, current.telegram_id, current.team_role, current.scope.connection_id)
+                != (ctx.user_id, ctx.telegram_id, ctx.team_role, connection_id)
+                or current_connection.playerok_account_id != connection.playerok_account_id
+                or current_connection.credentials_ref != connection.credentials_ref):
             raise AccessDenied("catalog_connection_changed", "Активный аккаунт изменился.")
-        # A previous complete run does not prove current completeness: partial
-        # synchronization and ordinary item reads may update only some rows.
-        result.update({"connection_id": connection_id,
-                       "last_full_sync_at": settings.get("own_items_catalog_synced_at"),
-                       "coverage": "unknown", "source": "local_cache"})
+        # Even genuinely recent row observations cannot establish completeness.
+        result.update({"connection_id": connection_id, "coverage": "unknown", "source": "local_cache"})
         for item in result["items"]:
             try:
                 price = float(item["price"])
