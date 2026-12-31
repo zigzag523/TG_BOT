@@ -38,7 +38,7 @@ globalThis.window = {Telegram:{WebApp:{initData:"signed-fixture",ready(){},expan
 let pending=[], history=[];
 globalThis.fetch = (path, opts) => new Promise(resolve => { const entry={path,opts,resolve};pending.push(entry);history.push(entry);});
 const core = await import("../../bot/miniapp/static/js/core.js?v=191");
-const items = await import("../../bot/miniapp/static/js/screens/items.js?v=191");
+const items = await import("../../bot/miniapp/static/js/screens/items.js?v=193");
 const views = await import("../../bot/miniapp/static/js/catalog-views.js?v=191");
 const flush = () => new Promise(resolve=>setImmediate(resolve));
 const reply = async (path,data,status=200) => {
@@ -70,6 +70,8 @@ test("catalog entry switches to read-only view and only persists allowlisted sco
   core.state.itemFolderFilter="private folder";core.state.selectedItemIds.add("private item");
   core.state.relistPreview={token:"private token"};core.state.recreatePreview="private token 2";
   items.renderItems();
+  assert.ok(root.innerHTML.indexOf('id="items-results"') < root.innerHTML.indexOf('id="catalog-extra-views"'));
+  assert.match(root.innerHTML,/<details class="panel studio-other-actions" id="catalog-extra-views">/);
   assert.ok(el("catalog-views-open")); const oldRoot=el("items-results");
   click("catalog-views-open"); assert.equal(oldRoot.isConnected,false); assert.equal(el("items-results"),null);
   assert.equal(core.state.selectedItemIds.size,0);assert.equal(core.state.relistPreview,null);

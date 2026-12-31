@@ -17,9 +17,8 @@ export function renderWallet() {
     view.innerHTML = `${pageHeader("Финансы", "Кошелёк", "История пополнений, продаж, списаний и комиссий Playerok.")}<div class="empty-state"><div class="empty-icon">₽</div><strong>Раздел недоступен</strong><div>История кошелька доступна владельцу магазина и оператору при включённой функции статистики продаж.</div></div>`;
     return;
   }
-  view.innerHTML = `${pageHeader("Финансы магазина", "Кошелёк", "Все движения средств в одном месте: поступления, списания, комиссии и статус каждой операции.")}
-    <section class="wallet-intro panel"><div class="wallet-intro-icon" aria-hidden="true">₽</div><div><strong>История операций Playerok</strong><p>Это режим просмотра. Панель не отправляет платежи, не выводит деньги и не меняет баланс.</p></div></section>
-    <section class="panel wallet-panel"><div class="section-head wallet-heading"><div><div class="section-title">Движение средств</div><div class="section-note">История загружается напрямую из подключённого аккаунта</div></div><button id="seller-transactions-refresh" class="btn btn-quiet">Обновить</button></div><div id="seller-transactions-content" aria-live="polite"><div class="loading-inline"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="muted">Подключаемся к истории кошелька Playerok…</div></div></div></section>
+  view.innerHTML = `${pageHeader("Финансы магазина", "Кошелёк", "Только просмотр операций Playerok: без платежей, вывода и изменения баланса.")}
+    <section class="panel wallet-panel"><div class="section-head wallet-heading"><div class="section-title">Движение средств</div><button id="seller-transactions-refresh" class="btn btn-quiet">Обновить</button></div><p class="section-note wallet-source-note">Операции текущего подключения Playerok</p><div id="seller-transactions-content" aria-live="polite"><div class="loading-inline"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="muted">Подключаемся к истории кошелька Playerok…</div></div></div></section>
     ${cashPlanCard()}`;
   state.sellerTransactionsLoading = false;
   state.sellerTransactions = [];
@@ -146,7 +145,7 @@ export function renderWalletTransactions() {
   const summaryHtml = !confirmed.length ? "" : `<div class="kpi-grid wallet-summary-grid">
     ${metric("Поступило · загружено", hasValue("in") ? money(summary.inflow) : "—", "kpi-green")}
     ${metric("Списано · загружено", hasValue("out") ? money(summary.outflow) : "—", "kpi-violet")}
-    ${metric("Комиссии · загружено", hasFees ? money(summary.fees) : "—", "kpi-cyan")}
+    ${metric("Комиссии · загружено", hasFees ? money(summary.fees) : "—", "kpi-cyan wallet-fees-kpi")}
   </div>`;
   const listHtml = !loaded.length ? emptyHtml : `
     <div class="wallet-list-toolbar"><span>${countText}</span>

@@ -2194,17 +2194,17 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
 .studio-chart-empty .skeleton { width:80%; }
 .studio-plot-summary { display:flex;align-items:center;justify-content:space-between;gap:6px;margin:11px 0 6px;font-size:11px;color:var(--studio-hero-muted); }
 .studio-plot-summary strong { color:var(--studio-hero-text);font-size:12px; }
-.studio-plot { position:relative;height:132px;margin:0 -5px;color:var(--studio-plot); }
-.studio-plot-svg { width:100%;height:110px;overflow:visible;display:block; }
+.studio-plot { --studio-plot-height:110px;position:relative;height:calc(var(--studio-plot-height) + 22px);margin:0 -5px;color:var(--studio-plot); }
+.studio-plot-svg { width:100%;height:var(--studio-plot-height);overflow:visible;display:block; }
 .studio-plot-grid { fill:none;stroke:var(--studio-plot-grid);stroke-width:1;stroke-dasharray:3 5; }
 .studio-plot-line { fill:none;stroke:var(--studio-plot);stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round;filter:drop-shadow(0 0 3px var(--studio-plot-glow)); }
 .studio-plot-svg { animation:studio-plot-in 320ms var(--studio-ease) both; }
-@keyframes studio-plot-in { from { opacity:.18;transform:translateY(4px); } to { opacity:1;transform:translateY(0); } }
+@keyframes studio-plot-in { from { opacity:.18; } to { opacity:1; } }
 .studio-plot-points { position:absolute;inset:0;display:grid;grid-template-columns:repeat(7,minmax(0,1fr)); }
-.studio-plot-point { position:relative;min-width:0;min-height:44px;height:110px;border:0;background:transparent;padding:0;color:var(--studio-hero-muted); }
-.studio-plot-dot { position:absolute;left:50%;top:var(--point-y);transform:translate(-50%,-50%);width:7px;height:7px;background:var(--studio-plot);border:1px solid var(--surface);border-radius:50%;opacity:.7; }
+.studio-plot-point { position:relative;min-width:0;min-height:44px;height:100%;border:0;background:transparent;padding:0;color:var(--studio-hero-muted); }
+.studio-plot-dot { position:absolute;left:50%;top:calc(var(--point-y) * var(--studio-plot-height));transform:translate(-50%,-50%);width:7px;height:7px;background:var(--studio-plot);border:1px solid var(--surface);border-radius:50%;opacity:.7; }
 .studio-plot-point[aria-pressed="true"] .studio-plot-dot { width:10px;height:10px;opacity:1;box-shadow:0 0 10px var(--studio-plot-glow); }
-.studio-plot-day { position:absolute;top:114px;left:0;right:0;font-size:11px;text-align:center; }
+.studio-plot-day { position:absolute;top:calc(var(--studio-plot-height) + 4px);left:0;right:0;font-size:11px;text-align:center; }
 .studio-plot-point[aria-pressed="true"] .studio-plot-day { color:var(--studio-hero-text);font-weight:700; }
 .studio-plot-note { font-size:11px;line-height:1.5;color:var(--studio-hero-muted);margin-top:3px; }
 .studio-summary { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;padding:9px 0;background:var(--surface);border:1px solid var(--stroke);border-radius:17px; }
@@ -2367,7 +2367,7 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
 }
 
 /* Explicit selection feedback and a full tap area on each chart column. */
-.studio-plot-point { height:132px; cursor:pointer; touch-action:manipulation; border-radius:8px; }
+.studio-plot-point { height:100%; cursor:pointer; touch-action:manipulation; border-radius:8px; }
 .studio-plot-point[aria-pressed="true"] { background:rgba(75,132,255,.14);background:color-mix(in srgb,var(--studio-plot) 14%,transparent); }
 .studio-plot-point:focus-visible,.chart-bars-interactive button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
 .studio-plot-point[aria-pressed="true"] .studio-plot-dot { width:13px;height:13px; }
@@ -2425,3 +2425,15 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
 .finance-coverage { margin:7px 0 12px; }
 .finance-status-row .metric-name { flex:1 1 0; min-width:0; }
 .finance-status-row .metric-value { flex:0 0 auto; max-width:55%; overflow-wrap:anywhere; }
+
+/* Compact wallet header and fees on small screens leave room for real entries. */
+.wallet-panel > .wallet-heading { margin-top:0; align-items:center; }
+.wallet-source-note { margin:0 0 9px; }
+@media (max-width:480px) {
+  .wallet-summary-grid .wallet-fees-kpi.kpi {
+    min-height:0; display:flex; flex-direction:row-reverse; align-items:center;
+    justify-content:space-between; gap:8px; padding:9px 11px;
+  }
+  .wallet-summary-grid .wallet-fees-kpi .kpi-value { margin:0; text-align:right; max-width:60%; }
+  .wallet-summary-grid .wallet-fees-kpi .kpi-label { text-align:left; }
+}
