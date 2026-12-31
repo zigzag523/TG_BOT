@@ -14,6 +14,7 @@ from typing import Any
 from core.deal_safety import QUANTITY_REVIEW, requires_manual_delivery
 from core.permissions import Feature, UserContext
 from core.secret_store import SecretStoreError
+from core.stock_identity import StockBatch, StockImportError
 from playerok.ports import PlayerokWritePort
 from database.repository import DeliveryStockEmpty, DeliveryTemplateChanged, iso
 
@@ -129,9 +130,15 @@ class CustomerDelivery:
         # of the coroutine cannot delete a ref which SQLite is still committing.
         await asyncio.to_thread(save_template)
 
-    async def add_stock(self, ctx: UserContext, item_id: str, entries: list[str]) -> dict:
+    async def add_stock(self, ctx: UserContext, item_id: str, entries: list[str], *, require_selected: bool = False) -> dict:
         """Stores unique delivery payloads encrypted; each pool entry can be consumed once."""
         self._require(ctx)
+        if ctx.scope.connection_id is None or ctx.scope.user_id != ctx.user_id:
+            raise StockImportError("stock_scope_changed")
+        connection = await asyncio.to_thread(ctx.scope.get_connection, ctx.scope.connection_id)
+        if (not connection or connection.status != "active" or not connection.playerok_account_id
+                or connection.playerok_account_id.strip() != connection.playerok_account_id):
+            raise StockImportError("stock_scope_changed")
         key = await self._key(ctx, str(item_id).strip())
         template = await asyncio.to_thread(ctx.scope.get_customer_delivery_item, key)
         if template is None:
@@ -145,23 +152,21 @@ class CustomerDelivery:
             raise CustomerDeliveryError("В списке есть повторяющиеся позиции. Удалите дубли перед импортом.")
         if any(len(value) > MAX_PAYLOAD for value in values):
             raise CustomerDeliveryError(f"Каждая позиция должна быть не длиннее {MAX_PAYLOAD} символов.")
+
         def save_stock():
-            refs: list[str] = []
+            batch = StockBatch(ctx.user_id, connection.playerok_account_id, template["secret_ref"],
+                               require_selected, self.secrets, values)
             try:
-                for value in values:
-                    refs.append(self.secrets.put(ctx.user_id, value))
-                return ctx.scope.customer_delivery_stock_add(key, refs)
+                batch.encrypt()
+                return ctx.scope.customer_delivery_stock_add(key, batch)
             except BaseException:
-                for ref in refs:
-                    try:
-                        self.secrets.delete(ref, ctx.user_id)
-                    except SecretStoreError:
-                        pass
+                if not batch.committing:
+                    batch.discard()
                 raise
 
         added = await asyncio.to_thread(save_stock)
         await asyncio.to_thread(ctx.scope.log, "customer_delivery_stock_import", "ok",
-                                f"template={key};count={added}")
+                                f"count={added}")
         counts = await asyncio.to_thread(ctx.scope.customer_delivery_stock_summary)
         stock = next((row for row in counts if row["item_id"] == key), {})
         return {"item_id": key, "added": int(added), "available": int(stock.get("available", 0))}

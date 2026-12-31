@@ -37,8 +37,10 @@ class RepositoryDeliveryMixin:
             if stock is not None and stock["stock_mode"] == "pool":
                 pool_row = c.execute(
                     "SELECT id,secret_ref FROM customer_delivery_stock_items WHERE user_id=? AND template_item_id=? "
-                    "AND (? IS NULL OR connection_id=?) AND status='available' ORDER BY id LIMIT 1",
-                    (user_id, delivery_key, connection_id, connection_id),
+                    "AND connection_id=? AND status='available' AND EXISTS (SELECT 1 FROM customer_stock_coverage v "
+                    "WHERE v.id=customer_delivery_stock_items.id AND v.verified AND v.connection_status='active') "
+                    "ORDER BY id LIMIT 1",
+                    (user_id, delivery_key, connection_id),
                 ).fetchone()
                 if pool_row is None:
                     raise DeliveryStockEmpty(delivery_key)

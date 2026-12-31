@@ -281,8 +281,8 @@ class FakeService:
         self.calls.append(("delivery_remove", telegram_id, item_id))
         return {"removed": True}
 
-    async def miniapp_delivery_stock_import(self, telegram_id: int, item_id: str, entries: str):
-        self.calls.append(("delivery_stock_import", telegram_id, item_id, len(entries)))
+    async def miniapp_delivery_stock_import(self, telegram_id: int, item_id: str, entries: str, connection_id: int):
+        self.calls.append(("delivery_stock_import", telegram_id, item_id, len(entries), connection_id))
         return {"saved": True, "added": len([x for x in entries.splitlines() if x.strip()])}
 
     async def miniapp_delivery_stock_remove(self, telegram_id: int, stock_id: int):
@@ -432,8 +432,8 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
         self.assertIn("styles.css?v=150", body)
-        self.assertIn('type="module" src="/static/app.js?v=148"', body)
-        self.assertIn("app.js?v=148", body)
+        self.assertIn('type="module" src="/static/app.js?v=149"', body)
+        self.assertIn("app.js?v=149", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
 
@@ -1094,13 +1094,13 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         headers = {"Authorization": "tma " + signed_init_data(), "Origin": origin}
         entries = "\n".join(f"UNIQUE-KEY-{index:05d}" for index in range(6000))
         uploaded = await self.client.post("/api/delivery/stock/import", headers=headers,
-            json={"item_id": "*", "entries": entries})
+            json={"item_id": "*", "connection_id": 42, "entries": entries})
         self.assertEqual(uploaded.status, 201)
-        self.assertEqual(self.service.calls[-1], ("delivery_stock_import", 777, "*", len(entries)))
+        self.assertEqual(self.service.calls[-1], ("delivery_stock_import", 777, "*", len(entries), 42))
 
         calls_before_oversized = len(self.service.calls)
         oversized = await self.client.post("/api/delivery/stock/import", headers=headers,
-            json={"item_id": "*", "entries": "X" * 2_000_001})
+            json={"item_id": "*", "connection_id": 42, "entries": "X" * 2_000_001})
         self.assertEqual(oversized.status, 400)
         self.assertEqual(len(self.service.calls), calls_before_oversized)
 
