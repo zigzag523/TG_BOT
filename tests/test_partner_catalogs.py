@@ -532,6 +532,63 @@ class PartnerCatalogTests(Base):
         self.assertEqual((offer["currency"], offer["price"]), ("KZT", "450"))
         self.assertTrue(group["confirmed"])
 
+    def test_gamesdrop_bad_refresh_preserves_previous_snapshot_but_empty_clears(self):
+        ctx = self.service._plugin_ctx(OWNER)
+        scope = ctx.scope
+        key = scoped_key(scope, "gamesdrop")
+        scope.save_plugin_connection(key, "a" * 32)
+        latest_key = _cache_key(key, scope.get_plugin_connection(key))
+        common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
+                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False,
+                      regionalLimitations="REGION FREE", excludedCountryCodes=[])
+        item = dict(common, offerGroupName="60 UC", inStock=True)
+        quote = dict(common, offerId=101, offerName="60 UC", quantity=1, price=0.92,
+                     unitPrice=0.92, totalPrice=0.92, isReturnDataForCustomer=False,
+                     canFulfillQuantity=True, isPriceFresh=True, isSettlementCompatible=True,
+                     balanceProfile="MIXED", quoteCheckedAt=self.now.isoformat(),
+                     quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
+        wallet = dict(shopId=70, isPostpaid=False, balanceProfile="MIXED", currency={"code":"USD"})
+        replies = {"balance": wallet, "sync": {"rows":[item]}, "find-one": quote}
+        def respond(request):
+            path = request.url.path.rsplit("/",1)[-1]
+            result = replies[path]
+            if path == "find-one" and isinstance(result, list):
+                result = result[0 if json.loads(request.content)["offerId"] == 101 else 1]
+            return httpx.Response(200, json=result)
+        def refresh():
+            return asyncio.run(manage_catalog(ctx, self.service.plugin_manager.secrets, "gamesdrop",
+                                              self.game, "refresh"))
+        def age():
+            with self.db.tx() as db:
+                db.execute("UPDATE provider_catalog_cache SET last_attempt_at='2020-01-01T00:00:00+00:00'"
+                           " WHERE provider_key=?", (latest_key,))
+        client = httpx.AsyncClient
+        with patch("modules.partner_catalogs.httpx.AsyncClient",
+                   side_effect=lambda **kw: client(transport=httpx.MockTransport(respond), **kw)):
+            self.assertEqual(refresh(), {"count":1})
+            original = snapshot(scope, key, self.game)[1]
+            for data, result in [
+                ({"rows":[item]}, dict(quote, offerName="wrong")),
+                ({"rows":[item, dict(item, offerGroupId=102, offerGroupName="120 UC")]},
+                 [dict(quote, offerName="wrong"), dict(quote, offerId=102, offerGroupId=102, offerName="120 UC")]),
+                ({"rows":[item, dict(item, offerGroupName="120 UC")]}, quote),
+                ({"rows":[None]}, quote),
+            ]:
+                with self.subTest(data=data):
+                    replies.update(sync=data, **{"find-one":result})
+                    age()
+                    with self.assertRaisesRegex(ValueError, "Каталог недоступен"):
+                        refresh()
+                    retained = snapshot(scope, key, self.game)[1]
+                    self.assertEqual(retained["payload"], original["payload"])
+                    self.assertEqual(retained["last_success_at"], original["last_success_at"])
+                    self.assertEqual(retained["sync_status"], "error")
+            replies["sync"] = {"rows":[]}
+            age()
+            self.assertEqual(refresh(), {"count":0})
+            self.assertEqual(snapshot(scope, key, self.game)[1]["payload"]["rows"], [])
+            self.assertEqual(snapshot(scope, key, self.game)[1]["sync_status"], "ok")
+
     def test_gamesdrop_quotes_at_most_ten_distinct_groups(self):
         from modules.partner_catalogs import _gamesdrop
 
@@ -553,7 +610,8 @@ class PartnerCatalogTests(Base):
         async def run():
             async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
                 return await _gamesdrop(client, self.game)
-        self.assertEqual(asyncio.run(run()), [])
+        with self.assertRaisesRegex(ValueError, "gamesdrop_quote_mismatch"):
+            asyncio.run(run())
         self.assertEqual(requested, list(range(1, 11)))
 
     def test_bulkepin_exact_category_without_stock(self):

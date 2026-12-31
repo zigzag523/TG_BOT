@@ -59,7 +59,7 @@ class ComparisonRefresh(Base):
         async def public(*args):
             started.set()
             await finish.wait()
-            return {"catalog_schema_version": 2, "games": [], "products": [], "categories": [],
+            return {"catalog_schema_version": 3, "games": [], "products": [], "categories": [],
                     "game_count": 0, "sku_count": 0, "product_count": 0}
 
         manager.g2bulk_provider.execute = AsyncMock(side_effect=public)

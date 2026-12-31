@@ -307,7 +307,7 @@ async def _shop2topup(client, game, prior_rows=()):
     return rows
 
 
-async def _gamesdrop(client, game, country_code=""):
+async def _gamesdrop(client, game, country_code="", prior_rows=()):
     from modules.provider_comparison import normalize_game
 
     base = "https://partner.gamesdrop.io/api/v1/offers"
@@ -331,18 +331,33 @@ async def _gamesdrop(client, game, country_code=""):
                        and isinstance(wallet_currency, str) and re.fullmatch("[A-Z]{3}", wallet_currency)
                        and profile in ("FIAT", "USDT", "MIXED") and prepaid)
     data = await _read(client, base + "/sync", {"search": game, "page": 1, "limit": catalogue_limit, **country})
+    if not isinstance(data.get("rows"), list):
+        raise ValueError("invalid_gamesdrop_catalog")
     rows = []
-    seen = set()
+    requested = {}
+    inconsistent = False
     for item in data["rows"][:catalogue_limit]:
-        if (not isinstance(item, dict) or normalize_game(item.get("productName")) != game
-                or not isinstance(item.get("offerGroupName"), str) or not item["offerGroupName"].strip()):
+        if not isinstance(item, dict) or not isinstance(item.get("productName"), str):
+            inconsistent = True
+            continue
+        if normalize_game(item["productName"]) != game:
             continue
         identifier = item.get("offerGroupId")
-        if type(identifier) is not int or identifier <= 0 or identifier == 999 or identifier in seen:
+        if identifier == 999:
             continue
-        if len(seen) >= MAX_QUOTES:
-            break
-        seen.add(identifier)
+        if (type(identifier) is not int or identifier <= 0
+                or not isinstance(item.get("offerGroupName"), str) or not item["offerGroupName"].strip()):
+            inconsistent = True
+            continue
+        if identifier in requested:
+            if requested[identifier] != item:
+                requested[identifier] = None
+                inconsistent = True
+        elif len(requested) < MAX_QUOTES:
+            requested[identifier] = item
+    for identifier, item in requested.items():
+        if item is None:
+            continue
         quote = await _read(client, base + "/find-one", {"offerId": identifier, "quantity": 1, **country})
         # A group ID alone does not establish the sellable denomination.
         # Never label a different selected offer with the catalogue variant's name.
@@ -353,6 +368,7 @@ async def _gamesdrop(client, game, country_code=""):
                 or quote.get("offerName") != item["offerGroupName"]
                 or quote.get("productName") != item.get("productName")
                 or quote.get("currency") != item.get("currency")):
+            inconsistent = True
             continue
         # The documented response describes quantity and prices of a single offer.
         # Missing fields or inconsistent amounts cannot establish an exact price.
@@ -411,6 +427,11 @@ async def _gamesdrop(client, game, country_code=""):
                          or restricted or item.get("inStock") is not True
                          or quote.get("isPriceFresh") is not True or not quote.get("quoteExpiresAt")
                          or quote.get("isSettlementCompatible") is not True))
+    # An actual successful empty response may clear an old cache. Identity
+    # conflicts are not evidence of an empty assortment; do not erase or
+    # silently retime the previous usable snapshot on a partial refresh.
+    if inconsistent and (not rows or prior_rows):
+        raise ValueError("gamesdrop_quote_mismatch")
     return rows
 
 
@@ -803,8 +824,13 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
         else:
             parts = [token]
             options = {"headers": {"Authorization": token if provider == "gamesdrop" else f"Bearer {token}"}}
-        if provider == "gamesdrop" and country_code:
-            args = (country_code,)
+        if provider == "gamesdrop":
+            _, prior = snapshot(scope, key, game)
+            prior_rows = prior.get("payload", {}).get("rows") or []
+            if prior_rows:
+                args = (country_code or "", prior_rows)
+            elif country_code:
+                args = (country_code,)
         if provider == "shop2topup":
             _, prior = snapshot(scope, key, game)
             args = (prior.get("payload", {}).get("rows") or [],)
