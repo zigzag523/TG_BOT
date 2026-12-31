@@ -212,7 +212,8 @@ test("chosen bottom navigation matches More active state and keeps analytics rea
   const mobile = html.match(/<nav class="bottom-nav"[\s\S]*?<\/nav>/)[0];
   assert.deepEqual([...mobile.matchAll(/data-view="([^"]+)"/g)].map(x=>x[1]),
     ["home","items","delivery","crm"]);
-  assert.match(mobile,/Обзор[\s\S]*Товары[\s\S]*Автовыдача[\s\S]*Чаты[\s\S]*Ещё/);
+  assert.match(mobile,/Обзор[\s\S]*Товары[\s\S]*Автовыдача[\s\S]*Чаты<br>Автоответы[\s\S]*Ещё/);
+  assert.match(mobile,/data-view="crm" aria-label="Чаты и автоответы"/);
   const more = html.match(/<section id="more-menu"[\s\S]*?<\/section>/)[0];
   assert.match(more,/data-view="analytics"/);
   assert.match(more,/data-view="tools"/);

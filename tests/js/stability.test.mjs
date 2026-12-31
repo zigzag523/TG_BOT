@@ -13,7 +13,7 @@ let pending=[];
 globalThis.fetch=(path,opts)=>new Promise(resolve=>pending.push({path,opts,resolve}));
 const core=await import("../../bot/miniapp/static/js/core.js?v=191");
 const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
-const items=await import("../../bot/miniapp/static/js/screens/items.js?v=194");
+const items=await import("../../bot/miniapp/static/js/screens/items.js?v=197");
 const wallet=await import("../../bot/miniapp/static/js/screens/wallet.js?v=193");
 const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=196");
 const response=data=>({ok:true,status:200,json:async()=>data});
@@ -182,6 +182,8 @@ test("listing wizard discards old category responses and downloads without askin
  setup();core.state.bootstrap.dashboard.features=["items_list","excel_import_listing"];
  items.renderItems();
  assert.ok(core.view.innerHTML.indexOf('id="items-results"') < core.view.innerHTML.indexOf('class="panel section-spaced studio-import"'));
+ assert.match(core.view.innerHTML,/<details[^>]*id="catalog-items-list" open><summary[^>]*>Свернуть список товаров<\/summary><div id="items-results"/);
+ assert.ok(core.view.innerHTML.indexOf('id="catalog-items-list"') < core.view.innerHTML.indexOf('class="panel section-spaced studio-import"'));
  assert.match(core.view.innerHTML,/Поиск по всему сохранённому каталогу/);
  assert.match(core.view.innerHTML,/Правила Playerok запрещают автоматическое создание и удаление карточек/);
  resolve("/api/items?status=ALL&page=1",{items:[],page:1});
