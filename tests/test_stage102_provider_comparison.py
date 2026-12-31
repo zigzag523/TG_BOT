@@ -169,6 +169,27 @@ class ProviderComparisonStage102Tests(Base):
         self.assertEqual(normalize_delivery("esim"), "esim")
         self.assertEqual(normalize_delivery("banking_card_topup"), "banking_card_topup")
 
+    def test_country_and_broad_server_regions_are_distinct(self):
+        for raw, region in (("Southeast Asia", "SEA"), ("SEA", "SEA"), ("Asia", "ASIA"),
+                            ("UAE", "UAE"), ("MENA", "MENA"), ("Middle East", "MIDDLE_EAST"),
+                            ("Middle East & North Africa", "MENA"), ("EU", "EU"), ("Europe", "EUROPE"),
+                            ("North America", "NORTH_AMERICA"), ("USA", "USA"),
+                            ("LATAM", "LATAM"), ("Brazil", "BRAZIL"), ("ID", "INDONESIA")):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_region(raw), region)
+        self.assertIsNone(normalize_region("Global / SEA"))
+        self.assertIsNone(normalize_region("UID or player ID"))
+        self.assertIsNone(normalize_region("SA"))  # Saudi Arabia or South America.
+        for left, right in (("UAE", "MENA"), ("SEA", "ASIA"), ("EU", "Europe"),
+                            ("USA", "North America"), ("Brazil", "LATAM")):
+            with self.subTest(left=left, right=right):
+                self._save_re_sell(left)
+                self._save_fox(right)
+                self.assertFalse(compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")["groups"])
+        self._save_re_sell("SEA")
+        self._save_fox("Southeast Asia")
+        self.assertTrue(compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")["groups"][0]["confirmed"])
+
     def test_comparison_reads_saved_catalogs_and_pairs_same_sku(self):
         self._save_re_sell()
         self._save_fox()
