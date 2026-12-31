@@ -128,6 +128,7 @@ class TestListener(ListenerBase):
         self.lm.customer_delivery = AsyncMock()
         self.lm.auto_replies = AsyncMock()
         self.lm.auto_confirm = AutoConfirm()
+        self.ctx[A].scope.set_connection_status(self.cid[A], "active", "acc-tokA")
         await self.lm.auto_confirm.set_enabled(self.perms.authorize(A, Feature.AUTO_CONFIRM), True)
         paid = dict(deal("bulk", "PAID"), quantity={"quantity": 2}, item_id="i", chat_id="chat")
         self.factory.runs["tokA"] = [[paid]]
@@ -138,8 +139,9 @@ class TestListener(ListenerBase):
         self.lm.auto_replies.handle_paid.assert_not_awaited()
         self.assertEqual(self.factory.clients["tokA"].deals["bulk"]["status"], "PAID")
 
-    async def test_real_delivery_triggers_paid_reply_then_sent_and_auto_confirm(self):
+    async def test_real_delivery_triggers_paid_reply_without_automatic_status_mutation(self):
         self.give(A, Plan.ULTRA, 30)
+        self.ctx[A].scope.set_connection_status(self.cid[A], "active", "acc-tokA")
         ctx = self.perms.authorize(A, Feature.AUTO_CONFIRM)
         await AutoConfirm().set_enabled(ctx, True)
 
@@ -167,14 +169,13 @@ class TestListener(ListenerBase):
         self.factory.runs["tokA"] = [[paid]]
 
         await self.lm.start(self.ctx[A], self.cid[A])
-        self.assertTrue(await until(lambda: (
-            (stored := self.ctx[A].scope.get_deal_by_playerok_id("auto-confirmed")) is not None
-            and stored.category == "success"
-        )))
+        self.assertTrue(await until(lambda: self.ctx[A].scope.has_event(
+            "auto_confirm_delivery_verified", "auto-confirmed")))
         self.assertEqual(paid_reply.calls, ["auto-confirmed"])
-        self.assertEqual(self.factory.clients["tokA"].deals["auto-confirmed"]["status"], "CONFIRMED")
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.factory.clients["tokA"].deals["auto-confirmed"]["status"], "PAID")
         stored = self.ctx[A].scope.get_deal_by_playerok_id("auto-confirmed")
-        self.assertEqual(stored.status, "CONFIRMED")
+        self.assertEqual(stored.status, "PAID")
 
     async def test_real_numbers_reach_report_and_users_stay_separate(self):
         self.factory.runs["tokA"] = [[deal("d1", "PAID", price=100), deal("d1", "CONFIRMED", price=100),

@@ -17,17 +17,17 @@ export function renderProfitBreakdown(profit) {
   const unknownFee = Number(profit.no_commission) || 0;
   const row = (label, value) => `<div class="metric-row compact-money-row"><span class="metric-name">${esc(label)}</span><strong>${money(value)}</strong></div>`;
   const coverage = [missing ? `Без себестоимости: ${number(missing)}` : "",
-                    unknownFee ? `Без данных о комиссии: ${number(unknownFee)}` : ""].filter(Boolean).join(" · ");
-  if (!count) return `<div class="muted">Прибыль не рассчитана.${coverage ? " " + esc(coverage) + "." : " Нужны себестоимость и комиссия сделок."}</div>`;
+                    unknownFee ? `Без подтверждённого зачисления: ${number(unknownFee)}` : ""].filter(Boolean).join(" · ");
+  if (!count) return `<div class="muted">Прибыль не рассчитана.${coverage ? " " + esc(coverage) + "." : " Нужны себестоимость и зачисление по сделке."}</div>`;
   const actual = Number(profit.actual_fee_count) || 0;
   const estimated = Number(profit.estimated_fee_count) || 0;
-  return `<div class="muted">Расчёт по ${number(count)}${total ? ` из ${number(total)}` : ""} продажам с известными ценой, себестоимостью и комиссией. До возвратов.</div>
+  return `<div class="muted">Расчёт по ${number(count)}${total ? ` из ${number(total)}` : ""} продажам с известными зачислением и себестоимостью. До возвратов.</div>
     ${row("Выручка учтённых продаж", profit.revenue_for_net)}
     ${row("− Комиссия за продажи", profit.commission)}
     ${row("Поступило после комиссии", profit.revenue_net)}
     ${row("− Себестоимость учтённых продаж", profit.cost_for_net)}
     <div class="metric-row compact-money-total"><span>Прибыль до вывода</span><strong>${money(profit.net_profit)}</strong></div>
-    <div class="muted">Комиссия: ${number(actual)} по фактическим данным Playerok${estimated ? `, ${number(estimated)} по настроенным ставкам (оценка)` : ""}.</div>
+    <div class="muted">Комиссия: ${number(actual)} по фактическим данным Playerok${profit.net_only_count ? `, для ${number(profit.net_only_count)} известно только зачисление` : ""}${estimated ? `, ${number(estimated)} по настроенным ставкам (оценка)` : ""}.</div>
     ${profit.estimated_withdraw_fee != null ? `${row(`− Комиссия вывода (${number(profit.withdraw_fee_percent)}%, оценка)`, profit.estimated_withdraw_fee)}<div class="metric-row compact-money-total"><span>После вывода (оценка)</span><strong>${money(profit.profit_after_withdrawal_estimate)}</strong></div><div class="muted">Оценка при выводе всей суммы учтённых начислений, не фактические расходы кошелька.</div>` : '<div class="muted">Комиссия вывода не включена. Её можно настроить в аккаунте.</div>'}
     ${coverage ? `<div class="muted">${esc(coverage)}. Эти сделки не входят в прибыль.</div>` : ""}`;
 }

@@ -129,7 +129,7 @@ FEATURE_LABELS: dict[Feature, str] = {
     Feature.EDIT_ITEMS: "Редактирование товаров",
     Feature.RECONCILE: "Сверка товаров",
     Feature.PROFIT: "Учёт прибыли",
-    Feature.AUTO_CONFIRM: "Автоподтверждение сделок",
+    Feature.AUTO_CONFIRM: "Проверка статуса сделок (автоподтверждение приостановлено)",
     Feature.BULK_MANAGE: "Массовое управление",
     Feature.AUTOMATION_REPEAT: "Повторные автоматизации",
     Feature.AUTO_DELIVERY: "Автовыдача покупателям",
@@ -1305,7 +1305,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                      "/recreate_old_confirm, /recreate_old_stop — подтвердить/остановить пересоздание старых товаров\n"
                      "/price_set ID ЦЕНА, /price_queue, /price_cancel №, /discount_add ID % ЧАСОВ МИН, /discount_list, /discount_del № — цены и скидки (PRO/ULTRA)\n"
                      "/duplicates — поиск дублей карточек (PRO), /recreate_retry — повтор неудачных публикаций (ULTRA)\n"
-                     "/auto_confirm_on|off — подтверждать сделку после успешной выдачи товара (PRO)\n"
+                     "/auto_confirm_on|off — проверка статуса; автоматические переходы приостановлены (PRO)\n"
                      "/edit_item ID name|price|description ЗНАЧЕНИЕ — изменить одну карточку (PRO)\n"
                      "/bulk_edit ID1,ID2 FIELD VALUE — массовое изменение (ULTRA, до 50 товаров)\n"
                      "/bulk_desc РЕЖИМ ВЫБОР | ТЕКСТ — массово изменить описание (ULTRA)\n"
@@ -1421,7 +1421,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         )
 
     PLAN_BLURBS = (("START", "статистика, список товаров, EXPIRED, уведомления"),
-                   ("PRO", "+ автоответы, Excel, правка карточек, прибыль, автоподтверждение"),
+                   ("PRO", "+ автоответы, Excel, правка карточек, прибыль, проверка статуса сделок"),
                    ("ULTRA", "+ массовое управление, автовыдача, пересоздание, мониторинг цен"))
 
     def status(self, telegram_id: int) -> Reply:
@@ -1713,7 +1713,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         menu = tuple((title, f"profit_{period}") for title, period in
                      (("За 1 день", "day"), ("За 7 дней", "week"), ("За 30 дней", "month")) if period != kind)
         try:
-            self._apply_costs(ctx)
+            # Reporting is not a costing event: only previously saved cost records count.
             report = build_profit_report(ctx.scope, kind, self.repo.clock())
         except Exception as error:  # noqa: BLE001
             log.error("profit_report: %s", type(error).__name__)
@@ -1722,6 +1722,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
 
     @staticmethod
     def _apply_costs(ctx) -> int:
+        """Apply configured costs only during an explicit user-approved cost edit."""
         s = ctx.scope.get_settings()
         return ctx.scope.apply_item_costs(s.get("cost_by_item") or {}, s.get("cost_default"))
 
@@ -1747,7 +1748,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         done = self._apply_costs(ctx)
         ctx.scope.log("cost_default_set", "ok", f"applied={done}")
         return Reply(f"✅ Общая себестоимость {_fmt_money(float(value))} сохранена.\n"
-                     f"Проставлено в продажах: {done}. Новые продажи посчитаются сами. "
+                     f"Проставлено в продажах: {done}. В новых продажах без записанной себестоимости укажите её отдельно. "
                      "Себестоимость, заданная для товара или сделки, важнее общей.")
 
     def profit_sales(self, telegram_id: int) -> Reply:
@@ -1757,7 +1758,6 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
         try:
-            self._apply_costs(ctx)
             rows = ctx.scope.list_recent_confirmed_sales_for_costing(15)
         except Exception as error:  # noqa: BLE001
             log.error("profit_sales: %s", type(error).__name__)
@@ -1861,8 +1861,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             lines.append(f"📦 Автовыдача товара после оплаты: шаблонов {n}")
             menu.append(("📦 Автовыдача: шаблоны", "m:auto:delivery:"))
         if ok(Feature.AUTO_CONFIRM):
-            lines.append(f"✅ Автоподтверждение исходящих сделок: {on(s.get('auto_confirm_enabled'))}")
-            menu.append(("✅ Автоподтверждение вкл/выкл", "m:auto:tg_ac:"))
+            lines.append(f"✅ Проверка статуса сделок: {on(s.get('auto_confirm_enabled'))}. "
+                         "Автоподтверждение приостановлено; завершение заказа вручную в Playerok.")
+            menu.append(("✅ Проверка статуса вкл/выкл", "m:auto:tg_ac:"))
         if ok(Feature.AUTOMATION_REPEAT):
             menu.append(("⏱ Задачи по расписанию", "m:auto:tasks:"))
         if not menu:
@@ -1880,7 +1881,10 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         elif which == "pr":
             reply = await self.paid_reply_toggle(telegram_id, s.get("paid_reply_enabled") is not True)
         elif which == "ac":
-            reply = await self.auto_confirm_toggle(telegram_id, s.get("auto_confirm_enabled") is not True)
+            if ctx.scope.connection_id is None:
+                return Reply("⚠ Выберите подключённый аккаунт Playerok для изменения настройки.")
+            reply = await self.auto_confirm_toggle(telegram_id, s.get("auto_confirm_enabled") is not True,
+                                                   expected_connection_id=ctx.scope.connection_id)
         else:
             return await self.auto_hub(telegram_id)
         note = reply.text if reply.text[:1] in ("🚫", "⚠") else "✅ Готово."
@@ -3199,14 +3203,22 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             log.error("paid_reply_toggle: %s", type(error).__name__)
             return Reply(GENERIC_ERROR)
 
-    async def auto_confirm_toggle(self, telegram_id: int, enabled: bool) -> Reply:
+    async def auto_confirm_toggle(self, telegram_id: int, enabled: bool, *,
+                                  expected_connection_id: int | None = None) -> Reply:
         try:
             ctx = self.perms.authorize(telegram_id, Feature.AUTO_CONFIRM)
+            if ctx.scope.connection_id is None or (expected_connection_id is not None
+                    and ctx.scope.connection_id != expected_connection_id):
+                return Reply("⚠ Выберите нужный аккаунт Playerok и повторите изменение настройки.")
             await self.auto_confirm.set_enabled(ctx, enabled)
             qualifier = "включено" if enabled else "выключено"
-            return Reply(f"✅ Автоподтверждение {qualifier}. Обычные товары с данными входа в карточке Playerok подтверждаются сразу после оплаты. Для KOSell, лицензий сервиса и одноразового склада бот ждёт подтверждённую выдачу; затем переводит PAID → SENT → CONFIRMED.")
+            return Reply(f"✅ Проверка статуса {qualifier}. Автоматическое изменение статуса приостановлено: "
+                         "право на эти переходы и фактическое выполнение нужно подтвердить отдельно. "
+                         "Завершите заказ вручную в Playerok после выполнения; получение подтверждает покупатель.")
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
+        except ValueError:
+            return Reply("⚠ Выберите проверенный подключённый аккаунт Playerok и повторите изменение настройки.")
         except Exception as error:
             log.error("auto_confirm_toggle: %s", type(error).__name__)
             return Reply(GENERIC_ERROR)

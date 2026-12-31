@@ -255,11 +255,12 @@ class TestDelivery(DeliveryBase):
         factory = DFactory()
         mgr = ConnectionManager(self.repo, self.secrets, factory, self.config)
         auto_confirm = AutoConfirm()
-        await auto_confirm.set_enabled(self.perms.authorize(OWNER, Feature.AUTO_CONFIRM), True)
         lm = ListenerManager(self.repo, mgr, self.perms, delivery=self.delivery, auto_confirm=auto_confirm)
         DeliveryClient.deals["w1"] = mk("w1")
         factory.runs["tokO"], factory.runs["tokA"] = [[mk("w1")]], [[mk("w1")]]
         cid_o = await mgr.add_connection_async(self.ctx, "tokO")
+        self.ctx.scope.set_connection_status(cid_o, "active", "acc-tokO")
+        await auto_confirm.set_enabled(self.perms.authorize(OWNER, Feature.AUTO_CONFIRM).for_connection(cid_o), True)
         ctx_a = self.perms.authorize_basic(A)
         cid_a = await mgr.add_connection_async(ctx_a, "tokA")
         await lm.start(ctx_a, cid_a)
@@ -267,7 +268,9 @@ class TestDelivery(DeliveryBase):
         self.assertEqual(DeliveryClient.sent, [])                            # у обычного пользователя выдачи нет
         await lm.start(self.ctx, cid_o)
         self.assertTrue(await until(lambda: len(DeliveryClient.sent) == 1))
-        self.assertTrue(await until(lambda: factory.clients["tokO"].deals["w1"]["status"] == "CONFIRMED"))
+        self.assertTrue(await until(lambda: self.repo.get_delivery("w1")["status"] == "sent"))
+        await asyncio.sleep(0.05)
+        self.assertEqual(factory.clients["tokO"].deals["w1"]["status"], "PAID")
         self.assertEqual(self.repo.get_delivery("w1")["status"], "sent")
         await lm.stop_all()
 

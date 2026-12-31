@@ -14,7 +14,7 @@
 | create_item, create_recreated_item, edit_item, remove_item, publish_item | Ключ, items.create/update/remove/publish | Сигнатуры, локальные ограничения и запрет повтора. Для количественных карточек нет копирования и изменения скалярной цены |
 | free_priority_status, get_promotion_options, purchase_promotion | Ключ, items.priority_statuses/promote | Сигнатуры и запрет повтора покупки. Ни списание, ни публикация не проверены на площадке |
 | list_my_deals, get_deal, list_deal_problem_templates | Ключ, deals.search/get/problem_types и расширенный updatedAt | HTTP для сделок, OUT с userId, first ≤ 24 и after. Резервная история по чатам при 403 может быть неполной |
-| report_deal_problem, mark_deal_sent, confirm_deal, rollback_deal | Ключ, deals.report_problem/update | Сигнатуры и локальные проверки без записи на площадке. Количественная выдача вручную в Playerok, нет автоподтверждения |
+| report_deal_problem, mark_deal_sent, confirm_deal, rollback_deal | Ключ, deals.report_problem/update | Сигнатуры и локальные проверки без записи на площадке. Автоматические переходы PAID/SENT приостановлены до проверки прав; количественная выдача вручную в Playerok |
 | list_chats, list_chats_raw, get_chat, count_unread_chats, mark_chat_read, mark_all_chats_read | Ключ, chats.search/get/messages/mark_read, get_me | HTTP, пропущенный счётчик, проверка ID и нуля, остановка при отказе, защита от повторного курсора |
 | send_message, send_message_with_image | Ключ, chats.send, загрузка перед отправкой | Mini App и ручной ответ бота учитывают isTextingAllowed=false. HTTP-отказ загрузки WebP, нет повтора. Право на реальную отправку неизвестно |
 | run_deal_events | Ключ, listener и WS v2, NEW_DEAL, DEAL_UPDATED, NEW_MESSAGE | Подмена подписки, реальный поиск чата SDK, пропуск своих, системных и неразрешённых событий. Реальная доставка и ответ не проверялись |
@@ -44,3 +44,26 @@ python -m pytest -q tests/test_ports_contract.py tests/test_api_key_sdk.py tests
 [Поиск чата](https://github.com/th1ks/PlayerokAPI/blob/73b684fee0991e2e1479cbd5b718bbdcc5bf3793/PlayerokAPI/updater/chat_lookup.py) ·
 [Удалённая статистика](https://github.com/th1ks/PlayerokAPI/releases/tag/v0.6.0) ·
 [Ограничения проверки сообщений](https://github.com/th1ks/PlayerokAPI/releases/tag/v0.6.1)
+
+### Автоматическое завершение сделок — ограничение до проверки прав (#28)
+
+Согласно [условиям продажи Playerok](https://playerok.com/terms-of-sale) получение
+подтверждает покупатель; гарантия связана с этим подтверждением. В публикации
+[официального канала продавцов от 27.12.2026](https://t.me/s/playerok_merchants)
+действие продавца по завершению заказа связано с его фактическим выполнением.
+Проверено 31.12.2026. Эти источники не подтверждают право автоматизации
+действовать за покупателя; SDK-сигнатура не является таким разрешением. Отдельная
+проверка допустимости автоматической отметки продавца и источника точного
+доказательства выполнения ещё не завершена.
+
+Поэтому `AutoConfirm` временно только проверяет состояние. Он не вызывает
+`mark_deal_sent` или `confirm_deal`: оплата, отсутствие внешнего провайдера,
+текст шаблона, вызов `handle_delivered`, локальные отметки отправки и SENT не
+доказывают ни получение товара покупателем, ни разрешение перехода. PAID/SENT
+нужно сверить вручную в Playerok. При уже наблюдаемом CONFIRMED менеджер может
+синхронизировать фактический статус. Старые настройки, записи выдачи и маркеры
+неизвестного исхода не удаляются. Ручные сценарии покупателя не менялись.
+
+Приёмка: подставные клиенты никогда не получают вызовы изменения статуса,
+включая старые метки выдачи, повторные события и восстановление после рестарта.
+Реальные действия площадки при проверке не выполнялись.
