@@ -23,6 +23,7 @@ from core.connections import SecretStore
 from core.secret_store import SecretStoreError
 from plugins.contracts import ProviderPlugin
 from plugins.registry import registry as provider_registry
+from modules.partner_catalogs import PROVIDERS as PARTNERS, scoped_key
 
 KOSell_BASE_URL = "https://ru.kosell.store/api/v1"
 
@@ -1266,6 +1267,10 @@ class PluginManager:
 
     def list_for_user(self, ctx: UserContext) -> list[dict]:
         connected = {row["plugin_key"]: row for row in ctx.scope.list_plugin_connections()}
+        for provider in PARTNERS:
+            row = connected.get(scoped_key(ctx.scope, provider))
+            if row and row["status"] == "active":
+                connected[provider] = row
         return [{"key": spec.key, "title": spec.title, "description": spec.description,
                  "capabilities": list(spec.capabilities), "connected": spec.public_read_only or spec.key in connected,
                  "status": "public_read_only" if spec.public_read_only else connected.get(spec.key, {}).get("status", "disconnected")}

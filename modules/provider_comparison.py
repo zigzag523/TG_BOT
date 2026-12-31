@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from core.permissions import UserContext
+from modules.partner_catalogs import PROVIDERS as PARTNERS, scoped_key, snapshot
 
 SUPPORTED_GAMES = ("PUBG Mobile", "Mobile Legends", "Free Fire", "Roblox", "Genshin Impact")
 _UNIT_ALIASES = (
@@ -336,6 +337,7 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
     cache_fresh, cache_age_minutes = _catalog_freshness(cache_loaded_at)
     out.append({
         "provider": provider, "game": game, **identity,
+        "platform": str(price_row.get("platform") or price_row.get("platformCode") or "").strip().lower() or None,
         "title": str(title or "")[:180], "price": format(price, "f"), "currency": currency,
         "region": normalize_region(region_text), "delivery": delivery,
         "raw_delivery": str((delivery_value if raw_delivery_value is None else raw_delivery_value) or "")[:80],
@@ -354,7 +356,7 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
 
 
 def _metadata_conflict(left: dict[str, Any], right: dict[str, Any]) -> bool:
-    for field in ("region", "delivery", "variant"):
+    for field in ("region", "delivery", "variant", "platform"):
         a, b = left.get(field), right.get(field)
         if a is not None and b is not None and a != b:
             return True
@@ -374,9 +376,21 @@ def _pair_reasons(left: dict[str, Any], right: dict[str, Any]) -> list[str]:
     return reasons
 
 
+def _same_platform(offers):
+    platforms = {row.get("platform") for row in offers}
+    return len(platforms) == 1 and platforms <= {
+        "mobile", "android", "ios", "pc", "steam", "xbox", "playstation", "switch"
+    }
+
+
 def _group_reasons(offers: list[dict[str, Any]]) -> list[str]:
     """Explain which catalogue attributes prevent a safe price comparison."""
     reasons: list[str] = []
+    if any(row.get("partner") for row in offers):
+        if not _same_platform(offers):
+            reasons.append("платформа не подтверждена у всех поставщиков")
+        if any(row.get("preview") for row in offers):
+            reasons.append("условия или время цены API не подтверждены")
     for field, label in (("region", "регион"), ("delivery", "способ выдачи")):
         values = [offer.get(field) for offer in offers]
         if any(value is None for value in values):
@@ -407,6 +421,9 @@ def _identity_confirmed(offers: list[dict[str, Any]]) -> bool:
     """Require identical, explicit region and fulfilment; Auto/Fast if specified."""
     if len(offers) < 2:
         return False
+    if any(row.get("partner") for row in offers):
+        if not _same_platform(offers) or any(row.get("preview") for row in offers):
+            return False
     for field in ("region", "delivery"):
         values = [offer.get(field) for offer in offers]
         if any(value is None for value in values) or len(set(values)) != 1:
@@ -506,6 +523,17 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
             cluster_providers = {offer["provider"] for offer in cluster}
             if len(cluster_providers) < 2:
                 continue
+            # Incomplete new sources must not suppress an existing confirmed comparison.
+            # They remain visible with prices under unmatched offers.
+            if any(row.get("partner") for row in cluster):
+                eligible = [row for row in cluster if not row.get("preview") and row.get("platform")
+                            and row.get("delivery") and row.get("region") and row.get("stock_known")
+                            and row.get("available") and row.get("cache_fresh") and not row.get("currency_assumed")]
+                legacy = [row for row in cluster if not row.get("partner")]
+                for subset in (eligible, legacy):
+                    if _identity_confirmed(subset) and not _group_reasons(subset):
+                        cluster = subset
+                        break
             sku_has_pair = True
             reasons = _group_reasons(cluster)
             identity_confirmed = _identity_confirmed(cluster)
@@ -539,6 +567,43 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
                                 Decimal(row["quantity"]) if row.get("quantity") else Decimal("0"),
                                 row["nominal"].casefold(), tuple(offer["provider"] for offer in row["offers"])))
     return pairs, single_source_groups, incompatible_pairs
+
+
+def _partner_offers(candidates, diag, provider, cache, game):
+    payload = cache.get("payload", {})
+    if payload.get("game") != game:
+        return
+    for row in payload.get("rows", []):
+        if normalize_game(row["game"]) != game:
+            continue
+        diag["raw_offers"] += 1
+        # Keep unknown delivery unknown, even when category text looks like a code.
+        before = len(candidates)
+        _candidate(candidates, diag, provider=provider, game_value=game, title=row["title"],
+                   price_row=row, default_currency=None, region_text=row["region"],
+                   delivery_value=row["delivery"], source_id=row["source_id"],
+                   cache_loaded_at=cache.get("last_success_at"))
+        if len(candidates) == before:
+            continue
+        offer = candidates[-1]
+        observed = row.get("observed")
+        expires = row.get("expires")
+        preview = (row.get("preview") or cache.get("sync_status") != "ok"
+                   or row["game"].casefold() != game.casefold()
+                   or not re.fullmatch(r"[1-9][0-9]*\s*(?:uc|diamonds?|robux|genesis crystals?|usd)",
+                                       row["title"], re.I)
+                   or row["region"].upper() not in {"GLOBAL", "EUROPE", "TURKEY", "USA", "RUSSIA",
+                                                    "CIS", "ASIA", "MENA", "TR", "US", "RU"})
+        if provider in ("GamesDrop", "SHOP2TOPUP"):
+            try:
+                now = datetime.now(timezone.utc)
+                age = (now - datetime.fromisoformat(observed)).total_seconds()
+                if not 0 <= age <= 1800 or (expires and datetime.fromisoformat(expires) <= now):
+                    preview = True
+            except (TypeError, ValueError, OverflowError):
+                preview = True
+        offer.update(partner=True, preview=bool(preview), category=row["game"],
+                     updated_at=observed or "", expires_at=expires or "")
 
 
 def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
@@ -901,9 +966,17 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                    currency_assumed=currency_assumed,
                    cache_loaded_at=cached.get("last_success_at"))
 
+    for key, name in PARTNERS.items():
+        provider_cache_keys[name] = scoped_key(ctx.scope, key)
+        diagnostics[name] = {field: 0 for field in diagnostic_fields}
+
     for provider, cache_key in provider_cache_keys.items():
-        cache = ctx.scope.get_provider_catalog_cache(cache_key) or {}
-        connection = ctx.scope.get_plugin_connection(cache_key) if cache_key != "g2bulk_public" else None
+        if provider in PARTNERS.values():
+            connection, cache = snapshot(ctx.scope, cache_key)
+            _partner_offers(candidates, diagnostics[provider], provider, cache, selected_game)
+        else:
+            cache = ctx.scope.get_provider_catalog_cache(cache_key) or {}
+            connection = ctx.scope.get_plugin_connection(cache_key) if cache_key != "g2bulk_public" else None
         stats[provider] = {
             **diagnostics[provider],
             "loaded": bool(cache.get("last_success_at")),
@@ -928,8 +1001,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         stats[provider]["recognized_nominals"] = [row["nominal"] for row in provider_rows[:12]]
         unpaired = [row for row in provider_rows if (provider, row["source_id"]) not in paired_sources]
         stats[provider]["unpaired_candidates"] = len(unpaired)
-        unmatched[provider] = [{"title": row["title"], "nominal": row["nominal"],
-                                "reason": "Нет подтверждённого товара того же типа/номинала у второго поставщика.",
+        unmatched[provider] = [{"price": row["price"], "currency": row["currency"], "title": row["title"], "nominal": row["nominal"],
+                                "reason": "Нет подтверждённой пары или не проверены условия цены.",
                                 "region": row["region"], "delivery": row["delivery"]}
                                for row in unpaired[:8]]
 
@@ -945,6 +1018,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         "excluded_reason": "Аренда по времени не сравнивается с UC/кристаллами/кодами. Для неё нужен отдельный раздел сравнения аренды.",
     }
     return {
+        "partners": PARTNERS, "shop": str(ctx.scope.connection_id or 0),
         "game": selected_game, "groups": groups, "stats": stats, "unmatched": unmatched,
         "candidate_count": len(selected_candidates), "matched_groups": len(groups),
         "unique_skus_with_pairs": len({row["product_key"] for row in groups}),
