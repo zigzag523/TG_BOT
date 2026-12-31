@@ -19,7 +19,7 @@ globalThis.window={Telegram:{WebApp:{initData:"fixture",ready(){},expand(){}}},l
   matchMedia:()=>({matches:mobile}),setTimeout,clearTimeout};
 const core=await import("../../bot/miniapp/static/js/core.js?v=202");
 const {loadChatInbox,openChat}=await import("../../bot/miniapp/static/js/screens/crm.js?v=203");
-const {syncExpiryField,loadDelivery}=await import("../../bot/miniapp/static/js/screens/delivery.js?v=203");
+const {syncExpiryField,loadDelivery}=await import("../../bot/miniapp/static/js/screens/delivery.js?v=204");
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const reset=()=>{nodes.clear();calls=[];moves=[];chatButtons=[];mobile=true;core.state.selectedChat="";core.state.chats=[];};
 const response=data=>({ok:true,status:200,json:async()=>data});
