@@ -616,7 +616,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
             return {"success": True, "secret": "must-not-leak"}
 
         started = manager.start(777, "relist", runner)
-        manager.start(888, "recreate", runner)
+        manager.start(888, "analytics", runner)
         rows = manager.recent_for_user(777)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["job_id"], started["job_id"])
@@ -1499,7 +1499,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         first = manager.start(777, "relist", runner)
         second = manager.start(777, "bulk", runner)
         with self.assertRaises(MiniAppJobLimitError):
-            manager.start(777, "recreate", runner)
+            manager.start(777, "analytics", runner)
         third = manager.start(888, "relist", runner)
         with self.assertRaises(MiniAppJobLimitError):
             manager.start(999, "relist", runner)
@@ -1509,6 +1509,29 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager.get(777, first["job_id"])["status"], "succeeded")
         self.assertEqual(manager.get(777, second["job_id"])["status"], "succeeded")
         self.assertEqual(manager.get(888, third["job_id"])["status"], "succeeded")
+        await manager.close()
+
+    async def test_job_manager_rejects_remote_listing_before_capacity_or_runner(self):
+        from core.listing_safety import ListingPolicyError
+        from core.permissions import Feature
+        manager = MiniAppJobManager(max_active_per_user=1, max_active_global=1)
+        calls = []
+        async def runner():
+            calls.append("runner")
+            return {"success": True}
+        for action, features in (("recreate", Feature.RECREATE_ITEMS.value),
+                                 ("excel_listing", None),
+                                 ("excel_listing", Feature.EXCEL_IMPORT_LISTING.value),
+                                 ("excel_listing", Feature.EDIT_ITEMS.value + "," + Feature.RECREATE_ITEMS.value)):
+            with self.assertRaises(ListingPolicyError):
+                manager.start(777, action, runner, required_features=features)
+        self.assertEqual(manager.recent_for_user(777), [])
+        self.assertEqual(calls, [])
+        # Explicit edit scope is independent; the synthetic job runs once.
+        job = manager.start(777, "excel_listing", runner, required_features=Feature.EDIT_ITEMS.value)
+        await asyncio.sleep(0.02)
+        self.assertEqual(manager.get(777, job["job_id"])["status"], "succeeded")
+        self.assertEqual(calls, ["runner"])
         await manager.close()
 
     async def test_job_manager_prunes_old_history_and_idempotency_together(self):
