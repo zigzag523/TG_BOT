@@ -49,7 +49,7 @@ globalThis.window = {
   matchMedia: () => ({ matches: true }), setTimeout, clearTimeout,
 };
 const studio = await import("../../bot/miniapp/static/js/studio.js?v=147");
-const home = await import("../../bot/miniapp/static/js/screens/home.js?v=148");
+const home = await import("../../bot/miniapp/static/js/screens/home.js?v=149");
 const core = await import("../../bot/miniapp/static/js/core.js?v=144");
 
 test("theme toggles locally and updates Telegram chrome; no secret state", () => {
@@ -253,4 +253,16 @@ test("coverage labels old and incomplete metadata without exposing payloads", ()
   assert.match(html, /Лимит запросов/);
   assert.doesNotMatch(html, /<script>|constructor/);
   assert.equal(home.renderDataCoverage([]), "");
+});
+
+test("data coverage works on WebViews without Object.hasOwn", () => {
+  const original = Object.hasOwn;
+  try {
+    Object.hasOwn = undefined;
+    const html = home.renderDataCoverage([{domain:"catalog", status:"unknown", basis:"last_full_catalog_scan"}]);
+    assert.match(html,/Полнота не подтверждена/);
+    assert.equal(home.renderDataCoverage([{domain:"constructor", status:"fresh"}]),"");
+  } finally {
+    Object.hasOwn = original;
+  }
 });

@@ -85,12 +85,12 @@ export function renderDataCoverage(rows) {
   const statuses = { fresh: "Недавний обход", stale: "Данные могут устареть", partial: "Частичные данные", blocked: "Обновление недоступно", unknown: "Полнота не подтверждена", never: "Нет сохранённой отметки" };
   const bases = { history_scan: "История сделок", last_full_catalog_scan: "Последний полный обход", first_wallet_page: "Только первая страница", last_review_scan: "История отзывов", buyer_enrichment_attempt: "Ограниченная проверка профилей" };
   const errors = { auth: "Нужна повторная авторизация", forbidden: "Доступ отклонён", rate_limited: "Лимит запросов", transient: "Временная ошибка", disabled: "Аккаунт отключён", not_connected: "Нет подключения", connection: "Ошибка подключения", unknown: "Причина не подтверждена" };
-  const valid = rows.filter(row => row && Object.hasOwn(domains, row.domain) && Object.hasOwn(statuses, row.status));
+  const valid = rows.filter(row => row && Object.prototype.hasOwnProperty.call(domains, row.domain) && Object.prototype.hasOwnProperty.call(statuses, row.status));
   if (!valid.length) return "";
   return `<details class="panel studio-other-actions"><summary class="section-title">Актуальность данных</summary><div class="event-feed">${valid.map(row => {
     const time = row.last_success ? ` · ${timestamp(row.last_success)}` : row.last_attempt ? ` · попытка ${timestamp(row.last_attempt)}` : "";
-    const detail = Object.hasOwn(bases, row.basis) ? bases[row.basis] : "";
-    const reason = Object.hasOwn(errors, row.error) ? ` · ${errors[row.error]}` : "";
+    const detail = Object.prototype.hasOwnProperty.call(bases, row.basis) ? bases[row.basis] : "";
+    const reason = Object.prototype.hasOwnProperty.call(errors, row.error) ? ` · ${errors[row.error]}` : "";
     return renderEvent({ tone: row.status === "blocked" ? "danger" : row.status === "fresh" ? "info" : "warn", title: `${domains[row.domain]} · ${statuses[row.status]}`, meta: `${detail}${time}${reason}` });
   }).join("")}</div><div class="section-note">Отметки отражают сохранённые наблюдения, а не текущее состояние Playerok.</div></details>`;
 }
