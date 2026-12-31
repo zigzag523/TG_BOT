@@ -684,7 +684,7 @@ test("GamesDrop KZT and EUR use distinct explicit rates, never USD parity", asyn
 
 
 test("supplier tabs switch panels without re-rendering or refreshing stored credentials", async () => {
-  const { selectSupplierTab } = await import("../../bot/miniapp/static/js/screens/plugins.js?v=231");
+  const { selectSupplierTab } = await import("../../bot/miniapp/static/js/screens/plugins.js?v=232");
   const partnerHost=byId("supplier-partner-controls");
   partnerHost.innerHTML="provider form draft";
   const compare=byId("provider-comparison-panel"), manage=byId("supplier-management");
