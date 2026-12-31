@@ -38,7 +38,7 @@ function createSession(panel, data, redraw, reload) {
   const session = { data, item: null, links: [], request: 0 };
   panel.innerHTML = `<details><summary>Моя карточка · оценка маржи</summary>
     <p class="muted">Найдите товар в локальном каталоге. При выборе проверим владельца и цену в Playerok.
-    Привязки сохраняются на этом устройстве. Общий рейтинг ниже относится ко всему каталогу.</p>
+    Привязки сохраняются на этом устройстве.</p>
     <div class="toolbar"><input class="field" maxlength="128" placeholder="Название или ID карточки">
     <button class="btn btn-quiet" data-search>Найти мои товары</button></div>
     <div data-results></div><div role="status"></div><div data-estimate></div></details>`;
@@ -105,6 +105,26 @@ function createSession(panel, data, redraw, reload) {
   return session;
 }
 
+function rulePreview(item, selected) {
+  const candidates = selected.map(entry => {
+    if (!entry) return "<li>Связанный товар недоступен. Проверьте привязку.</li>";
+    const { offer, pair } = entry;
+    const delivery = { direct_topup: "Прямое пополнение", login_topup: "По логину",
+      redeem_code: "Код активации", gift_card_code: "Подарочная карта" };
+    const kind = { currency: "Игровая валюта", gift_card: "Подарочная карта", pass: "Подписка" };
+    return `<li>${esc([pair.game, kind[offer.product_type] || offer.product_type, offer.title,
+      offer.quantity + " " + offer.unit, offer.region, offer.platform || "Уточните платформу",
+      delivery[offer.delivery] || offer.delivery, offer.variant].filter(Boolean).join(" · "))}
+      <br>${esc(offer.provider)} · SKU ${esc(offer.source_id)}</li>`;
+  }).join("");
+  return `<details class="comparison-diagnostics"><summary>Автозакупка · недоступна</summary>
+    <p>Карточка Playerok · ${esc(item.item_id)}. Привязки ниже используются только для оценки маржи.</p>
+    ${candidates ? `<ul>${candidates}</ul>` : "<p>Сначала сопоставьте карточку с точным товаром.</p>"}
+    <p>Для правила потребуются подтверждённые условия, разрешённый поставщик и SKU, лимит цены и отдельное включение для этой карточки. Источник по умолчанию — общий, личный только по явному выбору.</p>
+    <p>Закупка возможна только после проверки оплаты связанной сделки. Правило не создано.</p>
+  </details>`;
+}
+
 export function renderItemPanel(data, pairs, redraw, reload, now) {
   const panel = document.getElementById("supplier-item-panel");
   if (!panel) return Infinity;
@@ -148,6 +168,7 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
         offer.delivery, offer.variant, offer.price + " " + offer.currency, pair.standalone ? "Нет сравнимого аналога" : ""].filter(Boolean).join(" · "))}</option>`).join("")}
       </select><button class="btn" data-link>Подтверждаю совпадение и привязываю</button>`
       : !links.length ? '<div class="muted">Нужны свежая карточка, подтверждённый SKU с ID и действующие курсы.</div>' : ""}
+    ${rulePreview(item, selected)}
     ${selected.map((entry, i) => {
       const offer = entry?.offer;
       const estimate = compatible && entry?.pair.confirmed && active(offer)
