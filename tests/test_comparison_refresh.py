@@ -117,11 +117,16 @@ class ComparisonRefresh(Base):
         manager = service.plugin_manager = PluginManager(self.repo, Mock())
         scope = service._plugin_ctx(OWNER).scope
         scope.save_plugin_connection("yupay_reseller", "b" * 32)
+        scope.save_plugin_connection(scoped_key(scope, "reloadly"), "c" * 32)
         manager.yupay_catalog = AsyncMock(return_value={"brands": []})
         manager.g2bulk_catalog = AsyncMock(return_value={"products": []})
-        result = asyncio.run(service.miniapp_refresh_prices(OWNER, {"shop": str(shop), "game": "Steam"}))
+        with patch("modules.comparison_refresh.manage_catalog", new_callable=AsyncMock) as partner:
+            result = asyncio.run(service.miniapp_refresh_prices(OWNER, {"shop": str(shop), "game": "Steam"}))
+            self.assertEqual(partner.await_args.args[2:], ("reloadly", "Steam", "refresh"))
+            self.assertEqual(partner.await_count, 1)
         states = {row["provider"]: row["status"] for row in result["results"]}
         self.assertEqual(states["YuPay"], "updated")
         self.assertEqual(states["G2Bulk"], "updated")
         self.assertEqual(states["FoxReload"], "unsupported")
+        self.assertEqual(states["Reloadly"], "updated")
         manager.yupay_catalog.assert_awaited_once()

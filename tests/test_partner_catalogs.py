@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -10,7 +11,7 @@ import httpx
 
 from bot.services.plugin_ops import PluginOpsMixin
 from modules.comparison_refresh import _source
-from modules.partner_catalogs import _cache_key, _row, scoped_key, snapshot
+from modules.partner_catalogs import _cache_key, _row, manage_catalog, scoped_key, snapshot
 from modules.provider_comparison import compare_cached_provider_catalogs
 from tests.base import Base, OWNER
 
@@ -375,3 +376,50 @@ class PartnerCatalogTests(Base):
         ])
         self.assertEqual((card["title"], card["region"], card["delivery"]), ("10 GBP", "GB", "gift_card_code"))
         self.assertEqual((card["price"], card["currency"]), ("17500", "NGN"))
+
+    def test_reloadly_steam_wallet_is_reference_only(self):
+        self.game = "Steam"
+        item = {"denominationType": "FIXED", "productId": 42, "productName": "Steam Wallet US",
+                "global": False, "country": {"isoName": "US"}, "status": "ACTIVE",
+                "recipientCurrencyCode": "USD", "senderCurrencyCode": "EUR", "senderFee": 0.3,
+                "fixedRecipientDenominations": [10], "fixedRecipientToSenderDenominationsMap": [{"10.00": 9.4}]}
+        calls, _, card = self.exercise("reloadly", "Reloadly", [
+            {"access_token": "mock-access"},
+            [dict(item, productId=41, productName="Steam Game Key"), item],
+        ])
+        self.assertIn("productName=Steam", calls[1][1])
+        self.assertEqual((card["title"], card["region"], card["price"], card["currency"]),
+                         ("10 USD", "US", "9.4", "EUR"))
+        self.assertFalse(card["stock_known"])
+        self.assertEqual(card["product_type"], "gift_card")
+        ctx = self.service._plugin_ctx(OWNER)
+        operator = replace(ctx, team_role="operator")
+        self.assertFalse(compare_cached_provider_catalogs(operator, self.game)["partners"])
+        with self.assertRaisesRegex(ValueError, "Недопустимая"):
+            asyncio.run(manage_catalog(operator, self.service.plugin_manager.secrets,
+                                      "reloadly", self.game, "refresh"))
+
+    def test_reloadly_psn_aliases_deduplicate_and_exclude_subscription(self):
+        self.game = "PSN"
+        item = {"denominationType": "FIXED", "productId": 42, "productName": "PlayStation Store UK",
+                "global": False, "country": {"isoName": "GB"}, "status": "ACTIVE",
+                "recipientCurrencyCode": "GBP", "senderCurrencyCode": "USD",
+                "fixedRecipientDenominations": [10], "fixedRecipientToSenderDenominationsMap": [{"10.00": 12.8}]}
+        calls, _, card = self.exercise("reloadly", "Reloadly", [
+            {"access_token": "mock-access"},
+            [dict(item, productId=41, productName="PlayStation Plus"), item],
+            {"content": [item]},
+        ])
+        self.assertIn("productName=PSN", calls[1][1])
+        self.assertIn("productName=PlayStation", calls[2][1])
+        self.assertEqual((card["title"], card["region"], card["price"], card["currency"]),
+                         ("10 GBP", "GB", "12.8", "USD"))
+
+    def test_reloadly_global_voucher_cannot_become_us_offer(self):
+        self.game = "Steam"
+        item = {"denominationType": "FIXED", "productId": 42, "productName": "Steam Wallet US",
+                "global": True, "country": {"isoName": "US"}, "status": "ACTIVE",
+                "recipientCurrencyCode": "USD", "senderCurrencyCode": "USD",
+                "fixedRecipientDenominations": [10], "fixedRecipientToSenderDenominationsMap": [{"10.00": 9.8}]}
+        _, _, card = self.exercise("reloadly", "Reloadly", [{"access_token": "mock-access"}, [item]])
+        self.assertIsNone(card["region"])
