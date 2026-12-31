@@ -12,22 +12,23 @@ export function renderCompetitors() {
     return;
   }
   view.innerHTML = `${pageHeader("Мониторинг рынка", "Конкуренты", "Свяжите публичную карточку конкурента со своим товаром. Получайте рекомендации по цене с защитой минимальной прибыли.")}
-    <section class="panel competitor-compact"><div class="section-title">Связать один товар</div>
+    <div class="section-head"><div class="section-title">Наблюдения и правила</div><button id="competitor-refresh" class="btn btn-quiet">Обновить</button></div>
+    <div id="competitor-peer-prices"></div>
+    <div id="competitor-watch-list"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем публичные цены</div></section></div>
+    <section class="panel section-spaced"><div class="section-title">Рекомендации цены</div><p class="muted">Только рекомендации. Применение требует отдельного нажатия и проходит через защищённую очередь изменения цены.</p><div id="competitor-recommendations"><div class="loader"></div></div></section>
+    <details class="panel competitor-compact studio-card-details" id="competitor-link-setup"><summary class="section-title">Связать свой товар с конкурентом</summary>
       <div class="field-row"><input class="field" data-own-search="single" maxlength="100" placeholder="Название моего товара">
         <button class="btn btn-quiet" data-search-own-item="single">Найти</button></div>
       <div class="muted" data-own-search-result="single"></div>
       <select class="field" data-own-item="single"><option value="">Выберите свой товар</option></select>
       <input id="link-ref" class="field" maxlength="500" placeholder="ID или ссылка на товар конкурента">
       <button class="btn" id="link-preview">Проверить пару</button><div id="link-result"></div>
-    </section>
-    <section class="panel competitor-compact"><div class="section-title">Добавить публичную карточку</div><p class="muted">Укажите ссылку Playerok. Система проверит только публичную карточку и сохранит её текущую цену.</p>
+    </details>
+    <details class="panel competitor-compact studio-card-details" id="competitor-watch-setup"><summary class="section-title">Добавить публичную карточку</summary><p class="muted">Укажите ссылку Playerok. Система проверит только публичную карточку и сохранит её текущую цену.</p>
       <input id="competitor-url" class="field" maxlength="500" placeholder="https://playerok.com/products/..." aria-label="Ссылка конкурента">
       <div class="field-row competitor-threshold" style="margin-top:9px"><label class="field-label" for="competitor-threshold">Порог уведомления, %</label><input id="competitor-threshold" class="field" type="number" min="1" max="50" value="5"></div>
-      <button id="competitor-add" class="btn" style="width:100%;margin-top:9px">Добавить наблюдение</button></section>
-    <div class="section-head"><div class="section-title">Наблюдения и правила</div><button id="competitor-refresh" class="btn btn-quiet">Обновить</button></div>
-    <div id="competitor-peer-prices"></div>
-    <div id="competitor-watch-list"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем публичные цены</div></section></div>
-    <section class="panel section-spaced"><div class="section-title">Рекомендации цены</div><p class="muted">Только рекомендации. Применение требует отдельного нажатия и проходит через защищённую очередь изменения цены.</p><div id="competitor-recommendations"><div class="loader"></div></div></section>`;
+      <button id="competitor-add" class="btn" style="width:100%;margin-top:9px">Добавить наблюдение</button></details>
+`;
   document.querySelector('[data-search-own-item="single"]').addEventListener("click", () => searchCompetitorOwnItems("single"));
   document.getElementById("link-preview").addEventListener("click", previewSingleLink);
   document.getElementById("competitor-add").addEventListener("click", addCompetitorWatch);
@@ -49,6 +50,14 @@ export async function loadCompetitors() {
     if (!current()) return;
     const canAutoReprice = (state.bootstrap.dashboard.features || []).includes("edit_items");
     const rows = data.items || [];
+    const setup = document.getElementById("competitor-watch-setup");
+    if (setup && Array.isArray(data.items)) {
+      if (rows.length) delete setup.dataset.emptyAutoOpened;
+      else if (!setup.dataset.emptyAutoOpened) {
+        setup.open = true;
+        setup.dataset.emptyAutoOpened = "1";
+      }
+    }
     const activeConnection = state.bootstrap?.dashboard?.connections?.find(row=>row.active)?.id;
     if (activeConnection != null && data.comparison_connection_id === activeConnection) bindPeerPrices(data, peerBox);
     list.innerHTML = rows.length ? rows.map((item) => {
@@ -58,8 +67,9 @@ export async function loadCompetitors() {
         <div class="delivery-template-head"><div><div class="delivery-template-title">${esc(item.label || item.item_id)}</div><div class="muted">${esc(item.item_id)}</div></div><span class="tag ${item.enabled ? "good" : "warn"}">${item.enabled ? "Работает" : "На паузе"}</span></div>
         <div class="kpi-grid">${metric("Текущая цена", money(item.last_price))}${metric("Базовая цена", money(item.baseline_price))}</div>
         <div class="muted">Последняя проверка: ${esc(timestamp(item.last_checked_at))} · порог ${number(item.threshold_percent)}%</div>
-        <div class="section-note" style="margin-top:10px">История изменений цены</div><div class="price-history-points">${points || "Истории изменений пока нет."}</div>
-        <div class="section-title" style="margin-top:14px">${rule ? "Связанный товар и стратегия" : "Связать со своим товаром"}</div>
+        <details class="studio-card-details"><summary>История изменений цены</summary><div class="price-history-points">${points || "Истории изменений пока нет."}</div></details>
+        ${rule ? `<div class="metric-row"><span class="metric-name">Связанный товар</span><strong>${esc(rule.own_item_name || rule.own_item_id || "—")}</strong></div><div class="muted">Автоснижение: ${rule.auto_apply ? "включено" : "выключено"}</div>` : '<div class="muted">Свой товар ещё не привязан.</div>'}
+        <details class="studio-card-details"><summary>${rule ? "Настроить связанную карточку и стратегию" : "Связать со своим товаром"}</summary>
         <div class="automation-form-grid competitor-grid">
           <div class="field-row competitor-wide"><input class="field" data-own-search="${item.id}" maxlength="100" placeholder="Название моего товара"><button class="btn btn-quiet" type="button" data-search-own-item="${item.id}">Найти</button></div>
           <select class="field select-field competitor-wide" data-own-item="${item.id}" aria-label="Мой товар"><option value="${esc(rule?.own_item_id || "")}">${esc(rule ? (rule.own_item_name || `Связанный товар · ${rule.own_item_id}`) : "Сначала найдите свой товар")}</option></select>
@@ -76,9 +86,10 @@ export async function loadCompetitors() {
         <label class="field-label" for="auto-daily-drop-${item.id}">За 24 ч, %<input id="auto-daily-drop-${item.id}" class="field" data-max-daily-drop="${item.id}" type="number" min="1" max="25" value="${Number(rule?.max_daily_drop_percent ?? 10)}" ${canAutoReprice ? "" : "disabled"}></label>
         <label class="field-label competitor-wide" for="auto-cooldown-${item.id}">Пауза, мин (15–1440)<input id="auto-cooldown-${item.id}" class="field" data-cooldown="${item.id}" type="number" min="15" max="1440" value="${Number(rule?.cooldown_minutes ?? 60)}" ${canAutoReprice ? "" : "disabled"}></label></div>
         <div class="muted">По умолчанию выключено. Бот ограничивает снижение за шаг и за скользящие 24 часа, выдерживает паузу между изменениями, не пересекает защитный минимум и пропускает карточки с продажей за последние 24 часа. Изменение проходит через очередь; автоматического повышения нет.</div></details>
-        <div class="delivery-template-actions"><button class="btn" data-save-competitor-rule="${item.id}">Сохранить стратегию</button><button class="btn btn-quiet" data-toggle-competitor="${item.id}" data-enabled="${item.enabled ? "1" : "0"}">${item.enabled ? "Пауза" : "Включить"}</button><button class="btn btn-danger" data-remove-competitor="${item.id}">Удалить наблюдение</button>${rule ? `<button class="btn btn-quiet" data-remove-competitor-rule="${item.id}">Отвязать товар</button>` : ""}</div>
+        <div class="delivery-template-actions"><button class="btn" data-save-competitor-rule="${item.id}">Сохранить стратегию</button>${rule ? `<button class="btn btn-quiet" data-remove-competitor-rule="${item.id}">Отвязать товар</button>` : ""}</div></details>
+        <div class="delivery-template-actions"><button class="btn btn-quiet" data-toggle-competitor="${item.id}" data-enabled="${item.enabled ? "1" : "0"}">${item.enabled ? "Пауза" : "Включить"}</button><button class="btn btn-danger" data-remove-competitor="${item.id}">Удалить наблюдение</button></div>
       </article>`;
-    }).join("") : `<section class="panel"><div class="empty-state">Пока нет наблюдений. Добавьте публичную карточку конкурента выше.</div></section>`;
+    }).join("") : `<section class="panel"><div class="empty-state">Пока нет наблюдений. Добавьте публичную карточку конкурента в форме ниже.</div></section>`;
     list.querySelectorAll("[data-save-competitor-rule]").forEach((button) => button.addEventListener("click", () => saveCompetitorRule(button.dataset.saveCompetitorRule)));
     list.querySelectorAll("[data-search-own-item]").forEach((button) => button.addEventListener("click", () => searchCompetitorOwnItems(button.dataset.searchOwnItem)));
     list.querySelectorAll("[data-toggle-competitor]").forEach((button) => button.addEventListener("click", async () => {
