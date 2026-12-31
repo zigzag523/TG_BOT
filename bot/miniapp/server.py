@@ -1191,6 +1191,13 @@ def create_app(config: Config, service) -> web.Application:
         body = await json_body(request)
         return web.json_response(await service.miniapp_premium_estimate(current.telegram_id, body))
 
+    async def observed_deal_worklist(request: web.Request) -> web.Response:
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_connection_id")
+        current = identity(request)
+        return web.json_response(await service.miniapp_observed_deal_worklist(
+            current.telegram_id, int(request.query["connection_id"])))
+
     async def deal_deadlines(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(await service.miniapp_deal_deadlines(current.telegram_id))
@@ -2539,6 +2546,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/compliance/review", compliance_review)
     app.router.add_post("/api/premium/estimate", premium_estimate)
     app.router.add_get("/api/seller-tools/deadlines", deal_deadlines)
+    app.router.add_get("/api/seller-tools/worklist", observed_deal_worklist)
     app.router.add_get("/api/seller-tools/heatmap", sales_heatmap)
     app.router.add_post("/api/items/promotion/bulk/preview", bulk_promotion_preview)
     app.router.add_post("/api/items/promotion/bulk/confirm", bulk_promotion_confirm)
