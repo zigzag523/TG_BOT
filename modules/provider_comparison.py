@@ -624,6 +624,29 @@ def _g2bulk_topup_id(code, name):
     return "topup:" + hashlib.sha256(route.encode()).hexdigest()
 
 
+def _g2bulk_comparison_routes(offers):
+    """Select a peer per equivalent route set without removing catalog rows."""
+    best = {}
+    for row in offers:
+        if not _g2bulk_topup(row) or not row.get("topup_info"):
+            yield row
+            continue
+        if (not row.get("region") or row.get("delivery") != "direct_topup"
+                or not row.get("currency") or row.get("currency_assumed")
+                or row.get("preview") or row.get("cache_fresh") is not True
+                or not row.get("stock_known") or not row.get("available")):
+            yield row
+            continue
+        info = row["topup_info"]
+        key = (row["region"], row["delivery"], row.get("variant"), row.get("platform"),
+               row["currency"], tuple(sorted(info["fields"])), info["notes"])
+        current = best.get(key)
+        if current is None or (Decimal(row["price"]), row["source_id"]) < (
+                Decimal(current["price"]), current["source_id"]):
+            best[key] = row
+    yield from best.values()
+
+
 def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, int]:
     """Build one comparison row per compatible SKU cluster, supporting 2+ providers.
 
@@ -649,7 +672,7 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
             continue
 
         clusters: list[list[dict[str, Any]]] = []
-        ordered = sorted(offers, key=lambda row: (
+        ordered = sorted(_g2bulk_comparison_routes(offers), key=lambda row: (
             -_metadata_specificity(row), row["provider"], row["region"] or "",
             row["delivery"] or "", row["variant"] or "", row["title"],
             row.get("source_id", "") if _g2bulk_topup(row) else "",

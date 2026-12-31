@@ -57,6 +57,38 @@ class G2BulkRoutes(Base):
             if region == "EU":
                 self.assertEqual([r["catalog_id"] for r in remaining], ["pubg-b"])
 
+    def test_best_equivalent_route_with_peer_before_or_after_g2bulk(self):
+        self.peer()
+        for peer in ("ReSellCodes", "FoxReload"):
+            if peer == "FoxReload":
+                self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {})
+                self.ctx.scope.save_provider_catalog_cache("foxreload_rest", {
+                    "categories_by_game": {"PUBG Mobile": {"categories": [
+                        dict(id="fox", game="PUBG Mobile", name="PUBG Mobile Global Auto")]}},
+                    "products_by_category": {"fox": {"data": dict(game="PUBG Mobile", currency="USD",
+                        category=dict(id="fox", name="PUBG Mobile Global Auto"),
+                        products=[dict(id="uc", name="PUBG Mobile 60 UC", price="0.95",
+                                       currency="USD", quantity=3, deliveryType="direct_topup")])}}})
+            for cheap, costly in (("pubg-a", "pubg-b"), ("pubg-b", "pubg-a")):
+                a, b = self.game(cheap, amount="0.72"), self.game(costly)
+                for games in ((a, b), (b, a)):
+                    result = self.compare(*games)
+                    group, = result["groups"]
+                    self.assertTrue(group["confirmed"])
+                    chosen, = [row for row in group["offers"] if row["provider"] == "G2Bulk"]
+                    self.assertEqual((chosen["catalog_id"], chosen["price"]), (cheap, "0.72"))
+                    other, = result["unmatched"]["G2Bulk"]
+                    self.assertEqual((other["catalog_id"], other["price"]), (costly, "0.85"))
+                    self.assertIn(costly, [row["catalog_id"] for row in result["standalone_offers"]])
+
+    def test_different_requirements_do_not_resolve_an_ambiguous_pair_by_price(self):
+        self.peer()
+        a, b = self.game("pubg-a"), self.game("pubg-b", amount="0.72")
+        b["topup_info"]["fields"].append("serverid")
+        result = self.compare(a, b)
+        self.assertFalse(result["groups"])
+        self.assertEqual(len(result["unmatched"]["G2Bulk"]), 2)
+
     def test_full_name_and_duplicate_or_missing_routes(self):
         game = self.game("pubg")
         item = game["catalogues"][0]
