@@ -79,11 +79,15 @@ class BaseAnalytics(Base, unittest.IsolatedAsyncioTestCase):
 
 class AnalyticsCacheFreshnessTests(BaseAnalytics):
     async def test_partial_conversion_uses_only_matching_pairs(self):
-        self.client.items = [{"id": "a"}, {"id": "b", "views_counter": 600},
-                             {"id": "c", "deals_counter": 99}]
+        # The owned-item detail read accepts exact UUIDs, not arbitrary slugs.
+        a, b, c = ("00000000-0000-4000-8000-000000000001",
+                   "00000000-0000-4000-8000-000000000002",
+                   "00000000-0000-4000-8000-000000000003")
+        self.client.items = [{"id": a}, {"id": b, "views_counter": 600},
+                             {"id": c, "deals_counter": 99}]
 
         async def detail(key):
-            return {"id": "a", "views_counter": 400, "deals_counter": 1}
+            return {"id": a, "views_counter": 400, "deals_counter": 1}
 
         self.client.get_item = detail
         result = await self.svc.miniapp_analytics(A)
