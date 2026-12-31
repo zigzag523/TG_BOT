@@ -1,4 +1,5 @@
 /** Explicit, device-local links. Only opaque versioned references are persisted. */
+import { supplierRouteLabel } from "./supplier_route_label.js?v=258";
 import { priceChangeLabel } from "./supplier_price_history.js?v=221";
 import { api, esc, state } from "../core.js?v=202";
 
@@ -112,10 +113,11 @@ function rulePreview(item, selected) {
     const delivery = { direct_topup: "Прямое пополнение", login_topup: "По логину",
       redeem_code: "Код активации", gift_card_code: "Подарочная карта" };
     const kind = { currency: "Игровая валюта", gift_card: "Подарочная карта", pass: "Подписка" };
+    const route = supplierRouteLabel(offer, "SKU ");
     return `<li>${esc([pair.game, kind[offer.product_type] || offer.product_type, offer.title,
       offer.quantity + " " + offer.unit, offer.region, offer.platform || "Уточните платформу",
       delivery[offer.delivery] || offer.delivery, offer.variant].filter(Boolean).join(" · "))}
-      <br>${esc(offer.provider)} · SKU ${esc(offer.source_id)}</li>`;
+      <br>${esc(offer.provider)}${route ? " · " + esc(route) : ""}</li>`;
   }).join("");
   return `<details class="comparison-diagnostics"><summary>Автозакупка · недоступна</summary>
     <p>Карточка Playerok · ${esc(item.item_id)}. Привязки ниже используются только для оценки маржи.</p>
@@ -163,7 +165,7 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
     комиссию продажи и вывод с суммы после комиссии. Порог округлён вверх до целого рубля.</p>
     <p>Подтвердите вручную, что номинал, регион, платформа и выдача совпадают с карточкой.</p>
     ${options.length && expiry > now ? `<select class="field"><option value="">Выберите точный SKU</option>
-      ${options.map(({ pair, offer }, i) => `<option value="${i}">${esc([offer.provider, offer.source_id,
+      ${options.map(({ pair, offer }, i) => `<option value="${i}">${esc([offer.provider, supplierRouteLabel(offer),
         pair.game, pair.nominal, offer.title, offer.region, offer.platform || "платформу проверить",
         offer.delivery, offer.variant, offer.price + " " + offer.currency, pair.standalone ? "Нет сравнимого аналога" : ""].filter(Boolean).join(" · "))}</option>`).join("")}
       </select><button class="btn" data-link>Подтверждаю совпадение и привязываю</button>`
@@ -173,7 +175,7 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
       const offer = entry?.offer;
       const estimate = compatible && entry?.pair.confirmed && active(offer)
         ? itemEstimate(item, offer, now) : { issue: "Проверьте SKU и условия. Привязка не подтверждена." };
-      return `<div class="workflow-step"><strong>${offer ? esc([offer.provider, offer.source_id, offer.title,
+      return `<div class="workflow-step"><strong>${offer ? esc([offer.provider, supplierRouteLabel(offer), offer.title,
         offer.region, offer.delivery, offer.platform, offer.variant].filter(Boolean).join(" · ")) : "SKU исчез или изменился"}</strong>
         ${offer ? `<div>${esc(offer.price)} ${esc(offer.currency)} · ${date(offer.cache_loaded_at)}
           · ${!offer.stock_known ? "остаток неизвестен" : offer.available ? "в наличии" : "нет в наличии"}</div>
