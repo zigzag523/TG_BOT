@@ -304,7 +304,7 @@ class ItemOpsMixin:
             await asyncio.to_thread(ctx.scope.set_catalog_item_cost_default, item_key, amount, amount, "RUB")
             corrected = await asyncio.to_thread(ctx.scope.apply_item_costs, {item_key: amount}, selected_only=True)
             message = (f"Себестоимость сохранена для карточки; обновлено продаж без ручной себестоимости: {corrected}. "
-                       "В новых продажах себестоимость пока указывайте отдельно.")
+                       "Для новых продаж нужна подтверждённая дата сделки.")
         await asyncio.to_thread(ctx.scope.log, "miniapp_item_cost", "ok", f"item_id={item_key};set={cost_price is not None and cost_price != ''}")
         return {"success": True, "cost_price": None if cost_price is None or cost_price == "" else amount,
                 "message": message}
@@ -520,12 +520,13 @@ class ItemOpsMixin:
             pk, _, raw = (arg or "").partition("_")
             ref = ctx.scope.get_deal_ref(int(pk))
             amount = Decimal(raw)
-            if ref is None or not ref["item_id"] or not amount.is_finite() or amount < 0 or amount > Decimal("1000000000000"):
+            if ref is None or not ref["item_id"] or not amount.is_finite() or amount < 0 or amount >= Decimal("1000000000000"):
                 raise ValueError
             settings = ctx.scope.get_settings()
             costs = dict(settings.get("cost_by_item") or {})
             if len(costs) >= 500 and ref["item_id"] not in costs:
                 return Reply("Слишком много товаров с запомненной себестоимостью.")
+            ctx.scope.set_catalog_item_cost_default(ref["item_id"], float(amount), float(amount), "RUB")
             costs[str(ref["item_id"])] = float(amount)
             ctx.scope.update_settings({"cost_by_item": costs})
             done = ctx.scope.apply_item_costs({str(ref["item_id"]): float(amount)}, selected_only=True)

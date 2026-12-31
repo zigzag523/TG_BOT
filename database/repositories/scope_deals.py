@@ -24,7 +24,8 @@ class ScopeDealsMixin:
                     price: Any = None, item_id: str | None = None, success_at: Any = None,
                     paid_at: Any = None, refund_at: Any = None, cancel_at: Any = None,
                     historical: bool = False, buyer_id: str | None = None,
-                    transaction_fee: Any = None, amount_basis: str | None = None) -> str:
+                    transaction_fee: Any = None, amount_basis: str | None = None,
+                    confirmed_at: Any = None) -> str:
         """Записывает сделку; historical=True запрещает подменять неизвестные даты временем импорта."""
         category = classify_status(status)
         deal_key = str(playerok_deal_id or "").strip()
@@ -53,7 +54,8 @@ class ScopeDealsMixin:
         # такой оплата неизвестна и не попадает в дедлайны/доход.
         paid = paid_source
         paid_verified = bool(paid_source)
-        success = _normalise_event_time(success_at) if category == "success" else None
+        success_source = _normalise_event_time(success_at) if category == "success" else None
+        success = success_source
         if category == "success" and not historical and success is None:
             success = ts
         refund = _normalise_event_time(refund_at) if category == "refund" else None
@@ -96,7 +98,7 @@ class ScopeDealsMixin:
             if category == current or (category == "success" and current == "refund"):
                 # Историческая синхронизация корректирует время события из API, а не время импорта.
                 paid_value = paid_source
-                success_value = _normalise_event_time(success_at) if category == "success" else None
+                success_value = success_source
                 better_paid = bool(paid_value and (not row["paid_at"] or not row["paid_at_verified"] or paid_value < row["paid_at"]))
                 better_success = bool(success_value and success_value != row["success_at"])
                 better_name = bool(name and not row["item_name"])
@@ -145,13 +147,19 @@ class ScopeDealsMixin:
             if category not in ALLOWED_TRANSITIONS.get(current, set()):
                 return "ignored"
             raw_status = str(status).strip().upper()
+            # success may be the observation clock. Only the original confirmation
+            # timestamp can justify an event-time lookup, never a replay above.
+            capture = (raw_status == "CONFIRMED" and not historical and confirmed_at is not None
+                       and success_source is not None and _normalise_event_time(confirmed_at) == success_source)
             if row is None:
-                c.execute(
+                inserted = c.execute(
                     "INSERT INTO deals(user_id, playerok_deal_id, item_id, item_name, status, category, price, "
                     "paid_at, success_at, refund_at, cancel_at, created_at, updated_at, connection_id, buyer_id, paid_at_verified, transaction_fee, amount_basis) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (self.user_id, deal_key, item_id, name, raw_status, category, value,
                      paid, success, refund, cancel, ts, ts, self.connection_id, buyer, int(paid_verified), fee, basis))
+                if capture:
+                    self._capture_sale_cost(c, inserted.lastrowid, item_id, confirmed_at)
                 return "new"
             c.execute(
                 "UPDATE deals SET status = ?, category = ?, "
@@ -167,6 +175,8 @@ class ScopeDealsMixin:
                 (raw_status, category, paid_source, paid_source, paid_source, int(paid_verified), success, refund, cancel, name, value, item_id, buyer, ts,
                  self.user_id, row["id"]))
             update_finance()
+            if capture:
+                self._capture_sale_cost(c, row["id"], item_id, confirmed_at)
             return "updated"
 
     def import_deal(self, playerok_deal_id: str, status: str, category: str, item_name: str,
