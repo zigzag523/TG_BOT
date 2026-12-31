@@ -130,6 +130,48 @@ test("hidden statistics never request or show a graph, while navigation survives
   assert.doesNotMatch(html,/data-go="wallet"/);
 });
 
+test("daily shortcuts and attention precede metrics; secondary graph is lazy", async () => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (path, opts) => {
+    calls.push([path, opts.method]);
+    return { ok: true, status: 200, json: async () => ({
+      weekdays: ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"].map((day, index) => ({day, sales:index+1}))
+    }) };
+  };
+  try {
+    const details = byId("home-chart-details");
+    details.open = false;
+    const select = byId("studio-home-period");
+    select.value = "30";
+    core.state.bootstrap = {dashboard:{active_connection_status:"active", plan:"PRO",
+      features:["sales_stats"],stats_visible:true,wallet_history_available:true,sales_sync_state:"done",
+      connections:[{id:1,status:"active",active:true}],sales:{confirmed_count:5,revenue:400,waiting_count:2,waiting_total:100}}};
+    home.renderHome();
+    const html = core.view.innerHTML;
+    const daily = html.slice(html.indexOf('id="daily-shortcuts"'),html.indexOf('id="home-attention"'));
+    assert.match(daily,/data-go="tools"/);
+    assert.match(daily,/data-go="delivery"/);
+    assert.match(daily,/data-go="operations"/);
+    assert.doesNotMatch(daily,/data-go="plugins"|data-go="competitors"|data-go="account"/);
+    assert.ok(html.indexOf('id="daily-shortcuts"') < html.indexOf('class="panel studio-hero"'));
+    assert.match(html,/Сделки ждут подтверждения[\s\S]*?data-go="tools"/);
+    assert.match(html,/<details class="panel studio-other-actions" id="home-chart-details">/);
+    assert.match(html,/data-go="wallet"/);
+    assert.deepEqual(calls,[]);
+    details.open = true;
+    details.dispatchEvent(new Event("toggle"));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(calls,[["/api/seller-tools/heatmap?days=30","GET"]]);
+    assert.match(byId("studio-home-chart").innerHTML,/Подтверждений с датой/);
+    details.open = false;
+    details.dispatchEvent(new Event("toggle"));
+    details.open = true;
+    details.dispatchEvent(new Event("toggle"));
+    assert.equal(calls.length,1);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("home tap selects the entire weekday and announces the real count", () => {
   const mon = new NodeMock(), tue = new NodeMock(), caption = new NodeMock();
   mon.dataset = {plotIndex:"0",plotLabel:"Понедельник",plotValue:"0"};

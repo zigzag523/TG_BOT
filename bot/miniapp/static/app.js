@@ -8,11 +8,11 @@ import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?
 import { api, applyBootstrap, closeMoreMenu, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, toggleMoreMenu, updateWorkspaceChrome, view } from "./js/core.js?v=145";
 import { renderCrm } from "./js/screens/crm.js?v=154";
 import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=152";
-import { renderHome } from "./js/screens/home.js?v=152";
+import { renderHome } from "./js/screens/home.js?v=153";
 import { loadItems, renderItems } from "./js/screens/items.js?v=153";
 import { renderOperations } from "./js/screens/operations.js?v=150";
 import { renderPlugins } from "./js/screens/plugins.js?v=145";
-import { renderTools } from "./js/screens/tools.js?v=162";
+import { renderTools } from "./js/screens/tools.js?v=163";
 import { renderWallet } from "./js/screens/wallet.js?v=151";
 
 import { takeNotificationRef, loadNotificationTarget } from "./js/notification-target.js?v=1";

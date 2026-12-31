@@ -38,7 +38,7 @@ function homeConnectionEvent(data) {
 function buildHomeEvents(data, sales, snapshot) {
   const events = [homeConnectionEvent(data)];
   if (sales && Number(sales.waiting_count) > 0) {
-    events.unshift({ tone: "warn", title: "Сделки ждут подтверждения", meta: `${number(sales.waiting_count)} · ${money(sales.waiting_total)}`, target: "analytics", action: "Открыть" });
+    events.unshift({ tone: "warn", title: "Сделки ждут подтверждения", meta: `${number(sales.waiting_count)} · ${money(sales.waiting_total)}`, target: "tools", action: "К заказам" });
   }
   if (data.stats_visible === false) {
     events.push({ tone: "warn", title: "Статистика продаж скрыта", meta: "Показ статистики выключен в настройках аккаунта.", target: "account", action: "Настройки" });
@@ -128,20 +128,20 @@ function renderFunnel(snapshot) {
 }
 
 function renderQuickActions(data, primary = true) {
-  const actions = [
+  const daily = [
+    { view: "tools", icon: "clock", title: "Заказы", note: "Сроки и очередь" },
     { view: "delivery", icon: "zap", title: "Автовыдача", note: "Шаблоны и склад" },
-    { view: "competitors", icon: "target", title: "Конкуренты", note: "Мониторинг цен" },
+    { view: "operations", icon: "settings", title: "Автоматизации", note: "Состояние и правила" },
   ];
-  if (data.wallet_history_available) {
-    actions.push({ view: "wallet", icon: "wallet", title: "Кошелёк", note: "Движение средств" });
-  }
-  actions.push(
-    { view: "operations", icon: "settings", title: "Автоматизации", note: "Очередь и цены" },
-    { view: "tools", icon: "spark", title: "Помощники продавца", note: "Сроки и расчёты" },
+  // Wallet remains permission/capability-gated; no new access is granted.
+  const other = [
+    { view: "analytics", icon: "chart", title: "Аналитика", note: "Продажи и прибыль" },
+    ...(data.wallet_history_available ? [{ view: "wallet", icon: "wallet", title: "Кошелёк", note: "Движение средств" }] : []),
+    { view: "competitors", icon: "target", title: "Конкуренты", note: "Мониторинг цен" },
     { view: "plugins", icon: "layers", title: "Поставщики и плагины", note: "Интеграции" },
     { view: "account", icon: "settings", title: "Аккаунт и настройки", note: "Подключения и тариф" },
-  );
-  return (primary ? actions.slice(0, 3) : actions.slice(3)).map((action) => `<button class="quick-action studio-shortcut" type="button" data-go="${action.view}"><span class="symbol" aria-hidden="true">${studioIcon(action.icon)}</span><span class="studio-shortcut-label"><strong>${esc(action.title)}</strong><small>${esc(action.note)}</small></span></button>`).join("");
+  ];
+  return (primary ? daily : other).map((action) => `<button class="quick-action studio-shortcut" type="button" data-go="${action.view}"><span class="symbol" aria-hidden="true">${studioIcon(action.icon)}</span><span class="studio-shortcut-label"><strong>${esc(action.title)}</strong><small>${esc(action.note)}</small></span></button>`).join("");
 }
 
 function homeMetric(label, value, tone = "") {
@@ -217,6 +217,8 @@ export function renderHome() {
   const snapshot = data.analytics_snapshot || null;
   const plan = data.plan || (data.active_connection_status === "not_available" ? "Команда" : "Без подписки");
   const events = buildHomeEvents(data, sales, snapshot);
+  const attention = events.filter(event => event.tone === "warn" || event.tone === "danger");
+  const informational = events.filter(event => !attention.includes(event));
   const unavailable = data.stats_visible === false ? "Отключено" : "Недоступно";
   const chartAllowed = Boolean(sales && data.features?.includes("sales_stats"));
   const incomplete = sales && (data.sales_sync_state !== "done" || Number(sales.missing_price_count) > 0);
@@ -229,31 +231,33 @@ export function renderHome() {
     </header>
     <div class="studio-home-stage">
       <div class="studio-home-main">
+        <div class="section-head studio-shortcut-head"><div class="section-title">Работа с магазином</div></div>
+        <div class="quick-grid home-quick studio-shortcuts" id="daily-shortcuts">${renderQuickActions(data)}</div>
+        ${attention.length ? `<section class="panel home-events-panel studio-events" id="home-attention">
+          <div class="home-panel-head"><div class="section-title">Требует внимания <span class="studio-count">${attention.length}</span></div></div>
+          <div class="event-feed">${attention.map(renderEvent).join("")}</div>
+        </section>` : ""}
         <section class="panel studio-hero">
           <div class="studio-hero-label">Выручка за всё время · до возвратов</div>
           <div class="studio-hero-amount">${esc(sales ? money(sales.revenue) : unavailable)}</div>
           <div class="studio-hero-note">${sales ? (incomplete ? "По сохранённой истории · возможны неполные данные" : "Подтверждённые продажи · локальная история") : "Статистика недоступна для текущего аккаунта"}</div>
-          ${chartAllowed ? `<div class="studio-plot-head"><span>Продажи по дням недели</span><select id="studio-home-period" class="field select-field" aria-label="Период продаж"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option><option value="all">Всё время</option></select></div><div id="studio-home-chart" class="studio-chart" aria-busy="true"><div class="studio-chart-empty">Загружаем график…</div></div>` : `<div class="studio-chart-empty"><button class="btn btn-quiet" type="button" data-go="analytics">Открыть аналитику</button></div>`}
+          <button class="btn btn-quiet btn-small" type="button" data-go="analytics">Подробнее о продажах и прибыли</button>
         </section>
         <div class="studio-summary">
           ${homeMetric("Продажи", sales ? number(sales.confirmed_count) : unavailable)}
           ${homeMetric("Ожидают подтверждения", sales ? number(sales.waiting_count) : unavailable)}
           ${homeMetric("В заморозке", sales && sales.frozen_balance != null ? money(sales.frozen_balance) : unavailable, "frozen")}
         </div>
-        <div class="section-head studio-shortcut-head"><div class="section-title">Быстрый доступ</div></div>
-        <div class="quick-grid home-quick studio-shortcuts">${renderQuickActions(data)}</div>
-        <section class="panel home-events-panel studio-events">
-          <div class="home-panel-head"><div class="section-title">События магазина <span class="studio-count">${events.length}</span></div></div>
-          <div class="event-feed">${events.map(renderEvent).join("")}</div>
-        </section>
-        ${renderDataCoverage(data.data_coverage)}
         <details class="panel studio-other-actions"><summary class="section-title">Другие инструменты</summary><div class="quick-grid studio-shortcuts">${renderQuickActions(data, false)}</div></details>
+        ${chartAllowed ? `<details class="panel studio-other-actions" id="home-chart-details"><summary class="section-title">Продажи по дням недели</summary><div class="studio-plot-head"><span>Период</span><select id="studio-home-period" class="field select-field" aria-label="Период продаж"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option><option value="all">Всё время</option></select></div><div id="studio-home-chart" class="studio-chart" aria-busy="false"><div class="studio-chart-empty">Откройте раздел для загрузки графика</div></div></details>` : ""}
+        ${informational.length ? `<details class="panel studio-other-actions"><summary class="section-title">События и состояние магазина</summary><div class="event-feed">${informational.map(renderEvent).join("")}</div></details>` : ""}
+        ${renderDataCoverage(data.data_coverage)}
       </div>
       <aside class="studio-home-aside">
-        <section class="panel home-panel home-chart-panel">
-          <div class="home-panel-head"><div><div class="section-title">Воронка каталога</div><div class="section-note">Просмотры и сделки по снимку</div></div><button class="btn btn-quiet btn-small" type="button" data-go="analytics">Аналитика</button></div>
+        <details class="panel studio-other-actions"><summary class="section-title">Воронка каталога</summary>
+          <div class="section-note">Просмотры и сделки по снимку</div>
           ${renderFunnel(snapshot)}
-        </section>
+        </details>
         ${sales?.balance_at ? `<div class="studio-balance-at">Баланс: снимок от ${esc(timestamp(sales.balance_at))}</div>` : ""}
       </aside>
     </div>`;
@@ -267,8 +271,15 @@ export function renderHome() {
   if (chartAllowed) {
     const select = document.getElementById("studio-home-period");
     const chart = document.getElementById("studio-home-chart");
-    select?.addEventListener("change", () => loadHomeWeekdays(chart, select));
+    const details = document.getElementById("home-chart-details");
+    let loaded = false;
+    details?.addEventListener("toggle", () => {
+      if (details.open && !loaded) {
+        loaded = true;
+        loadHomeWeekdays(chart, select);
+      }
+    });
+    select?.addEventListener("change", () => { if (details?.open) loadHomeWeekdays(chart, select); });
     enhancePeriodSelect(select, "Период продаж");
-    loadHomeWeekdays(chart, select);
   }
 }
