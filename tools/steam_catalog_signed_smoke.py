@@ -5,7 +5,6 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 import httpx
 from aiohttp.test_utils import TestClient, TestServer
-from playwright.async_api import async_playwright
 from bot.miniapp.server import create_app
 from bot.services.plugin_ops import PluginOpsMixin
 from config import Config
@@ -52,6 +51,7 @@ class SteamBrowser(unittest.IsolatedAsyncioTestCase):
         config=Config(db_path=':memory:',owner_telegram_id=1,license_pepper='p'*32,telegram_bot_token=TOKEN,rate_limit_requests=100)
         self.http=TestClient(TestServer(create_app(config,service)));await self.http.start_server();self.addAsyncCleanup(self.http.close)
     async def open_browser(self,width=390,theme='light'):
+        from playwright.async_api import async_playwright
         pw=await async_playwright().start();self.addAsyncCleanup(pw.stop)
         browser=await pw.chromium.launch(executable_path=os.environ.get('CHROMIUM','/usr/bin/chromium'),args=['--no-sandbox','--disable-dev-shm-usage','--disable-background-networking']);self.addAsyncCleanup(browser.close)
         page=await browser.new_page(viewport=dict(width=width,height=844 if width==390 else 800),is_mobile=True,has_touch=True,reduced_motion='reduce');page.set_default_timeout(10000)

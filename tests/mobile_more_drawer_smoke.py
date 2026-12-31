@@ -3,10 +3,10 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from playwright.sync_api import expect, sync_playwright
 
 
 def check(browser, width, height, wallet):
+    from playwright.sync_api import expect
     static = Path(__file__).resolve().parents[1] / "bot/miniapp/static"
     page = browser.new_page(viewport={"width": width, "height": height},
                             is_mobile=True, has_touch=True, reduced_motion="reduce")
@@ -125,6 +125,7 @@ def check(browser, width, height, wallet):
 
 
 if __name__ == "__main__":
+    from playwright.sync_api import sync_playwright
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ["CHROMIUM"])
         for width, height, wallet in ((360, 800, False), (390, 844, True)):
