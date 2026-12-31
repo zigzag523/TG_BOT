@@ -2448,3 +2448,21 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
 @media (max-width:350px) {
   .bottom-nav .nav-item:is([data-view="crm"], [data-view="delivery"]) span:last-child { font-size:10px;letter-spacing:-.035em; }
 }
+
+/* Supplier workspace: short top controls, separate catalogue and settings. */
+#supplier-management[hidden], #provider-comparison-panel[hidden] { display:none !important; }
+.supplier-nav-tabs, .supplier-nav-actions { display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-bottom:10px; }
+.supplier-nav .field-label { margin-bottom:8px; }
+.supplier-nav-tabs .btn, .supplier-nav-actions .btn { min-width:0;min-height:44px;white-space:normal;font-size:13px; }
+.supplier-partner-list { display:grid;gap:8px; }
+.supplier-partner-card { border:1px solid var(--stroke);border-radius:13px;background:var(--panel-soft);overflow:hidden; }
+.supplier-partner-card > summary { display:flex;align-items:center;justify-content:space-between;gap:8px;padding:11px 12px;min-height:56px;cursor:pointer;list-style:none; }
+.supplier-partner-card > summary::-webkit-details-marker { display:none; }
+.supplier-partner-card > summary > span:first-child { display:grid;gap:4px;min-width:0; }
+.supplier-partner-card > summary small { color:var(--muted);font-size:12px;line-height:1.35;overflow-wrap:anywhere; }
+.supplier-partner-card > summary strong { font-size:14px; }
+.supplier-partner-card[open] > summary { border-bottom:1px solid var(--stroke); }
+.supplier-partner-body { display:grid;gap:10px;padding:12px;min-width:0; }
+.supplier-partner-actions { display:flex;flex-wrap:wrap;gap:8px; }
+.supplier-partner-actions > .btn { flex:1;min-height:44px; }
+.supplier-partner-body [role="status"]:empty { display:none; }

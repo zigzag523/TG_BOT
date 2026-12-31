@@ -477,7 +477,7 @@ test("all local Mini App module imports agree on their cache version", async () 
 });
 
 test("new supplier expenses survive returning to the comparison screen", async () => {
-  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=221");
+  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=224");
   byId("provider-usd-rub-rate").value = "80";
   byId("provider-ogpixelpay-fee").value = "6.5";
   byId("provider-shop2topup-fixed").value = "12";
@@ -491,7 +491,7 @@ test("new supplier expenses survive returning to the comparison screen", async (
 });
 
 test("supplier comparison shows expired USDT quotes without ranking or USD conversion", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=221");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=224");
   const game = "PUBG Mobile";
   const data = core.state.providerComparisonData;
   const offer = { title: "60 UC", currency: "USDT", price: "0.96", provider: "Game TopUp Distribution",
@@ -512,7 +512,7 @@ test("supplier comparison shows expired USDT quotes without ranking or USD conve
 });
 
 test("supplier comparison preserves opaque Topix units, IDR and gift-card face currency", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=221");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=224");
   const previous = core.state.providerComparisonData;
   const partners = { topix: "Topix", digiflazz: "Digiflazz", reloadly: "Reloadly" };
   const offers = [
@@ -539,7 +539,7 @@ test("supplier comparison preserves opaque Topix units, IDR and gift-card face c
 });
 
 test("supplier rates change the confirmed minimum and expire independently of fees and quotes", async () => {
-  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=221");
+  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=224");
   const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=221");
   const old = core.state.providerComparisonData;
   const now = Date.now();
@@ -590,10 +590,13 @@ test("supplier rates change the confirmed minimum and expire independently of fe
 });
 
 
-test("supplier comparison comes first, expenses and secondary actions remain available", () => {
+test("supplier interface separates management and comparison while retaining expenses and secondary actions", () => {
   const source = readFileSync(new URL("../../bot/miniapp/static/js/screens/plugins.js", import.meta.url), "utf8");
   const screen = source.slice(source.indexOf('view.innerHTML ='), source.indexOf('const list = document.getElementById("plugin-list")'));
-  assert.ok(screen.indexOf('id="provider-comparison-panel"') < screen.indexOf('id="provider-connections"'));
+  assert.match(screen, /id="provider-comparison-panel" hidden/);
+  assert.match(screen, /id="supplier-management"/);
+  assert.match(screen, /id="supplier-partner-controls"/);
+  assert.match(screen, /id="supplier-tab-connections"[^>]+aria-pressed="true"/);
   assert.ok(screen.indexOf('id="provider-comparison-result"') < screen.indexOf('id="kosell-panel"'));
   assert.ok(screen.indexOf('id="provider-comparison-filter"') < screen.indexOf('id="provider-extra-costs"'));
   assert.match(screen, /<details[^>]*id="provider-extra-costs"[^>]*><summary>Комиссии/);
@@ -605,7 +608,7 @@ test("supplier comparison comes first, expenses and secondary actions remain ava
 });
 
 test("reference search filters single offers, adds their countries, and never ranks them", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=221");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=224");
   const { filterReferenceOffers } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=220");
   const previous = { ...core.state };
   const regionSelect = byId("provider-comparison-region");
@@ -660,4 +663,52 @@ test("GamesDrop KZT and EUR use distinct explicit rates, never USD parity", asyn
   assert.equal(supplierCost({ ...quote, price: "1", currency: "EUR" }, 0, 0, now, entries).comparablePrice, 110);
   assert.equal(supplierCost(quote, 0, 0, now,
     { ...entries, KZT: { ...entries.KZT, enteredAt: now - 86400001 } }).eligible, false);
+});
+
+
+test("supplier tabs switch panels without re-rendering or refreshing stored credentials", async () => {
+  const { selectSupplierTab } = await import("../../bot/miniapp/static/js/screens/plugins.js?v=225");
+  const partnerHost=byId("supplier-partner-controls");
+  partnerHost.innerHTML="provider form draft";
+  const compare=byId("provider-comparison-panel"), manage=byId("supplier-management");
+  selectSupplierTab(true);
+  assert.equal(compare.hidden,false);
+  assert.equal(manage.hidden,true);
+  assert.equal(byId("supplier-tab-compare").getAttribute("aria-pressed"),"true");
+  selectSupplierTab(false);
+  assert.equal(compare.hidden,true);
+  assert.equal(manage.hidden,false);
+  assert.equal(partnerHost.innerHTML,"provider form draft");
+});
+
+
+test("supplier background refresh only runs in comparison, leaves cached results and game selector usable", async () => {
+  const { bindPriceRefresh } = await import("../../bot/miniapp/static/js/screens/refresh_prices.js?v=207");
+  const button = byId("provider-refresh-prices"), select=byId("provider-compare-game"), panel=byId("provider-comparison-panel");
+  const resultBox=byId("provider-comparison-result");
+  const previous=core.state.providerComparisonData;
+  const oldFetch=globalThis.fetch;
+  try {
+    button.disabled=false;select.value="Roblox";select.disabled=false;panel.hidden=true;
+    core.state.providerComparisonData={game:"Roblox",shop:"auto-test-shop",item_scope:"verified"};
+    resultBox.innerHTML="cached prices";
+    let requests=[], finish;
+    globalThis.fetch=async (_path, options)=>{requests.push(JSON.parse(options.body));await new Promise(r=>{finish=r;});return {ok:true,json:async()=>({game:"Roblox",shop:"auto-test-shop",results:[{provider:"FoxReload",status:"updated",checked_at:new Date().toISOString()}]})};};
+    let reloads=[];
+    const refresh=bindPriceRefresh(async silent=>{reloads.push(silent);});
+    await refresh();
+    assert.equal(requests.length,0);
+    panel.hidden=false;
+    const active=refresh();
+    await new Promise(r=>setImmediate(r));
+    assert.equal(requests.length,1);
+    assert.equal(select.disabled,false);
+    assert.equal(resultBox.innerHTML,"cached prices");
+    assert.equal(requests[0].game,"Roblox");
+    finish();
+    await active;
+    assert.deepEqual(reloads,[true]);
+    await refresh();
+    assert.equal(requests.length,1);
+  } finally {core.state.providerComparisonData=previous;globalThis.fetch=oldFetch;}
 });
