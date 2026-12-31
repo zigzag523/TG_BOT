@@ -37,7 +37,7 @@ class PartnerCatalogTests(Base):
             ]}}}
         })
 
-    def exercise(self, provider, name, responses):
+    def exercise(self, provider, name, responses, country_code=None):
         calls = []
         nonces = set()
         secret = "https://store.example.org" if provider == "topix" else "fixture-secret"
@@ -72,6 +72,8 @@ class PartnerCatalogTests(Base):
 
         def act(action):
             body = dict(provider=provider, game=self.game, action=action, shop="0")
+            if action == "refresh" and country_code is not None:
+                body["country_code"] = country_code
             if action == "connect":
                 body["token"] = self.token
                 if paired:
@@ -273,6 +275,71 @@ class PartnerCatalogTests(Base):
                     dict(quote, **change),
                 ])
                 self.assertFalse(group["confirmed"])
+
+    def _gamesdrop_country_result(self, change, expected, confirmed):
+        common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
+                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False,
+                      regionalLimitations="REGION FREE", excludedCountryCodes=[], countryCompatibility="allowed")
+        quote = dict(common, offerId=101, offerName="60 UC", quantity=1, price=0.92, unitPrice=0.92,
+                     totalPrice=0.92, isReturnDataForCustomer=False, canFulfillQuantity=True,
+                     isPriceFresh=True, isSettlementCompatible=True, quoteCheckedAt=self.now.isoformat(),
+                     quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
+        quote.update(change)
+        calls, group, offer = self.exercise("gamesdrop", "GamesDrop", [
+            {"rows": [dict(common, offerGroupName="60 UC", inStock=True)]}, quote,
+        ], country_code="de")
+        self.assertEqual([call[2]["countryCode"] for call in calls], ["DE", "DE"])
+        self.assertEqual((offer["activation_country"], offer["country_compatibility"]), ("DE", expected))
+        self.assertEqual(group["confirmed"], confirmed)
+
+    def test_gamesdrop_explicit_country_allowed_on_both_reads(self):
+        self._gamesdrop_country_result({}, "allowed", True)
+
+    def test_gamesdrop_excluded_country_blocks_even_if_status_allowed(self):
+        self._gamesdrop_country_result({"excludedCountryCodes": ["DE"]}, "blocked", False)
+
+    def test_gamesdrop_country_missing_status_remains_reference(self):
+        self._gamesdrop_country_result({"countryCompatibility": None}, "unverified", False)
+
+    def test_gamesdrop_country_selection_is_scoped_and_reused(self):
+        ctx = self.service._plugin_ctx(OWNER)
+        scope = ctx.scope
+        key = scoped_key(scope, "gamesdrop")
+        scope.save_plugin_connection(key, "a" * 32)
+        latest_key = _cache_key(key, scope.get_plugin_connection(key))
+        reader = AsyncMock(return_value=[])
+
+        def refresh(country=None):
+            return asyncio.run(manage_catalog(ctx, self.service.plugin_manager.secrets, "gamesdrop",
+                                              self.game, "refresh", country_code=country))
+
+        def age_latest():
+            with self.db.tx() as c:
+                c.execute("UPDATE provider_catalog_cache SET last_attempt_at='2020-01-01T00:00:00+00:00' "
+                          "WHERE provider_key=?", (latest_key,))
+
+        with patch.dict("modules.partner_catalogs._READERS", {"gamesdrop": reader}):
+            with self.assertRaisesRegex(ValueError, "код страны"):
+                refresh("USA")
+            with self.assertRaisesRegex(ValueError, "код страны"):
+                asyncio.run(manage_catalog(replace(ctx, team_role="operator"), self.service.plugin_manager.secrets,
+                                           "gamesdrop", self.game, "refresh", country_code="US"))
+            reader.assert_not_awaited()
+            refresh("us")
+            self.assertEqual(reader.await_args.args[2:], ("US",))
+            self.assertEqual(snapshot(scope, key, self.game)[1]["payload"]["activation_country"], "US")
+            self.assertEqual(self.service.miniapp_plugin_provider_comparison(OWNER, self.game)
+                             ["stats"]["GamesDrop"]["activation_country"], "US")
+            age_latest()
+            refresh()  # Combined or item-specific refresh reuses this choice.
+            self.assertEqual(reader.await_args.args[2:], ("US",))
+            age_latest()
+            refresh("")
+            self.assertEqual(reader.await_args.args[2:], ())
+            self.assertIsNone(snapshot(scope, key, self.game)[1]["payload"]["activation_country"])
+            scope.save_plugin_connection(key, "b" * 32)
+            refresh()
+            self.assertEqual(reader.await_args.args[2:], ())
 
     def test_bulkepin_exact_category_without_stock(self):
         calls, group, offer = self.exercise("bulkepin", "Bulk Epin", [
