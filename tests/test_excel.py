@@ -1154,7 +1154,9 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         async def forbidden_refetch(_telegram_id):
             raise AssertionError("seller intelligence must not fetch the Playerok catalog again")
         self.svc.miniapp_analytics = forbidden_refetch
-        result = await self.svc.miniapp_seller_intelligence(A)
+        connection = self.scope(A).list_connections()[0]
+        self.scope(A).set_connection_status(connection.id, "active", "seller-test-account")
+        result = await self.svc.miniapp_seller_intelligence(A, connection.id)
         self.assertEqual(result["analytics"]["items_count"], 1)
         self.assertEqual(result["analytics"]["views_total"], 100)
         self.assertEqual(result["analytics"]["conversion_percent"], 2.0)

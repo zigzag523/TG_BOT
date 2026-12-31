@@ -226,18 +226,38 @@ export async function loadAccountsAnalytics(days) {
   } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
+export function renderRecordedScenario(forecast = {}) {
+  if (forecast.coverage !== "observed_only" || forecast.source !== "local_success_records") {
+    return `<div class="empty-state">Нет подтверждённого источника сценария.</div>`;
+  }
+  const coverage = `<div class="muted">Записи за ${esc(forecast.history_start || "—")} — ${esc(forecast.history_end || "—")} (UTC). Дней с записями: ${number(forecast.observed_days)} из ${number(forecast.history_days)}. Полнота истории не подтверждена; дни без записей не означают отсутствие продаж.</div>`;
+  const scenario = forecast.available
+    ? `<div class="kpi-grid">${metric("Записей за 7 дней · сценарий", number(forecast.sales_next_7_days), "kpi-cyan")}${metric("Сумма до комиссии · сценарий", forecast.amount_basis !== "gross_local_model_only" || forecast.revenue_next_7_days == null ? "Нет сопоставимых данных" : money(forecast.revenue_next_7_days), "kpi-violet")}</div><div class="muted">Сохранённых записей: последние 7 дней ${number(forecast.last_7_sales)} · предыдущие ${number(forecast.previous_7_sales)}. Изменение числа записей: ${forecast.change_percent == null ? "нет сравнения" : `${forecast.change_percent > 0 ? "+" : ""}${number(forecast.change_percent)}%`}.</div><p class="muted">${esc(forecast.disclaimer || "Это не прогноз фактического спроса или выручки.")}</p>`
+    : `<div class="empty-state">${esc(forecast.reason || "Недостаточно записей для сценария.")}</div>`;
+  const test = forecast.backtest || {};
+  const diagnostic = test.target === "local_record_counts" && test.available && Number.isInteger(test.windows) && test.windows >= 4 && Number.isFinite(test.model_mae) && Number.isFinite(test.naive_mae)
+    ? `<div class="muted">Ретроспективная проверка сценария на текущем срезе записей: ${number(test.windows)} перекрывающихся 7-дневных окон. Средняя абсолютная ошибка по числу записей: модель ${conversionFormat.format(test.model_mae)}, простой повтор предыдущей недели ${conversionFormat.format(test.naive_mae)}. Неизвестно, какие записи были доступны в момент каждого окна. Это не оценка точности реального спроса.</div>`
+    : `<div class="muted">Недостаточно сопоставимых исторических окон для проверки сценария.</div>`;
+  return `${scenario}${coverage}${diagnostic}`;
+}
+
 export async function loadSellerIntelligence() {
   const box = document.getElementById("seller-intelligence");
   if (!box) return;
   const current = beginRead(box);
   try {
-    const data = await api("/api/seller-intelligence");
+    const connection = state.bootstrap?.dashboard?.connections?.find(row => row.active)?.id;
+    if (!Number.isInteger(connection) || connection <= 0) {
+      box.textContent = "Выберите подтверждённый магазин.";
+      return;
+    }
+    const data = await api(`/api/seller-intelligence?connection_id=${connection}`);
     if (!current()) return;
-    const forecast = data.forecast || {};
-    const confidence = ({ high: "Высокая", medium: "Средняя", low: "Низкая" })[forecast.confidence] || "—";
-    const forecastHtml = forecast.available
-      ? `<div class="kpi-grid">${metric("Продаж за 7 дней · прогноз", number(forecast.sales_next_7_days), "kpi-cyan")}${metric("Выручка · прогноз", money(forecast.revenue_next_7_days), "kpi-violet")}</div><div class="muted">Последние 7 дней: ${number(forecast.last_7_sales)} · предыдущие: ${number(forecast.previous_7_sales)} · изменение: ${forecast.change_percent == null ? "недостаточно данных" : `${forecast.change_percent > 0 ? "+" : ""}${number(forecast.change_percent)}%`} · уверенность: ${confidence}</div><p class="muted">${esc(forecast.disclaimer || "Оценка по истории подтверждённых сделок.")}</p>`
-      : `<div class="empty-state">${esc(forecast.reason || "Недостаточно данных для прогноза.")}</div>`;
+    if (data.connection_id !== connection) {
+      box.textContent = "Магазин изменился. Повторите запрос.";
+      return;
+    }
+    const forecastHtml = renderRecordedScenario(data.forecast || {});
     const cards = (data.insights || []).map((insight) => `<div class="crm-card"><div class="crm-head"><strong>${esc(insight.title)}</strong><span class="tag ${insight.severity === "warning" ? "warn" : insight.severity === "success" ? "good" : ""}">${insight.severity === "warning" ? "Внимание" : insight.severity === "success" ? "Хороший знак" : "Наблюдение"}</span></div><p class="muted">${esc(insight.message)}</p><div class="muted">Основание: ${esc(insight.evidence)}</div></div>`).join("");
     const metrics = data.analytics || {};
     const metricsAge = Number.isFinite(Number(metrics.metrics_age_seconds)) ? Number(metrics.metrics_age_seconds) : null;
