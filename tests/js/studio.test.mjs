@@ -477,7 +477,7 @@ test("all local Mini App module imports agree on their cache version", async () 
 });
 
 test("new supplier expenses survive returning to the comparison screen", async () => {
-  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=231");
+  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=249");
   byId("provider-usd-rub-rate").value = "80";
   byId("provider-ogpixelpay-fee").value = "6.5";
   byId("provider-shop2topup-fixed").value = "12";
@@ -491,7 +491,7 @@ test("new supplier expenses survive returning to the comparison screen", async (
 });
 
 test("supplier comparison shows expired USDT quotes without ranking or USD conversion", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=231");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=249");
   const game = "PUBG Mobile";
   const data = core.state.providerComparisonData;
   const offer = { title: "60 UC", currency: "USDT", price: "0.96", provider: "Game TopUp Distribution",
@@ -512,7 +512,7 @@ test("supplier comparison shows expired USDT quotes without ranking or USD conve
 });
 
 test("supplier comparison preserves opaque Topix units, IDR and gift-card face currency", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=231");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=249");
   const previous = core.state.providerComparisonData;
   const partners = { topix: "Topix", digiflazz: "Digiflazz", reloadly: "Reloadly" };
   const offers = [
@@ -539,7 +539,7 @@ test("supplier comparison preserves opaque Topix units, IDR and gift-card face c
 });
 
 test("supplier rates change the confirmed minimum and expire independently of fees and quotes", async () => {
-  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=231");
+  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=249");
   const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=221");
   const old = core.state.providerComparisonData;
   const now = Date.now();
@@ -625,8 +625,8 @@ test("supplier interface separates management and comparison while retaining exp
 });
 
 test("reference search filters single offers, adds their countries, and never ranks them", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=231");
-  const { filterReferenceOffers } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=230");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=249");
+  const { filterReferenceOffers } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=249");
   const previous = { ...core.state };
   const regionSelect = byId("provider-comparison-region");
   const previousOptions = regionSelect.options;
@@ -731,8 +731,8 @@ test("supplier background refresh only runs in comparison, leaves cached results
 });
 
 test("supplier filters use exact structured quantity, availability and same-offer region/delivery", async () => {
-  const { offerMatches, filterReferenceOffers, quantityKey } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=230");
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=231");
+  const { offerMatches, filterReferenceOffers, quantityKey } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=249");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=249");
   const previous = { ...core.state };
   const a = {provider:"Supplier A", game:"Roblox", title:"42 Robux", nominal:"42 Robux", quantity:"42", unit:"robux",
     product_type:"currency", region:"US", delivery:"direct_topup", stock_known:true, available:true, currency:"RUB", price:"42"};
@@ -759,4 +759,30 @@ test("supplier filters use exact structured quantity, availability and same-offe
     assert.match(html, /<strong>Supplier A<\/strong>/);
     assert.doesNotMatch(html, /<strong>Supplier B<\/strong>|compare-offer-best/);
   } finally { Object.assign(core.state,previous); }
+});
+
+test("supplier preview cost reason is visible before expanding reference details", async () => {
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=249");
+  const previous = { ...core.state };
+  const reason = "Валюта баланса отличается: итоговое списание зависит от конвертации <test>";
+  const offer = {provider:"GamesDrop", game:"PUBG Mobile", title:"60 UC", nominal:"60 UC",
+    unit:"UC", quantity:"60", product_type:"currency", region:"GLOBAL", delivery:"direct_topup",
+    platform:"mobile", stock_known:true, available:true, currency:"RUB", price:"42",
+    preview:true, reason, source_id:"1001", cache_fresh:true,
+    cache_loaded_at:"2020-01-01T00:00:00Z"};
+  try {
+    Object.assign(core.state, {providerComparisonData:{game:"PUBG Mobile", groups:[{nominal:"60 UC",
+      confirmed:false, offers:[offer]}], unmatched:{GamesDrop:[{...offer,title:"90 UC",source_id:"1002"}]},
+      stats:{GamesDrop:{connected:true,sync_status:"ok",unpaired_candidates:1}}},providerComparisonSearch:"",
+      providerComparisonStatus:"all",providerComparisonType:"all",providerComparisonRegion:"all",
+      providerComparisonDelivery:"all",providerComparisonStock:"all",providerComparisonProvider:"all",
+      providerComparisonQuantity:"all"});
+    renderSupplierComparison();
+    const html = byId("provider-comparison-result").innerHTML;
+    const escaped = core.esc(reason);
+    assert.ok(html.includes('<div class="procurement-note">'+escaped+'</div>'), "pair warning must be visible");
+    const reference = html.split('class="comparison-reference-row"')[1].split('<details')[0];
+    assert.ok(reference.includes(escaped), "reference warning must be visible before details");
+    assert.doesNotMatch(html, /compare-offer-best|<test>/);
+  } finally { Object.assign(core.state, previous); }
 });
