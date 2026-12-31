@@ -330,3 +330,126 @@ test("cache observation age is not completeness and empty or malformed scope sta
   data.catalog_observations.recent_count=1;
   assert.doesNotMatch(items.renderCachedSearch(data),/Возраст записей кэша/);
 });
+
+test("contextual buyer responses use only explicit safe order facts, never credentials", () => {
+  assert.match(crm.makeBuyerDraft("clarify", {item_name: "Steam 500 RUB"}), /Steam 500 RUB/);
+  assert.match(crm.makeBuyerDraft("problem", {item_name: "https://external.example"}), /по вашей покупке/);
+  assert.doesNotMatch(crm.makeBuyerDraft("clarify", {item_name: "0123456789ABCDEFGHijklmnopqr"}), /0123456789/);
+  assert.equal(crm.makeBuyerDraft("receipt", {status: "PAID", item_name: "Steam"}), null);
+  assert.match(crm.makeBuyerDraft("receipt", {status: "SENT", item_name: "Steam"}), /Steam/);
+  assert.equal(crm.makeBuyerDraft("receipt", null), null);
+  assert.equal(crm.makeBuyerDraft("unknown", null), null);
+});
+
+test("late buyer conversation cannot overwrite a new conversation", async () => {
+  setup();
+  const box = new Element();
+  const old = crm.openBuyerConversation(box, "old", 1);
+  const next = crm.openBuyerConversation(box, "new", 1);
+  resolve("/api/buyers/new/conversation?connection_id=1", {history:[{item_name:"new-order", status:"PAID"}], messages:[]});
+  await next;
+  resolve("/api/buyers/old/conversation?connection_id=1", {history:[{item_name:"old-order", status:"PAID"}], messages:[]});
+  await old;
+  assert.match(box.innerHTML, /new-order/);
+  assert.doesNotMatch(box.innerHTML, /old-order/);
+});
+
+test("seller-entered scenario calculates exact break-even and weighted hourly contribution", async () => {
+  const tools = await import("../../bot/miniapp/static/js/screens/tools.js?v=151");
+  assert.deepEqual(tools.breakEvenScenario("3000", "150", "1500"), {status:"ok", break_even_orders:20, goal_orders:30});
+  assert.deepEqual(tools.breakEvenScenario("0", "0,01", "0"), {status:"ok", break_even_orders:0, goal_orders:0});
+  assert.deepEqual(tools.breakEvenScenario("0.3", "0.10", "0.01"), {status:"ok",break_even_orders:3,goal_orders:4});
+  assert.deepEqual(tools.breakEvenScenario("", "150", "500"), {status:"unknown"});
+  assert.deepEqual(tools.breakEvenScenario("3000", "0", "100"), {status:"nonpositive"});
+  assert.deepEqual(tools.breakEvenScenario("3000", "-1", "100"), {status:"nonpositive"});
+  assert.deepEqual(tools.breakEvenScenario("3e3", "150", "100"), {status:"unknown"});
+  assert.deepEqual(tools.breakEvenScenario("-3000", "150", "100"), {status:"unknown"});
+  assert.deepEqual(tools.activeHourScenario("400", "100"), {status:"ok", contribution_per_hour:240});
+  assert.deepEqual(tools.activeHourScenario("200", "90"), {status:"ok", contribution_per_hour:133.33});
+  assert.deepEqual(tools.activeHourScenario("-200", "90"), {status:"ok", contribution_per_hour:-133.33});
+  assert.deepEqual(tools.activeHourScenario("0", "60"), {status:"ok", contribution_per_hour:0});
+  assert.deepEqual(tools.activeHourScenario("", "60"), {status:"unknown"});
+  assert.deepEqual(tools.activeHourScenario("200", "0"), {status:"unknown"});
+});
+
+test("scenario UI calculates locally and clears stale results when assumptions change", async () => {
+  setup();
+  const tools = await import("../../bot/miniapp/static/js/screens/tools.js?v=151");
+  tools.bindBusinessScenarios();
+  byId("scenario-fixed").value = "3000";
+  byId("scenario-contribution").value = "150";
+  byId("scenario-target").value = "1500";
+  byId("scenario-break-even").dispatchEvent(new Event("click"));
+  assert.match(byId("scenario-break-even-result").textContent, /20 заказов.*30 заказов/);
+  byId("scenario-target").dispatchEvent(new Event("input"));
+  assert.equal(byId("scenario-break-even-result").textContent, "");
+  byId("scenario-hour-contribution").value = "400";
+  byId("scenario-hours-minutes").value = "100";
+  byId("scenario-hour").dispatchEvent(new Event("click"));
+  assert.match(byId("scenario-hour-result").textContent, /240 ₽/);
+  assert.equal(pending.length, 0);
+});
+
+test("SKU economics is rendered as an explicitly incomplete covered subtotal", async () => {
+  const mod = await import("../../bot/miniapp/static/js/screens/analytics.js?v=149");
+  const html = mod.renderSkuEconomics({available:true,total_items:1,items:[{
+    item_id:"i",name:"<script>name</script>",sales:3,refunds:1,known_contribution:100,
+    covered_count:2,gross:null,fee:null,credit:null,cost:null,gross_count:1,
+    fee_count:1,credit_count:2,cost_count:2
+  }]});
+  assert.match(html,/100 ₽.*2 из 3/);
+  assert.match(html,/&lt;script&gt;/);
+  assert.doesNotMatch(html,/<script>/);
+  assert.match(html,/возвраты: 1/);
+  assert.match(mod.renderSkuEconomics({available:false}),/меньший период/);
+});
+
+test("SKU read uses exact selected store and ignores stale reads", async () => {
+  setup();
+  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=149");
+  const old=mod.loadSkuEconomics(7), next=mod.loadSkuEconomics(30);
+  resolve("/api/finance/sku?days=30&connection_id=1",{connection_id:1,period_days:30,
+    available:true,total_items:1,items:[{name:"new",item_id:"i",sales:1}]});
+  await next;
+  resolve("/api/finance/sku?days=7&connection_id=1",{connection_id:1,period_days:7,
+    available:true,total_items:1,items:[{name:"old",item_id:"i",sales:1}]});
+  await old;
+  assert.match(byId("sku-economics-content").innerHTML,/new/);
+  assert.doesNotMatch(byId("sku-economics-content").innerHTML,/old/);
+});
+
+test("support snapshot checks current scope, previews exact text and only copies on click", async () => {
+  setup();
+  const account=await import("../../bot/miniapp/static/js/screens/account.js?v=154");
+  const container=new Element(), els=new Map();
+  container.querySelector=key=>{ if(!els.has(key)) els.set(key,new Element()); return els.get(key); };
+  const clipboard=[];
+  window.navigator={clipboard:{writeText:async text=>clipboard.push(text)}};
+  const wrong=account.loadSupportSnapshot(container,1);
+  resolve("/api/diagnostics/support?connection_id=1",{connection_id:2,schema:1,text:"foreign"});
+  await wrong;
+  assert.doesNotMatch(container.innerHTML,/foreign/);
+  const read=account.loadSupportSnapshot(container,1);
+  resolve("/api/diagnostics/support?connection_id=1",{connection_id:1,schema:1,text:"safe local metadata"});
+  await read;
+  assert.equal(els.get("[data-support-preview]").value,"safe local metadata");
+  assert.deepEqual(clipboard,[]);
+  els.get("[data-support-copy]").dispatchEvent(new Event("click"));
+  await Promise.resolve();
+  assert.deepEqual(clipboard,["safe local metadata"]);
+  assert.equal(pending.length,0);
+});
+
+test("SKU previous-period comparison is explicit and does not invent unmatched zero", async () => {
+  setup();
+  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=149");
+  const promise=mod.loadSkuEconomics(30,true);
+  resolve("/api/finance/sku?days=30&connection_id=1&compare=1",{
+    connection_id:1,period_days:30,available:true,total_items:1,
+    comparison:{available:true,matched_items:0,excluded_items:1,previous_only_items:1,known_matched_delta:null},
+    items:[{item_id:"new",name:"New",sales:1,refunds:0,covered_count:1,known_contribution:200,
+           contribution_delta:null}]});
+  await promise;
+  assert.match(byId("sku-economics-content").innerHTML,/не сопоставлено: 1/);
+  assert.match(byId("sku-economics-content").innerHTML,/Нет сопоставимых/);
+});

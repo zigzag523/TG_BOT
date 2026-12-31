@@ -478,7 +478,15 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 and self.perms.allows(ctx, Feature.ITEMS_LIST)
             ),
             "onboarding_readiness": self._miniapp_onboarding_readiness(telegram_id, ctx),
+            "support_snapshot_available": bool(
+                getattr(ctx, "team_role", None) is None and active
+                and getattr(ctx.scope, "connection_id", None) == active.id
+                and getattr(active, "credentials_ref", None)
+                and str(getattr(active, "playerok_account_id", None) or "").strip()
+                and self.perms.allows(ctx, Feature.ITEMS_LIST)
+            ),
             "sales": sales,
+            "data_coverage": self._dashboard_data_coverage(telegram_id, ctx, active, settings, now),
             "sales_sync_state": sales_sync_state,
             "stats_visible": settings.get("stats_visible", True) is not False,
             "stats_timezone": str(settings.get("stats_timezone") or DEFAULT_STATS_TZ_NAME)[:64],

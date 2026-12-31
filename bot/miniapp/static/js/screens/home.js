@@ -78,6 +78,23 @@ function renderEvent(event) {
   </div>`;
 }
 
+// These are dated observations, not a guarantee of the latest upstream state.
+export function renderDataCoverage(rows) {
+  if (!Array.isArray(rows) || !rows.length) return "";
+  const domains = { sales: "Сделки", catalog: "Каталог", wallet: "Движение средств", reviews: "Отзывы", buyers: "Покупатели" };
+  const statuses = { fresh: "Недавний обход", stale: "Данные могут устареть", partial: "Частичные данные", blocked: "Обновление недоступно", unknown: "Полнота не подтверждена", never: "Нет сохранённой отметки" };
+  const bases = { history_scan: "История сделок", last_full_catalog_scan: "Последний полный обход", first_wallet_page: "Только первая страница", last_review_scan: "История отзывов", buyer_enrichment_attempt: "Ограниченная проверка профилей" };
+  const errors = { auth: "Нужна повторная авторизация", forbidden: "Доступ отклонён", rate_limited: "Лимит запросов", transient: "Временная ошибка", disabled: "Аккаунт отключён", not_connected: "Нет подключения", connection: "Ошибка подключения", unknown: "Причина не подтверждена" };
+  const valid = rows.filter(row => row && Object.hasOwn(domains, row.domain) && Object.hasOwn(statuses, row.status));
+  if (!valid.length) return "";
+  return `<details class="panel studio-other-actions"><summary class="section-title">Актуальность данных</summary><div class="event-feed">${valid.map(row => {
+    const time = row.last_success ? ` · ${timestamp(row.last_success)}` : row.last_attempt ? ` · попытка ${timestamp(row.last_attempt)}` : "";
+    const detail = Object.hasOwn(bases, row.basis) ? bases[row.basis] : "";
+    const reason = Object.hasOwn(errors, row.error) ? ` · ${errors[row.error]}` : "";
+    return renderEvent({ tone: row.status === "blocked" ? "danger" : row.status === "fresh" ? "info" : "warn", title: `${domains[row.domain]} · ${statuses[row.status]}`, meta: `${detail}${time}${reason}` });
+  }).join("")}</div><div class="section-note">Отметки отражают сохранённые наблюдения, а не текущее состояние Playerok.</div></details>`;
+}
+
 function renderFunnel(snapshot) {
   if (!snapshot) {
     return `<div class="empty-state"><strong>Снимок каталога ещё не готов</strong><span>Он появится после подключения Playerok и синхронизации каталога.</span></div>`;
@@ -229,6 +246,7 @@ export function renderHome() {
           <div class="home-panel-head"><div class="section-title">События магазина <span class="studio-count">${events.length}</span></div></div>
           <div class="event-feed">${events.map(renderEvent).join("")}</div>
         </section>
+        ${renderDataCoverage(data.data_coverage)}
         <details class="panel studio-other-actions"><summary class="section-title">Другие инструменты</summary><div class="quick-grid studio-shortcuts">${renderQuickActions(data, false)}</div></details>
       </div>
       <aside class="studio-home-aside">
