@@ -17,6 +17,7 @@ from core.permissions import AccessDenied, Feature
 from database.repository import account_label
 from modules.automation import AutomationInputError, describe_task
 from modules.event_workflows import validate_workflow
+from modules.workflow_preview import preview_workflow
 from sales_stats import DEFAULT_STATS_TZ_NAME
 
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
@@ -100,6 +101,29 @@ class NotificationOpsMixin:
             and (connection_marker in str(row.get("details", "")) or "connection=" not in str(row.get("details", "")))
         ][:20]
         return {"items": events}
+    async def miniapp_workflow_preview(self, telegram_id: int, connection_id: int,
+                                       settings: dict, sample: dict) -> dict:
+        """Synthetic draft preview only. No saved tasks, event history or API client."""
+        def binding():
+            ctx = self.perms.authorize(telegram_id, Feature.AUTOMATION_REPEAT, audit=False)
+            if (type(connection_id) is not int or connection_id <= 0
+                    or ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id != connection_id):
+                raise ValueError("stale_preview")
+            shop = ctx.scope.get_connection(connection_id)
+            account = shop.playerok_account_id if shop else None
+            if (shop is None or shop.status != "active" or not account or account.strip() != account):
+                raise ValueError("stale_preview")
+            return ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.plan, ctx.is_owner, account
+
+        def evaluate():
+            before = binding()
+            result = preview_workflow(settings, sample)
+            if binding() != before:
+                raise ValueError("stale_preview")
+            return {"connection_id": connection_id, **result}
+
+        return await asyncio.to_thread(evaluate)
+
     async def miniapp_create_automation(self, telegram_id: int, task_type: str, settings: dict) -> dict:
         if not isinstance(settings, dict):
             raise ValueError("invalid_settings")
