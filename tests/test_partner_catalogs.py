@@ -140,10 +140,11 @@ class PartnerCatalogTests(Base):
 
     def test_gamesdrop_exact_group_and_expiry(self):
         common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
-                      currency="USD", isRequiredGameUserId=True)
+                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False)
         calls, group, offer = self.exercise("gamesdrop", "GamesDrop", [
             {"rows": [dict(common, offerGroupName="60 UC", productOfferId=987, price=1.2, inStock=True)]},
-            dict(common, offerId=101, price=0.92, isReturnDataForCustomer=False, canFulfillQuantity=True,
+            dict(common, offerId=101, offerName="60 UC", quantity=1, price=0.92, unitPrice=0.92,
+                 totalPrice=0.92, isReturnDataForCustomer=False, canFulfillQuantity=True,
                  isPriceFresh=True, isSettlementCompatible=True, quoteCheckedAt=self.now.isoformat(),
                  quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
         ])
@@ -152,6 +153,41 @@ class PartnerCatalogTests(Base):
                                  ("POST", base + "find-one", {"offerId": 101, "quantity": 1})])
         self.assertEqual((offer["source_id"], offer["price"]), ("101", "0.92"))
         self.assertTrue(group["confirmed"])
+
+    def test_gamesdrop_wrong_variant_does_not_hide_other_offers(self):
+        common = dict(productName=self.game, regionCode="GLB", platformCode="mobile",
+                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False)
+        quote = dict(common, quantity=1, unitPrice=0.92, totalPrice=0.92, price=0.92,
+                     isReturnDataForCustomer=False, canFulfillQuantity=True,
+                     isPriceFresh=True, isSettlementCompatible=True, quoteCheckedAt=self.now.isoformat(),
+                     quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
+        _, group, offer = self.exercise("gamesdrop", "GamesDrop", [
+            {"rows": [dict(common, offerGroupId=101, offerGroupName="120 UC", inStock=True),
+                      dict(common, offerGroupId=102, offerGroupName="60 UC", inStock=True)]},
+            dict(quote, offerGroupId=101, offerId=101, offerName="60 UC"),
+            dict(quote, offerGroupId=102, offerId=102, offerName="60 UC"),
+        ])
+        self.assertEqual(offer["source_id"], "102")
+        self.assertTrue(group["confirmed"])
+
+    def test_gamesdrop_incomplete_quote_reference_only(self):
+        common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
+                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False)
+        quote = dict(common, offerId=101, offerName="60 UC", quantity=1, price=0.92,
+                     unitPrice=0.92, totalPrice=0.92, isReturnDataForCustomer=False,
+                     canFulfillQuantity=True, isPriceFresh=True, isSettlementCompatible=True,
+                     quoteCheckedAt=self.now.isoformat(),
+                     quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
+        for index, change in enumerate(({"quantity": None}, {"quantity": True}, {"quantity": 2},
+                                        {"unitPrice": None}, {"totalPrice": 1.84},
+                                        {"isRequiredGameServerId": True})):
+            with self.subTest(change=change):
+                self.service.plugin_manager.secrets.put.return_value = f"{index:032x}"
+                _, group, _ = self.exercise("gamesdrop", "GamesDrop", [
+                    {"rows": [dict(common, offerGroupName="60 UC", inStock=True)]},
+                    dict(quote, **change),
+                ])
+                self.assertFalse(group["confirmed"])
 
     def test_bulkepin_exact_category_without_stock(self):
         calls, group, offer = self.exercise("bulkepin", "Bulk Epin", [
