@@ -1,15 +1,17 @@
 import dataclasses
-import unittest
+from copy import deepcopy
+from unittest.mock import patch
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.fernet import Fernet
 
-from bot.miniapp.server import create_app
+from bot.miniapp.server import JOBS_KEY, create_app
 from bot.service import BotService
 from config import Config
 from core.connections import ConnectionManager
+from core.listing_safety import LISTING_POLICY_NOTICE, ListingPolicyError
 from core.secret_store import EncryptedFileSecretStore
 from database.models import Plan
 from tests.base import A
@@ -82,20 +84,43 @@ class RuleCatalogValidationTests(ServiceBase, IsolatedAsyncioTestCase):
             await self.svc.miniapp_listing_preview(A, self.payload())
         self.assertIn("Логин", str(ctx.exception))
 
-    async def test_confirm_rejects_when_required_field_appeared(self):
-        preview = await self.svc.miniapp_listing_preview(A, self.payload())
-        token = preview["confirmation_token"]
+    async def test_stale_confirmation_denied_before_catalog_revalidation_or_consumption(self):
+        token = "legacy-confirmation-token"
+        pending = {"user_id": self.perms.authorize_basic(A).user_id, "connection_id": self.cid,
+                   "rule": self.payload(interval_minutes=60), "token": token, "expires_mono": 0}
+        self.svc._miniapp_listing_pending[A] = deepcopy(pending)
         self.factory.required = True
         self.mgr._clients.clear()
-        with self.assertRaises(ValueError) as ctx:
-            await self.svc.miniapp_listing_confirm(A, token)
-        self.assertIn("Логин", str(ctx.exception))
+        headers = {"Authorization": "tma " + signed_init_data(A),
+                   "Origin": str(self.client.make_url("/").origin())}
+        jobs = self.client.server.app[JOBS_KEY]
+        with (patch.object(self.mgr, "get_client") as acquire,
+              patch.object(self.svc, "_validate_listing_rule_catalog") as validate,
+              patch.object(self.svc.listing_schedule, "apply") as apply,
+              patch.object(jobs, "start") as start):
+            with self.assertRaises(ListingPolicyError):
+                await self.svc.miniapp_listing_confirm(A, token)
+            response = await self.client.post("/api/listing-rules/confirm", headers=headers,
+                                              json={"confirmation_token": token})
+            self.assertEqual(response.status, 403)
+            self.assertEqual(await response.json(), {"error": "access_denied", "message": LISTING_POLICY_NOTICE})
+            for spy in (acquire, validate, apply, start):
+                spy.assert_not_called()
+        self.assertEqual(self.svc._miniapp_listing_pending[A], pending)
+        self.assertEqual(self.scope(A).list_tasks(), [])
 
-    async def test_preview_and_confirm_saved_for_category_without_required_fields(self):
-        preview = await self.svc.miniapp_listing_preview(A, self.payload())
-        self.assertTrue(preview["confirmation_token"])
-        result = await self.svc.miniapp_listing_confirm(A, preview["confirmation_token"])
-        self.assertTrue(result["created"])
+    async def test_preview_without_required_fields_is_read_only(self):
+        headers = {"Authorization": "tma " + signed_init_data(A),
+                   "Origin": str(self.client.make_url("/").origin())}
+        response = await self.client.post("/api/listing-rules/preview", headers=headers, json=self.payload())
+        self.assertEqual(response.status, 200)
+        preview = await response.json()
+        self.assertEqual(preview["sample_names"], ["Ключ 001"])
+        self.assertFalse(preview["can_confirm"])
+        self.assertNotIn("confirmation_token", preview)
+        self.assertEqual(preview["message"], LISTING_POLICY_NOTICE)
+        self.assertNotIn(A, self.svc._miniapp_listing_pending)
+        self.assertEqual(self.scope(A).list_tasks(), [])
 
     async def test_http_preview_returns_400_not_200(self):
         self.factory.required = True

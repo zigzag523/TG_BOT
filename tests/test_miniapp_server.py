@@ -16,6 +16,7 @@ from openpyxl import load_workbook
 
 from bot.miniapp.server import MiniAppJobManager, create_app
 from config import Config
+from core.listing_safety import ListingPolicyError
 from modules.excel import build_import_template_workbook
 
 
@@ -397,11 +398,11 @@ class FakeService:
 
     async def miniapp_listing_preview(self, telegram_id: int, payload: dict):
         self.calls.append(("listing_preview", telegram_id, payload))
-        return {"confirmation_token": "a-long-enough-listing-preview-token", "sample_names": ["Example"]}
+        return {"can_confirm": False, "sample_names": ["Example"]}
 
     async def miniapp_listing_confirm(self, telegram_id: int, confirmation_token: str):
         self.calls.append(("listing_confirm", telegram_id, confirmation_token))
-        return {"created": True}
+        raise ListingPolicyError()
 
     async def miniapp_change_listing_rule(self, telegram_id: int, task_id: int, action: str):
         self.calls.append(("listing_change", telegram_id, task_id, action))
@@ -1234,7 +1235,8 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.calls[-1], ("listing_preview", 777, payload))
         confirm = await self.client.post("/api/listing-rules/confirm", headers=write_headers,
                                          json={"confirmation_token": "a-long-enough-listing-preview-token"})
-        self.assertEqual(confirm.status, 201)
+        self.assertEqual(confirm.status, 403)
+        self.assertIn("вручную", (await confirm.json())["message"])
         self.assertEqual(self.service.calls[-1], ("listing_confirm", 777, "a-long-enough-listing-preview-token"))
 
     async def test_listing_rule_change_rejects_invalid_action_and_requires_origin(self):
