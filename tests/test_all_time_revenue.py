@@ -4,11 +4,11 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from bot.miniapp.server import create_app
+from bot.miniapp.server import JOBS_KEY, create_app
 from core.connections import ClientTransientError
 from core.permissions import Feature
 from playerok.client import PlayerokClient
@@ -31,20 +31,49 @@ class AllTimeRevenueTests(BaseAnalytics):
         )
 
     async def analytics(self):
-        async with TestClient(TestServer(create_app(replace(self.config, telegram_bot_token=TOKEN), self.svc))) as client:
+        app = create_app(replace(self.config, telegram_bot_token=TOKEN), self.svc)
+        async with TestClient(TestServer(app)) as client:
             headers = {"X-Telegram-Init-Data": signed_init_data(A), "Origin": str(client.make_url("/").origin())}
             response = await client.post("/api/analytics/jobs", headers=headers, json={})
             self.assertEqual(response.status, 202, await response.text())
-            job_id = (await response.json())["job_id"]
+            started = await response.json()
+            self.assertEqual(started["status"], "running")
+            # The fixture has a fresh app and exactly one job. Await its actual
+            # completion (including persistence), rather than flood the signed
+            # status endpoint at 100 Hz and consume the real 20/10s API budget.
+            # An already completed job may have been removed from _tasks.
             async with asyncio.timeout(4):
-                while True:
-                    response = await client.get(f"/api/jobs/{job_id}", headers=headers)
-                    self.assertEqual(response.status, 200, await response.text())
-                    job = await response.json()
-                    if job["status"] != "running":
-                        self.assertEqual(job["status"], "succeeded", job)
-                        return job["result"]
-                    await asyncio.sleep(0.01)
+                pending = tuple(app[JOBS_KEY]._tasks)
+                if pending:
+                    await asyncio.gather(*pending)
+                response = await client.get(f"/api/jobs/{started['job_id']}", headers=headers)
+                self.assertEqual(response.status, 200, await response.text())
+                job = await response.json()
+                self.assertEqual(job["status"], "succeeded", job)
+                return job["result"]
+
+    async def test_slow_analytics_uses_one_authenticated_status_request(self):
+        original = self.svc.miniapp_analytics
+        status_requests = []
+        original_get = TestClient.get
+
+        async def slow_analytics(actor):
+            # Deliberate synthetic latency exceeding the old fixture's 20-poll
+            # budget. The assertion is on request count, not elapsed time.
+            await asyncio.sleep(0.8)
+            return await original(actor)
+
+        async def counted_get(client, path, **kwargs):
+            if path.startswith("/api/jobs/"):
+                status_requests.append(path)
+            return await original_get(client, path, **kwargs)
+
+        with patch.object(self.svc, "miniapp_analytics", slow_analytics), patch.object(
+            TestClient, "get", counted_get
+        ):
+            result = await self.analytics()
+        self.assertEqual(len(status_requests), 1)
+        self.assertEqual(result["all_time"]["revenue"], 0)
 
     async def test_all_time_includes_confirmed_legacy_row_without_confirmation_date(self):
         old = self.iso(self.now - timedelta(days=180))

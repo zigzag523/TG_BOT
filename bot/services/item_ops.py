@@ -181,6 +181,40 @@ class ItemOpsMixin:
                 cursor = next_cursor
         return data or {"items": [], "has_next": False, "end_cursor": None, "total": None}
 
+    async def miniapp_cached_items(self, telegram_id: int, *, query: str, connection_id: int) -> dict:
+        """Local-only results never participate in live catalog mutations."""
+        if (type(connection_id) is not int or connection_id <= 0
+                or not isinstance(query, str) or len(query) > 128
+                or len(" ".join(query.split())) < 2 or any(ord(ch) < 32 for ch in query)):
+            raise ValueError("invalid_catalog_query")
+
+        def scope():
+            ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST, audit=False)
+            connection = ctx.scope.get_connection(connection_id)
+            if (ctx.scope.connection_id != connection_id or connection is None
+                    or connection.status != "active" or not connection.playerok_account_id):
+                raise AccessDenied("catalog_connection_changed", "Выберите проверенный аккаунт Playerok.")
+            return ctx
+
+        ctx = scope()
+        result = await asyncio.to_thread(ctx.scope.items_cache_search_snapshot, query)
+        settings = await asyncio.to_thread(ctx.scope.get_settings)
+        current = scope()
+        if (current.user_id, current.scope.connection_id) != (ctx.user_id, connection_id):
+            raise AccessDenied("catalog_connection_changed", "Активный аккаунт изменился.")
+        # A previous complete run does not prove current completeness: partial
+        # synchronization and ordinary item reads may update only some rows.
+        result.update({"connection_id": connection_id,
+                       "last_full_sync_at": settings.get("own_items_catalog_synced_at"),
+                       "coverage": "unknown", "source": "local_cache"})
+        for item in result["items"]:
+            try:
+                price = float(item["price"])
+                item["price"] = round(price, 2) if math.isfinite(price) else None
+            except (TypeError, ValueError, OverflowError):
+                item["price"] = None
+        return result
+
     async def miniapp_items(self, telegram_id: int, *, status: str = "ALL", page: int = 1) -> dict:
         """Read-only paginated own-items data for Mini App. Search is applied client-side to this page."""
         status = str(status or "ALL").strip().upper()
@@ -1013,3 +1047,35 @@ class ItemOpsMixin:
                 continue
             except Exception as error:
                 log.warning("item_metrics_snapshot: %s", type(error).__name__)
+
+
+    def _catalog_saved_view_context(self, telegram_id: int, connection_id: int):
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST)
+        # Store-specific team grants are not yet available (#29/#44).
+        if ctx.team_role is not None:
+            raise AccessDenied("team_store_grant_required", "Личные виды сотрудников пока недоступны.")
+        return ctx.for_connection(connection_id)
+
+    async def miniapp_catalog_saved_views(self, telegram_id: int, connection_id: int) -> dict:
+        ctx = await asyncio.to_thread(self._catalog_saved_view_context, telegram_id, connection_id)
+        slots = await asyncio.to_thread(ctx.scope.catalog_saved_views, ctx.telegram_id)
+        return {"version": 1, "connection_id": connection_id, "slots": slots}
+
+    async def miniapp_catalog_saved_view_set(self, telegram_id: int, connection_id: int,
+                                             payload: dict) -> dict:
+        if set(payload) != {"version", "slot", "revision", "status", "favorites_only"}:
+            raise ValueError("invalid_saved_view")
+        version, slot, revision = (payload[key] for key in ("version", "slot", "revision"))
+        status, favorites = payload["status"], payload["favorites_only"]
+        if (type(version) is not int or version != 1 or type(slot) is not int or not 1 <= slot <= 5
+                or type(revision) is not int or not 0 <= revision < 2**63 - 1
+                or not ((status is None and favorites is None) or
+                        (isinstance(status, str) and status in {"ALL", *ITEM_STATUSES}
+                         and type(favorites) is bool))):
+            raise ValueError("invalid_saved_view")
+        ctx = await asyncio.to_thread(self._catalog_saved_view_context, telegram_id, connection_id)
+        saved = await asyncio.to_thread(
+            ctx.scope.catalog_saved_view_set, ctx.telegram_id, slot, revision, status, favorites)
+        return {"version": 1, "connection_id": connection_id, "saved": saved}
