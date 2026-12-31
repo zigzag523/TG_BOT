@@ -69,6 +69,22 @@ class PluginError(RuntimeError):
         self.code, self.status, self.retry_after = code, status, retry_after
 
 
+def kosell_connection_revision(ctx: UserContext, row: dict | None = None) -> str:
+    """A non-secret binding to the selected store and current provider-key record."""
+    row = row if row is not None else ctx.scope.get_plugin_connection("kosell_rentals")
+    if not row or row.get("status") != "active" or not row.get("secret_ref"):
+        raise PluginError("not_connected", "Сначала подключите KOSell API ключ.")
+    selected = ctx.scope.get_settings().get("active_connection_id")
+    if selected is not None and selected != ctx.scope.connection_id:
+        raise PluginError("connection_changed", "Активный магазин изменился.")
+    store = ctx.scope.get_connection(ctx.scope.connection_id) if ctx.scope.connection_id is not None else None
+    if ctx.scope.connection_id is not None and store is None:
+        raise PluginError("connection_changed", "Магазин больше недоступен.")
+    identity = [ctx.user_id, ctx.scope.connection_id, getattr(store, "playerok_account_id", None),
+                getattr(store, "credentials_ref", None), row["secret_ref"]]
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+
+
 def _catalog_entry_fresh(entry: Any, *, minutes: int) -> bool:
     if not isinstance(entry, dict):
         return False
@@ -1716,10 +1732,12 @@ class PluginManager:
                 ctx.scope.log("plugin_resellcodes_disconnect", "ok", "credentials_removed")
         return bool(row)
 
-    def _kosell(self, ctx: UserContext) -> KOSellClient:
+    def _kosell(self, ctx: UserContext, *, expected_revision: str | None = None) -> KOSellClient:
         row = ctx.scope.get_plugin_connection("kosell_rentals")
         if row is None or row["status"] != "active":
             raise PluginError("not_connected", "Сначала подключите KOSell API ключ.")
+        if expected_revision is not None and kosell_connection_revision(ctx, row) != expected_revision:
+            raise PluginError("connection_changed", "Подключение KOSell или магазин изменились. Ничего не отправлено.")
         try:
             key = self.secrets.get(row["secret_ref"], ctx.user_id)
         except SecretStoreError as exc:
@@ -1795,10 +1813,17 @@ class PluginManager:
         return await self._kosell(ctx).quote(product_id, hours)
 
     async def kosell_rent(self, ctx: UserContext, product_id: int, hours: int, currency: str,
-                           operation_key: str) -> dict:
-        action = f"rent:{int(product_id)}:{int(hours)}:{currency}"
+                           operation_key: str, *, expected_revision: str | None = None) -> dict:
+        if not is_uuid(operation_key):
+            raise ValueError("operation_key должен быть UUID.")
+        revision = kosell_connection_revision(ctx)
+        if expected_revision is not None and revision != expected_revision:
+            raise PluginError("connection_changed", "Подключение KOSell или магазин изменились.")
+        base_action = f"rent:{int(product_id)}:{int(hours)}:{currency}"
+        action = f"{base_action}:{revision}"
         pending = await asyncio.to_thread(self.repo.list_plugin_operations, ctx.user_id, "kosell_rentals", 100)
-        if any(op.get("action") == action and op.get("status") in {"started", "unknown"}
+        if any((op.get("action") == base_action or str(op.get("action")).startswith(base_action + ":"))
+               and op.get("status") in {"started", "unknown"}
                and op.get("operation_key") != operation_key for op in pending):
             raise PluginError("unresolved_same_rent", "Есть аренда с неизвестным исходом для этих параметров. Сначала проверьте её с прежним UUID в журнале.")
         row, created = await asyncio.to_thread(self.repo.begin_plugin_operation, ctx.user_id, "kosell_rentals", operation_key, action)
@@ -1807,7 +1832,7 @@ class PluginManager:
         if not created and row["status"] == "failed":
             raise PluginError("previous_failed", "Эта попытка завершилась ошибкой. Создайте новый UUID для новой аренды.")
         try:
-            result = await self._kosell(ctx).rent(product_id, hours, currency, operation_key)
+            result = await self._kosell(ctx, expected_revision=revision).rent(product_id, hours, currency, operation_key)
         except PluginError as exc:
             state = "unknown" if exc.code in {"network_unknown", "upstream_error", "rate_limited"} else "failed"
             self.repo.finish_plugin_operation(ctx.user_id, "kosell_rentals", operation_key, state,
@@ -1827,9 +1852,12 @@ class PluginManager:
         if row is None or row["status"] not in {"started", "unknown"}:
             raise PluginError("operation_not_retryable", "Повторная проверка доступна только для started/unknown операции.")
         parts = str(row["action"]).split(":")
-        if len(parts) != 4 or parts[0] != "rent":
-            raise PluginError("operation_not_supported", "Для этого действия безопасное повторное выполнение не поддерживается.")
-        return await self.kosell_rent(ctx, int(parts[1]), int(parts[2]), parts[3], operation_key)
+        if len(parts) != 5 or parts[0] != "rent":
+            raise PluginError("operation_not_supported", "Старая операция не привязана к версии ключа. Сверьте её в KOSell вручную.")
+        if parts[4] != kosell_connection_revision(ctx):
+            raise PluginError("connection_changed", "Подключение KOSell или магазин изменились; не повторяйте старую операцию.")
+        return await self.kosell_rent(ctx, int(parts[1]), int(parts[2]), parts[3], operation_key,
+                                     expected_revision=parts[4])
 
     async def kosell_active(self, ctx: UserContext) -> dict:
         return await self._kosell(ctx).active_rentals()
@@ -1846,15 +1874,26 @@ class PluginManager:
         return await self._kosell(ctx).extend_quote(rental_uid, hours)
 
     async def kosell_extend(self, ctx: UserContext, rental_uid: str, hours: int, currency: str,
-                            operation_key: str) -> dict:
-        action = f"extend:{rental_uid}:{int(hours)}:{currency}"
+                            operation_key: str, *, expected_revision: str | None = None) -> dict:
+        if not is_uuid(operation_key):
+            raise ValueError("operation_key должен быть UUID.")
+        revision = kosell_connection_revision(ctx)
+        if expected_revision is not None and revision != expected_revision:
+            raise PluginError("connection_changed", "Подключение KOSell или магазин изменились.")
+        base_action = f"extend:{rental_uid}:{int(hours)}:{currency}"
+        action = f"{base_action}:{revision}"
+        pending = await asyncio.to_thread(self.repo.list_plugin_operations, ctx.user_id, "kosell_rentals", 100)
+        if any((op.get("action") == base_action or str(op.get("action")).startswith(base_action + ":"))
+               and op.get("status") in {"started", "unknown"}
+               and op.get("operation_key") != operation_key for op in pending):
+            raise PluginError("unresolved_same_extension", "Есть продление с неизвестным исходом. Сверьте аренду в KOSell.")
         row, created = await asyncio.to_thread(self.repo.begin_plugin_operation, ctx.user_id, "kosell_rentals", operation_key, action)
         if not created and row["status"] == "succeeded":
             return json.loads(row["result_json"] or "{}") | {"reused": True}
         if not created and row["status"] in {"started", "unknown"}:
             raise PluginError("unknown_operation", "Продление уже запущено или имеет неизвестный исход. Сверьте аренду в KOSell.")
         try:
-            result = await self._kosell(ctx).extend(rental_uid, hours, currency)
+            result = await self._kosell(ctx, expected_revision=revision).extend(rental_uid, hours, currency)
         except PluginError as exc:
             await asyncio.to_thread(self.repo.finish_plugin_operation, ctx.user_id, "kosell_rentals", operation_key,
                                     "unknown" if exc.code in {"network_unknown", "upstream_error", "rate_limited"} else "failed",

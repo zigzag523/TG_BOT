@@ -208,7 +208,8 @@ class TestPluginManagerStage87(Base):
             calls = 0
             rent = fake_rent
         fake = Fake()
-        self.plugins._kosell = lambda ctx: fake
+        self.ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
+        self.plugins._kosell = lambda ctx, **kwargs: fake
         first = asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "11111111-1111-4111-8111-111111111111"))
         second = asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "11111111-1111-4111-8111-111111111111"))
         self.assertEqual(fake.calls, 1)
@@ -323,7 +324,8 @@ class TestPluginManagerStage87(Base):
                     raise PluginError("network_unknown")
                 return {"rental_uid": "r-123", "status": "ready"}
         fake = Fake()
-        self.plugins._kosell = lambda ctx: fake
+        self.ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
+        self.plugins._kosell = lambda ctx, **kwargs: fake
         key = "22222222-2222-4222-8222-222222222222"
         with self.assertRaises(PluginError):
             asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", key))
@@ -333,6 +335,25 @@ class TestPluginManagerStage87(Base):
         result = asyncio.run(self.plugins.kosell_retry_operation(self.ctx, key))
         self.assertEqual(fake.calls, 2)
         self.assertEqual(result["rental_uid"], "r-123")
+
+    def test_old_and_rotated_rent_retry_never_reaches_provider(self):
+        from modules.plugin_manager import kosell_connection_revision
+        self.ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
+        revision = kosell_connection_revision(self.ctx)
+        old = "88888888-8888-4888-8888-888888888888"
+        bound = "99999999-9999-4999-8999-999999999999"
+        self.repo.begin_plugin_operation(self.ctx.user_id, "kosell_rentals", old, "rent:12:24:RUB")
+        self.repo.begin_plugin_operation(self.ctx.user_id, "kosell_rentals", bound, f"rent:13:24:RUB:{revision}")
+        self.ctx.scope.save_plugin_connection("kosell_rentals", "b" * 32)
+        def forbidden(*args, **kwargs):
+            self.fail("An unbound retry must not resolve or call the provider")
+        self.plugins._kosell = forbidden
+        with self.assertRaises(PluginError) as legacy:
+            asyncio.run(self.plugins.kosell_retry_operation(self.ctx, old))
+        self.assertEqual(legacy.exception.code, "operation_not_supported")
+        with self.assertRaises(PluginError) as rotated:
+            asyncio.run(self.plugins.kosell_retry_operation(self.ctx, bound))
+        self.assertEqual(rotated.exception.code, "connection_changed")
 
 
 class TestPluginMigrationStage87(Base):
