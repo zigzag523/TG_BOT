@@ -26,13 +26,17 @@ export function renderDelivery() {
         <textarea id="delivery-stock-entries" class="field" rows="6" maxlength="2000000" placeholder="KEY-001
 KEY-002
 Логин: пароль" style="margin-top:9px" aria-label="Позиции одноразового склада"></textarea>
+        <label>Себестоимость одной позиции, ₽
+          <input id="delivery-stock-cost" class="field" inputmode="decimal" autocomplete="off" placeholder="Неизвестна">
+        </label>
+        <p class="muted">Каждая строка получит эту цену. Укажите до двух знаков после запятой. Пустое поле — неизвестно, 0 — бесплатно. После импорта сумму изменить нельзя.</p>
         <button id="delivery-stock-import" class="btn" style="width:100%;margin-top:9px">Зашифровать и добавить позиции</button>
         <div id="delivery-stock-result" class="muted" style="margin-top:8px"></div>
       </section>
       <section class="panel section-spaced">
         <div class="section-title">План пополнения склада</div>
         <p class="muted">Только сохранённые подтверждённые позиции и локально подтверждённые выдачи за 30 дней. Это не объём заказов или полный спрос. История может быть неполной; автоматический прогноз недоступен.</p>
-        <button id="stock-plan-read" class="btn btn-quiet">Посмотреть план</button>
+        <button id="stock-plan-read" class="btn btn-quiet">План и себестоимость</button>
         <div id="stock-plan-panel" role="status"></div>
       </section>
       <div class="section-head"><div class="section-title">Требуют внимания</div><div class="section-note">ошибка, неизвестный исход, отмена</div></div>
@@ -44,6 +48,20 @@ KEY-002
   document.getElementById("delivery-stock-import").addEventListener("click", importDeliveryStock);
   document.getElementById("stock-plan-read").addEventListener("click", loadStockPlan);
   loadDelivery();
+}
+
+export function stockCostSummary(rows) {
+  const labels = { available: "Доступно", reserved: "В резерве", unknown: "Исход неизвестен",
+    abandoned: "Отменено", unverified: "Не проверено" };
+  if (!rows?.length) return "";
+  return `<h3>Себестоимость по данным продавца</h3>
+    <p class="muted">Текущий склад без отправленных позиций. Суммы только по указанным ценам, без расчёта прибыли.</p>
+    ${rows.map(row => {
+      const digits = String(row.known_minor ?? "").padStart(3, "0");
+      const value = row.known_minor == null ? "н/д" : `${digits.slice(0, -2)},${digits.slice(-2)} ₽`;
+      return `<p><b>${esc(row.item_id)}</b> · ${esc(labels[row.state])} · ${esc(value)}<br>
+        Указана цена: ${number(row.known)} · неизвестна: ${number(row.unknown)}</p>`;
+    }).join("")}`;
 }
 
 async function loadStockPlan() {
@@ -58,6 +76,7 @@ async function loadStockPlan() {
     if (!current() || Number(data.connection_id) !== Number(connection.id)) return;
     const pools = data.pools || [];
     panel.innerHTML = `<p class="muted">Период: ${date(data.period_start)} — ${date(data.period_end)}. Автоматический прогноз: н/д (неполная история).</p>
+      ${stockCostSummary(data.stock_costs)}
       ${data.unverified ? '<p class="muted">Есть непроверенные позиции магазина. Расчёт пополнения недоступен до сверки.</p>' : ''}
       ${pools.length ? pools.map((pool, index) => `<div class="delivery-template"><div class="delivery-template-title">${esc(pool.item_id)}</div>
         <p class="muted">Подтверждённый доступный остаток: ${number(pool.available)}; подтверждённые локальные выдачи: ${pool.observed_sent > 0 ? 'не менее ' + number(pool.observed_sent) : 'н/д'}.</p>
@@ -124,7 +143,10 @@ export async function loadDelivery() {
     if (poolSelect) {
       const sameStore = Number(poolSelect.dataset.connectionId) === data.connection_id;
       const previous = sameStore ? poolSelect.value : "";
-      if (poolSelect.dataset.connectionId && !sameStore) document.getElementById("delivery-stock-entries").value = "";
+      if (poolSelect.dataset.connectionId && !sameStore) {
+        document.getElementById("delivery-stock-entries").value = "";
+        document.getElementById("delivery-stock-cost").value = "";
+      }
       poolSelect.dataset.connectionId = data.connection_id;
       poolSelect.innerHTML = `<option value="">Выберите существующий шаблон</option>${templates.map((item) =>
         `<option value="${esc(item.item_id)}">${esc(item.label)}${item.stock_mode === "pool" ? " · склад" : ""}</option>`).join("")}`;
@@ -181,6 +203,8 @@ export async function importDeliveryStock() {
   const connectionId = Number(selector?.dataset.connectionId);
   const itemId = selector?.value || "";
   const field = document.getElementById("delivery-stock-entries");
+  const cost = document.getElementById("delivery-stock-cost");
+  const lot = { version: 1, currency: "RUB", unit_cost: cost.value.trim() || null };
   const entries = field?.value || "";
   const count = entries.split(/\r?\n/).filter((line) => line.trim()).length;
   if (!itemId || !count) { toast("Выберите шаблон и добавьте позиции склада."); return; }
@@ -188,8 +212,9 @@ export async function importDeliveryStock() {
   const button = document.getElementById("delivery-stock-import");
   button.disabled = true;
   try {
-    const result = await api("/api/delivery/stock/import", { method: "POST", body: { item_id: itemId, entries, connection_id: connectionId } });
+    const result = await api("/api/delivery/stock/import", { method: "POST", body: { item_id: itemId, entries, connection_id: connectionId, lot } });
     field.value = "";
+    cost.value = "";
     document.getElementById("delivery-stock-result").textContent = result.message || `Добавлено: ${number(result.added)}.`;
     toast("Одноразовый склад зашифрован и сохранён.");
     await loadDelivery();

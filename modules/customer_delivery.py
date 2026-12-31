@@ -15,7 +15,7 @@ from core.connections import ConnectionManager, ConnectionNotFound
 from core.deal_safety import QUANTITY_REVIEW, requires_manual_delivery
 from core.permissions import AccessDenied, Feature, PermissionService, UserContext
 from core.secret_store import SecretStoreError
-from core.stock_identity import StockBatch, StockImportError
+from core.stock_identity import StockBatch, StockImportError, StockLot
 from playerok.ports import PlayerokReadPort, PlayerokWritePort
 from database.models import Connection
 from database.repository import DeliveryBindingChanged, DeliveryStockEmpty, DeliveryTemplateChanged, iso
@@ -145,13 +145,16 @@ class CustomerDelivery:
         account = connection.playerok_account_id
         return account if account and account.strip() == account else None
 
-    async def add_stock(self, ctx: UserContext, item_id: str, entries: list[str], *, require_selected: bool = False) -> dict:
+    async def add_stock(self, ctx: UserContext, item_id: str, entries: list[str], *,
+                        require_selected: bool = False, lot: StockLot = StockLot()) -> dict:
         """Stores unique delivery payloads encrypted; each pool entry can be consumed once."""
         self._require(ctx)
         account = await self._active_account(ctx)
         if account is None:
             raise StockImportError("stock_scope_changed")
-        key = await self._key(ctx, str(item_id).strip())
+        if require_selected and ctx.team_role is not None:
+            raise PermissionError()
+        key = str(item_id).strip() if require_selected else await self._key(ctx, str(item_id).strip())
         template = await asyncio.to_thread(ctx.scope.get_customer_delivery_item, key)
         if template is None:
             raise CustomerDeliveryError("Сначала создайте шаблон автовыдачи для этого товара/правила.")
@@ -165,9 +168,21 @@ class CustomerDelivery:
         if any(len(value) > MAX_PAYLOAD for value in values):
             raise CustomerDeliveryError(f"Каждая позиция должна быть не длиннее {MAX_PAYLOAD} символов.")
 
+        def reauthorize():
+            # BEGIN IMMEDIATE excludes changes during these read-only permission checks.
+            current = self.perms.authorize(ctx.telegram_id, Feature.AUTO_DELIVERY, audit=False)
+            if (current.team_role is not None or current.telegram_id != ctx.telegram_id
+                    or current.user_id != ctx.user_id or current.scope.user_id != ctx.user_id
+                    or current.scope.connection_id != ctx.scope.connection_id):
+                raise StockImportError("stock_scope_changed")
+            shop = current.scope.get_connection(current.scope.connection_id)
+            if (not shop or shop.status != "active" or shop.playerok_account_id != account
+                    or not shop.credentials_ref or not shop.credentials_ref.strip()):
+                raise StockImportError("stock_scope_changed")
+
         def save_stock():
             batch = StockBatch(ctx.user_id, account, template["secret_ref"],
-                               require_selected, self.secrets, values)
+                               require_selected, self.secrets, values, lot=lot, reauthorize=reauthorize)
             try:
                 batch.encrypt()
                 return ctx.scope.customer_delivery_stock_add(key, batch)

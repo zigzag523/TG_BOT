@@ -75,7 +75,12 @@ class ScopeCustomerDeliveryMixin:
             ).fetchone()
             if template is None:
                 raise StockImportError("stock_scope_changed")
+            if batch.lot.unit_cost_minor is not None and not batch.require_selected:
+                raise StockImportError("stock_scope_changed")
             if batch.require_selected:
+                if batch.reauthorize is None:
+                    raise StockImportError("stock_scope_changed")
+                batch.reauthorize()
                 chosen = c.execute(
                     "SELECT COALESCE((SELECT json_extract(settings_json,'$.active_connection_id') "
                     "FROM user_settings WHERE user_id=?), (SELECT MIN(id) FROM playerok_connections "
@@ -102,6 +107,11 @@ class ScopeCustomerDeliveryMixin:
                     "INSERT INTO customer_stock_keys(user_id,account_id,version,key_ref,verifier) VALUES (?,?,1,?,?)",
                     (*scope, batch.new_key_ref, verifier),
                 )
+            lot_id = c.execute(
+                "INSERT INTO customer_stock_lots(user_id,account_id,imported_connection_id,template_item_id,"
+                "quantity,recorded_at,version,currency,unit_cost_minor) VALUES (?,?,?,?,?,?,1,'RUB',?)",
+                (*scope, self.connection_id, item_id, len(batch.refs), now, batch.lot.unit_cost_minor),
+            ).lastrowid
             for ref, tag in zip(batch.refs, tags, strict=True):
                 inserted = c.execute(
                     "INSERT INTO customer_stock_history(user_id,account_id,fingerprint,secret_ref) VALUES (?,?,?,?) "
@@ -114,6 +124,8 @@ class ScopeCustomerDeliveryMixin:
                     "history_id,status,created_at,updated_at) VALUES (?,?,?,?,?,'available',?,?)",
                     (self.user_id, self.connection_id, item_id, ref, inserted.lastrowid, now, now),
                 )
+                c.execute("INSERT INTO customer_stock_lot_units(history_id,lot_id) VALUES (?,?)",
+                          (inserted.lastrowid, lot_id))
             c.execute(
                 "UPDATE customer_delivery_items SET stock_mode='pool',updated_at=? "
                 "WHERE user_id=? AND item_id=? AND connection_id=?",
@@ -173,7 +185,29 @@ class ScopeCustomerDeliveryMixin:
                 "GROUP BY t.item_id ORDER BY t.item_id",
                 (start, end, self.user_id, self.connection_id),
             ).fetchall()
-            return {"pools": [dict(row) for row in rows], "unverified": self._stock_unverified(c)}
+            return {"pools": [dict(row) for row in rows], "unverified": self._stock_unverified(c),
+                    "stock_costs": self._stock_costs(c, account_id)}
+
+    def _stock_costs(self, c, account_id: str) -> list[dict]:
+        """Current unsent inventory only. Never treat a stock status as proof of consumption."""
+        rows = c.execute("""
+            SELECT v.template_item_id AS item_id,
+                   CASE WHEN v.verified THEN v.status ELSE 'unverified' END AS state,
+                   COUNT(l.unit_cost_minor) AS known, COUNT(*)-COUNT(l.unit_cost_minor) AS unknown,
+                   SUM(l.unit_cost_minor) AS known_minor
+            FROM customer_stock_coverage v
+            JOIN customer_delivery_stock_items s ON s.id=v.id
+            LEFT JOIN customer_stock_lot_units u ON u.history_id=s.history_id
+            LEFT JOIN customer_stock_lots l ON l.id=u.lot_id AND v.verified
+                AND l.user_id=v.user_id AND l.account_id=v.account_id
+                AND l.template_item_id=v.template_item_id AND l.version=1 AND l.currency='RUB'
+            WHERE v.user_id=? AND v.connection_id=? AND v.account_id=? AND v.status<>'sent'
+            GROUP BY v.template_item_id,state ORDER BY v.template_item_id,state
+        """, (self.user_id, self.connection_id, account_id))
+        # Decimal strings preserve exact totals across the JavaScript safe integer boundary.
+        return [{**dict(row), "currency": "RUB",
+                 "known_minor": None if row["known_minor"] is None else str(row["known_minor"])}
+                for row in rows]
 
     def business_risk_paid_pools(self, account_id: str) -> dict:
         """Exact enabled pool + observed PAID without local delivery row; no quantities inferred."""

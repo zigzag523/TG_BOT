@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import secrets
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from core.secret_store import EncryptedFileSecretStore, SecretStoreError
@@ -11,6 +13,30 @@ from core.secret_store import EncryptedFileSecretStore, SecretStoreError
 
 class StockImportError(ValueError):
     """Public, fixed error codes only. Never include input, refs or tags."""
+
+
+@dataclass(frozen=True)
+class StockLot:
+    """Version 1. One seller declaration for every unit of an import."""
+    unit_cost_minor: int | None = None
+
+    def __post_init__(self):
+        cost = self.unit_cost_minor
+        if cost is not None and (type(cost) is not int or not 0 <= cost <= 9_999_999_999):
+            raise StockImportError("invalid_stock_cost")
+
+    @classmethod
+    def parse(cls, value: object) -> StockLot:
+        if (not isinstance(value, dict) or set(value) != {"version", "currency", "unit_cost"}
+                or type(value["version"]) is not int or value["version"] != 1 or value["currency"] != "RUB"):
+            raise StockImportError("invalid_stock_cost")
+        amount = value["unit_cost"]
+        if amount is None:
+            return cls()
+        if not isinstance(amount, str) or not re.fullmatch(r"[0-9]{1,8}(?:[.,][0-9]{1,2})?", amount):
+            raise StockImportError("invalid_stock_cost")
+        whole, _, fraction = amount.replace(",", ".").partition(".")
+        return cls(int(whole) * 100 + int(fraction.ljust(2, "0")))
 
 
 @dataclass(repr=False)
@@ -21,6 +47,8 @@ class StockBatch:
     require_selected: bool
     store: EncryptedFileSecretStore
     values: list[str]
+    lot: StockLot = StockLot()
+    reauthorize: Callable[[], None] | None = None
     refs: list[str] = field(default_factory=list, init=False)
     committing: bool = field(default=False, init=False)
     new_key_ref: str | None = field(default=None, init=False)
