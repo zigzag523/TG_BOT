@@ -547,13 +547,24 @@ class FoxReloadProviderPlugin(ProviderPlugin):
 
 
 G2BULK_BASE_URL = "https://api.g2bulk.com"
-G2BULK_TARGET_GAMES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("PUBG Mobile", ("pubg mobile", "pubg", "pubgm")),
-    ("Mobile Legends", ("mobile legends", "mlbb")),
-    ("Free Fire", ("freefire", "free fire")),
-    ("Roblox", ("roblox",)),
-    ("Genshin Impact", ("genshin impact",)),
-)
+G2BULK_CATALOG_SCHEMA = 3
+
+
+def _g2bulk_game(name):
+    # Reuse the comparison's edition-aware identity, not a broad brand substring.
+    from modules.provider_comparison import normalize_game
+    target = normalize_game(name)
+    if target == "PUBG Mobile" and not _provider_game_name_matches(target, name):
+        return None
+    return target
+
+
+def _g2bulk_documented_usd(*currencies):
+    """The documented exact amount/unit_price fields are USD; conflicts fail closed."""
+    if any(value is not None and (not isinstance(value, str) or value.strip().upper() != "USD")
+           for value in currencies):
+        raise PluginError("currency_conflict", "Валюта цены G2Bulk не соответствует документации USD.")
+    return "USD"
 
 
 class G2BulkClient:
@@ -634,6 +645,10 @@ class G2BulkClient:
             if category_title and not normalized.get("category_title"):
                 normalized["category_title"] = str(category_title)
             product_currency = product.get("currency") or products_currency
+            # Only the actual documented unit_price is USD. Legacy fallback
+            # price/amount fields retain their previous currency semantics.
+            if normalized["api_unit_price"]:
+                product_currency = _g2bulk_documented_usd(product.get("currency"), products_currency)
             if product_currency:
                 normalized["currency"] = str(product_currency).upper()
             normalized_products.append(normalized)
@@ -647,10 +662,7 @@ class G2BulkClient:
                 continue
             if not isinstance(name, str) or not name.strip():
                 continue
-            folded = name.casefold()
-            target = next((label for label, aliases in G2BULK_TARGET_GAMES
-                           if (_provider_game_name_matches(label, name) if label == "PUBG Mobile"
-                               else any(alias in folded for alias in aliases))), None)
+            target = _g2bulk_game(name)
             if target is None or code in seen_codes:
                 continue
             seen_codes.add(code)
@@ -659,8 +671,11 @@ class G2BulkClient:
             if not isinstance(catalogues, list):
                 raise PluginError("invalid_catalogue", "G2Bulk вернул некорректный список номиналов.")
             game_info = catalogue_response.get("game")
-            game_info = game_info if isinstance(game_info, dict) else {}
-            catalogue_currency = (catalogue_response.get("currency") or game_info.get("currency"))
+            if (not isinstance(game_info, dict) or game_info.get("code") != code
+                    or _g2bulk_game(game_info.get("name")) != target):
+                raise PluginError("game_mismatch", "G2Bulk вернул каталог другой игры.")
+            catalogue_currency = _g2bulk_documented_usd(catalogue_response.get("currency"),
+                                                        game_info.get("currency"))
             offers: list[dict[str, Any]] = []
             for item in catalogues:
                 if not isinstance(item, dict):
@@ -672,7 +687,7 @@ class G2BulkClient:
                     raise PluginError("invalid_catalogue", "G2Bulk вернул некорректную цену.")
                 if not parsed_amount.is_finite() or parsed_amount < 0:
                     raise PluginError("invalid_catalogue", "G2Bulk вернул некорректную цену.")
-                offer_currency = item.get("currency") or catalogue_currency
+                offer_currency = _g2bulk_documented_usd(item.get("currency"), catalogue_currency)
                 normalized_item = {**item, "amount": format(parsed_amount, "f")}
                 if offer_currency:
                     normalized_item["currency"] = str(offer_currency).upper()
@@ -681,7 +696,7 @@ class G2BulkClient:
                             "name": str(game_info.get("name") or name),
                             "currency": str(catalogue_currency).upper() if catalogue_currency else None,
                             "catalogues": offers})
-        return {"catalog_schema_version": 2, "games": matched, "game_count": len(matched),
+        return {"catalog_schema_version": G2BULK_CATALOG_SCHEMA, "games": matched, "game_count": len(matched),
                 "sku_count": sum(len(game["catalogues"]) for game in matched),
                 "categories": categories, "category_count": len(categories),
                 "products": normalized_products, "product_count": len(normalized_products),
@@ -1616,7 +1631,7 @@ class PluginManager:
                 fresh = datetime.now(timezone.utc) - updated < timedelta(minutes=5)
             except (TypeError, ValueError):
                 fresh = False
-            payload_version_ok = isinstance(cached.get("payload"), dict) and cached["payload"].get("catalog_schema_version") == 2
+            payload_version_ok = isinstance(cached.get("payload"), dict) and cached["payload"].get("catalog_schema_version") == G2BULK_CATALOG_SCHEMA
             if payload_version_ok and fresh:
                 result = {**cached["payload"], "sync": self._foxreload_sync_meta(cached), "cached": True}
                 if force_refresh:

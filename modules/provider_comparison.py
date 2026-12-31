@@ -568,7 +568,9 @@ def _group_reasons(offers: list[dict[str, Any]]) -> list[str]:
         elif len(set(variants)) > 1:
             reasons.append("режим Auto/Fast различается у поставщиков")
     for offer in offers:
-        if offer.get("cache_fresh") is False:
+        if offer.get("cache_refresh_failed") is True:
+            reasons.append(f"{offer['provider']}: обновление не удалось; цена справочная")
+        elif offer.get("cache_fresh") is False:
             reasons.append(f"{offer['provider']}: снимок цен старше 30 минут, обнови каталог")
         elif offer.get("cache_fresh") is None:
             reasons.append(f"{offer['provider']}: время загрузки каталога неизвестно")
@@ -1160,8 +1162,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                            cache_loaded_at=cached.get("last_success_at"))
 
     # G2Bulk has two read-only catalogues: game top-ups and voucher products.
-    # Prices may omit currency; only an explicit API field or a user-selected
-    # manual assumption can make them comparable.
+    # Newly read exact API amount/unit_price uses the documented USD. Old
+    # snapshots without currency retain manual/reference-only behaviour.
     cached = ctx.scope.get_provider_catalog_cache("g2bulk_public") or {}
     payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
     diag = diagnostics["G2Bulk"]
@@ -1175,6 +1177,10 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
             continue
         game_value = game_entry.get("target_game") or game_entry.get("name")
         if normalize_game(game_value) != selected_game:
+            continue
+        # Old snapshots could have assigned a shared brand to another edition.
+        provider_name = game_entry.get("name")
+        if provider_name and normalize_game(provider_name) != selected_game:
             continue
         diag["categories"] += 1
         catalogues = game_entry.get("catalogues", [])
@@ -1205,6 +1211,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                 item.get("product_type"), item.get("productType"),
                 item.get("category"), item.get("category_name"),
             ) if value)
+            before = len(candidates)
             _candidate(candidates, diag, provider="G2Bulk", game_value=game_value,
                        title=_first_text(item, "name", "title", "sku", "code"), price_row=price_row,
                        default_currency=None, region_text=item.get("region"),
@@ -1214,6 +1221,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                        category_text=game_entry.get("name") or game_entry.get("code"),
                        currency_assumed=currency_assumed,
                        cache_loaded_at=cached.get("last_success_at"))
+            if len(candidates) > before and cached.get("sync_status") == "error":
+                candidates[-1].update(cache_fresh=False, preview=True, cache_refresh_failed=True)
 
     public_products = payload.get("products", [])
     products_currency = payload.get("products_currency") or payload.get("currency")
@@ -1256,6 +1265,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         context = " ".join(str(value) for value in (category_title, product.get("description")) if value)
         if selected_game in BRANDS and product.get("stock") == -1:
             price_row["stock"] = "available"
+        before = len(candidates)
         _candidate(candidates, diag, provider="G2Bulk", game_value=game_value,
                    catalog_family="products" if selected_game in BRANDS else None,
                    title=product_title, price_row=price_row, default_currency=None,
@@ -1265,6 +1275,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                    category_text=category_title or "G2Bulk voucher product",
                    currency_assumed=currency_assumed,
                    cache_loaded_at=cached.get("last_success_at"))
+        if len(candidates) > before and cached.get("sync_status") == "error":
+            candidates[-1].update(cache_fresh=False, preview=True, cache_refresh_failed=True)
 
     for key, name in PARTNERS.items():
         provider_cache_keys[name] = scoped_key(ctx.scope, key)
