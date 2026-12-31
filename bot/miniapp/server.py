@@ -5,6 +5,8 @@ import asyncio
 import csv
 import io
 import json
+import hashlib
+import hmac
 import logging
 import re
 import secrets
@@ -18,7 +20,7 @@ from config import Config
 from core.listing_safety import QUANTITY_ITEM_NOTICE, QuantityItemError
 from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited, ConnectionNotFound
 from core.identifiers import is_uuid
-from core.permissions import AccessDenied
+from core.permissions import AccessDenied, Feature
 from modules.plugin_manager import PluginError
 from core.ratelimit import RateLimiter
 
@@ -35,9 +37,43 @@ MINIAPP_REQUEST_TIMEOUT_SECONDS = 60.0
 # POST is used to enqueue this read-only report; it does not mutate Playerok listings/deals.
 READ_ONLY_POST_PATHS = frozenset({"/api/analytics/jobs"})
 
+# Match the service-level checks; Excel mode is determined from its server-side
+# confirmation metadata, and analytics may include further entitled reports.
+JOB_FEATURES = {
+    "analytics": (Feature.ITEMS_LIST,),
+    "deal_problem_report": (Feature.RECONCILE,),
+    "promotion_purchase": (Feature.EDIT_ITEMS,),
+    "bulk_edit": (Feature.BULK_MANAGE,),
+    "bulk_promotion": (Feature.EDIT_ITEMS,),
+    "competitor_batch": (Feature.COMPETITOR_PRICES, Feature.EDIT_ITEMS),
+    "relist": (Feature.RELIST_EXPIRED,),
+    "recreate": (Feature.RECREATE_ITEMS,),
+    "plugin_kosell_operation_retry": (Feature.PLUGINS,),
+    "plugin_kosell_rent": (Feature.PLUGINS,),
+    "kosell_fulfillment_retry": (Feature.PLUGINS, Feature.AUTO_DELIVERY),
+    "kosell_offline_subscription_purchase": (Feature.PLUGINS,),
+    "kosell_offline_fulfillment_retry": (Feature.PLUGINS, Feature.AUTO_DELIVERY),
+    "plugin_kosell_extend": (Feature.PLUGINS,),
+    "plugin_kosell_terminate": (Feature.PLUGINS,),
+    "kosell_rotate_password": (Feature.PLUGINS,),
+    "kosell_full_logout": (Feature.PLUGINS,),
+}
+EXCEL_JOB_FEATURES = {
+    "create": Feature.EXCEL_IMPORT_LISTING, "rules": Feature.EXCEL_IMPORT_LISTING,
+    "edit": Feature.EDIT_ITEMS, "recreate": Feature.RECREATE_ITEMS,
+}
+# Provider-only jobs can work without a Playerok connection; fulfillment cannot.
+USER_SCOPED_JOB_ACTIONS = frozenset(
+    action for action, features in JOB_FEATURES.items() if features == (Feature.PLUGINS,)
+)
+
 
 class MiniAppJobLimitError(Exception):
     """The user or server has reached the bounded background-job capacity."""
+
+
+class MiniAppJobConflictError(Exception):
+    """A previous request key cannot safely be interpreted as this request."""
 
 
 class MiniAppJobManager:
@@ -60,14 +96,14 @@ class MiniAppJobManager:
         self._clock = clock
         self.store = store
         self._jobs: dict[str, dict] = {}
-        self._idempotency: dict[tuple[int, str, str], str] = {}
+        self._idempotency: dict[tuple[int, str, int | None, str], str] = {}
         self._tasks: set[asyncio.Task] = set()
         self._last_store_prune = 0.0
 
     def _remove(self, job_id: str) -> None:
         job = self._jobs.pop(job_id, None)
         if job is not None and job.get("idempotency_key"):
-            self._idempotency.pop((job["telegram_id"], job["action"], job["idempotency_key"]), None)
+            self._idempotency.pop((job["telegram_id"], job["action"], job["connection_id"], job["idempotency_key"]), None)
 
     def _prune(self, now: float) -> None:
         for job_id, job in list(self._jobs.items()):
@@ -90,7 +126,9 @@ class MiniAppJobManager:
             self._remove(oldest_id)
 
     def start(self, telegram_id: int, action: str, runner, *, idempotency_key: str = "",
-              timeout_seconds: float | None = None) -> dict:
+              timeout_seconds: float | None = None, connection_id: int | None = None,
+              user_id: int | None = None, request_hash: str | None = None,
+              required_features: str | None = None) -> dict:
         telegram_id = int(telegram_id)
         action = str(action).strip()
         idempotency_key = str(idempotency_key or "")
@@ -106,28 +144,48 @@ class MiniAppJobManager:
             if not 0 < timeout_seconds <= 3600:
                 raise ValueError("Background job timeout must be between 0 and 3600 seconds")
 
+        if idempotency_key and request_hash is None:
+            raise MiniAppJobConflictError("Невозможно подтвердить соответствие запроса ключу. Повтор не запущен.")
+        if request_hash is not None and (not re.fullmatch(r"[a-f0-9]{64}", request_hash)
+                                         or (user_id is not None and not required_features)):
+            raise ValueError("Invalid scoped job identity")
+
+        def reuse(existing_id, existing):
+            if (existing.get("connection_id") != connection_id
+                    or existing.get("request_hash") != request_hash
+                    or (user_id is not None and existing.get("user_id") != user_id)
+                    or existing.get("required_features") != required_features):
+                raise MiniAppJobConflictError("Ключ уже связан с другим или неподтверждённым запросом. Проверьте состояние операции.")
+            return {"job_id": existing_id, "status": existing["status"], "reused": True}
+
         now = self._clock()
         self._prune(now)
-        key = (telegram_id, action, idempotency_key) if idempotency_key else None
+        key = (telegram_id, action, connection_id, idempotency_key) if idempotency_key else None
         if key is not None and key in self._idempotency:
             existing_id = self._idempotency[key]
             existing = self._jobs.get(existing_id)
             if existing is not None:
-                return {"job_id": existing_id, "status": existing["status"], "reused": True}
+                return reuse(existing_id, existing)
         for job_id, job in self._jobs.items():
             if (not idempotency_key and job["telegram_id"] == telegram_id and
-                    job["action"] == action and job["status"] == "running"):
-                return {"job_id": job_id, "status": "running", "reused": True}
+                    job["action"] == action and job["status"] == "running"
+                    and job["connection_id"] == connection_id and job["user_id"] == user_id
+                    and job["request_hash"] == request_hash and job["required_features"] == required_features):
+                return reuse(job_id, job)
         # Устойчивое хранилище: повтор запроса после рестарта возвращает существующее задание,
         # а не запускает торговую мутацию второй раз. Разные idempotency_key не схлопываются.
         if self.store is not None:
             stored = None
             if idempotency_key:
-                stored = self.store.find_by_idempotency(telegram_id, action, idempotency_key)
+                if request_hash is not None and self.store.has_unverified_key(telegram_id, action, idempotency_key):
+                    raise MiniAppJobConflictError("Старое задание требует ручной сверки; повтор не запущен.")
+                stored = self.store.find_by_idempotency(telegram_id, action, idempotency_key,
+                                                        connection_id=connection_id)
             else:
-                stored = self.store.find_running(telegram_id, action)
+                stored = self.store.find_running(telegram_id, action, connection_id=connection_id,
+                                                 request_hash=request_hash, user_id=user_id)
             if stored is not None:
-                return {"job_id": stored["job_id"], "status": stored["status"], "reused": True}
+                return reuse(stored["job_id"], stored)
 
         if self.store is not None:
             active_global, active_user = self.store.count_running_pair(telegram_id)
@@ -144,16 +202,22 @@ class MiniAppJobManager:
 
         job_id = secrets.token_urlsafe(18)
         if self.store is not None and not self.store.create(
-            job_id, telegram_id, action, idempotency_key=idempotency_key
+            job_id, telegram_id, action, idempotency_key=idempotency_key,
+            connection_id=connection_id, user_id=user_id, request_hash=request_hash,
+            required_features=required_features,
         ):
-            stored = self.store.find_by_idempotency(telegram_id, action, idempotency_key)
+            if request_hash is not None and self.store.has_unverified_key(telegram_id, action, idempotency_key):
+                raise MiniAppJobConflictError("Старое задание требует ручной сверки; повтор не запущен.")
+            stored = self.store.find_by_idempotency(telegram_id, action, idempotency_key,
+                                                    connection_id=connection_id)
             if stored is not None:
-                return {"job_id": stored["job_id"], "status": stored["status"], "reused": True}
+                return reuse(stored["job_id"], stored)
             raise MiniAppJobLimitError("Не удалось зарегистрировать фоновую операцию. Повторите позже.")
         self._jobs[job_id] = {
             "telegram_id": int(telegram_id), "action": action, "status": "running",
             "created_mono": now, "created_at": time.time(), "result": None,
-            "idempotency_key": idempotency_key,
+            "idempotency_key": idempotency_key, "connection_id": connection_id, "user_id": user_id,
+            "request_hash": request_hash, "required_features": required_features,
         }
         if key is not None:
             self._idempotency[key] = job_id
@@ -229,17 +293,20 @@ class MiniAppJobManager:
         except Exception as error:  # noqa: BLE001
             log.warning("miniapp_job_persist_failed status=%s exception=%s", status, type(error).__name__)
 
-    def recent_for_user(self, telegram_id: int, limit: int = 10) -> list[dict]:
+    def recent_for_user(self, telegram_id: int, limit: int = 10, *, authorize=None) -> list[dict]:
         """Метаданные фоновых заданий только текущего пользователя, без результатов и payload."""
         bounded = min(20, max(1, int(limit)))
         if self.store is not None:
             try:
-                return self.store.recent(telegram_id, bounded)
+                rows = self.store.recent(telegram_id, bounded, include_context=authorize is not None)
+                return [{"job_id": row["job_id"], "action": str(row["action"])[:32],
+                         "status": row["status"], "created_at": row["created_at"]}
+                        for row in rows if authorize is None or authorize(row)]
             except Exception as error:  # noqa: BLE001 — память остаётся резервным источником
                 log.warning("miniapp_job_recent_failed exception=%s", type(error).__name__)
         rows = [
             (job_id, job) for job_id, job in self._jobs.items()
-            if job["telegram_id"] == int(telegram_id)
+            if job["telegram_id"] == int(telegram_id) and (authorize is None or authorize(job))
         ]
         rows.sort(key=lambda row: row[1]["created_mono"], reverse=True)
         return [{
@@ -249,9 +316,11 @@ class MiniAppJobManager:
             "created_at": int(job["created_at"]),
         } for job_id, job in rows[:bounded]]
 
-    def get(self, telegram_id: int, job_id: str) -> dict | None:
+    def get(self, telegram_id: int, job_id: str, *, authorize=None) -> dict | None:
         job = self._jobs.get(str(job_id))
         if job is not None and job["telegram_id"] == int(telegram_id):
+            if authorize is not None and not authorize(job):
+                return None
             return {"job_id": str(job_id), "status": job["status"], "result": job["result"]}
         if self.store is not None:
             # Задание могло быть создано до рестарта процесса.
@@ -260,7 +329,7 @@ class MiniAppJobManager:
             except Exception as error:  # noqa: BLE001
                 log.warning("miniapp_job_lookup_failed exception=%s", type(error).__name__)
                 return None
-            if stored is not None:
+            if stored is not None and (authorize is None or authorize(stored)):
                 return {"job_id": stored["job_id"], "status": stored["status"], "result": stored["result"]}
         return None
 
@@ -380,6 +449,8 @@ def create_app(config: Config, service) -> web.Application:
             return web.json_response({"error": "access_denied", "message": str(error)[:180]}, status=403)
         except MiniAppJobLimitError as error:
             return web.json_response({"error": "job_capacity_reached", "message": str(error)[:180]}, status=429)
+        except MiniAppJobConflictError as error:
+            return web.json_response({"error": "job_request_conflict", "message": str(error)[:180]}, status=409)
         except PluginError as error:
             status = error.status or (429 if error.code == "rate_limited" else 502)
             body = {"error": error.code, "message": str(error)[:240]}
@@ -508,6 +579,118 @@ def create_app(config: Config, service) -> web.Application:
     def identity(request: web.Request):
         return request[IDENTITY_KEY]
 
+    def job_features_valid(action: str, required: tuple[Feature, ...]) -> bool:
+        if action == "excel_listing":
+            return len(required) == 1 and required[0] in EXCEL_JOB_FEATURES.values()
+        if action == "analytics":
+            return (required and required[0] == Feature.ITEMS_LIST
+                    and len(set(required)) == len(required)
+                    and set(required) <= {Feature.ITEMS_LIST, Feature.SALES_STATS, Feature.PROFIT})
+        return action in JOB_FEATURES and required == JOB_FEATURES[action]
+
+    def authorize_job(telegram_id: int, action: str, required: tuple[Feature, ...]):
+        if not job_features_valid(action, required):
+            raise AccessDenied("job_scope_unknown", "Права задания не подтверждены.")
+        permissions = service.perms
+        ctx = permissions.authorize_basic(telegram_id)
+        if ctx.team_role == "analyst" and action != "analytics":
+            raise AccessDenied("team_role_restricted", "Роль аналитика разрешает только просмотр данных.")
+        expected = (ctx.user_id, ctx.scope.connection_id)
+        if expected[1] is None and action not in USER_SCOPED_JOB_ACTIONS:
+            raise AccessDenied("job_connection_required", "Сначала выберите аккаунт Playerok.")
+        if expected[1] is not None:
+            connection = ctx.scope.get_connection(expected[1])
+            if connection is None or connection.status == "disabled":
+                raise AccessDenied("job_connection_changed", "Подключение недоступно.")
+        for feature in required:
+            checked = permissions.authorize(telegram_id, feature, audit=False)
+            if (checked.user_id, checked.scope.connection_id) != expected:
+                raise AccessDenied("job_scope_changed", "Активный аккаунт изменился.")
+        if action == "analytics" and Feature.SALES_STATS in required and (
+                ctx.scope.get_settings().get("stats_visible", True) is False):
+            raise AccessDenied("job_stats_hidden", "Статистика скрыта в настройках аккаунта.")
+        return expected
+
+    def analytics_features(telegram_id: int) -> tuple[Feature, ...]:
+        permissions = service.perms
+        ctx = permissions.authorize_basic(telegram_id)
+        features = [Feature.ITEMS_LIST]
+        if (permissions.allows(ctx, Feature.SALES_STATS)
+                and ctx.scope.get_settings().get("stats_visible", True) is not False):
+            features.append(Feature.SALES_STATS)
+        if permissions.allows(ctx, Feature.PROFIT):
+            features.append(Feature.PROFIT)
+        return tuple(features)
+
+    def job_access(telegram_id: int, job: dict) -> bool:
+        # The actual bot always has a repository. A lightweight in-memory
+        # adapter without one has no persisted user/account authorization state.
+        if getattr(service, "repo", None) is None:
+            return True
+        try:
+            if not job.get("request_hash") or not job.get("required_features") or job.get("user_id") is None:
+                return False  # legacy context cannot be inferred safely
+            required = tuple(Feature(value) for value in job["required_features"].split(","))
+            actual = authorize_job(telegram_id, job["action"], required)
+            return actual == (job["user_id"], job.get("connection_id"))
+        except (AccessDenied, ValueError, TypeError, KeyError, AttributeError):
+            return False
+        except Exception as error:
+            log.warning("miniapp_job_access_failed exception=%s", type(error).__name__)
+            return False
+
+    async def start_job(request: web.Request, telegram_id: int, action: str, runner, *,
+                        idempotency_key: str = "", timeout_seconds: float | None = None) -> dict:
+        # Bind the validated JSON and exact resource path without persisting the
+        # request body. A keyed digest also avoids disclosure of low-entropy text.
+        raw = await request.read()
+        payload = json.loads(raw) if raw else None
+        encoded = json.dumps([request.method, request.path_qs, payload],
+                             sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        request_hash = hmac.new(config.telegram_bot_token.encode("utf-8"), encoded, hashlib.sha256).hexdigest()
+        if getattr(service, "repo", None) is None:
+            return jobs.start(telegram_id, action, runner, idempotency_key=idempotency_key,
+                              timeout_seconds=timeout_seconds, request_hash=request_hash)
+        if jobs.store is None:
+            raise PermissionError("Хранилище фоновых операций недоступно. Повтор не запущен.")
+
+        basic = service.perms.authorize_basic(telegram_id)
+        if action == "excel_listing":
+            prior = jobs.store.find_by_idempotency(telegram_id, action, idempotency_key,
+                                                   connection_id=basic.scope.connection_id)
+            if prior is not None:
+                if prior.get("request_hash") != request_hash or not prior.get("required_features"):
+                    raise MiniAppJobConflictError("Подтверждение уже связано с другим или старым заданием.")
+                required = tuple(Feature(value) for value in prior["required_features"].split(","))
+            else:
+                refs = basic.scope.get_settings().get("excel_pending_confirmations") or {}
+                meta = refs.get(idempotency_key) if isinstance(refs, dict) else None
+                if (not isinstance(meta, dict) or meta.get("telegram_id") != telegram_id
+                        or meta.get("connection_id") != basic.scope.connection_id
+                        or meta.get("mode") not in EXCEL_JOB_FEATURES):
+                    raise AccessDenied("job_scope_unknown", "Подтверждение не найдено или подключение изменилось.")
+                required = (EXCEL_JOB_FEATURES[meta["mode"]],)
+        elif action == "analytics":
+            required = analytics_features(telegram_id)
+        else:
+            required = JOB_FEATURES.get(action, ())
+        owner_id, connection_id = authorize_job(telegram_id, action, required)
+        if (owner_id, connection_id) != (basic.user_id, basic.scope.connection_id):
+            raise AccessDenied("job_scope_changed", "Активный аккаунт изменился.")
+        required_text = ",".join(feature.value for feature in required)
+
+        async def scoped_runner():
+            # No await between this recheck and entry into the existing service
+            # runner; that service still enforces its own action permissions.
+            if (authorize_job(telegram_id, action, required) != (owner_id, connection_id)
+                    or (action == "analytics" and analytics_features(telegram_id) != required)):
+                raise AccessDenied("job_scope_changed", "Активный аккаунт или права изменились.")
+            return await runner()
+
+        return jobs.start(telegram_id, action, scoped_runner, idempotency_key=idempotency_key,
+                          timeout_seconds=timeout_seconds, connection_id=connection_id, user_id=owner_id,
+                          request_hash=request_hash, required_features=required_text)
+
     async def json_body(request: web.Request, *, max_bytes: int = 65_536) -> dict:
         if request.content_type != "application/json":
             raise ValueError("json_required")
@@ -578,7 +761,9 @@ def create_app(config: Config, service) -> web.Application:
         current = identity(request)
         result = await service.miniapp_operations(current.telegram_id)
         # Задания существуют только в текущем процессе; содержимое результата и параметры скрыты.
-        result["jobs"] = jobs.recent_for_user(current.telegram_id)
+        result["jobs"] = jobs.recent_for_user(
+            current.telegram_id, authorize=lambda job: job_access(current.telegram_id, job)
+        )
         return web.json_response(result)
 
     async def items(request: web.Request) -> web.Response:
@@ -591,6 +776,19 @@ def create_app(config: Config, service) -> web.Application:
         if not 1 <= page <= 50:
             raise ValueError("invalid page")
         result = await service.miniapp_items(current.telegram_id, status=status, page=page)
+        return web.json_response(result)
+
+    async def catalog_saved_views(request: web.Request) -> web.Response:
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_connection_id")
+        current = identity(request)
+        connection_id = int(request.query["connection_id"])
+        if request.method == "POST":
+            check_write_origin(request)
+            payload = await json_body(request, max_bytes=1024)
+            result = await service.miniapp_catalog_saved_view_set(current.telegram_id, connection_id, payload)
+        else:
+            result = await service.miniapp_catalog_saved_views(current.telegram_id, connection_id)
         return web.json_response(result)
 
     async def item_organization(request: web.Request) -> web.Response:
@@ -643,7 +841,7 @@ def create_app(config: Config, service) -> web.Application:
         # Run it outside the HTTP request so WebView/proxy timeouts cannot cancel it.
         check_write_origin(request)
         current = identity(request)
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id,
             "analytics",
             lambda: service.miniapp_analytics(current.telegram_id),
@@ -810,7 +1008,7 @@ def create_app(config: Config, service) -> web.Application:
                 or not 16 <= len(body["request_id"]) <= 100):
             raise ValueError("invalid_deal_problem")
         request_id = body["request_id"]
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "deal_problem_report",
             lambda: service.miniapp_report_deal_problem(
                 current.telegram_id, request.match_info.get("deal_id", ""), body["description"],
@@ -843,7 +1041,7 @@ def create_app(config: Config, service) -> web.Application:
         if (not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)
                 or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100):
             raise ValueError("invalid_promotion_purchase")
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "promotion_purchase",
             lambda: service.miniapp_promotion_purchase(
                 current.telegram_id, request.match_info.get("item_id", ""), token, request_id
@@ -1018,7 +1216,7 @@ def create_app(config: Config, service) -> web.Application:
         token = body.get("confirmation_token")
         if set(body) != {"confirmation_token"} or not isinstance(token, str) or not 16 <= len(token) <= 64:
             raise ValueError("invalid_bulk_confirmation")
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "bulk_edit", lambda: service.miniapp_bulk_confirm(current.telegram_id, token),
             idempotency_key=token,
         ), status=202)
@@ -1043,7 +1241,7 @@ def create_app(config: Config, service) -> web.Application:
                 or not isinstance(status_id, str) or not status_id or len(status_id) > 128
                 or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100):
             raise ValueError("invalid_bulk_promotion_confirmation")
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "bulk_promotion",
             lambda: service.miniapp_bulk_promotion_confirm(current.telegram_id, token, status_id, request_id),
             idempotency_key=request_id,
@@ -1277,7 +1475,7 @@ def create_app(config: Config, service) -> web.Application:
                 or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100
                 or not all(ch.isalnum() or ch in "_-" for ch in request_id)):
             raise ValueError("invalid_competitor_batch")
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "competitor_batch",
             lambda: service.miniapp_competitor_apply_batch(current.telegram_id, watch_ids),
             idempotency_key=request_id), status=202)
@@ -1394,7 +1592,7 @@ def create_app(config: Config, service) -> web.Application:
         token = body.get("confirmation_token")
         if set(body) != {"confirmation_token"} or not isinstance(token, str) or not 8 <= len(token) <= 32:
             raise ValueError("invalid_listing_confirmation")
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "excel_listing",
             lambda: service.miniapp_excel_listing_confirm(current.telegram_id, token),
             idempotency_key=token), status=202)
@@ -1456,7 +1654,7 @@ def create_app(config: Config, service) -> web.Application:
         token = body.get("confirmation_token")
         if not isinstance(token, str) or not 20 <= len(token) <= 128:
             raise ValueError("invalid_confirmation_token")
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "relist", lambda: service.miniapp_relist_run(current.telegram_id, token),
             idempotency_key=token), status=202)
 
@@ -1472,7 +1670,7 @@ def create_app(config: Config, service) -> web.Application:
         token = body.get("confirmation_token")
         if not isinstance(token, str) or not 20 <= len(token) <= 128:
             raise ValueError("explicit_confirmation_required")
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "recreate", lambda: service.miniapp_recreate_confirm(current.telegram_id, token),
             idempotency_key=token), status=202)
 
@@ -1660,7 +1858,7 @@ def create_app(config: Config, service) -> web.Application:
         operation_key = str(request.match_info.get("operation_key", ""))
         if not is_uuid(operation_key):
             raise ValueError("invalid_plugin_operation_key")
-        return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_operation_retry",
+        return web.json_response(await start_job(request, current.telegram_id, "plugin_kosell_operation_retry",
             lambda: service.miniapp_plugin_kosell_operation_retry(current.telegram_id, operation_key),
             idempotency_key=operation_key), status=202)
 
@@ -1708,7 +1906,7 @@ def create_app(config: Config, service) -> web.Application:
                 or not re.fullmatch(r"[a-f0-9]{32}", body["confirmation_token"])
                 or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_rent")
-        return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_rent",
+        return web.json_response(await start_job(request, current.telegram_id, "plugin_kosell_rent",
             lambda: service.miniapp_plugin_kosell_rent(current.telegram_id, body["confirmation_token"],
                                                        body["request_id"]),
             idempotency_key=body["request_id"]), status=202)
@@ -1722,7 +1920,7 @@ def create_app(config: Config, service) -> web.Application:
         deal_id = str(request.match_info.get("deal_id", ""))
         if not 1 <= len(deal_id) <= 160 or any(ch in deal_id for ch in ("/", "\\", "\x00")):
             raise ValueError("invalid_kosell_fulfillment_deal")
-        return web.json_response(jobs.start(current.telegram_id, "kosell_fulfillment_retry",
+        return web.json_response(await start_job(request, current.telegram_id, "kosell_fulfillment_retry",
             lambda: service.miniapp_plugin_kosell_fulfillment_retry(current.telegram_id, deal_id),
             idempotency_key=deal_id), status=202)
 
@@ -1786,7 +1984,7 @@ def create_app(config: Config, service) -> web.Application:
         quote_id, request_id = str(body.get("quote_id") or ""), body.get("request_id")
         if not 1 <= len(quote_id) <= 200 or not is_uuid(request_id):
             raise ValueError("invalid_kosell_offline_purchase")
-        return web.json_response(jobs.start(current.telegram_id, "kosell_offline_subscription_purchase",
+        return web.json_response(await start_job(request, current.telegram_id, "kosell_offline_subscription_purchase",
             lambda: service.miniapp_plugin_kosell_offline_purchase(current.telegram_id, quote_id, request_id),
             idempotency_key=request_id), status=202)
 
@@ -1832,7 +2030,7 @@ def create_app(config: Config, service) -> web.Application:
         deal_id = str(request.match_info.get("deal_id", ""))
         if not 1 <= len(deal_id) <= 160 or any(ch in deal_id for ch in ("/", "\\", "\x00")):
             raise ValueError("invalid_kosell_offline_fulfillment_deal")
-        return web.json_response(jobs.start(current.telegram_id, "kosell_offline_fulfillment_retry",
+        return web.json_response(await start_job(request, current.telegram_id, "kosell_offline_fulfillment_retry",
             lambda: service.miniapp_plugin_kosell_offline_fulfillment_retry(current.telegram_id, deal_id),
             idempotency_key=deal_id), status=202)
 
@@ -1920,7 +2118,7 @@ def create_app(config: Config, service) -> web.Application:
                 or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_extend")
         rental_uid = valid_rental_uid(request)
-        return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_extend",
+        return web.json_response(await start_job(request, current.telegram_id, "plugin_kosell_extend",
             lambda: service.miniapp_plugin_kosell_extend(current.telegram_id, body["confirmation_token"],
                                                           body["request_id"]),
             idempotency_key=body["request_id"]), status=202)
@@ -1935,7 +2133,7 @@ def create_app(config: Config, service) -> web.Application:
         if not is_uuid(request_id):
             raise ValueError("invalid_kosell_terminate")
         rental_uid = valid_rental_uid(request)
-        return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_terminate",
+        return web.json_response(await start_job(request, current.telegram_id, "plugin_kosell_terminate",
             lambda: service.miniapp_plugin_kosell_terminate(current.telegram_id, rental_uid, request_id),
             idempotency_key=request_id), status=202)
 
@@ -1952,7 +2150,7 @@ def create_app(config: Config, service) -> web.Application:
                 or not isinstance(body.get("request_id"), str) or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_rotate_password")
         rental_uid = valid_rental_uid(request)
-        return web.json_response(jobs.start(current.telegram_id, "kosell_rotate_password",
+        return web.json_response(await start_job(request, current.telegram_id, "kosell_rotate_password",
             lambda: service.miniapp_plugin_kosell_rotate_password(
                 current.telegram_id, rental_uid, body["request_id"], confirm=True),
             idempotency_key=body["request_id"]), status=202)
@@ -1969,7 +2167,7 @@ def create_app(config: Config, service) -> web.Application:
         if set(body) != {"confirm", "request_id"} or body.get("confirm") is not True or not isinstance(body.get("request_id"), str) or not is_uuid(body["request_id"]):
             raise ValueError("explicit_kosell_full_logout_confirmation_required")
         rental_uid = valid_rental_uid(request)
-        return web.json_response(jobs.start(current.telegram_id, "kosell_full_logout",
+        return web.json_response(await start_job(request, current.telegram_id, "kosell_full_logout",
             lambda: service.miniapp_plugin_kosell_full_logout(current.telegram_id, rental_uid, body["request_id"]),
             idempotency_key=body["request_id"]), status=202)
 
@@ -2139,7 +2337,8 @@ def create_app(config: Config, service) -> web.Application:
 
     async def job_status(request: web.Request) -> web.Response:
         current = identity(request)
-        result = jobs.get(current.telegram_id, request.match_info["job_id"])
+        result = jobs.get(current.telegram_id, request.match_info["job_id"],
+                          authorize=lambda job: job_access(current.telegram_id, job))
         if result is None:
             return web.json_response({"error": "job_not_found", "message": "Задание не найдено."}, status=404)
         return web.json_response(result)
@@ -2211,6 +2410,9 @@ def create_app(config: Config, service) -> web.Application:
             ("Себестоимость", profit.get("recorded_cost")),
             ("Валовая прибыль", profit.get("gross_profit")),
             ("Комиссия", profit.get("commission")),
+            ("Зачислено по учтённым сделкам", profit.get("revenue_net")),
+            ("Учтено в чистой прибыли, шт.", profit.get("net_count")),
+            ("Из них с неизвестной комиссией, шт.", profit.get("net_only_count")),
             ("Чистая прибыль по учтённым сделкам", profit.get("net_profit")),
             ("Продажи без себестоимости", profit.get("missing_cost")),
             ("Продажи без цены", sales.get("missing_price_count")),
@@ -2238,6 +2440,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/notifications/test", notifications_test)
     app.router.add_get("/api/export/finance.csv", export_financial_summary)
     app.router.add_get("/api/items", items)
+    app.router.add_get("/api/items/saved-views", catalog_saved_views)
+    app.router.add_post("/api/items/saved-views", catalog_saved_views)
     app.router.add_get("/api/items/organization", item_organization)
     app.router.add_patch("/api/items/{item_id}/organization", item_organization_save)
     for action in ("preview", "confirm"):

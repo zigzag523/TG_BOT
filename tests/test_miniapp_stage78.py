@@ -152,7 +152,7 @@ class TestMiniAppFinancialPeriod(unittest.IsolatedAsyncioTestCase):
                         "missing_price": 0}
 
             def period_profit_rows(self, start, end):
-                return [{"item_id": "i1", "price": 100.0, "cost_price": 40.0}]
+                return [{"item_id": "i1", "price": 100.0, "cost_price": 40.0, "transaction_fee": 10.0}]
 
             def get_settings(self):
                 return {"commission_default": 10}
