@@ -7,7 +7,7 @@ import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_histor
 import { renderItemPanel } from "./supplier_item.js?v=221";
 import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=221";
 import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=202";
-import { activationLabel, bindPartners, partnerControls } from "./partner_controls.js?v=220";
+import { activationLabel, bindPartners, partnerControls, mountPartnerControls } from "./partner_controls.js?v=223";
 
 export async function loadYuPayCatalog(forceRefresh = false) {
   const box = document.getElementById("yupay-catalog-box"); if (!box) return;
@@ -379,6 +379,9 @@ export async function loadSupplierComparison(silent = false) {
     renderSupplierComparison();
   } catch (error) {
     if (requestId !== state.providerComparisonRequest) return;
+    const partnerHost = document.getElementById("supplier-partner-controls");
+    if (partnerHost && !partnerHost.querySelector("[data-partner]"))
+      partnerHost.innerHTML = `<div class="error-panel">Не удалось получить состояние партнёров: ${esc(error.message)}. Сохранённые ключи не изменены.</div>`;
     if (!silent) box.innerHTML = `<div class="error-panel">Не удалось получить результаты сравнения: ${esc(error.message)}</div>`;
     else box.innerHTML = `<div class="muted">Сравнение пока недоступно: ${esc(error.message)}</div>`;
   }
@@ -632,11 +635,14 @@ export function renderSupplierComparison() {
     ? `<div class="${pubgUnits.includes("UC") ? "muted" : "error-panel"}">${pubgUnits.includes("UC")
         ? `В сохранённых каталогах распознаны: ${pubgUnits.map(esc).join(", ")}. UC и WOW Coins разделяются как разные товары.`
         : `В сохранённых каталогах PUBG сейчас распознаны только: ${pubgUnits.map(esc).join(", ")}. UC не найдено. Это не означает, что UC = WOW Coins: проверь обновление категорий/каталогов поставщиков. Несопоставленные и неясные позиции показаны в диагностике.`}</div>` : "";
+  const partnerHost = document.getElementById("supplier-partner-controls");
+  if (partnerHost) mountPartnerControls(partnerHost, data, loadSupplierComparison);
+  const partnersInline = partnerHost ? "" : partnerControls(data);
   const sources = data.vouchers
-    ? `<p class="muted">Обновите G2Bulk и подключённый YuPay; в ReSellCodes выберите страну → Подарочные карты. Наличие платформы зависит от каталога аккаунта. Сравниваются только коды одной страны, валюты и номинала. Валюта закупки указана отдельно. Цены Reloadly справочные: без подтверждения наличия и итоговых расходов.</p>${Object.keys(data.partners || {}).length ? partnerControls(data) : ""}`
-    : partnerControls(data);
+    ? `<p class="muted">Обновите G2Bulk и подключённый YuPay; в ReSellCodes выберите страну → Подарочные карты. Наличие платформы зависит от каталога аккаунта. Сравниваются только коды одной страны, валюты и номинала. Валюта закупки указана отдельно. Цены Reloadly справочные: без подтверждения наличия и итоговых расходов.</p>${Object.keys(data.partners || {}).length ? partnersInline : ""}`
+    : partnersInline;
   box.innerHTML = `${sources}${summary}${conclusion}${pubgCatalogWarning}${problems.size ? `<div class="error-panel">${[...problems].map(esc).join(" · ")}</div>` : ""}<div class="section-head"><div class="section-title">Сопоставленные товары</div><div class="section-note">Показываем по ${pageSize} SKU на странице</div></div>${list}${pager}${reference.html}${diagnostics}<div class="muted comparison-footnote">Курс и расходы применяются локально. Совпадение по названию и номиналу само по себе не считается сравнением: для ценовой пары обязательны одинаковые подтверждённые регион и способ выдачи; если поставщик указывает Auto/Fast, режим тоже должен совпадать. Для неполных данных показываются отдельные цены без победителя и расчёта экономии. Каталоги читаются из пользовательского SQLite-кэша; покупки не выполняются.</div>`;
-  bindPartners(box, data, loadSupplierComparison);
+  if (!partnerHost) bindPartners(box, data, loadSupplierComparison);
   clearTimeout(comparisonExpiryTimer);
   if (Number.isFinite(nextExpiry)) {
     comparisonExpiryTimer = setTimeout(() => {

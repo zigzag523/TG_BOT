@@ -444,7 +444,7 @@ class PartnerCatalogTests(Base):
 
     def test_topix_keeps_numeric_denomination_separate(self):
         calls, group, offer = self.exercise("topix", "Topix", [
-            {"code": "200", "info": {"pubgm": "PUBG Mobile|image", "other": "PUBG Mobile KR|image"}},
+            {"code": "200", "info": {"pubgm": "PUBG Mobile|image", "other": "PUBG PC|image"}},
             {"60": 0.5, "60 UC": 0.92},
         ])
         base = "https://api.topix.one/"

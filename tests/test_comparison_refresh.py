@@ -44,7 +44,8 @@ class ComparisonRefresh(Base):
         manager.yupay_provider.execute = AsyncMock(side_effect=PluginError("unavailable", "private"))
         manager._resellcodes = Mock()
         offers = manager._resellcodes.return_value.category_offers = AsyncMock(return_value={"offers": []})
-        manager.foxreload_category_products = AsyncMock()
+        manager.foxreload_catalog = AsyncMock(return_value={"categories":[{"id":"tree-only","game":game}]})
+        manager.foxreload_category_products = AsyncMock(return_value={"cached": True})
         started, finish, joined = asyncio.Event(), asyncio.Event(), asyncio.Event()
         refresh = service.miniapp_refresh_prices
 
@@ -90,7 +91,7 @@ class ComparisonRefresh(Base):
                 self.assertEqual(states["G2Bulk"], "updated")
                 self.assertEqual(states["YuPay"], "error")
                 self.assertEqual(states["ReSellCodes"], "updated")
-                self.assertEqual(states["FoxReload"], "choose")
+                self.assertEqual(states["FoxReload"], "cached")
                 self.assertEqual(states["Digiflazz"], "cached")
                 self.assertEqual(states["GamesDrop"], "disconnected")
                 self.assertTrue(all(row["checked_at"] for row in result["results"]))
@@ -108,7 +109,7 @@ class ComparisonRefresh(Base):
         manager.g2bulk_provider.execute.assert_awaited_once()
         manager.yupay_provider.execute.assert_awaited_once()
         offers.assert_awaited_once_with("selected", family="topups")
-        manager.foxreload_category_products.assert_not_awaited()
+        self.assertEqual(manager.foxreload_category_products.await_count, 2)
 
     def test_voucher_refresh_uses_connected_yupay_read_only_catalog(self):
         shop = self.connect_test_account(OWNER, "mock-voucher-shop")
@@ -130,3 +131,30 @@ class ComparisonRefresh(Base):
         self.assertEqual(states["FoxReload"], "unsupported")
         self.assertEqual(states["Reloadly"], "updated")
         manager.yupay_catalog.assert_awaited_once()
+
+
+    def test_refresh_discovers_both_rsc_roblox_families_without_manual_selection(self):
+        shop = self.connect_test_account(OWNER, "mock-roblox-shop")
+        service = PluginOpsMixin()
+        service.perms = self.perms
+        manager = service.plugin_manager = PluginManager(self.repo, Mock())
+        scope = service._plugin_ctx(OWNER).scope
+        scope.save_plugin_connection("resellcodes_rest", "b" * 32)
+        manager.g2bulk_catalog = AsyncMock(return_value={"products":[]})
+        async def discover(ctx, *, game, family):
+            self.assertEqual(game, "Roblox")
+            categories = [{"category_id":f"{family}-{i}", "game":game,
+                           "fulfillment_type":"gift_card_code" if family == "gift_cards" else "direct_topup"}
+                          for i in range(5 if family == "gift_cards" else 1)]
+            payload = (ctx.scope.get_provider_catalog_cache("resellcodes_rest") or {}).get("payload", {})
+            payload.setdefault("categories_by_game", {})[f"{family}:Roblox"] = {"categories":categories}
+            ctx.scope.save_provider_catalog_cache("resellcodes_rest", payload)
+            return {"categories":categories}
+        manager.resellcodes_catalog = AsyncMock(side_effect=discover)
+        manager.resellcodes_category_offers = AsyncMock(return_value={"offers":[]})
+        result = asyncio.run(service.miniapp_refresh_prices(OWNER, {"shop":str(shop), "game":"Roblox"}))
+        row = next(row for row in result["results"] if row["provider"] == "ReSellCodes")
+        self.assertEqual((row["status"],row["done"],row["total"],row["skipped"]),("updated",3,3,3))
+        self.assertEqual(manager.resellcodes_category_offers.await_count,3)
+        self.assertEqual({call.kwargs["family"] for call in manager.resellcodes_category_offers.await_args_list}, {"gift_cards", "topups"})
+        self.assertEqual(manager.resellcodes_catalog.await_count, 2)

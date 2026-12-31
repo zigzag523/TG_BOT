@@ -21,6 +21,45 @@ PROVIDERS = {spec.key: spec.title for spec in COMPARISON_PROVIDERS}
 MAX_QUOTES = 10
 
 
+# Only fixed, non-secret diagnostic messages cross the Mini App boundary.
+_ERROR_MESSAGES = {
+    "provider_auth": "Каталог недоступен. Поставщик отклонил API-ключ.",
+    "provider_forbidden": "Каталог недоступен. Проверьте права доступа и ограничения аккаунта поставщика.",
+    "topix_forbidden": "Каталог недоступен. Topix отклонил доступ: проверьте Allowed origins, IP сервера и состояние аккаунта.",
+    "provider_rate_limited": "Каталог недоступен. Поставщик ограничил частоту запросов. Повторите позже.",
+    "provider_not_found": "Каталог недоступен. Игра или каталог не найдены у поставщика.",
+    "provider_rejected": "Каталог недоступен. Поставщик отклонил параметры запроса.",
+    "provider_unavailable": "Каталог недоступен. Сервис поставщика временно не отвечает.",
+    "provider_timeout": "Каталог недоступен. Истекло время ожидания ответа поставщика.",
+    "provider_network": "Каталог недоступен. Ошибка сетевого соединения с поставщиком.",
+    "provider_schema": "Каталог недоступен. Ответ поставщика не соответствует ожидаемому формату.",
+    "provider_secret_unavailable": "Каталог недоступен. Сохранённый ключ не удалось прочитать; не удаляйте подключение.",
+}
+
+
+class PartnerCatalogError(ValueError):
+    def __init__(self, code):
+        self.code = code
+        self.status = 429 if code == "provider_rate_limited" else 502
+        super().__init__(_ERROR_MESSAGES[code])
+
+
+def _catalog_error(provider, error):
+    if isinstance(error, SecretStoreError):
+        return PartnerCatalogError("provider_secret_unavailable")
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        code = {400: "provider_rejected", 401: "provider_auth", 403: "topix_forbidden" if provider == "topix"
+                else "provider_forbidden", 404: "provider_not_found", 429: "provider_rate_limited"}.get(
+                    status, "provider_unavailable" if status >= 500 else "provider_rejected")
+        return PartnerCatalogError(code)
+    if isinstance(error, (httpx.TimeoutException, TimeoutError)):
+        return PartnerCatalogError("provider_timeout")
+    if isinstance(error, httpx.RequestError):
+        return PartnerCatalogError("provider_network")
+    return PartnerCatalogError("provider_schema")
+
+
 def scoped_key(scope, provider):
     if not isinstance(provider, str) or provider not in PROVIDERS:
         raise ValueError("Неизвестный поставщик.")
@@ -78,28 +117,61 @@ async def _ogpixelpay(client, game):
             for item in data["items"] if item.get("pkgId") and item.get("slug")]
 
 
+def _shop2topup_payload(response, legacy_field, expected_type):
+    # The official localized v1 references document both envelope names.
+    # If both are present they must agree; never guess between conflicting data.
+    fields = [response[name] for name in ("data", legacy_field) if name in response]
+    if (response.get("success") is not True or not fields
+            or any(not isinstance(value, expected_type) for value in fields)
+            or any(value != fields[0] for value in fields[1:])):
+        raise ValueError("invalid_shop2topup_payload")
+    return fields[0]
+
+
 async def _shop2topup(client, game):
     from modules.provider_comparison import normalize_game
 
     base = "https://shop2topup.com/api/endpoints/v1/catalog"
-    products = (await _read(client, base + "/subcategories"))["data"]
-    rows = []
+    products = _shop2topup_payload(await _read(client, base + "/subcategories"), "subcategories", list)
+    rows, requested = [], set()
+    inconsistent = False
     for item in products:
-        if normalize_game(item.get("category_name")) != game:
+        if not isinstance(item, dict) or normalize_game(item.get("category_name")) != game:
             continue
-        identifier = item["item_id"]
-        if type(identifier) is not int or identifier <= 0:
+        identifier = item.get("item_id")
+        name = item.get("name")
+        if (type(identifier) is not int or identifier <= 0
+                or not isinstance(name, str) or not name.strip()
+                or ("id" in item and (type(item["id"]) is not int or item["id"] != identifier))):
+            inconsistent = True
             continue
-        quote = (await _read(client, f"{base}/subcategory/{identifier}/price"))["data"]
-        if quote.get("item_id") != identifier or quote.get("item_name") != item["name"]:
-            raise ValueError("quote_mismatch")
-        delivery = {"topup": "direct_topup", "voucher": "redeem_code"}.get(item.get("product_type"))
-        rows.append(_row(identifier, item["category_name"], item["name"], quote["unit_price"],
-                         quote.get("currency"), quote.get("in_stock"), item.get("region"),
-                         item.get("platform"), delivery, observed=quote.get("timestamp"),
-                         preview=quote.get("currency") != "USD" or bool(item.get("conditions"))))
-        if len(rows) >= MAX_QUOTES:
+        if identifier in requested:
+            continue
+        if len(requested) >= MAX_QUOTES:
             break
+        requested.add(identifier)
+        response = await _read(client, f"{base}/subcategory/{identifier}/price")
+        try:
+            quote = _shop2topup_payload(response, "price", dict)
+        except ValueError:
+            inconsistent = True
+            continue
+        price = str(quote.get("unit_price"))
+        if (type(quote.get("item_id")) is not int or quote["item_id"] != identifier
+                or quote.get("item_name") != name or quote.get("currency") != "USD"
+                or not re.fullmatch(r"[0-9]{1,13}(?:\.[0-9]{1,12})?", price)
+                or Decimal(price) <= 0):
+            inconsistent = True
+            continue
+        delivery = {"topup": "direct_topup", "voucher": "redeem_code"}.get(item.get("product_type"))
+        rows.append(_row(identifier, item["category_name"], name, quote["unit_price"],
+                         quote["currency"], quote.get("in_stock"), item.get("region"),
+                         item.get("platform"), delivery, observed=quote.get("timestamp"),
+                         # Category-level region_note has not been read; a valid
+                         # price alone does not prove the customer's eligibility.
+                         preview=True))
+    if inconsistent and not rows:
+        raise ValueError("quote_mismatch")
     return rows
 
 
@@ -320,29 +392,63 @@ async def _steamru(client, game):
     return rows
 
 
+def _topix_game_matches(game, code, display):
+    from modules.provider_comparison import normalize_game
+
+    # Official public product pages document these exact codes. Other
+    # account-enabled labels can be shown as reference prices only.
+    known = {
+        "PUBG Mobile": {"pubgm"},
+        "Mobile Legends": {"mlbb", "mlbb_small_global"},
+        "Free Fire": {"freefire_global"},
+        "Roblox": {"roblox", "robux_viaid"},
+    }
+    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", code):
+        return False
+    label = display.casefold()
+    if game == "PUBG Mobile" and re.search(r"\b(?:bgmi|pc|steam|desktop|new state)\b", label):
+        return False
+    if game == "Mobile Legends" and ("adventure" in label or "adventure" in code.casefold()):
+        return False
+    normalized = normalize_game(display)
+    # An explicit different game name overrides a known code, rather than
+    # silently associating contradictory metadata with the selected game.
+    return normalized == game or (normalized is None and code in known.get(game, set()))
+
+
 async def _topix(client, game, key, origin):
     base = "https://api.topix.one/"
     client.headers["Origin"] = origin
     data = await _read(client, base + "topix_games_data", {"api_key": key})
-    if str(data.get("code")) != "200":
+    if str(data.get("code")) != "200" or not isinstance(data.get("info"), dict):
         raise ValueError("invalid_games")
-    rows = []
-    codes = [code for code, info in data["info"].items()
-             if info.partition("|")[0].strip().casefold() == game.casefold()]
-    for code in codes[:3]:
+    codes = []
+    for code, info in data["info"].items():
+        if not isinstance(info, str):
+            continue
+        display = info.partition("|")[0].strip()
+        if display and _topix_game_matches(game, code, display):
+            codes.append((code, display))
+    # Each game/region gets a share of the bounded reference display instead
+    # of the first game code consuming every available result.
+    batches = []
+    for code, display in codes[:3]:
         prices = await _read(client, base + "topix_api_denominations",
                              {"api_key": key, "game": code, "currency": "USD"})
         if "code" in prices or "message" in prices:
             raise ValueError("invalid_prices")
+        rows = []
         for denom, price in prices.items():
             if not denom.strip() or not isinstance(price, (int, Decimal)) or isinstance(price, bool):
                 continue
-            # A numeric denomination is an opaque vendor key, not evidence of a unit.
+            if (isinstance(price, Decimal) and not price.is_finite()) or price <= 0:
+                continue
             rows.append(_row(f"{code}:{denom}", game, denom, price, "USD", None, None, None,
-                             None, basis="topix", preview=True))
+                             None, basis="topix", preview=True, supplier_type=display[:120]))
             if len(rows) >= MAX_QUOTES:
-                return rows
-    return rows
+                break
+        batches.append(rows)
+    return [batch[i] for i in range(MAX_QUOTES) for batch in batches if i < len(batch)][:MAX_QUOTES]
 
 
 async def _digiflazz(client, game, username, key):
@@ -554,10 +660,11 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
         scope.mark_provider_catalog_sync_error(cache_key, "refresh_cancelled")
         scope.mark_provider_catalog_sync_error(game_key, "refresh_cancelled")
         raise
-    except (SecretStoreError, httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
-        scope.mark_provider_catalog_sync_error(cache_key, "catalog_unavailable")
-        scope.mark_provider_catalog_sync_error(game_key, "catalog_unavailable")
-        raise ValueError("Каталог недоступен. Проверьте права ключа и лимиты API.") from None
+    except (SecretStoreError, httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, AttributeError) as error:
+        failure = _catalog_error(provider, error)
+        scope.mark_provider_catalog_sync_error(cache_key, failure.code)
+        scope.mark_provider_catalog_sync_error(game_key, failure.code)
+        raise failure from None
     if scope.get_plugin_connection(key) != connection:
         raise ValueError("Подключение изменилось.")
     payload = {"game": game, "rows": rows}
