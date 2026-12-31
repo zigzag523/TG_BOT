@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { renderItemPanel } from "./supplier_item.js?v=203";
-import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=202";
+import { renderItemPanel } from "./supplier_item.js?v=207";
+import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=207";
 import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=202";
 import { bindPartners, partnerControls } from "./partner_controls.js?v=202";
 
@@ -477,7 +477,12 @@ export function renderSupplierComparison() {
         ? (high.comparablePrice - best.comparablePrice) / high.comparablePrice * 100 : 0 });
   }
 
-  nextExpiry = Math.min(nextExpiry, renderItemPanel(data, allPairs, renderSupplierComparison, loadSupplierComparison, now));
+  const itemPairs = [...allPairs, ...(data.standalone_offers || []).map(row => {
+    const offer = calculate(row);
+    return { game: offer.game, nominal: offer.nominal, offers: [offer],
+      confirmed: offer.eligible, standalone: true };
+  })];
+  nextExpiry = Math.min(nextExpiry, renderItemPanel(data, itemPairs, renderSupplierComparison, loadSupplierComparison, now));
   const confirmedPairs = allPairs.filter(pair => pair.confirmed && pair.priceComparable);
   const previewPairs = allPairs.filter(pair => !pair.confirmed);
   const metadataIncompletePairs = allPairs.filter(pair => !pair.identityConfirmed);

@@ -75,8 +75,13 @@ class ProviderComparisonStage102Tests(Base):
 
         connection = self.connect_test_account(OWNER, "store-A")
         self.ctx = self.perms.authorize(OWNER, Feature.PLUGINS)
-        self._save_re_sell()
         self._save_fox()
+        # A lone supplier must have precise platform metadata; missing fields
+        # are not upgraded by owner confirmation or a price alone.
+        cache = self.ctx.scope.get_provider_catalog_cache("foxreload_rest")["payload"]
+        product = cache["products_by_category"]["fox-pubg-auto"]["data"]["products"][0]
+        product["platform"] = "Mobile"
+        self.ctx.scope.save_provider_catalog_cache("foxreload_rest", cache)
         item_id = "12345678-1234-1234-1234-123456789012"
         item = dict(id=item_id, name="PUBG Mobile 60 UC", price=150, status="APPROVED")
         self.ctx.scope.update_settings({"commission_by_item": {item_id: 20}, "withdraw_fee_percent": 5})
@@ -88,15 +93,24 @@ class ProviderComparisonStage102Tests(Base):
         service.perms, service.plugin_manager = self.perms, manager
         service._api = AsyncMock(return_value=(self.ctx, connection, client))
         game = "PUBG Mobile"
-        data = service.miniapp_plugin_provider_comparison(OWNER, game)
-        body = dict(scope=data["item_scope"], item_id=item_id, game=game)
+        lone = service.miniapp_plugin_provider_comparison(OWNER, game)
+        self.assertFalse(lone["groups"])
+        standalone, = lone["standalone_offers"]
+        body = dict(scope=lone["item_scope"], item_id=item_id, game=game)
         with self.assertRaises(AccessDenied):
             asyncio.run(service.miniapp_supplier_item(OWNER, dict(body, scope="other")))
         client.get_item.assert_not_awaited()
         card = asyncio.run(service.miniapp_supplier_item(OWNER, body))
         self.assertEqual((card["commission"], card["withdrawal"]), (20, 5))
+        asyncio.run(service.miniapp_supplier_item(OWNER, dict(body, refresh=standalone["link_ref"])))
+        manager.foxreload_category_products.assert_awaited_once_with(ANY, "fox-pubg-auto", force_refresh=True)
+        manager.foxreload_category_products.reset_mock()
+        self._save_re_sell()
+        data = service.miniapp_plugin_provider_comparison(OWNER, game)
         group, = data["groups"]
         fox = next(row for row in group["offers"] if row["provider"] == "FoxReload")
+        self.assertEqual(fox["link_ref"], standalone["link_ref"])
+        self.assertFalse(data["standalone_offers"])
         asyncio.run(service.miniapp_supplier_item(OWNER, dict(body, refresh=fox["link_ref"])))
         manager.foxreload_category_products.assert_awaited_once_with(ANY, "fox-pubg-auto", force_refresh=True)
         self.assertEqual(manager.foxreload_category_products.await_args.args[0].scope.connection_id, connection)
@@ -106,14 +120,16 @@ class ProviderComparisonStage102Tests(Base):
         updated = service.miniapp_plugin_provider_comparison(OWNER, game)
         self.assertIn(fox["link_ref"], [o["link_ref"] for o in updated["groups"][0]["offers"]])
         self._save_fox("Europe")
-        self.assertFalse(service.miniapp_plugin_provider_comparison(OWNER, game)["groups"])
+        shifted = service.miniapp_plugin_provider_comparison(OWNER, game)
+        self.assertFalse(shifted["groups"])
+        self.assertNotIn(fox["link_ref"], [o["link_ref"] for o in shifted["standalone_offers"]])
         self.assertEqual(item["price"], 150)
         client.verified_account_id = lambda: "store-B"
         with self.assertRaises(ValueError):
             asyncio.run(service.miniapp_supplier_item(OWNER, body))
         if shutil.which("node"):
             js = Path(__file__).with_name("supplier_item_scenario.mjs")
-            run = subprocess.run(["node", str(js)], input=json.dumps(dict(data=data, card=card, updated=updated)),
+            run = subprocess.run(["node", str(js)], input=json.dumps(dict(data=data, lone=lone, card=card, updated=updated)),
                                  text=True, capture_output=True, timeout=15)
             self.assertEqual(run.returncode, 0, run.stderr)
 

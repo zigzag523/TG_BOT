@@ -1,7 +1,7 @@
 // Runs only with the mocked owner and two real comparison projections from the Python scenario.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-const { data, card, updated } = JSON.parse(readFileSync(0, "utf8"));
+const { data, lone, card, updated } = JSON.parse(readFileSync(0, "utf8"));
 const children = new Map(), stored = new Map();
 const node = id => {
   if (!children.has(id)) children.set(id, { isConnected: true, dataset: {}, querySelector: node,
@@ -17,13 +17,18 @@ globalThis.fetch = async url => {
     ? { connection_id: Number(data.shop), items: [{ name: card.title, id: card.item_id }] } : card };
 };
 const { state } = await import("../bot/miniapp/static/js/core.js?v=202");
-const { supplierCost, setRate } = await import("../bot/miniapp/static/js/screens/supplier_cost.js?v=202");
-const { renderItemPanel, itemEstimate } = await import("../bot/miniapp/static/js/screens/supplier_item.js?v=203");
+const { supplierCost, setRate } = await import("../bot/miniapp/static/js/screens/supplier_cost.js?v=207");
+const { renderItemPanel, itemEstimate } = await import("../bot/miniapp/static/js/screens/supplier_item.js?v=207");
 setRate("USD", 100);
-state.providerComparisonData = data;
+state.providerComparisonData = lone;
 const draw = () => {
   const current = state.providerComparisonData;
-  renderItemPanel(current, current.groups.map(g => ({ ...g, offers: g.offers.map(o => supplierCost(o, 10, 2)) })),
+  const pairs = current.groups.map(g => ({ ...g, offers: g.offers.map(o => supplierCost(o, 10, 2)) }));
+  for (const row of current.standalone_offers || []) {
+    const offer = supplierCost(row, 10, 2);
+    pairs.push({ game: offer.game, nominal: offer.nominal, standalone: true, confirmed: offer.eligible, offers: [offer] });
+  }
+  renderItemPanel(current, pairs,
     draw, async () => {}, Date.now());
 };
 draw();
@@ -33,10 +38,21 @@ await node("[data-search]").onclick();
 await node("result").onclick();
 const estimate = () => node("[data-estimate]").innerHTML;
 assert.doesNotMatch(estimate(), /Оценочная маржа/);
-for (let i = 0; i < 2; i++) {
-  node("select").value = "0";
-  node("[data-link]").onclick();
-}
+node("select").value = "0";
+node("[data-link]").onclick();
+assert.match(estimate(), /29,50 ₽/);
+assert.match(estimate(), /Нет сравнимого аналога/);
+assert.doesNotMatch(estimate(), /13,00 ₽/);
+const original = lone.standalone_offers[0];
+state.providerComparisonData = { ...lone, standalone_offers: [{ ...original, cache_fresh: false }] };
+draw();
+assert.doesNotMatch(estimate(), /Оценочная маржа/);
+state.providerComparisonData = data;
+draw();
+assert.match(estimate(), /29,50 ₽/);
+assert.doesNotMatch(estimate(), /Нет сравнимого аналога/);
+node("select").value = "0";
+node("[data-link]").onclick();
 assert.match(estimate(), /29,50 ₽/); // 150 * .80 * .95 - (75 * 1.10 + 2)
 assert.match(estimate(), /Безубыточность от 112,00 ₽/);
 assert.match(estimate(), /13,00 ₽/);
