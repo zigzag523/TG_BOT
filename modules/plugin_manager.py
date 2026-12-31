@@ -1740,7 +1740,8 @@ class PluginManager:
                 if not isinstance(entry, dict):
                     continue
                 category_meta = next((row for row in entry.get("categories", [])
-                                      if isinstance(row, dict) and row.get("category_id") == category_id), None)
+                                      if isinstance(row, dict) and row.get("category_id") == category_id
+                                      and (row.get("fulfillment_type") == "gift_card_code") == (family == "gift_cards")), None)
                 if category_meta:
                     break
         if not category_meta or (family == "gift_cards") != (category_meta.get("fulfillment_type") == "gift_card_code"):

@@ -59,6 +59,13 @@ def _selection(payload, game, fox, chosen, *, discover=False):
                 found[key] = (identifier, family)
     # Prioritize the explicit selection, then rotate the oldest pages into the bounded batch.
     ordered = sorted(found, key=lambda k: (k != chosen, pages.get(k, {}).get("loaded_at") or ""))
+    if not fox and game == "Roblox" and chosen is None and ordered:
+        # Gift codes and direct top-ups are different product families. Reserve
+        # one slot for the other family rather than starving it behind gift cards.
+        other = next((k for k in ordered[1:] if found[k][1] != found[ordered[0]][1]), None)
+        if other:
+            ordered.remove(other)
+            ordered.insert(1, other)
     return [found[k] for k in ordered[:MAX_CATEGORIES]], max(0, len(ordered) - MAX_CATEGORIES)
 
 
@@ -150,11 +157,15 @@ async def _categories(manager, ctx, key, game, cache, body, report):
         # These methods serve cached trees when fresh, and discover only this game.
         if fox:
             catalog = await manager.foxreload_catalog(ctx, game=game)
+            if _state(catalog) == "error":
+                return "error"
         else:
-            family = "gift_cards" if game in BRANDS or game == "Roblox" else "topups"
-            catalog = await manager.resellcodes_catalog(ctx, game=game, family=family)
-        if _state(catalog) == "error":
-            return "error"
+            families = ("gift_cards", "topups") if game == "Roblox" else (
+                ("gift_cards",) if game in BRANDS else ("topups",))
+            for family in families:
+                catalog = await manager.resellcodes_catalog(ctx, game=game, family=family)
+                if _state(catalog) == "error":
+                    return "error"
         cache = ctx.scope.get_provider_catalog_cache(key) or {}
     pages, skipped = _selection(cache.get("payload", {}), game, fox, chosen, discover=chosen is None)
     if not pages:

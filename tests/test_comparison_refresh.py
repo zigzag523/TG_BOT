@@ -133,7 +133,7 @@ class ComparisonRefresh(Base):
         manager.yupay_catalog.assert_awaited_once()
 
 
-    def test_refresh_discovers_connected_rsc_roblox_gift_cards_without_manual_selection(self):
+    def test_refresh_discovers_both_rsc_roblox_families_without_manual_selection(self):
         shop = self.connect_test_account(OWNER, "mock-roblox-shop")
         service = PluginOpsMixin()
         service.perms = self.perms
@@ -142,14 +142,19 @@ class ComparisonRefresh(Base):
         scope.save_plugin_connection("resellcodes_rest", "b" * 32)
         manager.g2bulk_catalog = AsyncMock(return_value={"products":[]})
         async def discover(ctx, *, game, family):
-            self.assertEqual((game, family), ("Roblox", "gift_cards"))
-            categories = [{"category_id":f"card-{i}", "game":game, "fulfillment_type":"gift_card_code"} for i in range(5)]
-            ctx.scope.save_provider_catalog_cache("resellcodes_rest", {"categories_by_game":{"gift_cards:Roblox":{"categories":categories}}})
+            self.assertEqual(game, "Roblox")
+            categories = [{"category_id":f"{family}-{i}", "game":game,
+                           "fulfillment_type":"gift_card_code" if family == "gift_cards" else "direct_topup"}
+                          for i in range(5 if family == "gift_cards" else 1)]
+            payload = (ctx.scope.get_provider_catalog_cache("resellcodes_rest") or {}).get("payload", {})
+            payload.setdefault("categories_by_game", {})[f"{family}:Roblox"] = {"categories":categories}
+            ctx.scope.save_provider_catalog_cache("resellcodes_rest", payload)
             return {"categories":categories}
         manager.resellcodes_catalog = AsyncMock(side_effect=discover)
         manager.resellcodes_category_offers = AsyncMock(return_value={"offers":[]})
         result = asyncio.run(service.miniapp_refresh_prices(OWNER, {"shop":str(shop), "game":"Roblox"}))
         row = next(row for row in result["results"] if row["provider"] == "ReSellCodes")
-        self.assertEqual((row["status"],row["done"],row["total"],row["skipped"]),("updated",3,3,2))
+        self.assertEqual((row["status"],row["done"],row["total"],row["skipped"]),("updated",3,3,3))
         self.assertEqual(manager.resellcodes_category_offers.await_count,3)
-        self.assertTrue(all(call.kwargs["family"]=="gift_cards" for call in manager.resellcodes_category_offers.await_args_list))
+        self.assertEqual({call.kwargs["family"] for call in manager.resellcodes_category_offers.await_args_list}, {"gift_cards", "topups"})
+        self.assertEqual(manager.resellcodes_catalog.await_count, 2)
