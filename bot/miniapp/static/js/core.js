@@ -24,17 +24,44 @@ export function readProviderComparePrefs() {
 
 export const providerComparePrefs = readProviderComparePrefs();
 
-export const state = { active: "home", moreOpen: false, bootstrap: null, items: [], itemPage: 1, itemStatus: "ALL", itemQuery: "", itemFolders: [], itemFavoritesOnly: false, itemFolderFilter: "", analytics: null, loading: false, relistPreview: null, recreatePreview: "", selectedItemIds: new Set(), crmTab: "buyers", buyerSearch: "", buyerSegmentFilter: "all", buyerSort: "spent", buyers: [], buyerHasMore: false, buyersTotal: 0, chats: [], chatCursor: null, chatHasNext: false, selectedChat: "", sellerReviews: [], sellerReviewsCursor: null, sellerReviewsHasNext: false, sellerTransactions: [], sellerTransactionsCursor: null, sellerTransactionsHasNext: false, sellerTransactionsTotal: null, sellerTransactionsInvalidCount: 0, sellerTransactionsFilter: "all", sellerTransactionsLoading: false, sellerTransactionsLoaded: false, sellerTransactionsError: "", sellerTransactionsErrorCode: "", sellerTransactionsFailedAppend: false, sellerTransactionsStale: false, sellerTransactionsWarning: "", kosellOfflineBuyers: [], kosellOfflineBuyerCursor: null, kosellOfflineGuardKeys: new Map(), kosellCatalog: null, kosellCatalogPage: 1, kosellCategory: "", yupayCatalog: null, yupayGame: "", yupayProduct: "", foxreloadCatalog: null, foxreloadCategories: [], foxreloadCategory: null, foxreloadLoadedProducts: [], resellcodesCatalog: null, resellcodesCategories: [], resellcodesOffers: null, resellcodesCategory: null, resellcodesLoadedOffers: [], g2bulkCatalog: null, providerPages: {}, providerComparisonData: null, providerComparisonRequest: 0,
+function initialWorkspaceState() { return { active: "home", moreOpen: false, bootstrap: null, items: [], itemPage: 1, itemStatus: "ALL", itemQuery: "", itemFolders: [], itemFavoritesOnly: false, itemFolderFilter: "", analytics: null, loading: false, relistPreview: null, recreatePreview: "", selectedItemIds: new Set(), crmTab: "buyers", buyerSearch: "", buyerSegmentFilter: "all", buyerSort: "spent", buyers: [], buyerHasMore: false, buyersTotal: 0, chats: [], chatCursor: null, chatHasNext: false, selectedChat: "", sellerReviews: [], sellerReviewsCursor: null, sellerReviewsHasNext: false, sellerTransactions: [], sellerTransactionsCursor: null, sellerTransactionsHasNext: false, sellerTransactionsTotal: null, sellerTransactionsInvalidCount: 0, sellerTransactionsFilter: "all", sellerTransactionsLoading: false, sellerTransactionsLoaded: false, sellerTransactionsError: "", sellerTransactionsErrorCode: "", sellerTransactionsFailedAppend: false, sellerTransactionsStale: false, sellerTransactionsWarning: "", kosellOfflineBuyers: [], kosellOfflineBuyerCursor: null, kosellOfflineGuardKeys: new Map(), kosellCatalog: null, kosellCatalogPage: 1, kosellCategory: "", yupayCatalog: null, yupayGame: "", yupayProduct: "", foxreloadCatalog: null, foxreloadCategories: [], foxreloadCategory: null, foxreloadLoadedProducts: [], resellcodesCatalog: null, resellcodesCategories: [], resellcodesOffers: null, resellcodesCategory: null, resellcodesLoadedOffers: [], g2bulkCatalog: null, providerPages: {}, providerComparisonData: null, providerComparisonRequest: 0,
   providerComparisonPage: 1, providerComparisonSearch: "", providerComparisonStatus: "all",
   providerComparisonType: "all", providerComparisonDelivery: "all", providerComparisonRegion: "all",
-  providerComparisonGroupBy: "type_region_delivery", resellcodesOffersSearch: "" };
+  providerComparisonGroupBy: "type_region_delivery", resellcodesOffersSearch: "" }; }
+export const state = initialWorkspaceState();
+let workspaceRevision = 0;
+let switchingConnection = false;
+let pendingWrites = 0;
+const readRevisions = new WeakMap();
+
+// Scope every response to the view and account that initiated it.
+export function beginRead(container) {
+  if (!container) return () => false;
+  const stamp = {};
+  const revision = workspaceRevision;
+  readRevisions.set(container, stamp);
+  return () => container.isConnected !== false && workspaceRevision === revision && readRevisions.get(container) === stamp;
+}
+
+function resetWorkspace() {
+  const active = state.active;
+  workspaceRevision++;
+  for (const key of Object.keys(state)) delete state[key];
+  Object.assign(state, initialWorkspaceState(), { active });
+}
+
+export function applyBootstrap(data) {
+  const activeId = dashboard => (dashboard?.connections || []).find(row => row.active)?.id ?? null;
+  if (state.bootstrap && activeId(state.bootstrap.dashboard) !== activeId(data.dashboard)) resetWorkspace();
+  state.bootstrap = data;
+}
 if (tg) {
   try {
     tg.ready();
     tg.expand();
-    tg.setHeaderColor("#0b1220");
-    tg.setBackgroundColor("#0b1220");
-    if (typeof tg.setBottomBarColor === "function") tg.setBottomBarColor("#0b1220");
+    tg.setHeaderColor("#080b14");
+    tg.setBackgroundColor("#080b14");
+    if (typeof tg.setBottomBarColor === "function") tg.setBottomBarColor("#080b14");
   } catch (_) { /* Older Telegram clients may not expose every cosmetic method. */ }
 }
 
@@ -81,65 +108,112 @@ export const statusName = (value) => ({ APPROVED: "Активен", DRAFT: "Че
 
 export const connectionStatus = (value) => ({ active: "Подключён", pending: "Ожидает проверки", auth_failed: "Нужно переподключить", error: "Ошибка подключения", disabled: "Отключён" })[value] || "Неизвестно";
 
-export const featureName = (value) => ({ items_list: "Каталог товаров", relist_expired: "Автоподнятие истёкших карточек (повторная публикация)", sales_stats: "Статистика продаж", new_sales: "Уведомления о продажах", new_messages: "Уведомления о сообщениях", autoreply: "Автоответы", excel_export: "Экспорт Excel", excel_import_listing: "Выставление из Excel", edit_items: "Редактирование товаров", reconcile: "Сверка товаров", profit: "Учёт прибыли", auto_confirm: "Автоподтверждение", bulk_manage: "Массовое управление", automation_repeat: "Повторные автоматизации", auto_delivery: "Автовыдача", recreate_items: "Пересоздание карточек", competitor_prices: "Мониторинг конкурентов", operations_health: "Состояние операций", plugins: "Внешние плагины" })[value] || value;
+export const featureName = (value) => ({ items_list: "Каталог товаров", relist_expired: "Автоподнятие истёкших карточек (повторная публикация)", sales_stats: "Статистика продаж", new_sales: "Уведомления о продажах", new_messages: "Уведомления о сообщениях", autoreply: "Автоответы", excel_export: "Экспорт Excel", excel_import_listing: "Выставление из Excel", edit_items: "Редактирование товаров", reconcile: "Сверка товаров", profit: "Учёт прибыли", auto_confirm: "Проверка статуса сделок (автоподтверждение приостановлено)", bulk_manage: "Массовое управление", automation_repeat: "Повторные автоматизации", auto_delivery: "Автовыдача", recreate_items: "Пересоздание карточек", competitor_prices: "Мониторинг конкурентов", operations_health: "Состояние операций", plugins: "Внешние плагины" })[value] || value;
 
 export const isTransientHttpError = (error) => [502, 503, 504].includes(Number(error && error.status))
   || /HTTP\s*(502|503|504)|upstream_error/i.test(String(error && error.message || ""));
 
-export async function api(path, options = {}) {
-  if (!initData) throw new Error("Откройте панель через кнопку в Telegram-боте.");
-  const method = options.method || "GET";
-  const headers = { "Authorization": `tma ${initData}`, "Accept": "application/json" };
-  if (options.body !== undefined) headers["Content-Type"] = "application/json";
-  let response;
-  const controller = new AbortController();
-  const timeoutMs = Math.min(60000, Math.max(5000, Number(options.timeoutMs) || 30000));
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    response = await fetch(path, {
-      method, cache: "no-store", credentials: "omit", redirect: "error", headers,
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
-      signal: controller.signal
-    });
-  } catch (error) {
-    if (error && error.name === "AbortError") {
-      throw new Error("Сервер не ответил вовремя. Проверьте подключение и повторите запрос.");
-    }
-    throw new Error("Не удалось связаться с сервером Mini App. Проверьте интернет или доступность сервера.");
-  } finally {
-    window.clearTimeout(timeout);
+function trackRequest(method, path) {
+  const write = !["GET", "HEAD"].includes(method);
+  if (write && switchingConnection && path !== "/api/accounts/active") {
+    throw new Error("Подождите переключения аккаунта.");
   }
-  const data = await response.json().catch(() => ({}));
+  if (write) pendingWrites++;
+  const revision = workspaceRevision;
+  const done = () => { if (write) pendingWrites--; };
+  const check = () => {
+    if (!write && revision !== workspaceRevision) throw new Error("Аккаунт переключён. Обновите раздел.");
+  };
+  return { done, check, write };
+}
+
+async function readJsonResponse(response, write) {
+  let data;
+  try { data = await response.json(); }
+  catch (_) {
+    if (response.ok) {
+      throw new Error(write
+        ? "Ответ сервера повреждён. Исход операции неизвестен; проверьте состояние перед повтором."
+        : "Сервер вернул некорректные данные. Обновите раздел.");
+    }
+    data = {};
+  }
   if (!response.ok) {
-    const error = new Error(data.message || `Сервер вернул HTTP ${response.status}.`);
+    const message = data?.message || `Сервер вернул HTTP ${response.status}.`;
+    const error = new Error(write && response.status >= 500
+      ? `${message} Исход операции неизвестен; проверьте состояние перед повтором.`
+      : message);
     error.status = response.status;
-    error.code = data.error || "";
+    error.code = data?.error || "";
     throw error;
+  }
+  if (data === null || typeof data !== "object") {
+    throw new Error(write
+      ? "Исход операции неизвестен: получен некорректный результат. Проверьте состояние перед повтором."
+      : "Сервер вернул некорректные данные. Обновите раздел.");
   }
   return data;
 }
 
+export async function api(path, options = {}) {
+  if (!initData) throw new Error("Откройте панель через кнопку в Telegram-боте.");
+  const method = String(options.method || "GET").toUpperCase();
+  const tracked = trackRequest(method, path);
+  const headers = { "Authorization": `tma ${initData}`, "Accept": "application/json" };
+  if (options.body !== undefined) headers["Content-Type"] = "application/json";
+  const controller = new AbortController();
+  const timeoutMs = Math.min(60000, Math.max(5000, Number(options.timeoutMs) || 30000));
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    let response;
+    try {
+      response = await fetch(path, {
+        method, cache: "no-store", credentials: "omit", redirect: "error", headers,
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        signal: controller.signal
+      });
+    } catch (error) {
+      if (tracked.write) throw new Error("Сервер не подтвердил операцию. Исход неизвестен; проверьте состояние перед повтором.");
+      if (error?.name === "AbortError") throw new Error("Сервер не ответил вовремя. Проверьте подключение и повторите запрос.");
+      throw new Error("Не удалось связаться с сервером Mini App. Проверьте интернет или доступность сервера.");
+    }
+    // Deadline covers the response body, not only receipt of headers.
+    const data = await readJsonResponse(response, tracked.write);
+    tracked.check();
+    return data;
+  } finally {
+    window.clearTimeout(timeout);
+    tracked.done();
+  }
+}
+
 export async function apiUpload(path, formData) {
   if (!initData) throw new Error("Откройте панель через кнопку в Telegram-боте.");
+  const tracked = trackRequest("POST", path);
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 60000);
   try {
-    const response = await fetch(path, { method: "POST", cache: "no-store", credentials: "omit",
-      headers: { "Authorization": `tma ${initData}`, "Accept": "application/json" }, body: formData, signal: controller.signal });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.message || `Сервер вернул HTTP ${response.status}.`);
-    return data;
-  } catch (error) {
-    if (error && error.name === "AbortError") throw new Error("Загрузка заняла слишком много времени. Проверьте файл и повторите попытку.");
-    if (error instanceof TypeError) throw new Error("Не удалось загрузить файл: проверьте интернет и доступность сервера.");
-    throw error;
-  } finally { window.clearTimeout(timeout); }
+    let response;
+    try {
+      response = await fetch(path, { method: "POST", cache: "no-store", credentials: "omit",
+        headers: { "Authorization": `tma ${initData}`, "Accept": "application/json" }, body: formData, signal: controller.signal });
+    } catch (_) {
+      throw new Error("Загрузка не подтверждена сервером. Исход неизвестен; проверьте состояние перед повтором.");
+    }
+    return await readJsonResponse(response, true);
+  } finally {
+    window.clearTimeout(timeout);
+    tracked.done();
+  }
 }
 
-export async function downloadListingTemplate(mode, optionIds = [], dataFields = {}) {
+export async function downloadListingTemplate(mode, optionIds = [], dataFields = {}, isCurrent = () => true) {
   if (!initData) { toast("Откройте панель через кнопку в Telegram-боте."); return; }
   const button = document.getElementById("listing-template");
-  if (button) button.disabled = true;
+  const resultBox = document.getElementById("listing-upload-result");
+  if (!button || !resultBox) return;
+  const latest = beginRead(resultBox);
+  button.disabled = true;
   try {
     const gameId = document.getElementById("listing-game")?.value || "";
     const categoryId = document.getElementById("listing-category")?.value || "";
@@ -148,30 +222,58 @@ export async function downloadListingTemplate(mode, optionIds = [], dataFields =
       toast("Сначала выберите игру, категорию и способ получения по названиям.");
       return;
     }
+    resultBox.innerHTML = '<div class="muted">Готовим шаблон Excel…</div>';
     const ticket = await api("/api/listings/template-ticket", { method: "POST", body: {
       mode, game_id: gameId, category_id: categoryId, obtaining_id: obtainingId, option_ids: optionIds,
       data_fields: dataFields
     } });
-    const url = `${window.location.origin}${ticket.url}`;
-    const fileName = ticket.filename || (mode === "recreate" ? "playerok_recreate_template.xlsx" : "playerok_create_template.xlsx");
-    const resultBox = document.getElementById("listing-upload-result");
-    if (resultBox) resultBox.innerHTML = `<div class="success-panel">Шаблон подготовлен. Нажмите ссылку ниже — файл будет скачан в формате Excel.</div><a class="btn" href="${esc(url)}" download="${esc(fileName)}" rel="noopener">Скачать Excel-шаблон</a><div class="muted">Ссылка действует 15 минут и используется один раз. После скачивания заполните лист «Импорт» и выберите файл в этом разделе. Сам файл после скачивания не ограничен по сроку.</div>`;
-    toast("Шаблон готов. Нажмите появившуюся ссылку «Скачать Excel-шаблон».");
-  } catch (error) { toast(error.message || "Не удалось подготовить шаблон."); }
-  finally { if (button) button.disabled = false; }
+    if (!latest()) return;
+    if (!isCurrent()) { resultBox.textContent = "Выбор изменился. Подготовьте шаблон заново."; return; }
+    if (!/^\/download\/listings\/template\/[A-Za-z0-9_-]{43}$/.test(ticket.url)) {
+      throw new Error("Не удалось получить ссылку на шаблон. Подготовьте его заново.");
+    }
+    const url = new URL(ticket.url, window.location.origin);
+    const fileName = ticket.filename;
+    const canDownloadInTelegram = url.protocol === "https:" && typeof tg?.downloadFile === "function"
+      && tg.isVersionAtLeast?.("8.0");
+    const canOpenInBrowser = typeof tg?.openLink === "function";
+    resultBox.innerHTML = `<div class="success-panel">Шаблон Excel готов.</div>
+      <div class="action-row">
+        ${canDownloadInTelegram ? '<button type="button" id="listing-download-native" class="btn">Скачать в Telegram</button>' : ""}
+        ${canOpenInBrowser
+          ? '<button type="button" id="listing-download-browser" class="btn btn-quiet">Скачать в браузере</button>'
+          : `<a class="btn" href="${esc(url.href)}" download="${esc(fileName)}" rel="noreferrer">Скачать в браузере</a>`}
+      </div>
+      <p class="muted">Ссылка действует 2 минуты. После скачивания заполните лист «Импорт» и загрузите файл сюда.</p>`;
+    // Telegram Android requires a fresh tap, including after a slow template request.
+    resultBox.querySelector("#listing-download-native")?.addEventListener("click", () => {
+      try { tg.downloadFile({ url: url.href, file_name: fileName }); }
+      catch (_) { toast("Не удалось открыть загрузку в Telegram. Скачайте файл в браузере."); }
+    });
+    resultBox.querySelector("#listing-download-browser")?.addEventListener("click", () => {
+      try { tg.openLink(url.href); }
+      catch (_) { toast("Не удалось открыть браузер. Обновите Telegram и повторите попытку."); }
+    });
+    resultBox.scrollIntoView({ block: "nearest" });
+  } catch (error) {
+    if (latest()) resultBox.innerHTML = `<div class="error-panel">${esc(error.message || "Не удалось подготовить шаблон.")}</div>`;
+  } finally { if (latest()) button.disabled = false; }
 }
 
 export async function uploadListingWorkbook() {
-  const file = document.getElementById("listing-workbook")?.files?.[0];
+  const fileInput = document.getElementById("listing-workbook");
+  const file = fileInput?.files?.[0];
   const mode = document.getElementById("listing-upload-mode")?.value || "create";
   const box = document.getElementById("listing-upload-result");
   if (!file || !box) { toast("Выберите файл .xlsx."); return; }
+  const current = beginRead(box);
   if (!file.name.toLowerCase().endsWith(".xlsx") || file.size > 5 * 1024 * 1024) { toast("Нужен обычный .xlsx до 5 МБ."); return; }
   const button = document.getElementById("listing-upload"); button.disabled = true;
   box.innerHTML = `<div class="muted">Проверяем файл и карточки…</div>`;
   try {
     const form = new FormData(); form.append("mode", mode); form.append("file", file, file.name);
     const result = await apiUpload("/api/listings/upload", form);
+    if (!current()) return;
     const rows = (result.preview || []).map((row) => `<div class="metric-row"><span>${esc(row.name || `Строка ${row.row}`)} ${row.old_item_id ? `· старый ID ${esc(row.old_item_id)}` : ""}</span><strong>${row.price == null ? "Цена из файла" : money(row.price)}</strong></div>`).join("");
     box.innerHTML = `<div class="success-panel">${esc(result.message)}<br>Позиций: ${number(result.count)}</div>${rows}<div class="action-row"><button id="listing-upload-confirm" class="btn">Подтвердить операцию</button><button id="listing-upload-cancel" class="btn btn-quiet">Отмена</button></div><div class="muted">Токен одноразовый: данные хранятся в зашифрованном виде и действуют 15 минут.</div>`;
     document.getElementById("listing-upload-confirm").addEventListener("click", async () => {
@@ -179,7 +281,7 @@ export async function uploadListingWorkbook() {
       try {
         const job = await api("/api/listings/confirm", { method: "POST", body: { confirmation_token: result.confirmation_token } });
         await pollJob(job.job_id, box, mode === "recreate" ? "Пересоздание из Excel" : "Создание черновиков из Excel");
-        const input = document.getElementById("listing-workbook"); if (input) input.value = "";
+        if (fileInput?.isConnected !== false && fileInput?.files?.[0] === file) fileInput.value = "";
       } catch (error) { confirmButton.disabled = false; toast(error.message); }
     });
     document.getElementById("listing-upload-cancel").addEventListener("click", async (event) => {
@@ -187,7 +289,7 @@ export async function uploadListingWorkbook() {
       try { const cancelled = await api("/api/listings/cancel", { method: "POST", body: { confirmation_token: result.confirmation_token } }); box.innerHTML = `<div class="muted">${esc(cancelled.message)}</div>`; }
       catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
     });
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (current()) box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
   finally { button.disabled = false; }
 }
 
@@ -215,7 +317,7 @@ export function closeMoreMenu() {
 
 export function setActiveNav(name) {
   state.active = name;
-  const primary = ["home", "items", "operations", "analytics", "crm"];
+  const primary = ["home", "items", "crm", "analytics"];
   document.querySelectorAll("[data-view]").forEach((button) => {
     const active = button.dataset.view === name;
     button.classList.toggle("active", active);
@@ -311,23 +413,40 @@ export function runAppAction(name, ...args) {
 export function bindConnectionSwitch() {
   document.querySelectorAll("[data-connection-switch]").forEach((button) => button.addEventListener("click", async () => {
     const connectionId = Number(button.dataset.connectionSwitch);
-    if (!Number.isSafeInteger(connectionId) || connectionId <= 0) return;
+    if (!Number.isSafeInteger(connectionId) || connectionId <= 0 || switchingConnection) return;
+    if (pendingWrites > 0) { toast("Дождитесь ответа на текущую операцию перед сменой аккаунта."); return; }
+    switchingConnection = true;
     button.disabled = true;
+    // Reset even if the switch times out: the server may already have switched.
+    // No old previews, buyer selections, or active account forms remain actionable.
+    resetWorkspace();
+    if (view) {
+      view.setAttribute("aria-busy", "true");
+      view.innerHTML = '<section class="panel loading-card"><div class="loading-title">Проверяем активный аккаунт…</div></section>';
+    }
     try {
       const result = await api("/api/accounts/active", { method: "POST", body: { connection_id: connectionId } });
       toast(result.message || "Аккаунт переключён.");
-      await runAppAction("bootstrap");
-    } catch (error) { toast(error.message); button.disabled = false; }
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      try { await runAppAction("bootstrap"); }
+      finally { switchingConnection = false; button.disabled = false; }
+    }
   }));
 }
 
 export async function pollJob(jobId, container, label) {
+  const current = beginRead(container);
+  if (!current()) return;
   container.innerHTML = `<div class="job-status"><div class="loader"></div><div><strong>${esc(label)} выполняется</strong><div class="muted">Можно переключать разделы или закрыть Mini App. Статус операции сохранится на время работы сервера.</div></div></div>`;
   const start = Date.now();
   while (Date.now() - start < 45 * 60 * 1000) {
     await new Promise((resolve) => window.setTimeout(resolve, 1800));
+    if (!current()) return;
     try {
       const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+      if (!current()) return;
       if (job.status === "running") continue;
       const result = job.result || {};
       const message = result.message || (job.status === "succeeded" ? formatJobResult(result) : "Операция не завершена.");
@@ -336,10 +455,12 @@ export async function pollJob(jobId, container, label) {
       if (job.status !== "succeeded") toast("Проверьте карточку в Playerok перед повтором.");
       return;
     } catch (error) {
+      if (!current()) return;
       container.innerHTML = `<div class="error-panel">Не удалось получить статус: ${esc(error.message)}. Не запускайте действие повторно, пока не проверите Playerok.</div>`;
       return;
     }
   }
+  if (!current()) return;
   container.innerHTML = `<div class="error-panel">Превышено время ожидания панели. Проверьте статус товара в Playerok и журнал операций. Не повторяйте операцию вслепую.</div>`;
 }
 
@@ -372,11 +493,12 @@ const retryHandlers = new Map();
 export function registerRetry(viewName, handler) { retryHandlers.set(viewName, handler); }
 
 export function showError(container, message) {
+  if (!container || container.isConnected === false) return;
   if (container) {
     container.setAttribute("aria-busy", "false");
     container.innerHTML = `<div class="error-panel" role="alert">${esc(message)}<div class="error-actions"><button class="btn btn-quiet" id="retry" type="button">Повторить</button></div></div>`;
   }
-  const retry = document.getElementById("retry");
+  const retry = container.querySelector("#retry");
   if (retry) retry.addEventListener("click", () => {
     const handler = retryHandlers.get(state.active) || retryHandlers.get("*");
     if (handler) handler();

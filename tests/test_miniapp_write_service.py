@@ -400,6 +400,7 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
                 return {
                     "items": [
                         {"id": "in", "status": "CONFIRMED", "direction": "IN", "value": "10", "fee": None},
+                        {"id": "in", "status": "CONFIRMED", "direction": "IN", "value": "10", "fee": None},
                         {"id": "failed", "status": "FAILED", "direction": "OUT", "value": "75", "fee": "9"},
                         {"id": "pending", "status": "PENDING", "direction": "IN", "value": "91"},
                         {"id": "out", "status": "CONFIRMED", "direction": "OUT", "value": "-20", "fee": "-1"},
@@ -415,6 +416,8 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["page_summary"], {"inflow": "10", "outflow": "20", "fees": "1"})
         self.assertEqual(result["invalid_amount_count"], 0)
         self.assertFalse(result["has_next"])
+        self.assertTrue(result["incomplete"])
+        self.assertEqual(len(result["items"]), 4)
 
     async def test_wallet_forbidden_does_not_fall_back_to_cached_snapshot(self):
         from core.connections import ClientForbidden
@@ -453,7 +456,8 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
 
     async def test_promotion_purchase_checks_price_balance_and_claims_once(self):
         service = object.__new__(BotService)
-        ctx = SimpleNamespace(scope=SimpleNamespace(
+        service._miniapp_promotion_pending = {}
+        ctx = SimpleNamespace(user_id=31, scope=SimpleNamespace(
             claim_event=lambda event, key: True,
             log=lambda *args: None,
         ))
@@ -461,9 +465,9 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
         class Client:
             async def get_item(self, item_id):
                 self.asserted_item = item_id
-                return {"id": item_id, "status": "APPROVED"}
+                return {"id": item_id, "status": "APPROVED", "name": "Test item"}
             async def get_promotion_options(self, item_id):
-                return {"options": [{"id": "boost-1", "price": "25", "is_free": False}]}
+                return {"options": [{"id": "boost-1", "price": "25", "is_free": False, "name": "Boost"}]}
             async def get_balance(self):
                 return {"available": "100"}
             async def purchase_promotion(self, item_id, status_id):
@@ -475,14 +479,19 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(feature, Feature.EDIT_ITEMS)
             return ctx, 8, client
         service._api = api
-        result = await service.miniapp_promotion_purchase(777, "item-1", "boost-1", "a" * 32)
+        preview = await service.miniapp_promotion_preview(777, "item-1", "boost-1")
+        self.assertEqual(preview["price"], "25")
+        self.assertRegex(preview["confirmation_token"], r"^[a-f0-9]{32}$")
+        result = await service.miniapp_promotion_purchase(
+            777, "item-1", preview["confirmation_token"], "a" * 32)
         self.assertEqual(result["status"], "confirmed")
         self.assertEqual(calls, [("item-1", "boost-1")])
 
     async def test_promotion_purchase_refuses_when_balance_is_insufficient(self):
         service = object.__new__(BotService)
+        service._miniapp_promotion_pending = {}
         claimed = []
-        ctx = SimpleNamespace(scope=SimpleNamespace(
+        ctx = SimpleNamespace(user_id=31, scope=SimpleNamespace(
             claim_event=lambda *args: claimed.append(args) or True,
             log=lambda *args: None,
         ))
@@ -495,8 +504,61 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
         async def api(_telegram_id, _feature): return ctx, 8, Client()
         service._api = api
         with self.assertRaisesRegex(ValueError, "Недостаточно"):
-            await service.miniapp_promotion_purchase(777, "item-1", "boost-1", "b" * 32)
+            await service.miniapp_promotion_preview(777, "item-1", "boost-1")
         self.assertEqual(claimed, [])
+
+    async def test_promotion_purchase_requires_one_shot_preview_matching_everything(self):
+        service = object.__new__(BotService)
+        service._miniapp_promotion_pending = {}
+        purchases, logs = [], []
+        ctx = SimpleNamespace(user_id=31, scope=SimpleNamespace(
+            claim_event=lambda *args: True,
+            log=lambda *args: logs.append(args),
+        ))
+        price = ["25"]
+        connection = ["8"]
+        class Client:
+            async def get_item(self, item_id):
+                return {"id": item_id, "status": "APPROVED", "name": "Item"}
+            async def get_promotion_options(self, item_id):
+                return {"options": [{"id": "boost-1", "price": price[0], "is_free": False}]}
+            async def get_balance(self):
+                return {"available": "1000"}
+            async def purchase_promotion(self, item_id, status_id):
+                purchases.append((item_id, status_id))
+                return {"status": "confirmed"}
+        client = Client()
+        async def api(_telegram_id, _feature):
+            return ctx, connection[0], client
+        service._api = api
+        preview = await service.miniapp_promotion_preview(777, "item-1", "boost-1")
+        token = preview["confirmation_token"]
+
+        # No token / legacy payload cannot trigger a purchase.
+        with self.assertRaisesRegex(ValueError, "invalid_promotion_purchase"):
+            await service.miniapp_promotion_purchase(777, "item-1", "boost-1", "a" * 32)
+        # Another Telegram identity cannot use this token.
+        with self.assertRaisesRegex(ValueError, "promotion_preview_missing"):
+            await service.miniapp_promotion_purchase(888, "item-1", token, "b" * 32)
+        # Price changed after preview -> nothing charged, token consumed.
+        price[0] = "40"
+        with self.assertRaisesRegex(ValueError, "promotion_price_changed"):
+            await service.miniapp_promotion_purchase(777, "item-1", token, "c" * 32)
+        self.assertEqual(purchases, [])
+        # Same token cannot be replayed and price is fresh again for a new preview.
+        price[0] = "25"
+        with self.assertRaisesRegex(ValueError, "promotion_preview_missing"):
+            await service.miniapp_promotion_purchase(777, "item-1", token, "d" * 32)
+        # Wrong object path is rejected.
+        preview2 = await service.miniapp_promotion_preview(777, "item-1", "boost-1")
+        with self.assertRaisesRegex(ValueError, "promotion_preview_mismatch"):
+            await service.miniapp_promotion_purchase(777, "item-2", preview2["confirmation_token"], "e" * 32)
+        # Wrong active Playerok account invalidates the preview.
+        preview3 = await service.miniapp_promotion_preview(777, "item-1", "boost-1")
+        connection[0] = "9"
+        with self.assertRaisesRegex(ValueError, "promotion_preview_stale"):
+            await service.miniapp_promotion_purchase(777, "item-1", preview3["confirmation_token"], "f" * 32)
+        self.assertEqual(purchases, [])
 
     async def test_bulk_promotion_preview_calculates_common_tariff_for_all_cards(self):
         service = object.__new__(BotService)

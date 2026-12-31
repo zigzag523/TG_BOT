@@ -122,6 +122,8 @@ class ConnectionManager:
         try:
             if hasattr(candidate, "priority"):
                 candidate.priority = ctx.plan.rank if ctx.plan else 0
+            if hasattr(candidate, "lane"):
+                candidate.lane = ctx.user_id
             account_id = await asyncio.wait_for(candidate.whoami(), timeout)
             if not account_id:
                 raise ClientTransientError()
@@ -218,6 +220,8 @@ class ConnectionManager:
                     client = await asyncio.wait_for(self.factory.create(secret), timeout)
                     if hasattr(client, "priority"):       # приоритет очереди запросов = ранг тарифа (запросов не больше)
                         client.priority = ctx.plan.rank if ctx.plan else 0
+                    if hasattr(client, "lane"):
+                        client.lane = ctx.user_id        # честная round-robin очередь между продавцами
 
                     account_id = await asyncio.wait_for(client.whoami(), timeout)
                     if conn.playerok_account_id and str(conn.playerok_account_id) != str(account_id):
@@ -271,6 +275,12 @@ class ConnectionManager:
             ctx.scope.set_connection_status(connection_id, "error")
             ctx.scope.log("connect", "fail", "transient")
             raise ClientTransientError("Не удалось подключиться после нескольких попыток.") from last_error
+
+    def is_current_client(self, ctx: UserContext, client: Any) -> bool:
+        """Check a listener's session without opening a new connection or changing the active shop."""
+        connection_id = ctx.scope.connection_id
+        entry = self._clients.get(connection_id) if connection_id is not None else None
+        return entry is not None and entry[0] == ctx.user_id and entry[1] is client
 
     async def get_client(self, ctx: UserContext, connection_id: int | None = None) -> Any:
         if connection_id is None:
@@ -332,7 +342,7 @@ class ConnectionManager:
         """Закрывает клиентов тех, у кого закончилась подписка или кто заблокирован."""
         closed: list[int] = []
         for connection_id, (user_id, _client) in list(self._clients.items()):
-            if not perms.has_access(user_id):
+            if not await asyncio.to_thread(perms.has_access, user_id):
                 async with self._lock(connection_id):
                     await self._drop(connection_id)
                 closed.append(user_id)

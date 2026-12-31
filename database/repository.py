@@ -22,6 +22,7 @@ from .models import (  # noqa: F401  реэкспорт прежнего API dat
 
 from .repositories.account_settings import RepositoryAccountMixin
 from .repositories.delivery_queue import RepositoryDeliveryMixin
+from .repositories.maintenance import RepositoryMaintenanceMixin
 from .repositories.owner_panel import RepositoryOwnerMixin
 from .repositories.plugins import RepositoryPluginsMixin
 from .repositories.scope_catalog import ScopeCatalogMixin
@@ -38,6 +39,7 @@ from .repositories.scope_profit import ScopeProfitMixin
 from .repositories.scope_provider import ScopeProviderMixin
 from .repositories.scope_recovery import ScopeRecoveryMixin
 from .repositories.scope_reviews import ScopeReviewsMixin
+from .repositories.scope_saved_views import ScopeSavedViewsMixin
 from .repositories.scope_settings import ScopeSettingsMixin
 from .repositories.scope_tasks import ScopeTasksMixin
 from .repositories.system_users import RepositoryUsersMixin
@@ -49,6 +51,7 @@ from .repositories.support import (  # noqa: F401  публичный API databa
     ConnectionLimitError,
     DealNotFound,
     DeliveryStockEmpty,
+    DeliveryTemplateChanged,
     LicenseAlreadyUsed,
     LicenseError,
     LicenseNotFound,
@@ -74,6 +77,7 @@ class Repository(
     RepositoryUsersMixin,
     RepositoryOwnerMixin,
     RepositoryDeliveryMixin,
+    RepositoryMaintenanceMixin,
     RepositoryAccountMixin,
     RepositoryPluginsMixin,
 ):
@@ -97,6 +101,7 @@ class UserScope(
     ScopeEventsMixin,
     ScopeProfitMixin,
     ScopeCatalogMixin,
+    ScopeSavedViewsMixin,
     ScopeCustomerDeliveryMixin,
     ScopeTasksMixin,
     ScopeConnectionsMixin,

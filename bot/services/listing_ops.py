@@ -61,6 +61,30 @@ class ListingOpsMixin:
                 if settings.get("state") in {"paused_error", "paused_unknown", "paused_limit"} else "",
             })
         return {"items": items, "available": active is not None}
+    async def _validate_listing_rule_catalog(self, telegram_id: int, rule: dict) -> None:
+        """P1-05: обязательные поля категории проверяем до сохранения правила.
+
+        Тот же набор проверок, что и для Excel-импорта: отсутствующее обязательное
+        поле/опция отклоняется с понятным сообщением, а не при первом запуске.
+        """
+        if not (hasattr(self, "users") and hasattr(self, "connections")):
+            # Частичные юнит-двойники сервиса (без users/connections) не должны
+            # падать в проверке каталога; полный BotService всегда имеет оба.
+            log.warning("listing_catalog_validation_skipped reason=service_not_wired")
+            return
+        _ctx, _connection_id, client = await self._api(telegram_id, Feature.EXCEL_IMPORT_LISTING)
+        item = {
+            "name": rule.get("name", ""),
+            "price": rule.get("price"),
+            "game_category_id": rule.get("game_category_id", ""),
+            "obtaining_type_id": rule.get("obtaining_type_id", ""),
+            "options": rule.get("options") or [],
+            "data_fields": rule.get("data_fields") or [],
+        }
+        problems = await self._catalog_row_problems(client, [item])
+        if problems:
+            raise ValueError(self._catalog_problems_message(problems))
+
     async def miniapp_listing_preview(self, telegram_id: int, payload: dict) -> dict:
         """Validate and preview an existing listing-rule workflow; no listing is created yet."""
         ctx = self.perms.authorize(telegram_id, Feature.EXCEL_IMPORT_LISTING)
@@ -70,6 +94,9 @@ class ListingOpsMixin:
         active = self._active_conn(ctx)
         if active is None or getattr(active, "status", "active") != "active":
             raise ConnectionNotFound("Подключите активный аккаунт Playerok.")
+        # Проверяем каталог до подготовки токена: правило с обязательным полем
+        # категории нельзя сохранить, даже если preview формально прошёл.
+        await self._validate_listing_rule_catalog(telegram_id, rule)
         self.listing_schedule.check_access(ctx, [rule])
         existing_tasks = await self.listing_schedule.status(ctx)
         replaces_existing = any(
@@ -119,6 +146,10 @@ class ListingOpsMixin:
         if active is None or int(active.id) != int(pending["connection_id"]):
             self._miniapp_listing_pending.pop(int(telegram_id), None)
             raise ValueError("Активный аккаунт изменился. Подготовьте предпросмотр заново.")
+
+        # Каталог мог измениться с момента preview: обязательные поля проверяем ещё раз,
+        # до создания задачи, и не расходуем токен на правило, которое нельзя сохранить.
+        await self._validate_listing_rule_catalog(telegram_id, pending["rule"])
 
         # Consume before persistence to make concurrent/retried confirmations single-use.
         self._miniapp_listing_pending.pop(int(telegram_id), None)
@@ -253,13 +284,10 @@ class ListingOpsMixin:
             unknown_fields = set(data_fields) - available_data_fields.keys()
             if unknown_fields:
                 raise ValueError("Список полей товара устарел. Выберите способ получения заново.")
-            selected_data_fields = []
-            for field_id, definition in available_data_fields.items():
-                value = data_fields.get(field_id, "")
-                if definition["required"] and not value.strip():
-                    raise ValueError(f"Заполните обязательное поле «{definition['label']}».")
-                if value.strip():
-                    selected_data_fields.append({**definition, "value": value})
+            # The download URL is a short-lived capability. Include definitions for
+            # required AND optional fields, never ask for or embed seller-entered secrets.
+            # Required values are checked when the completed workbook is uploaded.
+            selected_data_fields = [{**definition, "value": ""} for definition in available_data_fields.values()]
 
             prefill = {
                 "game_name": str(game.get("name") or game.get("title") or ""),
@@ -327,24 +355,30 @@ class ListingOpsMixin:
             raise ValueError("Повреждён черновик товара.")
         return value
     async def _listing_save_payload(self, ctx: UserContext, draft: dict, payload: dict) -> None:
-        new_ref = await asyncio.to_thread(
-            self.connections.secrets.put, ctx.user_id,
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-        )
-        try:
-            changed = await asyncio.to_thread(
-                ctx.scope.listing_draft_update, draft["id"], secret_ref=new_ref,
-                expected_status="draft",
+        def save():
+            new_ref = self.connections.secrets.put(
+                ctx.user_id, json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
             )
-            if not changed:
-                raise RuntimeError("Черновик уже изменён или закрыт.")
-        except BaseException:
-            await asyncio.to_thread(self.connections.secrets.delete, new_ref, ctx.user_id)
-            raise
-        try:
-            await asyncio.to_thread(self.connections.secrets.delete, draft["secret_ref"], ctx.user_id)
-        except SecretStoreError:
-            log.warning("listing_old_secret_cleanup_failed user_id=%s draft_id=%s", ctx.user_id, draft["id"])
+            try:
+                if not ctx.scope.listing_draft_update(
+                    draft["id"], secret_ref=new_ref, expected_status="draft",
+                    expected_secret_ref=draft["secret_ref"],
+                ):
+                    raise RuntimeError("Черновик уже изменён или закрыт.")
+            except BaseException:
+                try:
+                    self.connections.secrets.delete(new_ref, ctx.user_id)
+                except SecretStoreError:
+                    pass
+                raise
+            try:
+                self.connections.secrets.delete(draft["secret_ref"], ctx.user_id)
+            except SecretStoreError:
+                log.warning("listing_old_secret_cleanup_failed user_id=%s draft_id=%s", ctx.user_id, draft["id"])
+
+        # A cancelled HTTP request cannot delete a newly committed draft reference.
+        await asyncio.to_thread(save)
+
     def _listing_preview(self, payload: dict, draft_id: int) -> Reply:
         photos = list(payload.get("photos") or [])
         fields = list(payload.get("data_fields") or [])

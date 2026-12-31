@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
@@ -135,6 +136,35 @@ def _normalize_origin(raw: str) -> str:
     return f"https://{parts.netloc.lower()}"
 
 
+def _load_encryption_key(env: Mapping[str, str]) -> tuple[str, Path | None]:
+    """Reads PA_SECRET_ENCRYPTION_KEY_FILE (preferred) or legacy PA_SECRET_ENCRYPTION_KEY.
+
+    The key file must be a regular private file (0600/0400) outside shared/group-readable
+    storage; legacy env/.env key remains supported so existing installs keep working.
+    """
+    key_file = _env_text(env, "PA_SECRET_ENCRYPTION_KEY_FILE")
+    if not key_file:
+        return _env_text(env, "PA_SECRET_ENCRYPTION_KEY"), None
+    path = Path(key_file).expanduser()
+    try:
+        info = path.stat()
+    except OSError:
+        raise ValueError("PA_SECRET_ENCRYPTION_KEY_FILE не найден или недоступен.") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("PA_SECRET_ENCRYPTION_KEY_FILE должен быть обычным файлом.")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        raise ValueError("PA_SECRET_ENCRYPTION_KEY_FILE должен иметь права 0600 или 0400.")
+    if info.st_size > 4096:
+        raise ValueError("PA_SECRET_ENCRYPTION_KEY_FILE слишком большой.")
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        raise ValueError("PA_SECRET_ENCRYPTION_KEY_FILE не читается как UTF-8.") from None
+    if not value:
+        raise ValueError("PA_SECRET_ENCRYPTION_KEY_FILE пуст.")
+    return value, path
+
+
 @dataclass(frozen=True)
 class Config:
     """Неизменяемая конфигурация процесса. Проверяется в `__post_init__`."""
@@ -147,6 +177,7 @@ class Config:
     backup_keep: int = 14
     telegram_bot_token: str = ""
     secret_encryption_key: str = ""
+    secret_encryption_key_file: Path | None = None
     connection_limits: tuple[tuple[str, int], ...] = DEFAULT_CONNECTION_LIMITS
     disabled_features: frozenset[str] = frozenset()
     trial_days: int = 0
@@ -173,6 +204,8 @@ class Config:
         object.__setattr__(self, "db_path", Path(self.db_path))
         object.__setattr__(self, "secret_store_path", Path(self.secret_store_path))
         object.__setattr__(self, "backup_dir", Path(self.backup_dir))
+        if self.secret_encryption_key_file is not None:
+            object.__setattr__(self, "secret_encryption_key_file", Path(self.secret_encryption_key_file).expanduser())
         object.__setattr__(self, "mini_app_url", _normalize_origin(self.mini_app_url))
 
         if not isinstance(self.owner_telegram_id, int) or isinstance(self.owner_telegram_id, bool) \
@@ -262,6 +295,7 @@ class Config:
             raise ValueError("PA_DB_PATH не должен быть пустым.")
 
         disabled = parse_feature_list(_env_text(env, "DISABLED_FEATURES"))
+        encryption_key, encryption_key_file = _load_encryption_key(env)
         if disabled:
             from core.permissions import Feature          # локальный импорт: модуль импортирует Config
 
@@ -277,7 +311,8 @@ class Config:
             backup_dir=Path(_env_text(env, "PA_BACKUP_DIR", "backups/db")).expanduser(),
             backup_keep=_env_int(env, "PA_BACKUP_KEEP", 14, minimum=1),
             telegram_bot_token=_env_text(env, "TG_BOT_TOKEN"),
-            secret_encryption_key=_env_text(env, "PA_SECRET_ENCRYPTION_KEY"),
+            secret_encryption_key=encryption_key,
+            secret_encryption_key_file=encryption_key_file,
             connection_limits=parse_connection_limits(_env_text(env, "PA_CONNECTION_LIMITS")
                                                       or "START=1,PRO=3,ULTRA=5"),
             disabled_features=disabled,

@@ -103,22 +103,49 @@ class ScopeCatalogMixin:
                     break
         return matches
 
+    def items_cache_search_snapshot(self, query: str, *, limit: int = 50) -> dict:
+        """Bounded, read-only search of the exact store's synchronized cache."""
+        if self.connection_id is None:
+            raise ValueError("connection_required")
+        needle = " ".join(query.split()).casefold()
+        if not 2 <= len(needle) <= 128 or type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("invalid_catalog_query")
+        statuses = ("APPROVED", "EXPIRED", "DRAFT", "SOLD")
+        with self._db.tx(write=False) as c:
+            # SQLite NOCASE does not fold Cyrillic; keep the existing Unicode behavior.
+            c.create_function("catalog_casefold", 1, lambda v: str(v or "").casefold(), deterministic=True)
+            rows = c.execute(
+                "SELECT item_id AS id,name,status,price,synced_at FROM items_cache "
+                "WHERE user_id=? AND connection_id=? AND status IN (?,?,?,?) "
+                "AND (catalog_casefold(item_id)=? OR instr(catalog_casefold(name),?)>0) "
+                "ORDER BY (catalog_casefold(item_id)=?) DESC,catalog_casefold(name),item_id LIMIT ?",
+                (self.user_id, self.connection_id, *statuses, needle, needle, needle, limit + 1),
+            ).fetchall()
+            counts = c.execute(
+                "SELECT COUNT(*) AS count,MAX(synced_at) AS newest FROM items_cache "
+                "WHERE user_id=? AND connection_id=? AND status IN (?,?,?,?)",
+                (self.user_id, self.connection_id, *statuses),
+            ).fetchone()
+        return {"items": [dict(row) for row in rows[:limit]], "truncated": len(rows) > limit,
+                "cached_count": counts["count"], "newest_row_at": counts["newest"],
+                "statuses": list(statuses), "limit": limit}
+
     def items_cache_upsert(self, rows: list[dict]) -> None:
         if not rows:
             return
         now = self._now()
         with self._db.tx() as c:
             c.executemany(
-                "INSERT INTO items_cache(user_id,item_id,name,price,status,approval_date,synced_at,connection_id,created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?) "
+                "INSERT INTO items_cache(user_id,item_id,name,price,status,approval_date,synced_at,connection_id,created_at,photo_url) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(user_id, COALESCE(connection_id, 0), item_id) DO UPDATE SET name=excluded.name, "
                 "price=excluded.price, status=excluded.status, "
                 "approval_date=COALESCE(excluded.approval_date, items_cache.approval_date), "
                 "created_at=COALESCE(excluded.created_at, items_cache.created_at), "
-                "synced_at=excluded.synced_at",
+                "photo_url=excluded.photo_url, synced_at=excluded.synced_at",
                 [(self.user_id, str(r["id"]), str(r.get("name") or "Без названия"),
                   r.get("price"), str(r.get("status") or ""), r.get("approval_date"), now, self.connection_id,
-                  r.get("created_at")) for r in rows])
+                  r.get("created_at"), r.get("photo_url")) for r in rows])
 
     def items_cache_prune(self, status: str, before_iso: str) -> int:
         with self._db.tx() as c:
@@ -143,7 +170,7 @@ class ScopeCatalogMixin:
         """Полный локальный каталог текущего аккаунта для быстрой аналитики."""
         with self._db.tx(write=False) as c:
             rows = c.execute(
-                "SELECT item_id AS id,name,price,status,approval_date,created_at "
+                "SELECT item_id AS id,name,price,status,approval_date,created_at,photo_url "
                 "FROM items_cache WHERE user_id=? AND (? IS NULL OR connection_id=?) "
                 "ORDER BY item_id",
                 (self.user_id, *self._cxp),

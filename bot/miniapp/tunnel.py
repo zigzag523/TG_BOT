@@ -186,8 +186,13 @@ class CloudflareQuickTunnel:
         return await process.wait()
 
     async def stop(self) -> None:
-        process, self.process = self.process, None
-        reader, self._reader_task = self._reader_task, None
+        # Keep ownership until the child is reaped and the output task is done.
+        # The supervisor can be cancelled while already stopping a failed
+        # attempt; main's fallback stop must still be able to finish cleanup.
+        process = self.process
+        reader = self._reader_task
+        future = self._url_future
+        self.url = ""
         if process is not None and process.returncode is None:
             try:
                 process.terminate()
@@ -200,8 +205,9 @@ class CloudflareQuickTunnel:
                     process.kill()
                 except ProcessLookupError:
                     pass
-                await process.wait()
-        future, self._url_future = self._url_future, None
+                # Even a stuck child must not hold shutdown forever. If
+                # reaping fails, keep its handle for the caller's fallback.
+                await asyncio.wait_for(process.wait(), timeout=5.0)
         if future is not None and not future.done():
             future.cancel()
         if reader is not None and reader is not asyncio.current_task():
@@ -209,7 +215,12 @@ class CloudflareQuickTunnel:
             await asyncio.gather(reader, return_exceptions=True)
         if future is not None and not future.cancelled() and future.done():
             future.exception()
-        self.url = ""
+        if self.process is process:
+            self.process = None
+        if self._reader_task is reader:
+            self._reader_task = None
+        if self._url_future is future:
+            self._url_future = None
 
 
 async def supervise_quick_tunnel(

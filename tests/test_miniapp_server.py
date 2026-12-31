@@ -6,13 +6,17 @@ import hmac
 import json
 import unittest
 import time
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlencode
+from unittest.mock import patch
 
 from aiohttp.test_utils import TestClient, TestServer
+from openpyxl import load_workbook
 
 from bot.miniapp.server import MiniAppJobManager, create_app
 from config import Config
+from modules.excel import build_import_template_workbook
 
 
 TOKEN = "123456789:unit-test-token-not-real"
@@ -44,6 +48,10 @@ class FakeService:
     async def miniapp_items(self, telegram_id: int, *, status: str = "ALL", page: int = 1):
         self.calls.append(("items", telegram_id, status, page))
         return {"items": [], "page": page, "status": status}
+
+    async def miniapp_cached_items(self, telegram_id, *, query, connection_id):
+        self.calls.append(("cached_items", telegram_id, query, connection_id))
+        return {"items": [], "coverage": "unknown", "connection_id": connection_id}
 
     async def miniapp_listing_catalog_obtaining(self, telegram_id: int, category_id: str, mode: str = "create"):
         self.calls.append(("listing_obtaining", telegram_id, category_id, mode))
@@ -178,8 +186,12 @@ class FakeService:
         self.calls.append(("deal_problem_report", telegram_id, deal_id, description, problem_type_id, request_id))
         return {"status": "submitted", "message": "submitted"}
 
-    async def miniapp_promotion_purchase(self, telegram_id: int, item_id: str, status_id: str, request_id: str):
-        self.calls.append(("promotion_purchase", telegram_id, item_id, status_id, request_id))
+    async def miniapp_promotion_preview(self, telegram_id: int, item_id: str, status_id: str):
+        self.calls.append(("promotion_preview", telegram_id, item_id, status_id))
+        return {"ready": True, "item_id": item_id, "price": "25", "confirmation_token": "f" * 32}
+
+    async def miniapp_promotion_purchase(self, telegram_id: int, item_id: str, token: str, request_id: str):
+        self.calls.append(("promotion_purchase", telegram_id, item_id, token, request_id))
         return {"status": "confirmed", "message": "Promotion confirmed."}
 
     async def miniapp_chat_send_image(self, telegram_id: int, chat_id: str, image_bytes: bytes,
@@ -411,20 +423,23 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/")
         self.assertEqual(response.status, 200)
         body = await response.text()
-        self.assertIn("РАБОЧЕЕ ПРОСТРАНСТВО ПРОДАВЦА", body)
+        self.assertIn("Рабочее пространство продавца", body)
+        self.assertIn('id="theme-toggle"', body)
+        self.assertIn('id="studio-period-dialog"', body)
         self.assertIn('class="desktop-sidebar"', body)
         self.assertIn('aria-label="Основная навигация"', body)
         self.assertIn('data-view="delivery"', body)
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
-        self.assertIn("styles.css?v=146", body)
-        self.assertIn('type="module" src="/static/app.js?v=139"', body)
-        self.assertIn("app.js?v=139", body)
+        self.assertIn("styles.css?v=150", body)
+        self.assertIn('type="module" src="/static/app.js?v=148"', body)
+        self.assertIn("app.js?v=148", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
 
     async def test_es_modules_are_served_as_javascript(self):
-        for path in ("/static/app.js", "/static/js/core.js", "/static/js/screens/items.js"):
+        for path in ("/static/app.js", "/static/js/core.js", "/static/js/screens/items.js",
+                     "/static/js/studio.js", "/static/js/theme-init.js", "/static/js/display-prefs.js"):
             response = await self.client.get(path)
             self.assertEqual(response.status, 200, path)
             self.assertIn("javascript", response.headers.get("Content-Type", ""), path)
@@ -612,6 +627,17 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         bad = await self.client.get("/api/items?page=1000", headers=headers)
         self.assertEqual(bad.status, 400)
 
+    async def test_cached_items_endpoint_uses_signed_identity(self):
+        headers = {"Authorization": "tma " + signed_init_data()}
+        response = await self.client.get("/api/items/cached-search?q=abc&connection_id=1", headers=headers)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.service.calls[-1], ("cached_items", 777, "abc", 1))
+        for path in ("/api/items/cached-search?q=a&connection_id=1",
+                     "/api/items/cached-search?q=abc&connection_id=0",
+                     "/api/items/cached-search?q=abc&connection_id=1&telegram_id=999"):
+            self.assertEqual((await self.client.get(path, headers=headers)).status, 400)
+        self.assertEqual((await self.client.get("/api/items/cached-search?q=abc&connection_id=1")).status, 401)
+
     async def test_analytics_endpoint_uses_verified_identity(self):
         response = await self.client.get(
             "/api/analytics?telegram_id=999999",
@@ -628,37 +654,51 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         bad = await self.client.get("/api/finance?days=31", headers=headers)
         self.assertEqual(bad.status, 400)
 
-    async def test_listing_template_ticket_downloads_one_time_xlsx(self):
+    async def test_listing_template_ticket_supports_android_metadata_get_before_download(self):
         headers = {
             "Authorization": "tma " + signed_init_data(),
             "Origin": str(self.client.make_url("/").origin()),
         }
-        issued = await self.client.post("/api/listings/template-ticket", headers=headers,
-                                        json={"mode": "create", "game_id": "game-1",
-                                              "category_id": "category-1", "obtaining_id": "obtaining-1",
-                                              "option_ids": ["place-1"]})
+        selection = {"mode": "create", "game_id": "game-1", "category_id": "category-1",
+                     "obtaining_id": "obtaining-1", "option_ids": ["region-1"]}
+        unsigned = await self.client.post("/api/listings/template-ticket", json=selection)
+        self.assertEqual(unsigned.status, 401)
+        self.assertEqual(self.service.calls, [])
+
+        workbook_bytes = build_import_template_workbook(recreate=False)
+        with patch.object(self.service, "miniapp_listing_template", return_value=workbook_bytes) as template:
+            issued = await self.client.post("/api/listings/template-ticket", headers=headers, json=selection)
+            template.assert_awaited_once_with(777, "create", "game-1", "category-1", "obtaining-1", ["region-1"], {})
         self.assertEqual(issued.status, 200)
         payload = await issued.json()
         self.assertEqual(payload["filename"], "playerok_create_template.xlsx")
-        self.assertEqual(payload["expires_in"], 900)
-        self.assertEqual(self.service.calls[-1],
-                         ("listing_template", 777, "create", "game-1", "category-1", "obtaining-1", ["place-1"], {}))
+        self.assertRegex(payload["url"], r"^/download/listings/template/[A-Za-z0-9_-]{43}$")
+        self.assertGreater(payload["expires_in"], 0)
 
-        # Telegram/Android WebViews can issue HEAD before the actual download.
-        # The probe must not consume the one-time ticket.
-        probe = await self.client.head(payload["url"])
-        self.assertEqual(probe.status, 200)
-        self.assertEqual(probe.headers.get("Cache-Control"), "no-store, private")
-        downloaded = await self.client.get(payload["url"])
-        self.assertEqual(downloaded.status, 200)
-        self.assertEqual(await downloaded.read(), b"xlsx")
-        self.assertIn("attachment; filename=\"playerok_create_template.xlsx\"",
-                      downloaded.headers.get("Content-Disposition", ""))
-        self.assertEqual(downloaded.headers.get("Cache-Control"), "no-store, private")
-        self.assertEqual(downloaded.headers.get("Access-Control-Allow-Origin"), "https://web.telegram.org")
+        async with self.client.head(payload["url"]) as head:
+            self.assertEqual(head.status, 200)
+            self.assertEqual(int(head.headers["Content-Length"]), len(workbook_bytes))
+        # BotDownloads uses GET to inspect the size and MIME type, then issues a
+        # separate GET via Android DownloadManager after the seller confirms.
+        async with self.client.get(payload["url"], headers={"Accept-Encoding": "identity"}) as probe:
+            self.assertEqual(probe.status, 200)
+            self.assertEqual(int(probe.headers["Content-Length"]), len(workbook_bytes))
+            self.assertEqual(probe.content_type, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        async with self.client.get(payload["url"]) as downloaded:
+            self.assertEqual(downloaded.status, 200)
+            self.assertEqual(downloaded.headers["Content-Disposition"],
+                             'attachment; filename="playerok_create_template.xlsx"')
+            self.assertEqual(downloaded.headers["Cache-Control"], "no-store, private")
+            self.assertEqual(downloaded.headers["Referrer-Policy"], "no-referrer")
+            self.assertEqual(downloaded.headers["Access-Control-Allow-Origin"], "https://web.telegram.org")
+            workbook = load_workbook(BytesIO(await downloaded.read()))
+        self.assertIn("Импорт", workbook.sheetnames)
+        workbook.close()
 
-        replay = await self.client.get(payload["url"])
-        self.assertEqual(replay.status, 410)
+        with patch("bot.miniapp.server.time", wraps=time) as clock:
+            clock.monotonic.return_value = time.monotonic() + payload["expires_in"] + 1
+            expired = await self.client.get(payload["url"])
+        self.assertEqual(expired.status, 410)
 
     async def test_listing_template_ticket_rejects_cross_origin(self):
         headers = {"Authorization": "tma " + signed_init_data(), "Origin": "https://evil.example"}
@@ -791,7 +831,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
 
     async def test_promotion_purchase_requires_same_origin_and_uses_verified_identity(self):
         signed = {"Authorization": "tma " + signed_init_data(777)}
-        payload = {"priority_status_id": "premium-1", "request_id": "a" * 32}
+        payload = {"confirmation_token": "f" * 32, "request_id": "a" * 32}
         denied = await self.client.post("/api/items/item-1/promotion/purchase", headers=signed, json=payload)
         self.assertEqual(denied.status, 403)
         self.assertFalse(any(call[0] == "promotion_purchase" for call in self.service.calls))
@@ -802,11 +842,29 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         job = await accepted.json()
         self.assertTrue(job.get("job_id"))
         self.assertEqual(self.service.calls[-1],
-                         ("promotion_purchase", 777, "item-1", "premium-1", "a" * 32))
+                         ("promotion_purchase", 777, "item-1", "f" * 32, "a" * 32))
         injected = await self.client.post("/api/items/item-1/promotion/purchase",
                                           headers={**signed, "Origin": origin},
                                           json={**payload, "telegram_id": 999})
         self.assertEqual(injected.status, 400)
+        # Legacy direct-purchase payload (no server preview token) is rejected.
+        legacy = await self.client.post("/api/items/item-1/promotion/purchase",
+                                        headers={**signed, "Origin": origin},
+                                        json={"priority_status_id": "premium-1", "request_id": "a" * 32})
+        self.assertEqual(legacy.status, 400)
+
+    async def test_promotion_preview_requires_same_origin_and_verified_identity(self):
+        signed = {"Authorization": "tma " + signed_init_data(777)}
+        payload = {"priority_status_id": "premium-1"}
+        denied = await self.client.post("/api/items/item-1/promotion/preview", headers=signed, json=payload)
+        self.assertEqual(denied.status, 403)
+        origin = str(self.client.make_url("/").origin())
+        accepted = await self.client.post("/api/items/item-1/promotion/preview",
+                                          headers={**signed, "Origin": origin}, json=payload)
+        self.assertEqual(accepted.status, 200)
+        result = await accepted.json()
+        self.assertEqual(result["confirmation_token"], "f" * 32)
+        self.assertEqual(self.service.calls[-1], ("promotion_preview", 777, "item-1", "premium-1"))
 
     async def test_stage85_seller_tool_reads_use_verified_identity_and_period_allowlist(self):
         signed = {"Authorization": "tma " + signed_init_data()}
@@ -1381,15 +1439,15 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return {"success": True}
 
-        first = manager.start(777, "relist", runner, idempotency_key="once")
-        second = manager.start(777, "relist", runner, idempotency_key="once")
+        first = manager.start(777, "relist", runner, idempotency_key="once", request_hash=hashlib.sha256(b"once").hexdigest())
+        second = manager.start(777, "relist", runner, idempotency_key="once", request_hash=hashlib.sha256(b"once").hexdigest())
         self.assertEqual(first["job_id"], second["job_id"])
         self.assertTrue(second["reused"])
         self.assertIsNone(manager.get(888, first["job_id"]))
         release.set()
         await asyncio.sleep(0.02)
         self.assertEqual(manager.get(777, first["job_id"])["status"], "succeeded")
-        third = manager.start(777, "relist", runner, idempotency_key="once")
+        third = manager.start(777, "relist", runner, idempotency_key="once", request_hash=hashlib.sha256(b"once").hexdigest())
         self.assertEqual(third["job_id"], first["job_id"])
         await manager.close()
 
@@ -1441,14 +1499,14 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         async def runner():
             return {"success": True}
 
-        first = manager.start(777, "first", runner, idempotency_key="one")
+        first = manager.start(777, "first", runner, idempotency_key="one", request_hash=hashlib.sha256(b"one").hexdigest())
         await asyncio.sleep(0.01)
         self.assertEqual(manager.get(777, first["job_id"])["status"], "succeeded")
-        second = manager.start(777, "second", runner, idempotency_key="two")
+        second = manager.start(777, "second", runner, idempotency_key="two", request_hash=hashlib.sha256(b"two").hexdigest())
         await asyncio.sleep(0.01)
         self.assertEqual(manager.get(777, second["job_id"])["status"], "succeeded")
         # At capacity, the oldest completed result is discarded before a new job.
-        third = manager.start(777, "third", runner, idempotency_key="three")
+        third = manager.start(777, "third", runner, idempotency_key="three", request_hash=hashlib.sha256(b"three").hexdigest())
         self.assertIsNone(manager.get(777, first["job_id"]))
         await asyncio.sleep(0.01)
         self.assertEqual(manager.get(777, third["job_id"])["status"], "succeeded")

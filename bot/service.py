@@ -129,7 +129,7 @@ FEATURE_LABELS: dict[Feature, str] = {
     Feature.EDIT_ITEMS: "Редактирование товаров",
     Feature.RECONCILE: "Сверка товаров",
     Feature.PROFIT: "Учёт прибыли",
-    Feature.AUTO_CONFIRM: "Автоподтверждение сделок",
+    Feature.AUTO_CONFIRM: "Проверка статуса сделок (автоподтверждение приостановлено)",
     Feature.BULK_MANAGE: "Массовое управление",
     Feature.AUTOMATION_REPEAT: "Повторные автоматизации",
     Feature.AUTO_DELIVERY: "Автовыдача покупателям",
@@ -225,6 +225,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self._bulk_pending: dict[str, dict] = {}  # подтверждения массовых правок; только в памяти, fail-closed после перезапуска
         self._local_previews: dict[tuple, tuple] = {}
         self._miniapp_bulk_promotion_pending: dict[str, dict] = {}  # платное массовое продвижение: одноразовый preview, TTL 5 минут
+        self._miniapp_promotion_pending: dict[str, dict] = {}  # одиночное платное продвижение: одноразовый preview, TTL 5 минут
+        self._kosell_confirmation_pending: dict[str, dict] = {}  # платные действия KOSell: одноразовый preview, TTL 5 минут
         # Полезная нагрузка подтверждений хранится зашифрованно в SecretStore;
         # в памяти остаётся только краткоживущий lock от двойного callback.
         self._excel_running: set[str] = set()
@@ -409,8 +411,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         sales_ctx = self._optional_feature_context(telegram_id, Feature.SALES_STATS)
         if sales_ctx is not None and settings.get("stats_visible", True) is not False:
             # Главная панель показывает накопительные итоги, а не календарный месяц.
-            # category_summary включает исторические сделки без известной даты события.
-            count, revenue, missing_price, unknown_date_count = sales_ctx.scope.category_summary("success")
+            # Same gross confirmed sales as Analytics: includes confirmed legacy rows
+            # and previously confirmed sales that were later refunded.
+            count, revenue, missing_price, unknown_date_count = sales_ctx.scope.all_time_sales_summary()
             waiting_count, waiting_total, _waiting_missing = sales_ctx.scope.active_summary()
             balance_snapshot = settings.get("balance") if isinstance(settings, dict) else None
             frozen_balance = None
@@ -439,6 +442,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             sync = settings.get("sales_sync")
             if isinstance(sync, dict):
                 sales_sync_state = str(sync.get("state") or "loading")[:24]
+            if settings.get("sales_sync_cursor"):
+                sales_sync_state = "partial"
 
         connection_rows = []
         for index, row in enumerate(connections, 1):
@@ -708,6 +713,11 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         if days is not None and days not in {7, 30, 90}:
             raise ValueError("invalid_period")
         ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)
+        settings = await asyncio.to_thread(ctx.scope.get_settings)
+        timezone_name = str(settings.get("stats_timezone") or DEFAULT_STATS_TZ_NAME)[:64]
+        if settings.get("stats_visible", True) is False:
+            return {"available": False, "days": days, "sales_count": None, "hours": [], "weekdays": [],
+                    "timezone": timezone_name, "note": "Статистика продаж скрыта в настройках аккаунта."}
         now = self.repo.clock()
         start = "0001-01-01T00:00:00Z" if days is None else iso(now - timedelta(days=days))
         end = iso(now + timedelta(seconds=1))
@@ -720,9 +730,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         else:  # совместимость с тестовыми/старыми Scope
             rows = await asyncio.to_thread(ctx.scope.list_deal_financial_rows, start, end)
             confirmed = [row for row in rows if row.get("success_at")]
-        settings = await asyncio.to_thread(ctx.scope.get_settings)
-        timezone_name = str(settings.get("stats_timezone") or DEFAULT_STATS_TZ_NAME)[:64]
-        return build_sales_heatmap(confirmed, now=now, days=days, timezone_name=timezone_name)
+        return {**build_sales_heatmap(confirmed, now=now, days=days, timezone_name=timezone_name), "available": True}
 
     async def miniapp_deal_deadlines(self, telegram_id: int) -> dict:
         ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)
@@ -957,18 +965,16 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             return {"status": status, "message": "Обращение отправлено в Playerok."}
         return {"status": "unknown", "message": "Playerok не подтвердил создание обращения. Проверьте сделку перед повтором."}
 
-    async def miniapp_promotion_purchase(
-        self, telegram_id: int, item_id: str, priority_status_id: str, request_id: str,
+    async def miniapp_promotion_preview(
+        self, telegram_id: int, item_id: str, priority_status_id: str,
     ) -> dict:
-        """Однократная покупка статуса продвижения с проверкой тарифа, цены и баланса."""
+        """One-shot server preview for a paid single-card promotion (no charge yet)."""
         item_id = str(item_id or "").strip()
         priority_status_id = str(priority_status_id or "").strip()
-        request_id = str(request_id or "").strip()
         if (not item_id or len(item_id) > 128 or any(ch.isspace() for ch in item_id)
                 or not priority_status_id or len(priority_status_id) > 128
-                or any(ch.isspace() for ch in priority_status_id)
-                or not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", request_id)):
-            raise ValueError("invalid_promotion_purchase")
+                or any(ch.isspace() for ch in priority_status_id)):
+            raise ValueError("invalid_promotion_preview")
         ctx, connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
         item = await client.get_item(item_id)
         if str(item.get("status") or "").upper() != "APPROVED":
@@ -983,9 +989,80 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             available = Decimal(str(balance.get("available") or "0"))
         except (InvalidOperation, TypeError, ValueError):
             raise ValueError("Не удалось проверить стоимость и доступный баланс.") from None
-        if option.get("is_free") or price <= 0:
+        if option.get("is_free") or not price.is_finite() or price <= 0 or price > Decimal("1000000000000"):
             raise ValueError("Этот статус бесплатный и не требует покупки.")
-        if available < price:
+        if not available.is_finite() or available < price:
+            raise ValueError("Недостаточно доступного баланса Playerok.")
+        now = time.monotonic()
+        for old_token, old in list(self._miniapp_promotion_pending.items()):
+            if old.get("expires", 0) <= now or old.get("telegram_id") == int(telegram_id):
+                self._miniapp_promotion_pending.pop(old_token, None)
+        token = secrets.token_hex(16)
+        self._miniapp_promotion_pending[token] = {
+            "telegram_id": int(telegram_id), "user_id": int(ctx.user_id),
+            "connection_id": int(connection_id), "item_id": item_id,
+            "priority_status_id": priority_status_id, "price": format(price, "f"),
+            "expires": now + 300,
+        }
+        while len(self._miniapp_promotion_pending) > 100:
+            self._miniapp_promotion_pending.pop(next(iter(self._miniapp_promotion_pending)))
+        return {
+            "ready": True,
+            "item_id": item_id,
+            "item_name": str(item.get("name") or item_id)[:140],
+            "priority_status_id": priority_status_id,
+            "name": str(option.get("name") or option.get("type") or "Продвижение")[:120],
+            "period_days": option.get("period_days"),
+            "price": format(price, "f"),
+            "available_balance": format(available, "f"),
+            "confirmation_token": token,
+            "expires_in": 300,
+            "message": "Проверьте сумму и срок. Средства спишутся только после подтверждения.",
+        }
+
+    async def miniapp_promotion_purchase(
+        self, telegram_id: int, item_id: str, confirmation_token: str, request_id: str,
+    ) -> dict:
+        """Однократная покупка статуса продвижения по серверному preview-токену."""
+        item_id = str(item_id or "").strip()
+        confirmation_token = str(confirmation_token or "").strip()
+        request_id = str(request_id or "").strip()
+        if (not item_id or len(item_id) > 128 or any(ch.isspace() for ch in item_id)
+                or not re.fullmatch(r"[a-f0-9]{32}", confirmation_token)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", request_id)):
+            raise ValueError("invalid_promotion_purchase")
+        pending = self._miniapp_promotion_pending.get(confirmation_token)
+        if not pending or pending.get("telegram_id") != int(telegram_id):
+            raise ValueError("promotion_preview_missing")
+        self._miniapp_promotion_pending.pop(confirmation_token, None)  # consume before first await
+        if time.monotonic() > float(pending.get("expires") or 0):
+            raise ValueError("promotion_preview_expired")
+        if str(pending.get("item_id")) != item_id:
+            raise ValueError("promotion_preview_mismatch")
+        priority_status_id = str(pending.get("priority_status_id") or "")
+        ctx, connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
+        if (int(ctx.user_id) != int(pending.get("user_id", -1))
+                or int(connection_id) != int(pending.get("connection_id", -1))):
+            raise ValueError("promotion_preview_stale")
+        item = await client.get_item(item_id)
+        if str(item.get("status") or "").upper() != "APPROVED":
+            raise ValueError("Продвигать можно только опубликованную карточку.")
+        page = await client.get_promotion_options(item_id)
+        option = next((row for row in page.get("options", []) if row.get("id") == priority_status_id), None)
+        if option is None:
+            raise ValueError("Тариф изменился. Обновите варианты продвижения.")
+        try:
+            price = Decimal(str(option.get("price") or "0"))
+            expected = Decimal(str(pending.get("price") or "-1"))
+            balance = await client.get_balance()
+            available = Decimal(str(balance.get("available") or "0"))
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError("Не удалось проверить стоимость и доступный баланс.") from None
+        if option.get("is_free") or not price.is_finite() or price <= 0:
+            raise ValueError("Этот статус бесплатный и не требует покупки.")
+        if price != expected:
+            raise ValueError("promotion_price_changed: цена изменилась после предпросмотра. Ничего не списано; создайте предпросмотр заново.")
+        if not available.is_finite() or available < price:
             raise ValueError("Недостаточно доступного баланса Playerok.")
         claimed = await asyncio.to_thread(ctx.scope.claim_event, "miniapp_promotion_purchase", request_id)
         if not claimed:
@@ -1012,9 +1089,11 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         """Control Center: собственный снимок очередей, Seller Radar и безопасная история."""
         ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.OPERATIONS_HEALTH)
         warnings: list[str] = []
+        snapshot_available = True
         try:
             snapshot = await self.operations_health.snapshot(ctx)
         except Exception as error:  # noqa: BLE001 — a local diagnostics failure must not blank the whole Mini App
+            snapshot_available = False
             log.warning("miniapp_operations_snapshot: %s", type(error).__name__)
             snapshot = OperationsHealthSnapshot(connection_label="", connection_status="не удалось прочитать")
             warnings.append("Не удалось прочитать основную сводку операций. История и остальные разделы доступны отдельно.")
@@ -1022,7 +1101,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         # malformed legacy row must not turn the whole local Control Center into
         # an HTTP 5xx response and hide the main health snapshot.
         try:
-            incidents = await self.operations_health.refresh_radar(ctx, snapshot)
+            incidents = await self.operations_health.refresh_radar(ctx, snapshot) if snapshot_available else ()
         except Exception as error:  # noqa: BLE001 — expose no DB details to the Mini App
             log.warning("miniapp_operations_radar: %s", type(error).__name__)
             incidents = ()
@@ -1035,6 +1114,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             warnings.append("История операций временно недоступна. Остальные показатели загружены.")
         return {
             "generated_at": iso(self.repo.clock()),
+            "snapshot_available": snapshot_available,
             "snapshot": asdict(snapshot),
             "incidents": [asdict(item) for item in incidents[:30]],
             # recent_history отдаёт только operation/result/created_at; details никогда не читаются.
@@ -1092,6 +1172,41 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             raise AccessDenied("team_owner_only", "Управлять командой может только владелец магазина.")
         return {"members": ctx.scope.team_members_list()}
 
+    def team_pending_invites(self, telegram_id: int) -> list[dict]:
+        """Invitations addressed to this Telegram account (content is server-derived)."""
+        return self.repo.pending_team_invites(int(telegram_id))
+
+    def team_invite_respond(self, telegram_id: int, invite_token: str, accept: bool) -> Reply:
+        """Accept/decline only the current invitation token addressed to this Telegram ID."""
+        token = str(invite_token or "").strip()
+        if len(token) != 32 or any(ch not in "0123456789abcdef" for ch in token):
+            return Reply("🚫 Приглашение устарело или уже обработано. Откройте меню заново.")
+        try:
+            result = self.repo.respond_team_invite(int(telegram_id), token, bool(accept))
+        except (TypeError, ValueError) as error:
+            return Reply(f"🚫 {error}" if str(error) else "🚫 Некорректное приглашение.")
+        if result is None:
+            return Reply("🚫 Приглашение устарело: владелец или роль изменились, либо оно уже обработано. Откройте меню заново.")
+        if accept:
+            try:
+                self.repo.log(result["owner_user_id"], "team_invite_accept", "ok",
+                              f"member={int(telegram_id)};role={result['role']};version={result.get('invite_version')}")
+            except Exception as error:  # noqa: BLE001 — аудит не должен отменять согласие
+                log.warning("team_invite_accept_log: %s", type(error).__name__)
+            return Reply("✅ Приглашение принято. Откройте меню заново, чтобы войти в магазин команды.")
+        return Reply("Приглашение отклонено. Доступ не выдан.")
+
+    def miniapp_team_invites(self, telegram_id: int) -> dict:
+        """Pending invitations for the signed Mini App user (with one-time tokens)."""
+        self.users.register(int(telegram_id))
+        return {"invites": self.team_pending_invites(telegram_id)}
+
+    def miniapp_team_invite_respond(self, telegram_id: int, invite_token: str, accept: bool) -> dict:
+        reply = self.team_invite_respond(telegram_id, invite_token, accept)
+        if reply.text.startswith("🚫"):
+            raise ValueError(reply.text.lstrip("🚫 ").strip() or "invalid_invite")
+        return {"accepted": bool(accept), "message": reply.text}
+
     def miniapp_team_add(self, telegram_id: int, member_telegram_id: int, role: str) -> dict:
         ctx = self.perms.authorize_basic(telegram_id)
         if ctx.team_role is not None:
@@ -1101,8 +1216,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         member = ctx.scope.team_member_add(member_telegram_id, role)
         if member is None:
             raise ValueError("Этот Telegram ID уже привязан к другой команде или не удалось добавить сотрудника.")
-        ctx.scope.log("team_member_add", "ok", f"member={int(member_telegram_id)};role={role}")
-        return {"member": member, "message": "Сотрудник добавлен. Доступ появится после открытия Mini App из Telegram."}
+        ctx.scope.log("team_member_invite", "ok", f"member={int(member_telegram_id)};role={role}")
+        return {"member": member,
+                "message": "Приглашение отправлено. Сотрудник получит доступ только после подтверждения в своём Telegram-аккаунте."}
 
     def miniapp_team_remove(self, telegram_id: int, member_id: int) -> dict:
         ctx = self.perms.authorize_basic(telegram_id)
@@ -1155,7 +1271,17 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             text = "🤖 Добро пожаловать в Playerok Assistant!\nУ вас нет активной подписки. Активируйте код: /activate КОД"
         else:
             text = f"🤖 Playerok Assistant. Ваш тариф: {ctx.plan.value}."
-        return Reply(text, self._menu(ctx))
+        menu = list(self._menu(ctx))
+        invites = self.team_pending_invites(telegram_id) if not ctx.is_owner and ctx.team_role is None else []
+        if invites:
+            lines = ["", "✉️ Входящие приглашения в команду:"]
+            for invite in invites[:5]:
+                lines.append(f"• магазин TG {invite['owner_telegram_id']} · роль {invite['role']}")
+                menu.append((f"✅ Принять приглашение #{invite['id']}", f"m:team:accept:{invite['invite_token']}"))
+                menu.append((f"❌ Отклонить #{invite['id']}", f"m:team:decline:{invite['invite_token']}"))
+            lines.append("Доступ появится только после вашего согласия.")
+            text += "\n".join(lines)
+        return Reply(text, tuple(menu))
 
     def help_text(self) -> Reply:
         return Reply("📖 Команды:\n/start — меню\n/health — состояние операций\n/operation_log — журнал событий\n/activate КОД — активировать подписку\n"
@@ -1179,7 +1305,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                      "/recreate_old_confirm, /recreate_old_stop — подтвердить/остановить пересоздание старых товаров\n"
                      "/price_set ID ЦЕНА, /price_queue, /price_cancel №, /discount_add ID % ЧАСОВ МИН, /discount_list, /discount_del № — цены и скидки (PRO/ULTRA)\n"
                      "/duplicates — поиск дублей карточек (PRO), /recreate_retry — повтор неудачных публикаций (ULTRA)\n"
-                     "/auto_confirm_on|off — подтверждать сделку после успешной выдачи товара (PRO)\n"
+                     "/auto_confirm_on|off — проверка статуса; автоматические переходы приостановлены (PRO)\n"
                      "/edit_item ID name|price|description ЗНАЧЕНИЕ — изменить одну карточку (PRO)\n"
                      "/bulk_edit ID1,ID2 FIELD VALUE — массовое изменение (ULTRA, до 50 товаров)\n"
                      "/bulk_desc РЕЖИМ ВЫБОР | ТЕКСТ — массово изменить описание (ULTRA)\n"
@@ -1295,7 +1421,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         )
 
     PLAN_BLURBS = (("START", "статистика, список товаров, EXPIRED, уведомления"),
-                   ("PRO", "+ автоответы, Excel, правка карточек, прибыль, автоподтверждение"),
+                   ("PRO", "+ автоответы, Excel, правка карточек, прибыль, проверка статуса сделок"),
                    ("ULTRA", "+ массовое управление, автовыдача, пересоздание, мониторинг цен"))
 
     def status(self, telegram_id: int) -> Reply:
@@ -1427,8 +1553,11 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 "1. Проверьте свои карточки на Playerok.\n2. Найдите черновик в разделе выставления.\n3. Если карточка уже появилась, не публикуйте её повторно.",
                 "listing", "open", "", "📝 Открыть выставление"),
             "relist_attention": (
-                "Причина: операция перевыставления EXPIRED осталась started или unknown.",
-                "1. Проверьте исходную карточку на Playerok.\n2. Убедитесь, создана ли новая карточка.\n3. Только после сверки решайте, нужен ли повторный запуск.",
+                "Причина: перевыставление EXPIRED не завершилось — операция ещё в работе (started) или результат неизвестен (unknown). "
+                "Повторный запуск такой карточки заблокирован до проверки результата.",
+                "1. Откройте «Мои товары → Истёкшие» и найдите карточку по ID.\n"
+                "2. Проверьте на Playerok, не появилась ли новая версия той же карточки и не удалена ли старая.\n"
+                "3. Если перевыставление уже прошло, закройте операцию/уберите карточку из очереди; если нет — дождитесь проверки результата, затем повторите.",
                 "relist", "open", "", "♻️ Открыть EXPIRED"),
             "recreate_attention": (
                 "Причина: пересоздание не дошло до однозначно завершённого состояния.",
@@ -1584,7 +1713,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         menu = tuple((title, f"profit_{period}") for title, period in
                      (("За 1 день", "day"), ("За 7 дней", "week"), ("За 30 дней", "month")) if period != kind)
         try:
-            self._apply_costs(ctx)
+            # Reporting is not a costing event: only previously saved cost records count.
             report = build_profit_report(ctx.scope, kind, self.repo.clock())
         except Exception as error:  # noqa: BLE001
             log.error("profit_report: %s", type(error).__name__)
@@ -1593,6 +1722,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
 
     @staticmethod
     def _apply_costs(ctx) -> int:
+        """Apply configured costs only during an explicit user-approved cost edit."""
         s = ctx.scope.get_settings()
         return ctx.scope.apply_item_costs(s.get("cost_by_item") or {}, s.get("cost_default"))
 
@@ -1618,7 +1748,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         done = self._apply_costs(ctx)
         ctx.scope.log("cost_default_set", "ok", f"applied={done}")
         return Reply(f"✅ Общая себестоимость {_fmt_money(float(value))} сохранена.\n"
-                     f"Проставлено в продажах: {done}. Новые продажи посчитаются сами. "
+                     f"Проставлено в продажах: {done}. В новых продажах без записанной себестоимости укажите её отдельно. "
                      "Себестоимость, заданная для товара или сделки, важнее общей.")
 
     def profit_sales(self, telegram_id: int) -> Reply:
@@ -1628,7 +1758,6 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
         try:
-            self._apply_costs(ctx)
             rows = ctx.scope.list_recent_confirmed_sales_for_costing(15)
         except Exception as error:  # noqa: BLE001
             log.error("profit_sales: %s", type(error).__name__)
@@ -1732,8 +1861,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             lines.append(f"📦 Автовыдача товара после оплаты: шаблонов {n}")
             menu.append(("📦 Автовыдача: шаблоны", "m:auto:delivery:"))
         if ok(Feature.AUTO_CONFIRM):
-            lines.append(f"✅ Автоподтверждение исходящих сделок: {on(s.get('auto_confirm_enabled'))}")
-            menu.append(("✅ Автоподтверждение вкл/выкл", "m:auto:tg_ac:"))
+            lines.append(f"✅ Проверка статуса сделок: {on(s.get('auto_confirm_enabled'))}. "
+                         "Автоподтверждение приостановлено; завершение заказа вручную в Playerok.")
+            menu.append(("✅ Проверка статуса вкл/выкл", "m:auto:tg_ac:"))
         if ok(Feature.AUTOMATION_REPEAT):
             menu.append(("⏱ Задачи по расписанию", "m:auto:tasks:"))
         if not menu:
@@ -1751,7 +1881,10 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         elif which == "pr":
             reply = await self.paid_reply_toggle(telegram_id, s.get("paid_reply_enabled") is not True)
         elif which == "ac":
-            reply = await self.auto_confirm_toggle(telegram_id, s.get("auto_confirm_enabled") is not True)
+            if ctx.scope.connection_id is None:
+                return Reply("⚠ Выберите подключённый аккаунт Playerok для изменения настройки.")
+            reply = await self.auto_confirm_toggle(telegram_id, s.get("auto_confirm_enabled") is not True,
+                                                   expected_connection_id=ctx.scope.connection_id)
         else:
             return await self.auto_hub(telegram_id)
         note = reply.text if reply.text[:1] in ("🚫", "⚠") else "✅ Готово."
@@ -2726,9 +2859,24 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             settings = await asyncio.to_thread(ctx.scope.get_settings)
             age = age_days_from_settings(settings)
             expiry_window = expiry_days_from_settings(settings)
+            self._recreate_old_pending.pop(int(telegram_id), None)
             candidates, checked, truncated = await self.recreate.find_older_than(
                 client, limit, protected_ids, age, ctx=ctx, progress=progress
             )
+            # The Mini App previews a single card. Check copy availability
+            # now, before offering an irreversible confirm that will only skip.
+            # This is a read-only owner-scoped snapshot; never store private
+            # delivery fields in the pending preview or return them to the UI.
+            snapshot_reader = getattr(client, "get_recreate_snapshot", None)
+            if limit == 1 and candidates and callable(snapshot_reader):
+                snapshot = await snapshot_reader(candidates[0]["id"])
+                if snapshot.get("masked"):
+                    return Reply("Playerok скрыл данные для выдачи товара. Автоматическая замена невозможна, "
+                                 "старая карточка сохранена. Используйте «Замена из Excel» с вашими "
+                                 "исходными значениями, если замена разрешена правилами Playerok.")
+                if snapshot.get("blockers"):
+                    return Reply("Карточка не подходит для автоматической замены. Старая карточка сохранена. "
+                                 "Причина: " + ", ".join(str(reason) for reason in snapshot["blockers"])[:400])
         except Exception as error:  # noqa: BLE001
             await self._log(auth, "recreate_old_preview", "fail", type(error).__name__)
             return await self._api_error(telegram_id, error)
@@ -3055,14 +3203,22 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             log.error("paid_reply_toggle: %s", type(error).__name__)
             return Reply(GENERIC_ERROR)
 
-    async def auto_confirm_toggle(self, telegram_id: int, enabled: bool) -> Reply:
+    async def auto_confirm_toggle(self, telegram_id: int, enabled: bool, *,
+                                  expected_connection_id: int | None = None) -> Reply:
         try:
             ctx = self.perms.authorize(telegram_id, Feature.AUTO_CONFIRM)
+            if ctx.scope.connection_id is None or (expected_connection_id is not None
+                    and ctx.scope.connection_id != expected_connection_id):
+                return Reply("⚠ Выберите нужный аккаунт Playerok и повторите изменение настройки.")
             await self.auto_confirm.set_enabled(ctx, enabled)
             qualifier = "включено" if enabled else "выключено"
-            return Reply(f"✅ Автоподтверждение {qualifier}. Обычные товары с данными входа в карточке Playerok подтверждаются сразу после оплаты. Для KOSell, лицензий сервиса и одноразового склада бот ждёт подтверждённую выдачу; затем переводит PAID → SENT → CONFIRMED.")
+            return Reply(f"✅ Проверка статуса {qualifier}. Автоматическое изменение статуса приостановлено: "
+                         "право на эти переходы и фактическое выполнение нужно подтвердить отдельно. "
+                         "Завершите заказ вручную в Playerok после выполнения; получение подтверждает покупатель.")
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
+        except ValueError:
+            return Reply("⚠ Выберите проверенный подключённый аккаунт Playerok и повторите изменение настройки.")
         except Exception as error:
             log.error("auto_confirm_toggle: %s", type(error).__name__)
             return Reply(GENERIC_ERROR)

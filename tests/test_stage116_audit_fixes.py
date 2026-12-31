@@ -23,6 +23,8 @@ class TestStage116TeamAccessGuards(Base):
         owner = self.perms.authorize(A, Feature.SALES_STATS).for_connection(self.connection_a)
         owner.scope.team_member_add(771116, "analyst")
         owner.scope.team_member_add(771117, "operator")
+        self.accept_team_invite(771116)
+        self.accept_team_invite(771117)
 
         self.service = object.__new__(BotService)
         self.service.users = self.users

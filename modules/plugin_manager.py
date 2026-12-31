@@ -8,6 +8,7 @@ import json
 import re
 import threading
 import time
+import weakref
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -24,6 +25,39 @@ from plugins.contracts import ProviderPlugin
 from plugins.registry import registry as provider_registry
 
 KOSell_BASE_URL = "https://ru.kosell.store/api/v1"
+
+# Переиспользуемые HTTP-клиенты на event loop: keep-alive и TLS-сессия вместо
+# нового handshake на каждый запрос каталога поставщика.
+_HTTP_POOLS: "weakref.WeakKeyDictionary[object, dict]" = weakref.WeakKeyDictionary()
+
+
+def _shared_http_client(*, timeout: float, follow_redirects: bool = False) -> httpx.AsyncClient:
+    loop = asyncio.get_running_loop()
+    pool = _HTTP_POOLS.get(loop)
+    if pool is None:
+        pool = {}
+        _HTTP_POOLS[loop] = pool
+    key = (httpx.AsyncClient, float(timeout), bool(follow_redirects))
+    client = pool.get(key)
+    if client is None or getattr(client, "is_closed", False):
+        if follow_redirects:
+            client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+        else:
+            client = httpx.AsyncClient(timeout=timeout)
+        pool[key] = client
+    return client
+
+
+async def _catalog_cache_get(scope, key: str):
+    return await asyncio.to_thread(scope.get_provider_catalog_cache, key)
+
+
+async def _catalog_cache_save(scope, key: str, payload: dict):
+    return await asyncio.to_thread(scope.save_provider_catalog_cache, key, payload)
+
+
+async def _catalog_cache_error(scope, key: str, code: str):
+    return await asyncio.to_thread(scope.mark_provider_catalog_sync_error, key, code)
 
 
 class PluginError(RuntimeError):
@@ -63,11 +97,11 @@ class YuPayClient:
 
     async def _get(self, path: str) -> dict:
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(
-                    f"{self.base_url}{path}",
-                    headers={"Authorization": f"Bearer {self._api_key}", "Accept": "application/json"},
-                )
+            client = _shared_http_client(timeout=self.timeout)
+            response = await client.get(
+                f"{self.base_url}{path}",
+                headers={"Authorization": f"Bearer {self._api_key}", "Accept": "application/json"},
+            )
         except httpx.RequestError as exc:
             raise PluginError("network_error", "YuPay временно недоступен.") from exc
         if 300 <= response.status_code < 400:
@@ -205,12 +239,12 @@ class FoxReloadClient:
         # The limiter is shared across users/clients because the provider sees one server IP.
         await _foxreload_wait_global_rate_slot()
         try:
-            async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
-                response = await client.get(
-                    f"{self.base_url}{path}", params=params,
-                    headers={"X-API-Key": self._api_key, "X-Language": "ru", "X-Currency": "rub",
-                             "Accept": "application/json"},
-                )
+            client = _shared_http_client(timeout=self.timeout, follow_redirects=False)
+            response = await client.get(
+                f"{self.base_url}{path}", params=params,
+                headers={"X-API-Key": self._api_key, "X-Language": "ru", "X-Currency": "rub",
+                         "Accept": "application/json"},
+            )
         except httpx.RequestError as exc:
             raise PluginError("network_error", "FoxReload временно недоступен.") from exc
         if 300 <= response.status_code < 400:
@@ -476,9 +510,9 @@ class G2BulkClient:
         if not path.startswith("/v1/") or ".." in path:
             raise PluginError("invalid_endpoint", "Недопустимый адрес G2Bulk API.")
         try:
-            async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
-                response = await client.get(f"{self.base_url}{path}",
-                                            headers={"Accept": "application/json"})
+            client = _shared_http_client(timeout=self.timeout, follow_redirects=False)
+            response = await client.get(f"{self.base_url}{path}",
+                                        headers={"Accept": "application/json"})
         except httpx.RequestError as exc:
             raise PluginError("network_error", "Публичный каталог G2Bulk временно недоступен.") from exc
         if 300 <= response.status_code < 400:
@@ -660,11 +694,11 @@ class ReSellCodesClient:
             raise PluginError("invalid_endpoint", "Недопустимый адрес ReSellCodes API.")
         await _resellcodes_wait_rate_slot(self._account_fingerprint)
         try:
-            async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
-                response = await client.get(
-                    f"{self.base_url}{path}", params=params,
-                    headers={"Authorization": f"Bearer {self._api_key}", "Accept": "application/json"},
-                )
+            client = _shared_http_client(timeout=self.timeout, follow_redirects=False)
+            response = await client.get(
+                f"{self.base_url}{path}", params=params,
+                headers={"Authorization": f"Bearer {self._api_key}", "Accept": "application/json"},
+            )
         except httpx.RequestError as exc:
             raise PluginError("network_error", "ReSellCodes временно недоступен.") from exc
         if 300 <= response.status_code < 400:
@@ -963,8 +997,8 @@ class KOSellClient:
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.request(method, f"{self.base_url}{path}", params=params, json=body, headers=headers)
+            client = _shared_http_client(timeout=self.timeout)
+            response = await client.request(method, f"{self.base_url}{path}", params=params, json=body, headers=headers)
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise PluginError("network_unknown", "Нет подтверждения от KOSell. Проверьте статус операции перед повтором.") from exc
         if response.status_code == 429:
@@ -1281,7 +1315,7 @@ class PluginManager:
         except Exception:
             self.secrets.delete(ref, ctx.user_id)
             raise
-        ctx.scope.save_provider_catalog_cache("yupay_reseller", catalog)
+        await _catalog_cache_save(ctx.scope, "yupay_reseller", catalog)
         if previous and previous != ref:
             try:
                 self.secrets.delete(previous, ctx.user_id)
@@ -1290,7 +1324,7 @@ class PluginManager:
         product_count = sum(len(product.get("skus", [])) for brand in catalog["brands"]
                             if isinstance(brand, dict) for product in brand.get("products", [])
                             if isinstance(product, dict) and isinstance(product.get("skus", []), list))
-        sync = ctx.scope.get_provider_catalog_cache("yupay_reseller") or {}
+        sync = await _catalog_cache_get(ctx.scope, "yupay_reseller") or {}
         ctx.scope.log("plugin_yupay_connect", "ok", f"brands={len(catalog['brands'])};skus={product_count}")
         return {"connected": True, "plugin": "yupay_reseller", "profile": profile,
                 "brands": len(catalog["brands"]), "skus": product_count,
@@ -1318,7 +1352,7 @@ class PluginManager:
         return await self.yupay_provider.health(ctx)
 
     async def yupay_catalog(self, ctx: UserContext, *, force_refresh: bool = False) -> dict:
-        cached = ctx.scope.get_provider_catalog_cache("yupay_reseller")
+        cached = await _catalog_cache_get(ctx.scope, "yupay_reseller")
         if cached and cached.get("last_success_at"):
             try:
                 updated = datetime.fromisoformat(str(cached["last_success_at"]).replace("Z", "+00:00"))
@@ -1330,12 +1364,12 @@ class PluginManager:
         try:
             catalog = await self.yupay_provider.execute(ctx, "catalog_read", {}, "read-only")
         except PluginError as error:
-            failed = ctx.scope.mark_provider_catalog_sync_error("yupay_reseller", error.code)
+            failed = await _catalog_cache_error(ctx.scope, "yupay_reseller", error.code)
             ctx.scope.log("plugin_yupay_catalog_sync", "fail", error.code)
             if failed.get("last_success_at") and isinstance(failed.get("payload"), dict):
                 return {**failed["payload"], "sync": self._yupay_sync_meta(failed), "stale": True}
             raise
-        saved = ctx.scope.save_provider_catalog_cache("yupay_reseller", catalog)
+        saved = await _catalog_cache_save(ctx.scope, "yupay_reseller", catalog)
         brand_count = len(catalog.get("brands", []))
         sku_count = sum(len(product.get("skus", [])) for brand in catalog["brands"]
                         for product in brand.get("products", []))
@@ -1393,7 +1427,7 @@ class PluginManager:
     async def foxreload_catalog(self, ctx: UserContext, *, game: str | None = None,
                                 force_refresh: bool = False) -> dict:
         supported_games = [label for label, _ in FOXRELOAD_GAME_QUERIES]
-        cached = ctx.scope.get_provider_catalog_cache("foxreload_rest") or {}
+        cached = await _catalog_cache_get(ctx.scope, "foxreload_rest") or {}
         payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         if game is None:
             return {"supported_games": supported_games, "categories": [],
@@ -1409,7 +1443,7 @@ class PluginManager:
         try:
             categories = await self._foxreload(ctx).categories_for_game(game)
         except PluginError as error:
-            failed = ctx.scope.mark_provider_catalog_sync_error("foxreload_rest", error.code)
+            failed = await _catalog_cache_error(ctx.scope, "foxreload_rest", error.code)
             ctx.scope.log("plugin_foxreload_categories_sync", "fail", error.code)
             if entry:
                 return {"game": game, "categories": entry.get("categories", []), "stale": True,
@@ -1419,7 +1453,7 @@ class PluginManager:
                                 "loaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         payload["categories_by_game"] = categories_map
         payload.setdefault("products_by_category", {})
-        saved = ctx.scope.save_provider_catalog_cache("foxreload_rest", payload)
+        saved = await _catalog_cache_save(ctx.scope, "foxreload_rest", payload)
         ctx.scope.log("plugin_foxreload_categories_sync", "ok", f"game={game};categories={len(categories)}")
         return {"game": game, "categories": categories, "sync": self._foxreload_sync_meta(saved)}
 
@@ -1427,7 +1461,7 @@ class PluginManager:
                                            force_refresh: bool = False) -> dict:
         if not isinstance(category_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", category_id):
             raise ValueError("Некорректный ID категории FoxReload.")
-        cached = ctx.scope.get_provider_catalog_cache("foxreload_rest") or {}
+        cached = await _catalog_cache_get(ctx.scope, "foxreload_rest") or {}
         payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         category_meta = None
         for entry in (payload.get("categories_by_game", {}) or {}).values():
@@ -1472,7 +1506,7 @@ class PluginManager:
                 })
             data["products"] = enriched_products
         except PluginError as error:
-            failed = ctx.scope.mark_provider_catalog_sync_error("foxreload_rest", error.code)
+            failed = await _catalog_cache_error(ctx.scope, "foxreload_rest", error.code)
             ctx.scope.log("plugin_foxreload_products_sync", "fail", error.code)
             if saved_entry and isinstance(saved_entry.get("data"), dict):
                 return {**saved_entry["data"], "stale": True, "sync": self._foxreload_sync_meta(failed)}
@@ -1480,13 +1514,13 @@ class PluginManager:
         products_cache[category_id] = {"data": data, "metadata_schema_version": 2,
                                        "loaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         payload["products_by_category"] = products_cache
-        saved = ctx.scope.save_provider_catalog_cache("foxreload_rest", payload)
+        saved = await _catalog_cache_save(ctx.scope, "foxreload_rest", payload)
         ctx.scope.log("plugin_foxreload_products_sync", "ok",
                       f"category={category_id};products={data.get('product_count', 0)}")
         return {**data, "sync": self._foxreload_sync_meta(saved)}
 
     async def g2bulk_catalog(self, ctx: UserContext, *, force_refresh: bool = False) -> dict:
-        cached = ctx.scope.get_provider_catalog_cache("g2bulk_public")
+        cached = await _catalog_cache_get(ctx.scope, "g2bulk_public")
         last_success = cached.get("last_success_at") if cached else None
         if last_success:
             try:
@@ -1503,12 +1537,12 @@ class PluginManager:
         try:
             catalog = await self.g2bulk_provider.execute(ctx, "catalog_read", {}, "read-only")
         except PluginError as error:
-            failed = ctx.scope.mark_provider_catalog_sync_error("g2bulk_public", error.code)
+            failed = await _catalog_cache_error(ctx.scope, "g2bulk_public", error.code)
             ctx.scope.log("plugin_g2bulk_catalog_sync", "fail", error.code)
             if failed.get("last_success_at") and isinstance(failed.get("payload"), dict):
                 return {**failed["payload"], "sync": self._foxreload_sync_meta(failed), "stale": True}
             raise
-        saved = ctx.scope.save_provider_catalog_cache("g2bulk_public", catalog)
+        saved = await _catalog_cache_save(ctx.scope, "g2bulk_public", catalog)
         ctx.scope.log("plugin_g2bulk_catalog_sync", "ok",
                       f"games={catalog.get('game_count', 0)};skus={catalog.get('sku_count', 0)}")
         return {**catalog, "sync": self._foxreload_sync_meta(saved)}
@@ -1570,11 +1604,11 @@ class PluginManager:
         if game is None:
             return {"currency": "USD", "supported_games": supported_games,
                     "supported_families": ["topups", "gift_cards"], "categories": [],
-                    "sync": self._resellcodes_sync_meta(ctx.scope.get_provider_catalog_cache("resellcodes_rest"))}
+                    "sync": self._resellcodes_sync_meta(await _catalog_cache_get(ctx.scope, "resellcodes_rest"))}
         if game not in supported_games or (family == "gift_cards" and game != "Roblox"):
             raise ValueError("Выбранная игра не поддерживается каталогом ReSellCodes.")
 
-        cached = ctx.scope.get_provider_catalog_cache("resellcodes_rest") or {}
+        cached = await _catalog_cache_get(ctx.scope, "resellcodes_rest") or {}
         payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         category_key = f"{family}:{game}"
         categories_cache = payload.get("categories_by_game") if isinstance(payload.get("categories_by_game"), dict) else {}
@@ -1587,7 +1621,7 @@ class PluginManager:
         try:
             categories = await self._resellcodes(ctx).categories_for_game(game, family=family)
         except PluginError as error:
-            failed = ctx.scope.mark_provider_catalog_sync_error("resellcodes_rest", error.code)
+            failed = await _catalog_cache_error(ctx.scope, "resellcodes_rest", error.code)
             ctx.scope.log("plugin_resellcodes_categories_sync", "fail", error.code)
             previous = categories_cache.get(category_key) if isinstance(categories_cache, dict) else None
             if isinstance(previous, dict):
@@ -1602,7 +1636,7 @@ class PluginManager:
         }
         payload["categories_by_game"] = categories_cache
         payload.setdefault("offers_by_category", {})
-        saved = ctx.scope.save_provider_catalog_cache("resellcodes_rest", payload)
+        saved = await _catalog_cache_save(ctx.scope, "resellcodes_rest", payload)
         ctx.scope.log("plugin_resellcodes_categories_sync", "ok", f"game={game};categories={len(categories)}")
         return {"currency": "USD", "game": game, "family": family,
                 "categories": categories, "sync": self._resellcodes_sync_meta(saved)}
@@ -1613,7 +1647,7 @@ class PluginManager:
             raise ValueError("Некорректный тип каталога ReSellCodes.")
         if not isinstance(category_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", category_id):
             raise ValueError("Некорректный ID категории ReSellCodes.")
-        cached = ctx.scope.get_provider_catalog_cache("resellcodes_rest") or {}
+        cached = await _catalog_cache_get(ctx.scope, "resellcodes_rest") or {}
         payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         category_meta = None
         by_game = payload.get("categories_by_game", {})
@@ -1638,7 +1672,7 @@ class PluginManager:
         try:
             offers = await self._resellcodes(ctx).category_offers(category_id, family=family)
         except PluginError as error:
-            failed = ctx.scope.mark_provider_catalog_sync_error("resellcodes_rest", error.code)
+            failed = await _catalog_cache_error(ctx.scope, "resellcodes_rest", error.code)
             ctx.scope.log("plugin_resellcodes_offers_sync", "fail", error.code)
             if cached_entry and isinstance(cached_entry.get("data"), dict):
                 return {**cached_entry["data"], "category": category_meta, "stale": True,
@@ -1648,7 +1682,7 @@ class PluginManager:
         offers_cache[cache_key] = {"data": offers,
                                    "loaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         payload["offers_by_category"] = offers_cache
-        saved = ctx.scope.save_provider_catalog_cache("resellcodes_rest", payload)
+        saved = await _catalog_cache_save(ctx.scope, "resellcodes_rest", payload)
         ctx.scope.log("plugin_resellcodes_offers_sync", "ok",
                       f"category={category_id};offers={len(offers.get('offers', []))}")
         return {**offers, "category": category_meta, "sync": self._resellcodes_sync_meta(saved)}
@@ -1688,7 +1722,7 @@ class PluginManager:
             raise ValueError("currency должен быть RUB или USD.")
         client = self._kosell(ctx)  # Validate the active, user-scoped connection before serving cached catalogue data.
         cache_key = "kosell_rentals"
-        cached = ctx.scope.get_provider_catalog_cache(cache_key) or {}
+        cached = await _catalog_cache_get(ctx.scope, cache_key) or {}
         cached_payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         last_success_at = cached.get("last_success_at")
         fresh = False
@@ -1712,12 +1746,12 @@ class PluginManager:
                 catalog = {**catalog, "products": []}
             else:
                 catalog = {**catalog, "products": products}
-            saved = ctx.scope.save_provider_catalog_cache(cache_key, catalog)
+            saved = await _catalog_cache_save(ctx.scope, cache_key, catalog)
             ctx.scope.log("plugin_kosell_catalog_sync", "ok", f"products={len(products)};currency={currency}")
             return {**catalog, "sync": {"status": "ok", "last_success_at": saved.get("last_success_at"),
                                          "cached": False, "stale": False}}
         except PluginError as exc:
-            failed = ctx.scope.mark_provider_catalog_sync_error(cache_key, f"{exc.code}_{exc.status or 0}")
+            failed = await _catalog_cache_error(ctx.scope, cache_key, f"{exc.code}_{exc.status or 0}")
             if cached_payload and self._kosell_catalog_products(cached_payload):
                 ctx.scope.log("plugin_kosell_catalog_sync", "stale", f"error={exc.code};http={exc.status or 0}")
                 return {**cached_payload, "products": self._kosell_catalog_products(cached_payload),

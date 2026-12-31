@@ -20,7 +20,7 @@ from bot.formatting import fmt_money as _fmt_money
 from bot.replies import GENERIC_ERROR, Reply
 from bot.safe_value import safe_metric_int as _safe_metric_int
 from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
-from core.connections import (ClientAuthError, ClientForbidden, ClientNotSent, ClientRateLimited,
+from core.connections import (ClientAuthError, ClientError, ClientForbidden, ClientNotSent, ClientRateLimited,
                               ClientTransientError, ClientValidationError)
 from core.permissions import AccessDenied, Feature
 from modules.customer_delivery import norm_name
@@ -115,6 +115,106 @@ class ItemOpsMixin:
         finally:
             self._relist_running.discard(tid)
             self._relist_stop.discard(tid)
+    ITEMS_CURSOR_TTL_SECONDS = 120
+
+    def _items_cursor_cache(self) -> dict:
+        cache = getattr(self, "_items_cursors", None)
+        if cache is None:
+            cache = {}
+            self._items_cursors = cache
+        return cache
+
+    def _items_cursor_key(self, ctx, connection_id: int, status: str, page_size: int) -> tuple:
+        return (int(ctx.user_id), int(connection_id), str(status), int(page_size))
+
+    def _items_cached_cursor(self, key: tuple, page: int):
+        cache = self._items_cursor_cache()
+        entry = cache.get(key)
+        if not entry:
+            return None
+        if entry["expires"] <= time.monotonic():
+            cache.pop(key, None)
+            return None
+        return entry["cursors"].get(int(page))
+
+    def _items_remember_cursor(self, key: tuple, page: int, next_cursor, has_next: bool) -> None:
+        cache = self._items_cursor_cache()
+        entry = cache.get(key)
+        now = time.monotonic()
+        if not entry or entry["expires"] <= now:
+            entry = {"expires": now + self.ITEMS_CURSOR_TTL_SECONDS, "cursors": {1: None}}
+            cache[key] = entry
+        else:
+            entry["expires"] = now + self.ITEMS_CURSOR_TTL_SECONDS
+        if has_next and next_cursor:
+            entry["cursors"][int(page) + 1] = next_cursor
+        else:
+            for stale in [p for p in entry["cursors"] if p > int(page)]:
+                entry["cursors"].pop(stale, None)
+        if len(cache) > 500:
+            oldest = min(cache, key=lambda k: cache[k]["expires"])
+            cache.pop(oldest, None)
+
+    async def _items_fetch_page(self, client, ctx, connection_id: int, status: str, number: int,
+                                page_size: int, api_status: str | None) -> dict:
+        """Читает страницу N, используя кэш курсоров; холодный прыжок идёт с первой страницы."""
+        key = self._items_cursor_key(ctx, connection_id, status, page_size)
+        cursor = self._items_cached_cursor(key, number)
+        data: dict | None = None
+        if cursor is not None:
+            try:
+                data = await client.list_my_items(api_status, cursor, page_size)
+                self._items_remember_cursor(key, number, data.get("end_cursor"), bool(data.get("has_next")))
+                return data
+            except ClientError:
+                self._items_cursor_cache().pop(key, None)
+                cursor = None
+        cursor = None
+        for page_no in range(1, number + 1):
+            data = await client.list_my_items(api_status, cursor, page_size)
+            self._items_remember_cursor(key, page_no, data.get("end_cursor"), bool(data.get("has_next")))
+            if page_no < number:
+                next_cursor = data.get("end_cursor")
+                if not data.get("has_next") or not next_cursor or next_cursor == cursor:
+                    # Страниц меньше запрошенной: возвращаем последнюю доступную.
+                    return {**data, "page": page_no}
+                cursor = next_cursor
+        return data or {"items": [], "has_next": False, "end_cursor": None, "total": None}
+
+    async def miniapp_cached_items(self, telegram_id: int, *, query: str, connection_id: int) -> dict:
+        """Local-only results never participate in live catalog mutations."""
+        if (type(connection_id) is not int or connection_id <= 0
+                or not isinstance(query, str) or len(query) > 128
+                or len(" ".join(query.split())) < 2 or any(ord(ch) < 32 for ch in query)):
+            raise ValueError("invalid_catalog_query")
+
+        def scope():
+            ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST, audit=False)
+            connection = ctx.scope.get_connection(connection_id)
+            if (ctx.scope.connection_id != connection_id or connection is None
+                    or connection.status != "active" or not connection.playerok_account_id):
+                raise AccessDenied("catalog_connection_changed", "Выберите проверенный аккаунт Playerok.")
+            return ctx
+
+        ctx = scope()
+        result = await asyncio.to_thread(ctx.scope.items_cache_search_snapshot, query)
+        settings = await asyncio.to_thread(ctx.scope.get_settings)
+        current = scope()
+        if (current.user_id, current.scope.connection_id) != (ctx.user_id, connection_id):
+            raise AccessDenied("catalog_connection_changed", "Активный аккаунт изменился.")
+        # A previous complete run does not prove current completeness: partial
+        # synchronization and ordinary item reads may update only some rows.
+        result.update({"connection_id": connection_id,
+                       "last_full_sync_at": settings.get("own_items_catalog_synced_at"),
+                       "coverage": "unknown", "source": "local_cache"})
+        for item in result["items"]:
+            try:
+                price = float(item["price"])
+                item["price"] = round(price, 2) if math.isfinite(price) else None
+            except (TypeError, ValueError, OverflowError):
+                item["price"] = None
+        return result
+
     async def miniapp_items(self, telegram_id: int, *, status: str = "ALL", page: int = 1) -> dict:
         """Read-only paginated own-items data for Mini App. Search is applied client-side to this page."""
         status = str(status or "ALL").strip().upper()
@@ -122,17 +222,11 @@ class ItemOpsMixin:
             raise ValueError("invalid_item_status")
         number = max(1, min(int(page), ITEMS_MAX_PAGE))
         ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
-        cursor = None
-        data: dict | None = None
-        for index in range(number):
-            data = await client.list_my_items(None if status == "ALL" else status, cursor, 24)
-            if index + 1 < number:
-                next_cursor = data.get("end_cursor")
-                if not data.get("has_next") or not next_cursor or next_cursor == cursor:
-                    number = index + 1
-                    break
-                cursor = next_cursor
-        assert data is not None
+        data = await self._items_fetch_page(
+            client, ctx, _connection_id, status, number, 24,
+            None if status == "ALL" else status,
+        )
+        number = int(data.get("page") or number)
         raw_items = data.get("items") or []
         await asyncio.to_thread(ctx.scope.items_cache_upsert, raw_items)
         ids = [str(item.get("id") or "") for item in raw_items if item.get("id")]
@@ -163,6 +257,7 @@ class ItemOpsMixin:
                 "name": str(item.get("name") or "Без названия")[:180],
                 "status": str(item.get("status") or "UNKNOWN")[:40].upper(),
                 "price": price_value,
+                "photo_url": item.get("photo_url"),
                 **({"quantity_listing": True} if is_quantity_item(item) else {}),
                 "views": _safe_metric_int(item.get("views_counter")),
                 "deals": _safe_metric_int(item.get("deals_counter")),
@@ -449,7 +544,7 @@ class ItemOpsMixin:
         completed = reply.text.startswith("🧰 Массовая операция завершена:")
         return {"success": completed, "message": reply.text[:3000]}
     def cost_item_apply(self, telegram_id: int, arg: str) -> Reply:
-        """Запоминает себестоимость для товара: проставляется в продажи без своей записи и в будущие продажи."""
+        """Запоминает себестоимость товара и явно применяет её к имеющимся продажам."""
         try:
             ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
             pk, _, raw = (arg or "").partition("_")
@@ -471,7 +566,7 @@ class ItemOpsMixin:
             return Reply("Не удалось сохранить. Откройте «🧾 Продажи и себестоимость» заново.")
         name = " ".join(str(ref["item_name"] or "").split())[:50]
         return Reply(f"✅ Для «{name}» запомнила себестоимость {_fmt_money(float(amount))}.\n"
-                     f"Проставлено в продажах без себестоимости: {done}. Новые продажи этого товара посчитаются сами.")
+                     f"Проставлено в продажах без себестоимости: {done}. В новых продажах без записанной себестоимости укажите её отдельно.")
     async def items_list(self, telegram_id: int, status: str = "ALL", page: str | int = 1) -> Reply:
         status = (status or "ALL").strip().upper()
         if status != "ALL" and not ITEM_STATUS_RE.fullmatch(status):
@@ -482,15 +577,15 @@ class ItemOpsMixin:
             number = 1
         try:
             ctx, _cid, client = await self._api(telegram_id, Feature.ITEMS_LIST)
-            cursor, data = None, None
-            for n in range(number):
-                data = await client.list_my_items(None if status == "ALL" else status, cursor, ITEMS_PAGE)
-                if n + 1 < number:
-                    nxt = data["end_cursor"]
-                    if not data["has_next"] or not nxt or nxt == cursor:
-                        return Reply(f"Страниц меньше {number}. Последняя: {n + 1}.",
-                                     ((f"◀ Страница {n + 1}", f"items_{status}_{n + 1}"),))
-                    cursor = nxt
+            data = await self._items_fetch_page(
+                client, ctx, _cid, status, number, ITEMS_PAGE,
+                None if status == "ALL" else status,
+            )
+            if int(data.get("page") or number) < number:
+                last_page = int(data.get("page") or number)
+                return Reply(f"Страниц меньше {number}. Последняя: {last_page}.",
+                             ((f"◀ Страница {last_page}", f"items_{status}_{last_page}"),))
+            number = int(data.get("page") or number)
         except Exception as error:   # noqa: BLE001
             return await self._api_error(telegram_id, error)
         # Сохраняем только публичную метаинформацию собственных карточек для CRM/избранного.
@@ -947,3 +1042,35 @@ class ItemOpsMixin:
                 continue
             except Exception as error:
                 log.warning("item_metrics_snapshot: %s", type(error).__name__)
+
+
+    def _catalog_saved_view_context(self, telegram_id: int, connection_id: int):
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST)
+        # Store-specific team grants are not yet available (#29/#44).
+        if ctx.team_role is not None:
+            raise AccessDenied("team_store_grant_required", "Личные виды сотрудников пока недоступны.")
+        return ctx.for_connection(connection_id)
+
+    async def miniapp_catalog_saved_views(self, telegram_id: int, connection_id: int) -> dict:
+        ctx = await asyncio.to_thread(self._catalog_saved_view_context, telegram_id, connection_id)
+        slots = await asyncio.to_thread(ctx.scope.catalog_saved_views, ctx.telegram_id)
+        return {"version": 1, "connection_id": connection_id, "slots": slots}
+
+    async def miniapp_catalog_saved_view_set(self, telegram_id: int, connection_id: int,
+                                             payload: dict) -> dict:
+        if set(payload) != {"version", "slot", "revision", "status", "favorites_only"}:
+            raise ValueError("invalid_saved_view")
+        version, slot, revision = (payload[key] for key in ("version", "slot", "revision"))
+        status, favorites = payload["status"], payload["favorites_only"]
+        if (type(version) is not int or version != 1 or type(slot) is not int or not 1 <= slot <= 5
+                or type(revision) is not int or not 0 <= revision < 2**63 - 1
+                or not ((status is None and favorites is None) or
+                        (isinstance(status, str) and status in {"ALL", *ITEM_STATUSES}
+                         and type(favorites) is bool))):
+            raise ValueError("invalid_saved_view")
+        ctx = await asyncio.to_thread(self._catalog_saved_view_context, telegram_id, connection_id)
+        saved = await asyncio.to_thread(
+            ctx.scope.catalog_saved_view_set, ctx.telegram_id, slot, revision, status, favorites)
+        return {"version": 1, "connection_id": connection_id, "saved": saved}

@@ -254,7 +254,7 @@ class TestExcelWorkbook(unittest.TestCase):
         import openpyxl
         rows = [
             {"playerok_deal_id": "sale", "item_id": "item-1", "item_name": "Продажа", "status": "CONFIRMED",
-             "price": 100, "cost_price": 40, "success_at": "2026-12-01T10:00:00Z"},
+             "price": 100, "cost_price": 40, "transaction_fee": 10, "success_at": "2026-12-01T10:00:00Z"},
             {"playerok_deal_id": "pending", "item_id": "item-2", "item_name": "Ожидание", "status": "PAID",
              "price": 200, "cost_price": 20, "paid_at": "2026-12-01T11:00:00Z"},
         ]
@@ -286,6 +286,23 @@ class TestExcelWorkbook(unittest.TestCase):
                              '[{"id":"f1","label":"Buyer","type":"OBTAINING_DATA","input_type":"INPUT","copyable":false,"hidden":false,"required":true,"value":""}]'])
         out = BytesIO(); wb.save(out)
         with self.assertRaisesRegex(ExcelInputError, "OBTAINING_DATA"):
+            parse_creation_workbook(out.getvalue())
+
+
+    def test_named_template_rejects_unfilled_required_item_data_before_preview(self):
+        import openpyxl
+        from io import BytesIO
+
+        field = {"id": "region-id", "label": "Регион аккаунта", "type": "ITEM_DATA",
+                 "input_type": "INPUT", "copyable": False, "hidden": True, "required": True, "value": ""}
+        raw = build_import_template_workbook(prefill={"category_id":"cat", "obtaining_id":"obt",
+                                                       "data_fields":[field]})
+        workbook = openpyxl.load_workbook(BytesIO(raw))
+        sheet = workbook["Импорт"]
+        sheet["C2"] = "Товар"
+        sheet["D2"] = 100
+        out = BytesIO(); workbook.save(out)
+        with self.assertRaisesRegex(ExcelInputError, "Регион аккаунта"):
             parse_creation_workbook(out.getvalue())
 
 
@@ -1276,7 +1293,8 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         import openpyxl
         self.give(A, Plan.PRO)
         scope = self.scope(A)
-        scope.record_deal("SALE", "CONFIRMED", "Продажа", 100, item_id="x", success_at="2026-12-01T10:00:00Z")
+        scope.record_deal("SALE", "CONFIRMED", "Продажа", 100, item_id="x", transaction_fee=10,
+                          success_at="2026-12-01T10:00:00Z")
         scope.record_deal("PENDING", "PAID", "Ожидание", 50, item_id="y", paid_at="2026-12-01T11:00:00Z")
         deal = scope.get_deal_by_playerok_id("SALE")
         scope.set_profit(deal.id, 40)
@@ -1297,3 +1315,31 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         reply = await self.svc.reconcile_upload(B, payload)
         self.assertIn("подключите аккаунт", reply.text)
         self.assertEqual(self.client.calls, [])
+
+
+    async def test_concurrent_excel_previews_preserve_both_tokens(self):
+        import asyncio
+        import threading
+        from unittest.mock import patch
+        from core.permissions import Feature
+        from database.models import Plan
+
+        self.give(A, Plan.PRO)
+        ctx = self.perms.authorize(A, Feature.EXCEL_IMPORT_LISTING)
+        barrier = threading.Barrier(2, timeout=4)
+        original = ctx.scope.get_settings
+
+        def simultaneous_snapshot():
+            snapshot = original()
+            barrier.wait()
+            return snapshot
+
+        with patch.object(ctx.scope, "get_settings", side_effect=simultaneous_snapshot):
+            await asyncio.gather(
+                self.svc._excel_store_pending(ctx, "token-one", {"mode": "create", "connection_id": 1, "items": []}),
+                self.svc._excel_store_pending(ctx, "token-two", {"mode": "create", "connection_id": 1, "items": []}),
+            )
+        refs = original()["excel_pending_confirmations"]
+        self.assertEqual(set(refs), {"token-one", "token-two"})
+        for token in refs:
+            self.assertIsNotNone(await self.svc._excel_read_pending(ctx, token))

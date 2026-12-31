@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -86,6 +87,44 @@ class MiniAppJobStoreTests(Base):
         self.store.create("job-2", A, "relist", connection_id=other)
         self.assertEqual(self.store.count_running(A), 2)
 
+    def test_expired_lease_is_not_considered_running(self):
+        self.store.create("job-lease", A, "relist")
+        self.assertEqual(self.store.find_running(A, "relist")["job_id"], "job-lease")
+        self.assertTrue(self.store.held_lease("job-lease", A))
+        self.now += timedelta(seconds=901)
+        self.assertIsNone(self.store.find_running(A, "relist"))
+        self.assertFalse(self.store.held_lease("job-lease", A))
+
+    def test_large_result_is_truncated_to_valid_json(self):
+        self.store.create("job-big", A, "relist")
+        payload = {"message": "x" * 50_000, "items": [{"id": i} for i in range(5000)], "success": True}
+        self.assertTrue(self.store.finish("job-big", "succeeded", payload))
+        job = self.store.get(A, "job-big")
+        self.assertIsInstance(job["result"], dict)
+        self.assertTrue(job["result"].get("truncated"))
+        self.assertEqual(job["status"], "succeeded")
+
+    def test_different_idempotency_keys_are_not_merged(self):
+        manager = MiniAppJobManager(store=self.store)
+
+        async def scenario():
+            release = asyncio.Event()
+
+            async def runner():
+                await release.wait()
+                return {"message": "ok"}
+
+            first = manager.start(A, "promotion_purchase", runner, idempotency_key="req-A", request_hash=hashlib.sha256(b"req-A").hexdigest())
+            second = manager.start(A, "promotion_purchase", runner, idempotency_key="req-B", request_hash=hashlib.sha256(b"req-B").hexdigest())
+            release.set()
+            await asyncio.sleep(0.02)
+            await manager.close()
+            return first, second
+
+        first, second = asyncio.run(scenario())
+        self.assertNotEqual(first["job_id"], second["job_id"])
+        self.assertTrue(first["reused"] is False and second["reused"] is False)
+
 
 class MiniAppJobManagerPersistenceTests(Base):
     def setUp(self):
@@ -135,8 +174,8 @@ class MiniAppJobManagerPersistenceTests(Base):
             return {"message": "Готово"}
 
         async def scenario():
-            first = self.manager.start(A, "relist", slow, idempotency_key="token-1")
-            second = self.manager.start(A, "relist", slow, idempotency_key="token-1")
+            first = self.manager.start(A, "relist", slow, idempotency_key="token-1", request_hash=hashlib.sha256(b"token-1").hexdigest())
+            second = self.manager.start(A, "relist", slow, idempotency_key="token-1", request_hash=hashlib.sha256(b"token-1").hexdigest())
             self.assertEqual(first["job_id"], second["job_id"])
             self.assertTrue(second["reused"])
             await asyncio.sleep(0.3)
@@ -154,11 +193,12 @@ class MiniAppJobManagerPersistenceTests(Base):
             asyncio.run(restarted.close())
 
     def test_repeat_after_crash_is_not_started_automatically(self):
-        self.store.create("crashed", A, "relist", idempotency_key="token-9")
+        self.store.create("crashed", A, "relist", idempotency_key="token-9",
+                          request_hash=hashlib.sha256(b"token-9").hexdigest())
         self.store.interrupt_running()
         restarted = MiniAppJobManager(store=self.store)
         try:
-            result = restarted.start(A, "relist", lambda: asyncio.sleep(0), idempotency_key="token-9")
+            result = restarted.start(A, "relist", lambda: asyncio.sleep(0), idempotency_key="token-9", request_hash=hashlib.sha256(b"token-9").hexdigest())
             self.assertTrue(result["reused"])
             self.assertEqual(result["job_id"], "crashed")
             self.assertEqual(result["status"], "interrupted")

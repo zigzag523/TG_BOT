@@ -153,6 +153,24 @@ class TestCloudflareQuickTunnelStart(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(tunnel.process)
         self.assertEqual(tunnel.url, "")
 
+    async def test_stop_escalates_to_kill_and_retains_handle_on_second_timeout(self):
+        tunnel = CloudflareQuickTunnel()
+        child = mock.Mock(returncode=None)
+        child.wait = mock.AsyncMock(side_effect=[asyncio.TimeoutError, asyncio.TimeoutError, -9])
+        tunnel.process = child
+
+        with self.assertRaises(asyncio.TimeoutError):
+            await tunnel.stop()
+        self.assertIs(tunnel.process, child)
+        child.terminate.assert_called_once()
+        child.kill.assert_called_once()
+        self.assertEqual(child.wait.await_count, 2)
+
+        # The fallback keeps ownership even when both waits time out.
+        await tunnel.stop()
+        self.assertIsNone(tunnel.process)
+        self.assertEqual(child.wait.await_count, 3)
+
     async def test_start_returns_url_without_blocking_on_dns(self):
         async def probe(url, *, timeout, interval):
             raise AssertionError("start must not wait for DNS readiness")
@@ -249,6 +267,67 @@ class TestTunnelSupervisor(unittest.IsolatedAsyncioTestCase):
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+    async def test_shutdown_during_retry_cleanup_retains_child_for_fallback_stop(self):
+        from bot.miniapp.tunnel import supervise_quick_tunnel
+
+        class SlowExit:
+            def __init__(self):
+                self.returncode = None
+                self.terminate_calls = 0
+                self.terminating = asyncio.Event()
+                self.exited = asyncio.Event()
+
+            def terminate(self):
+                self.terminate_calls += 1
+                self.terminating.set()
+                # First SIGTERM is deliberately slow; simulate exit on the
+                # fallback cleanup's second signal without any wall-clock wait.
+                if self.terminate_calls == 2:
+                    self.returncode = -15
+                    self.exited.set()
+
+            async def wait(self):
+                await self.exited.wait()
+                return self.returncode
+
+        child = SlowExit()
+        tunnel = CloudflareQuickTunnel()
+        urls = []
+
+        async def start(_origin):
+            tunnel.process = child
+            tunnel.url = "https://unhealthy.trycloudflare.com"
+            return tunnel.url
+
+        async def announce(_url):
+            raise AssertionError("Unhealthy URL must not be announced")
+
+        tunnel.start = start
+        tunnel.wait_until_ready = mock.AsyncMock(return_value=False)
+        supervisor = asyncio.create_task(supervise_quick_tunnel(
+            tunnel, "http://127.0.0.1:8090", urls.append, announce,
+            retry_min=0.01, retry_max=0.02,
+        ))
+        try:
+            await asyncio.wait_for(child.terminating.wait(), 1.0)
+            supervisor.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await supervisor
+            # Mirrors main's final fallback cleanup after cancelling supervisor.
+            self.assertIs(tunnel.process, child)
+            await asyncio.wait_for(tunnel.stop(), 1.0)
+            self.assertEqual(child.returncode, -15)
+            self.assertEqual(child.terminate_calls, 2)
+            self.assertIsNone(tunnel.process)
+            self.assertEqual(tunnel.url, "")
+            self.assertNotIn("https://unhealthy.trycloudflare.com", urls)
+        finally:
+            supervisor.cancel()
+            await asyncio.gather(supervisor, return_exceptions=True)
+            child.exited.set()
+            if tunnel.process is not None:
+                await tunnel.stop()
 
     async def test_retries_failed_start_and_restarts_exited_process(self):
         from bot.miniapp.tunnel import supervise_quick_tunnel

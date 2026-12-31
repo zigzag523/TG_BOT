@@ -2,7 +2,13 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js";
+import { bindInteractiveBars, renderInteractiveBars } from "../chart.js?v=146";
+import { api, beginRead, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js?v=144";
+
+import { isLowData } from "../display-prefs.js?v=1";
+
+const MAX_WALLET_PAGES = 10;
+const periods = [[7, "7 дней"], [30, "30 дней"], [90, "90 дней"], [0, "Всё время"]];
 
 export function renderWallet() {
   const available = state.bootstrap?.dashboard?.wallet_history_available === true;
@@ -20,9 +26,14 @@ export function renderWallet() {
   state.sellerTransactionsLoaded = false;
   state.sellerTransactionsStale = false;
   state.sellerTransactionsFilter = "all";
+  state.walletDays = 0;
+  state.walletCursors = new Set();
+  state.walletPartial = false;
+  state.walletAutoLoading = false;
+  state.sellerTransactionsTotal = null;
   const refresh = document.getElementById("seller-transactions-refresh");
-  refresh.addEventListener("click", () => loadSellerTransactions(false));
-  loadSellerTransactions(false);
+  refresh.addEventListener("click", () => loadWalletHistory());
+  loadWalletHistory();
 }
 
 export function walletAmount(raw) {
@@ -67,23 +78,40 @@ export function walletSummary(rows) {
     const amount = walletAmount(transaction.value);
     const fee = walletAmount(transaction.fee);
     const direction = walletDirection(transaction);
-    if (amount == null) summary.invalid += 1;
+    if (amount == null || direction === "unknown") summary.invalid += 1;
     else if (direction === "in") summary.inflow += Math.abs(amount);
     else if (direction === "out") summary.outflow += Math.abs(amount);
-    if (transaction.fee != null && String(transaction.fee).trim() !== "" && fee == null) summary.invalid += 1;
+    if (transaction.invalid_fee || (transaction.fee != null && String(transaction.fee).trim() !== "" && fee == null)) summary.invalid += 1;
     else if (fee != null) summary.fees += Math.abs(fee);
   });
   return summary;
 }
 
+export function walletPeriod(rows, days, now = new Date()) {
+  if (!days) return rows;
+  const start = new Date(now);
+  start.setDate(start.getDate() - days + 1);
+  start.setHours(0, 0, 0, 0);
+  return rows.filter(({ created_at }) => {
+    const time = Date.parse(created_at);
+    return time >= start.getTime() && time <= now.getTime();
+  });
+}
+
 export function renderWalletTransactions() {
   const box = document.getElementById("seller-transactions-content");
   if (!box) return;
-  const rows = state.sellerTransactions || [];
-  const summary = walletSummary(rows);
-  summary.invalid = state.sellerTransactionsInvalidCount;
+  const loaded = state.sellerTransactions || [];
+  const days = state.walletDays || 0;
+  const rows = walletPeriod(loaded, days);
+  const undated = loaded.filter(row => !Number.isFinite(Date.parse(row.created_at))).length;
   const filtered = rows.filter((transaction) => state.sellerTransactionsFilter === "all" ||
     walletDirection(transaction) === state.sellerTransactionsFilter);
+  const summary = walletSummary(filtered);
+  const confirmed = filtered.filter(row => row.status === "CONFIRMED");
+  const hasFees = confirmed.some(row => walletAmount(row.fee) != null);
+  const hasValue = direction => confirmed.some(row =>
+    walletDirection(row) === direction && walletAmount(row.value) != null);
   const transactionRows = filtered.map((transaction) => {
     const direction = walletDirection(transaction);
     const amount = walletAmount(transaction.value);
@@ -96,32 +124,84 @@ export function renderWalletTransactions() {
     const fee = walletAmount(transaction.fee);
     return `<article class="wallet-transaction"><div class="wallet-transaction-mark ${amountClass}" aria-hidden="true">${direction === "in" ? "↙" : direction === "out" ? "↗" : "•"}</div><div class="wallet-transaction-main"><div class="wallet-transaction-title">${esc(walletOperationLabel(transaction.operation))}</div><div class="wallet-transaction-meta"><time>${esc(timestamp(transaction.created_at))}</time>${transaction.provider ? `<span>${esc(transaction.provider)}</span>` : ""}</div><div class="wallet-transaction-badges"><span class="tag ${statusClassName}">${esc(walletStatusLabel(status))}</span>${transaction.is_suspicious ? `<span class="tag warn">Требует внимания</span>` : ""}</div>${transaction.status_description ? `<div class="wallet-transaction-description">${esc(transaction.status_description)}</div>` : ""}</div><div class="wallet-transaction-value"><strong class="${amountClass}">${amount == null ? "—" : `${sign}${money(Math.abs(amount))}`}</strong><span>Комиссия: ${fee == null ? "—" : money(Math.abs(fee))}</span></div></article>`;
   }).join("");
-  const countText = state.sellerTransactionsTotal == null
-    ? `Загружено операций: ${number(rows.length)}`
-    : `Показано ${number(rows.length)} из ${number(state.sellerTransactionsTotal)} операций`;
+  const countText = `Показано ${number(filtered.length)} · загружено ${number(loaded.length)}`;
+  const partial = state.walletPartial || state.sellerTransactionsHasNext || state.sellerTransactionsStale ||
+    state.sellerTransactionsError || (days && undated) || state.sellerTransactionsTotal > loaded.length;
+  const controls = `<div class="wallet-filters" style="grid-template-columns:repeat(4,minmax(0,1fr))" role="group" aria-label="Период">
+    ${periods.map(([value, label]) => `<button type="button" data-wallet-days="${value}" aria-pressed="${days === value}">${label}</button>`).join("")}
+    </div><div class="muted wallet-note">По дате создания, время устройства. ${days ? "Сегодня входит в период." : ""}
+    ${days && undated ? `Без даты пропущено операций: ${number(undated)}.` : ""}</div>`;
+  const coverage = state.sellerTransactionsLoaded && partial
+    ? `<div class="wallet-warning">История неполная. ${state.walletAutoLoading && !isLowData() ? "Загружаем следующие страницы автоматически…" : state.sellerTransactionsHasNext ? "Можно продолжить загрузку." : "Учтены только доступные записи."}</div>` : "";
   const loading = state.sellerTransactionsLoading && !state.sellerTransactionsLoaded;
   const errorHtml = state.sellerTransactionsError
     ? `<div class="error-panel wallet-error">${esc(state.sellerTransactionsError)}${rows.length ? " Ранее загруженные операции оставлены на экране." : ""}<button type="button" class="btn btn-quiet" id="seller-transactions-retry">Повторить</button></div>` : "";
   const warningHtml = state.sellerTransactionsStale
     ? `<div class="wallet-warning">${esc(state.sellerTransactionsWarning || "Playerok временно недоступен. Показана последняя сохранённая история.")}</div>` : "";
   const emptyHtml = loading ? `<div class="loading-inline"><div class="loader"></div><div class="muted">Загружаем историю операций…</div></div>`
-    : `<div class="empty-state"><div class="empty-icon">↔</div><strong>${state.sellerTransactionsError ? "История пока недоступна" : "Операций пока нет"}</strong><div>${state.sellerTransactionsErrorCode === "playerok_wallet_history_forbidden" ? "Playerok запрещает чтение полного журнала операций для этого аккаунта. Доступный и замороженный баланс запрашиваются отдельно и не заменяют историю." : state.sellerTransactionsError ? "Проверьте подключение Playerok и повторите загрузку." : "Когда в кошельке появятся пополнения, продажи или списания, они отобразятся здесь."}</div></div>`;
-  box.innerHTML = `${warningHtml}${errorHtml}${rows.length ? `<div class="kpi-grid wallet-summary-grid">${metric("Поступило · загружено", money(summary.inflow), "kpi-green")}${metric("Списано · загружено", money(summary.outflow), "kpi-violet")}${metric("Комиссии · загружено", money(summary.fees), "kpi-cyan")}</div><div class="wallet-list-toolbar"><span>${countText}</span><div class="wallet-filters" role="group" aria-label="Фильтр операций"><button type="button" data-wallet-filter="all" aria-pressed="${state.sellerTransactionsFilter === "all"}">Все</button><button type="button" data-wallet-filter="in" aria-pressed="${state.sellerTransactionsFilter === "in"}">Поступления</button><button type="button" data-wallet-filter="out" aria-pressed="${state.sellerTransactionsFilter === "out"}">Списания</button></div></div>${transactionRows || `<div class="empty-state wallet-filter-empty">В этой категории пока нет загруженных операций.</div>`}` : emptyHtml}${summary.invalid ? `<div class="muted wallet-note">Не удалось распознать сумму или комиссию в ${number(summary.invalid)} полях. Такие значения не включены в итоги.</div>` : ""}${state.sellerTransactionsHasNext ? `<div class="wallet-more-row"><button type="button" id="seller-transactions-more" class="btn" ${state.sellerTransactionsLoading ? "disabled" : ""}>${state.sellerTransactionsLoading ? "Загружаем…" : "Показать ещё операции"}</button></div>` : ""}<div class="muted wallet-note">В итогах только подтверждённые операции из загруженных страниц. Данные только для просмотра. Платёжные реквизиты и конфиденциальные данные не отображаются.</div>`;
+    : `<div class="empty-state"><div class="empty-icon">↔</div><strong>${state.sellerTransactionsError ? "История пока недоступна" : "Нет загруженных операций"}</strong><div>${state.sellerTransactionsErrorCode === "playerok_wallet_history_forbidden" ? "Playerok запрещает чтение полного журнала операций для этого аккаунта. Доступный и замороженный баланс запрашиваются отдельно и не заменяют историю." : state.sellerTransactionsError ? "Проверьте подключение Playerok и повторите загрузку." : "Операции отобразятся здесь, когда Playerok вернёт историю."}</div></div>`;
+  const summaryHtml = !confirmed.length ? "" : `<div class="kpi-grid wallet-summary-grid">
+    ${metric("Поступило · загружено", hasValue("in") ? money(summary.inflow) : "—", "kpi-green")}
+    ${metric("Списано · загружено", hasValue("out") ? money(summary.outflow) : "—", "kpi-violet")}
+    ${metric("Комиссии · загружено", hasFees ? money(summary.fees) : "—", "kpi-cyan")}
+  </div>`;
+  const listHtml = !loaded.length ? emptyHtml : `
+    <div class="wallet-list-toolbar"><span>${countText}</span>
+      <div class="wallet-filters" role="group" aria-label="Фильтр операций">
+        <button type="button" data-wallet-filter="all" aria-pressed="${state.sellerTransactionsFilter === "all"}">Все</button>
+        <button type="button" data-wallet-filter="in" aria-pressed="${state.sellerTransactionsFilter === "in"}">Поступления</button>
+        <button type="button" data-wallet-filter="out" aria-pressed="${state.sellerTransactionsFilter === "out"}">Списания</button>
+      </div>
+    </div>
+    ${transactionRows || `<div class="empty-state wallet-filter-empty">Среди загруженных операций нет подходящих под фильтры.</div>`}`;
+  box.innerHTML = `${controls}${warningHtml}${errorHtml}${coverage}${summaryHtml}${listHtml}
+    ${summary.invalid ? `<div class="muted wallet-note">Не распознаны сумма, направление или комиссия. Пропущено значений: ${number(summary.invalid)}. Такие значения не включены в итоги.</div>` : ""}
+    ${state.sellerTransactionsHasNext ? `<div class="wallet-more-row"><button type="button" id="seller-transactions-more" class="btn" ${state.sellerTransactionsLoading || state.walletAutoLoading ? "disabled" : ""}>${state.sellerTransactionsLoading || state.walletAutoLoading ? "Загружаем…" : "Продолжить загрузку истории"}</button></div>` : ""}
+    <div class="muted wallet-note">Итоги по подтверждённым операциям с учётом фильтров. Комиссии только по известным значениям. За один просмотр доступно до ${MAX_WALLET_PAGES} страниц. Данные только для просмотра. Платёжные реквизиты и конфиденциальные данные не отображаются.</div>`;
+  box.querySelectorAll("[data-wallet-days]").forEach(button => button.addEventListener("click", () => {
+    state.walletDays = Number(button.dataset.walletDays);
+    renderWalletTransactions();
+  }));
   box.querySelectorAll("[data-wallet-filter]").forEach((button) => button.addEventListener("click", () => {
     state.sellerTransactionsFilter = button.dataset.walletFilter || "all";
     renderWalletTransactions();
   }));
-  document.getElementById("seller-transactions-more")?.addEventListener("click", () => loadSellerTransactions(true));
+  document.getElementById("seller-transactions-more")?.addEventListener("click", () => loadWalletHistory(true));
   document.getElementById("seller-transactions-retry")?.addEventListener("click", () => {
     const append = state.sellerTransactionsFailedAppend;
-    loadSellerTransactions(append);
+    loadWalletHistory(append);
   });
+}
+
+// Progressive, bounded wallet history: no click for every individual page.
+// Keep the first page visible immediately, reuse loaded rows when changing
+// period, and stop on permission/rate failures, repeated cursors or view exit.
+export async function loadWalletHistory(append = false) {
+  const box = document.getElementById("seller-transactions-content");
+  if (!box || state.walletAutoLoading || state.sellerTransactionsLoading) return;
+  const bootstrap = state.bootstrap;
+  const mounted = () => box === document.getElementById("seller-transactions-content") &&
+    box.isConnected !== false && state.bootstrap === bootstrap;
+  state.walletAutoLoading = true;
+  try {
+    await loadSellerTransactions(append);
+    for (let n=1; n<MAX_WALLET_PAGES && !isLowData() && mounted() && state.sellerTransactionsHasNext &&
+         !state.sellerTransactionsError && !state.sellerTransactionsStale; n++) {
+      await loadSellerTransactions(true);
+    }
+  } finally {
+    if (mounted()) {
+      state.walletAutoLoading = false;
+      renderWalletTransactions();
+    }
+  }
 }
 
 export async function loadSellerTransactions(append) {
   const box = document.getElementById("seller-transactions-content");
   if (!box || state.sellerTransactionsLoading) return;
   if (append && (!state.sellerTransactionsHasNext || !state.sellerTransactionsCursor)) return;
+  const current = beginRead(box);
   const cursor = append ? state.sellerTransactionsCursor : null;
   state.sellerTransactionsLoading = true;
   state.sellerTransactionsError = "";
@@ -130,29 +210,45 @@ export async function loadSellerTransactions(append) {
   renderWalletTransactions();
   try {
     const data = await api(`/api/seller/transactions${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
-    if (box !== document.getElementById("seller-transactions-content")) return;
+    if (!current() || box !== document.getElementById("seller-transactions-content")) return;
     const incoming = Array.isArray(data.items) ? data.items : [];
-    const combined = append ? state.sellerTransactions.concat(incoming) : incoming;
-    const seen = new Set();
-    state.sellerTransactions = combined.filter((transaction, index) => {
-      const id = String(transaction.id || "").trim();
-      if (!id) return true;
-      if (seen.has(id)) return false;
+    if (!append) {
+      state.walletCursors = new Set();
+      state.walletPartial = false;
+      state.sellerTransactions = [];
+    }
+    const seen = new Set(state.sellerTransactions.map(row => String(row.id).trim()));
+    const before = seen.size;
+    for (const row of incoming) {
+      const id = String(row?.id || "").trim();
+      if (!id) { state.walletPartial = true; continue; }
+      if (seen.has(id)) continue;
       seen.add(id);
-      return true;
-    });
-    state.sellerTransactionsCursor = data.end_cursor || null;
-    state.sellerTransactionsHasNext = Boolean(data.has_next && data.end_cursor && data.end_cursor !== cursor);
-    state.sellerTransactionsTotal = data.total != null && Number.isFinite(Number(data.total)) ? Number(data.total) : null;
-    const pageInvalid = Number.isFinite(Number(data.invalid_amount_count)) ? Math.max(0, Number(data.invalid_amount_count)) : 0;
-    state.sellerTransactionsInvalidCount = append ? state.sellerTransactionsInvalidCount + pageInvalid : pageInvalid;
+      state.sellerTransactions.push(row);
+    }
+    const next = data.end_cursor;
+    const more = data.has_next === true && !data.stale && seen.size > before &&
+      typeof next === "string" && next.trim().length > 0 && next.length <= 512 &&
+      !state.walletCursors.has(next) && state.walletCursors.size < MAX_WALLET_PAGES - 1;
+    if (more) state.walletCursors.add(next);
+    state.walletPartial ||= data.incomplete === true || (data.has_next && !more) || typeof data.has_next !== "boolean" || !Array.isArray(data.items);
+    state.sellerTransactionsCursor = more ? next : null;
+    state.sellerTransactionsHasNext = more;
+    if (data.total != null && Number.isFinite(Number(data.total))) state.sellerTransactionsTotal = Number(data.total);
+    else if (!append) state.sellerTransactionsTotal = null;
     state.sellerTransactionsStale = data.stale === true;
     state.sellerTransactionsWarning = data.warning || "";
     state.sellerTransactionsErrorCode = "";
     state.sellerTransactionsLoaded = true;
   } catch (error) {
-    if (box !== document.getElementById("seller-transactions-content")) return;
+    if (!current() || box !== document.getElementById("seller-transactions-content")) return;
+    if (error.status === 429) {
+      state.sellerTransactionsHasNext = false;
+      state.sellerTransactionsFailedAppend = false;
+      state.walletPartial = true;
+    }
     if (error.status === 401 || error.status === 403) {
+      state.sellerTransactionsLoaded = false;
       state.sellerTransactions = [];
       state.sellerTransactionsHasNext = false;
       state.sellerTransactionsFailedAppend = false;
@@ -161,7 +257,7 @@ export async function loadSellerTransactions(append) {
     state.sellerTransactionsError = error.message || "Не удалось загрузить историю кошелька.";
     state.sellerTransactionsErrorCode = error.code || "";
   } finally {
-    if (box === document.getElementById("seller-transactions-content")) {
+    if (current() && box === document.getElementById("seller-transactions-content")) {
       state.sellerTransactionsLoading = false;
       renderWalletTransactions();
     }
@@ -170,44 +266,128 @@ export async function loadSellerTransactions(append) {
 
 export async function loadDealDeadlines() {
   const box = document.getElementById("deadlines-content"); if (!box) return;
+  const current = beginRead(box);
   try {
     const data = await api("/api/seller-tools/deadlines");
+    if (!current()) return;
     const rows = (data.items || []).map((item) => `<div class="metric-row"><div><strong>${esc(item.item_name || "Заказ")}</strong><div class="muted">ID ${esc(item.deal_id)} · срок ${date(item.due_at)}</div><div class="muted">${item.seconds_remaining < 0 ? "Просрочен" : `Осталось ${number(Math.ceil(item.seconds_remaining / 3600))} ч`}</div></div><span class="tag ${item.urgency === "critical" ? "bad" : item.urgency === "high" ? "warn" : "good"}">${esc(({paid: "Оплачен", confirmed: "Подтверждён", shipped: "Отправлен", delivered: "Доставлен", pending: "Ожидает"})[item.stage] || item.stage)}</span></div>`).join("");
     box.innerHTML = `<div class="kpi-grid">${metric("Оплачено и не отправлено", number(data.active_paid))}${metric("Время подтверждено", number(data.verified), "kpi-cyan")}${metric("Срочные", number(data.urgent), "kpi-violet")}${metric("Просрочено", number(data.overdue), "kpi-green")}</div>${rows || `<div class="empty-state">Нет активных оплаченных заказов с подтверждённым временем оплаты.</div>`}${data.unverified_timestamp ? `<div class="muted">У ${number(data.unverified_timestamp)} старых заказов нет подтверждённого времени оплаты; срок для них не рассчитывается.</div>` : ""}<div class="muted">${esc(data.note)}</div>`;
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function loadSalesHeatmap(period) {
   const box = document.getElementById("heatmap-content"); if (!box) return;
+  const current = beginRead(box);
   const selectedPeriod = String(period || "30");
   const periodLabel = selectedPeriod === "all" ? "всё время" : `${number(selectedPeriod)} дней`;
   try {
     const data = await api(`/api/seller-tools/heatmap?days=${encodeURIComponent(selectedPeriod)}`);
-    const maxHour = Math.max(1, ...(data.hours || []).map((row) => Number(row.sales) || 0));
-    const bars = (data.hours || []).map((row) => `<div class="chart-bar-wrap" title="${row.hour}:00 — ${number(row.sales)} продаж"><div class="chart-bar" style="height:${Math.max(3, Math.round(row.sales / maxHour * 100))}%"></div><div class="chart-label">${String(row.hour).padStart(2, "0")}</div></div>`).join("");
+    if (!current()) return;
+    if (data.available === false) { box.innerHTML = `<div class="empty-state">${esc(data.note || "Статистика недоступна.")}</div>`; return; }
+    const hours = (Array.isArray(data.hours) ? data.hours : []).filter(row =>
+      Number.isInteger(row.hour) && row.hour >= 0 && row.hour < 24 &&
+      Number.isInteger(row.sales) && row.sales >= 0).map(row => ({
+        label: String(row.hour).padStart(2, "0"), value: row.sales,
+        detail: `${String(row.hour).padStart(2, "0")}:00 · ${number(row.sales)} подтверждённых продаж`,
+      }));
+    const bars = renderInteractiveBars(hours, true);
     const weekdays = (data.weekdays || []).map((row) => `<div class="metric-row"><span class="metric-name">${esc(row.day)}</span><strong>${number(row.sales)} продаж</strong></div>`).join("");
-    box.innerHTML = `<div class="kpi-value">${number(data.sales_count)} подтверждённых продаж</div><div class="muted">Период ${periodLabel} · ${esc(data.timezone)} · локальное время продавца</div><div class="chart-bars" style="margin-top:10px">${bars}</div><div class="section-title" style="margin-top:14px">По дням недели</div>${weekdays}<div class="muted">${esc(data.note)}</div>`;
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+    box.innerHTML = `<div class="kpi-value">${number(data.sales_count)} подтверждённых продаж</div><div class="muted">Период ${periodLabel} · ${esc(data.timezone)} · локальное время продавца</div>${bars || `<div class="empty-state">Нет данных по часам.</div>`}<div class="section-title" style="margin-top:14px">По дням недели</div>${weekdays}<div class="muted">${esc(data.note)}</div>`;
+    bindInteractiveBars(box, hours);
+  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
-export async function loadSellerReviews(append) {
-  const box = document.getElementById("seller-reviews-content"); if (!box) return;
-  if (!append) { state.sellerReviews = []; state.sellerReviewsCursor = null; }
-  box.innerHTML = `<div class="muted">Загружаем отзывы Playerok…</div>`;
+// One pagination session per mounted review panel; at most 3 automatic
+// extra pages per refresh, with visible manual continuation and no replay.
+const reviewSessions = new WeakMap();
+
+export function reviewPageProgress(session, page, cursor) {
+  const unique = new Map(session.items.map(row => [row.id, row]));
+  for (const row of Array.isArray(page.items) ? page.items : []) {
+    if (row?.id && (row.status == null || row.status === "APPROVED")) unique.set(row.id,row);
+  }
+  session.items = Array.from(unique.values());
+  const next = typeof page.end_cursor === "string" && page.end_cursor ? page.end_cursor : null;
+  if (cursor) session.seen.add(cursor);
+  session.hasNext = Boolean(page.has_next && next && !session.seen.has(next));
+  session.cursor = session.hasNext ? next : null;
+  session.stalled = Boolean(page.has_next && !session.hasNext);
+  session.total = Number.isInteger(page.total) && page.total >= 0 ? page.total : session.total;
+  session.stale ||= Boolean(page.stale);
+  if (page.warning) session.warning = page.warning;
+  if (page.sync_status) session.syncStatus = page.sync_status;
+  const ratings = session.items.map(row => row.rating).filter(value =>
+    typeof value === "number" && Number.isFinite(value) && value >= 1 && value <= 5);
+  session.average = ratings.length ? Math.round(ratings.reduce((sum,value)=>sum+value,0)/ratings.length*100)/100 : null;
+}
+
+function paintSellerReviews(box, session, error = null) {
+  const rows = session.items.map(review => `<article class="chat-message"><div class="metric-row"><strong>${review.rating == null ? "Без оценки" : esc(String(review.rating)) + " / 5 ★"}</strong><span class="muted">${esc(date(review.created_at))}</span></div><div>${esc(review.text || "Отзыв без текста")}</div><div class="muted">${esc(review.item_name || "Товар не указан")} · ${esc(review.buyer_username || "Покупатель")}</div></article>`).join("");
+  const more = session.hasNext;
+  box.innerHTML = `${session.stale ? `<div class="muted">${esc(session.warning || "Показаны сохранённые отзывы; обновление API временно недоступно.")}</div>` : ""}
+    ${session.syncStatus?.synced_at ? `<div class="muted">Последняя локальная синхронизация: ${esc(timestamp(session.syncStatus.synced_at))}</div>` : ""}
+    <div class="kpi-grid">${metric("Загружено опубликованных", number(session.items.length))}${metric("Средняя оценка загруженных", session.average == null ? "—" : `${number(session.average)} / 5`)}</div>
+    ${session.total != null ? `<div class="muted">Playerok сообщает записей: ${number(session.total)}. Показываем только опубликованные отзывы.</div>` : ""}
+    ${more ? `<div class="muted">История отзывов неполная. Можно продолжить загрузку.</div>` : ""}
+    ${rows || `<div class="empty-state">${more ? "В загруженных записях нет опубликованных отзывов." : "Нет доступных опубликованных отзывов."}</div>`}
+    ${error ? `<div class="error-panel">${esc(error.message)}${isTransientHttpError(error) ? " Повторите запрос позже." : ""}</div>` : ""}
+    ${session.stalled ? '<div class="muted">Playerok не продвинул историю отзывов. Показаны доступные записи.</div>' : ""}
+    ${more ? `<button id="seller-reviews-more" class="btn btn-quiet" ${session.loading ? "disabled" : ""}>${session.loading ? "Загружаем ещё…" : "Загрузить ещё"}</button>` : ""}
+    ${error && !more ? '<button id="seller-reviews-retry" class="btn btn-quiet">Повторить загрузку</button>' : ""}`;
+  box.querySelector("#seller-reviews-more")?.addEventListener("click", () => loadSellerReviews(true));
+  box.querySelector("#seller-reviews-retry")?.addEventListener("click", () => loadSellerReviews(false));
+}
+
+export async function loadSellerReviews(append = false) {
+  const box = document.getElementById("seller-reviews-content");
+  if (!box) return;
+  let session = reviewSessions.get(box);
+  if (append && (!session || session.loading || !session.hasNext)) return;
+  session?.observer?.disconnect();
+  if (!append) {
+    session = {items:[], seen:new Set(), cursor:null, hasNext:false, total:null, average:null,
+      stale:false, stalled:false, autoRemaining:3, loading:false};
+    reviewSessions.set(box,session);
+    state.sellerReviews = []; state.sellerReviewsCursor = null; state.sellerReviewsHasNext = false;
+    box.innerHTML = '<div class="muted">Загружаем отзывы Playerok…</div>';
+  }
+  const current = beginRead(box);
+  session.loading = true;
+  if (append) paintSellerReviews(box,session);
+  let failed = null;
   try {
-    const cursor = append ? state.sellerReviewsCursor : null;
-    const data = await api(`/api/seller/reviews${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
-    if (box !== document.getElementById("seller-reviews-content")) return;
-    const unique = new Map((append ? state.sellerReviews : []).map(row => [row.id, row]));
-    for (const row of data.items || []) if (row.id) unique.set(row.id, row);
-    state.sellerReviews = Array.from(unique.values());
-    state.sellerReviewsCursor = data.end_cursor; state.sellerReviewsHasNext = Boolean(data.has_next && data.end_cursor && data.end_cursor !== cursor);
-    const rows = state.sellerReviews.map((review) => `<article class="chat-message"><div class="metric-row"><strong>${review.rating == null ? "Без оценки" : esc(String(review.rating)) + " / 5 ★"}</strong><span class="muted">${esc(date(review.created_at))}</span></div><div>${esc(review.text || "Отзыв без текста")}</div><div class="muted">${esc(review.item_name || "Товар не указан")} · ${esc(review.buyer_username || "Покупатель")}</div></article>`).join("");
-    box.innerHTML = `${data.stale ? `<div class="muted">${esc(data.warning || "Показаны сохранённые отзывы; обновление API временно недоступно.")}</div>` : ""}${data.sync_status?.synced_at ? `<div class="muted">Последняя локальная синхронизация: ${esc(timestamp(data.sync_status.synced_at))}</div>` : ""}<div class="kpi-grid">${metric("Загружено опубликованных", number(state.sellerReviews.length))}${metric("Средняя оценка страницы", data.average_rating_page == null ? "—" : `${data.average_rating_page} / 5`)}</div>${data.invalid_rating_count ? `<div class="muted">В ${number(data.invalid_rating_count)} отзывах рейтинг не распознан; они не включены в среднюю оценку.</div>` : ""}${rows || `<div class="empty-state">Отзывы пока не вернулись из Playerok.</div>`}${state.sellerReviewsHasNext ? `<button id="seller-reviews-more" class="btn btn-quiet">Загрузить ещё</button>` : ""}`;
-    document.getElementById("seller-reviews-more")?.addEventListener("click", () => loadSellerReviews(true));
-   } catch (error) {
-    box.innerHTML = `<div class="error-panel">${esc(error.message)}${isTransientHttpError(error) ? " Повторите запрос позже." : ""}</div><button id="seller-reviews-retry" class="btn btn-quiet">Повторить загрузку отзывов</button>`;
-    document.getElementById("seller-reviews-retry")?.addEventListener("click", () => loadSellerReviews(false));
+    // Preload at most one extra page on initial open. Subsequent automatic
+    // loads begin only near the continuation control, within the same budget.
+    const maximum = append || isLowData() ? 1 : 2;
+    for (let n=0; n<maximum; n++) {
+      if (n > 0) { if (!session.hasNext || isLowData()) break; session.autoRemaining--; }
+      const cursor = session.cursor;
+      const data = await api(`/api/seller/reviews${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`);
+      if (!current() || reviewSessions.get(box) !== session) return;
+      reviewPageProgress(session,data,cursor);
+      state.sellerReviews = session.items;
+      state.sellerReviewsCursor = session.cursor;
+      state.sellerReviewsHasNext = session.hasNext;
+      if (n === 0 && !append && session.hasNext) paintSellerReviews(box,session);
+    }
+  } catch (error) {
+    if (!current() || reviewSessions.get(box) !== session) return;
+    failed = error;
+  } finally {
+    session.loading = false;
+  }
+  if (!current() || reviewSessions.get(box) !== session) return;
+  paintSellerReviews(box,session,failed);
+  const more = box.querySelector("#seller-reviews-more");
+  if (!isLowData() && !failed && more && session.autoRemaining > 0 && typeof IntersectionObserver !== "undefined") {
+    session.observer = new IntersectionObserver(entries => {
+      if (isLowData() || !box.isConnected || reviewSessions.get(box) !== session) { session.observer.disconnect(); return; }
+      if (!entries.some(entry=>entry.isIntersecting) || session.loading) return;
+      session.observer.disconnect();
+      session.autoRemaining--;
+      loadSellerReviews(true);
+    },{rootMargin:"180px"});
+    session.observer.observe(more);
   }
 }
 

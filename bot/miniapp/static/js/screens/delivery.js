@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, date, esc, number, pageHeader, state, toast, view } from "../core.js";
+import { api, beginRead, date, esc, number, pageHeader, state, toast, view } from "../core.js?v=144";
 
 export function renderDelivery() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -39,10 +39,13 @@ KEY-002
 
 export async function loadDelivery() {
   const templatesBox = document.getElementById("delivery-templates");
+  if (!templatesBox) return;
+  const current = beginRead(templatesBox);
   const attentionBox = document.getElementById("delivery-attention");
   if (!templatesBox || !attentionBox) return;
   try {
     const data = await api("/api/delivery");
+    if (!current()) return;
     if (data.available === false) {
       templatesBox.textContent = "Автовыдача недоступна. Проверьте активное подключение Playerok.";
       attentionBox.textContent = "";
@@ -108,6 +111,7 @@ export async function loadDelivery() {
       attentionBox.insertAdjacentHTML("beforeend", `<p class="muted" style="margin-top:10px">Если исход выдачи неизвестен, сначала проверьте чат покупателя: сообщение могло уже уйти. Автоматический повтор заблокирован.</p>`);
     }
   } catch (error) {
+    if (!current()) return;
     templatesBox.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`;
     attentionBox.innerHTML = `<div class="muted">Данные выдачи недоступны.</div>`;
   }

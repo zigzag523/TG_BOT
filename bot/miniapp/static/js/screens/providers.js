@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { PROVIDER_DEFAULT_USD_RUB, api, bindProviderPager, esc, number, providerPage, state } from "../core.js";
+import { PROVIDER_DEFAULT_USD_RUB, api, bindProviderPager, esc, number, providerPage, state } from "../core.js?v=144";
 
 export async function loadYuPayCatalog(forceRefresh = false) {
   const box = document.getElementById("yupay-catalog-box"); if (!box) return;

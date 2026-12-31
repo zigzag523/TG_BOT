@@ -8,6 +8,11 @@ from __future__ import annotations
 MAX_PAGES, PAGE_SIZE = 5, 20
 
 
+def is_direct_chat(chat: dict, buyer_id: str, seller_id: str) -> bool:
+    users = chat.get("user_ids") or []
+    return len(users) == 2 and set(users) == {buyer_id, seller_id}
+
+
 async def resolve_chat_id(client, deal: dict, max_pages: int = MAX_PAGES) -> str | None:
     deal_id, buyer_id = str(deal.get("id") or ""), str(deal.get("buyer_id") or "")
     if not deal_id or not callable(getattr(client, "list_chats", None)):

@@ -11,15 +11,23 @@ class ScopeCustomerDeliveryMixin:
     def set_customer_delivery_item(self, item_id: str, secret_ref: str) -> dict:
         now = self._now()
         with self._db.tx() as c:
+            old = c.execute("SELECT secret_ref FROM customer_delivery_items WHERE user_id=? AND item_id=? AND connection_id IS ?",
+                            (self.user_id, str(item_id), self.connection_id)).fetchone()
             c.execute("INSERT INTO customer_delivery_items(user_id,connection_id,item_id,secret_ref,enabled,created_at,updated_at) "
                       "VALUES (?,?,?, ?,1,?,?) "
                       "ON CONFLICT(user_id, COALESCE(connection_id, 0), item_id) DO UPDATE SET "
                       "secret_ref=excluded.secret_ref,enabled=1,updated_at=excluded.updated_at",
                       (self.user_id, self.connection_id, str(item_id), str(secret_ref), now, now))
             row = c.execute("SELECT item_id,secret_ref,enabled,stock_left,stock_mode,created_at,updated_at FROM customer_delivery_items "
-                            "WHERE user_id=? AND item_id=? AND (? IS NULL OR connection_id=?)",
-                            (self.user_id, str(item_id), *self._cxp)).fetchone()
-            return dict(row)
+                            "WHERE user_id=? AND item_id=? AND connection_id IS ?",
+                            (self.user_id, str(item_id), self.connection_id)).fetchone()
+            return {**dict(row), "previous_secret_ref": old["secret_ref"] if old else None}
+
+    def customer_delivery_ref_in_use(self, secret_ref: str) -> bool:
+        with self._db.tx(write=False) as c:
+            return c.execute("SELECT 1 FROM customer_deliveries WHERE user_id=? AND secret_ref=? "
+                             "AND status NOT IN ('sent','abandoned') LIMIT 1",
+                             (self.user_id, secret_ref)).fetchone() is not None
 
     def get_customer_delivery_item(self, item_id: str) -> dict | None:
         with self._db.tx(write=False) as c:

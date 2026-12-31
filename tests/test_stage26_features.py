@@ -229,7 +229,7 @@ class TestStage26Features(Base):
             self.assertEqual(self.client.confirmed, [])
         asyncio.run(scenario())
 
-    def test_auto_confirm_requires_sent_and_opt_in_and_is_idempotent(self):
+    def test_auto_confirm_reports_manual_review_and_does_not_mutate(self):
         async def scenario():
             ctx = self.perms.authorize(A, Feature.AUTO_CONFIRM)
             service = AutoConfirm()
@@ -238,15 +238,15 @@ class TestStage26Features(Base):
             self.client.deals["deal-2"] = dict(sent)
             pending = {"id": "deal-pending", "direction": "OUT", "status": "PAID"}
             self.client.deals["deal-pending"] = dict(pending)
-            # Обычный товар уже содержит данные входа в карточке Playerok — PAID достаточно.
-            self.assertEqual(await service.handle(ctx, self.client, pending), "confirmed")
-            self.assertEqual(self.client.deals["deal-pending"]["status"], "CONFIRMED")
-            self.assertEqual(await service.handle(ctx, self.client, sent), "confirmed")
-            self.assertEqual(await service.handle(ctx, self.client, sent), "duplicate")
-            self.assertEqual(self.client.confirmed, ["deal-pending", "deal-2"])
+            self.assertEqual(await service.handle(ctx, self.client, pending), "delivery_pending")
+            self.assertEqual(self.client.deals["deal-pending"]["status"], "PAID")
+            self.assertEqual(await service.handle(ctx, self.client, sent), "needs_review")
+            self.assertEqual(await service.handle(ctx, self.client, sent), "needs_review")
+            self.assertEqual(self.client.deals["deal-2"]["status"], "SENT")
+            self.assertEqual(self.client.confirmed, [])
         asyncio.run(scenario())
 
-    def test_auto_confirm_moves_paid_to_sent_only_after_verified_delivery(self):
+    def test_auto_confirm_delivery_signal_and_persisted_marker_cannot_authorize_status_change(self):
         async def scenario():
             ctx = self.perms.authorize(A, Feature.AUTO_CONFIRM)
             await AutoConfirm().set_enabled(ctx, True)
@@ -259,14 +259,15 @@ class TestStage26Features(Base):
             self.assertEqual(await service.handle(ctx, self.client, self.client.deals["paid-delivered"]), "delivery_pending")
             self.assertEqual(self.client.deals["paid-delivered"]["status"], "PAID")
             result = await service.handle_delivered(ctx, self.client, self.client.deals["paid-delivered"])
-            self.assertEqual(result, "confirmed")
-            self.assertEqual(self.client.deals["paid-delivered"]["status"], "CONFIRMED")
-            self.assertEqual(self.client.confirmed, ["paid-delivered"])
+            self.assertEqual(result, "delivery_pending")
+            self.assertTrue(ctx.scope.claim_event("auto_confirm_delivery_verified", "paid-delivered"))
             self.assertEqual(await service.handle_delivered(ctx, self.client, self.client.deals["paid-delivered"]),
-                             "skipped")
+                             "needs_review")
+            self.assertEqual(self.client.deals["paid-delivered"]["status"], "PAID")
+            self.assertEqual(self.client.confirmed, [])
         asyncio.run(scenario())
 
-    def test_auto_confirm_recovers_sent_deals_after_missed_event_and_claim_ttl(self):
+    def test_auto_confirm_recovery_reports_only_observed_confirmed_and_preserves_claim_ttl(self):
         async def scenario():
             ctx = self.perms.authorize(A, Feature.AUTO_CONFIRM)
             service = AutoConfirm()
@@ -276,9 +277,13 @@ class TestStage26Features(Base):
             }
             ctx.scope.record_deal("recover-me", "SENT", "Demo", 100, item_id="item-1")
             recovered = await service.recover_pending(ctx, self.client)
-            self.assertEqual(recovered, ["recover-me"])
-            self.assertEqual(self.client.deals["recover-me"]["status"], "CONFIRMED")
-            self.assertEqual(self.client.confirmed, ["recover-me"])
+            self.assertEqual(recovered, [])
+            self.assertEqual(self.client.deals["recover-me"]["status"], "SENT")
+            self.assertEqual(self.client.confirmed, [])
+            # Independently observed confirmation, not a write by this module.
+            self.client.deals["recover-me"]["status"] = "CONFIRMED"
+            self.assertEqual(await service.recover_pending(ctx, self.client), ["recover-me"])
+            self.assertEqual(self.client.confirmed, [])
 
             # Completed rows leave the pending queue after ingesting the verified API state.
             from playerok.listener import ingest_deal
@@ -298,8 +303,9 @@ class TestStage26Features(Base):
             ctx.scope.claim_event("auto_confirm_external_required", "paid-without-proof")
             self.assertTrue(ctx.scope.claim_event("auto_confirm_external_required", "recover-plugin"))
             self.assertTrue(ctx.scope.claim_event("auto_confirm_delivery_verified", "recover-plugin"))
-            self.assertEqual(await service.recover_pending(ctx, self.client), ["recover-plugin"])
-            self.assertEqual(self.client.deals["recover-plugin"]["status"], "CONFIRMED")
+            self.assertEqual(await service.recover_pending(ctx, self.client), [])
+            self.assertEqual(self.client.deals["recover-plugin"]["status"], "PAID")
+            self.assertTrue(ctx.scope.has_event("auto_confirm_delivery_verified", "recover-plugin"))
 
             # Встроенная автовыдача использует запись customer_deliveries со статусом sent.
             self.client.deals["recover-customer"] = {
@@ -316,8 +322,9 @@ class TestStage26Features(Base):
                                     ctx.scope.connection_id)
             await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id, "sent",
                                     connection_id=ctx.scope.connection_id)
-            self.assertEqual(await service.recover_pending(ctx, self.client), ["recover-customer"])
-            self.assertEqual(self.client.deals["recover-customer"]["status"], "CONFIRMED")
+            self.assertEqual(await service.recover_pending(ctx, self.client), [])
+            self.assertEqual(self.client.deals["recover-customer"]["status"], "PAID")
+            self.assertEqual(self.client.confirmed, [])
 
             self.assertTrue(ctx.scope.claim_event_with_ttl("ttl-test", "deal", 300))
             self.assertFalse(ctx.scope.claim_event_with_ttl("ttl-test", "deal", 300))

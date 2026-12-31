@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, date, esc, initData, metric, money, number, pageHeader, pollJob, state, timestamp, toast, view } from "../core.js";
+import { api, beginRead, date, esc, initData, metric, money, number, pageHeader, pollJob, runAppAction, state, timestamp, toast, view } from "../core.js?v=144";
 
 export function renderOperations() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -13,15 +13,17 @@ export function renderOperations() {
   const canListingRules = features.has("excel_import_listing");
   view.innerHTML = `
     ${pageHeader("Операции магазина", "Автоматизации", "Состояние очередей, фоновых заданий и журнала операций. Здесь видно, что требуется от вас, и что бот сделает дальше.")}
-    <section class="panel section-spaced"><div class="section-head"><div><div class="section-title">Центр управления</div><div class="section-note">Очереди, фоновые задания, радар продавца и журнал событий</div></div><button id="control-refresh" class="btn btn-quiet">Обновить</button></div><div id="control-center-state" class="operation-result"><div class="loader"></div><div class="muted">Собираем локальный снимок операций…</div></div></section>
+    <details class="panel section-spaced"><summary id="control-summary">Диагностика операций</summary>
+      <button id="control-refresh" class="btn btn-quiet">Обновить</button>
+      <div id="control-center-state" class="operation-result"></div></details>
     ${canRelist ? `<section class="panel section-spaced"><div class="section-title">Массовое автоподнятие просроченных карточек</div><p class="muted">Автоподнятие здесь означает повторную публикацию только товаров со статусом «истёк», а не покупку платного продвижения. Можно выбрать до 20 карточек за запуск (для первого пробного запуска — 1); перед каждой операцией проверяется статус и доступность бесплатного тарифа. Для регулярного запуска создайте автоматизацию ниже.</p><label class="field-label">Лимит за запуск (1–20, сохранится при проверке)<input id="relist-limit" class="field" type="number" min="1" max="20" step="1" required value="${esc(state.bootstrap.dashboard.relist_limit ?? 20)}"></label><button id="relist-preview" class="btn">Проверить истёкшие</button><div id="relist-box" class="operation-result"></div></section>` : ""}
-    ${canRecreate ? `<section class="panel section-spaced"><div class="section-title">Пересоздание карточки</div><p class="muted">Копия и исходная карточка проверяются существующим сценарием подтверждения. Необратимая операция.</p><p class="muted">Playerok может отклонить одинаковую карточку. Если создание не подтверждено, проверьте оригинал и черновики в Playerok перед повтором.</p><button id="recreate-preview" class="btn">Подготовить предпросмотр</button><div id="recreate-box" class="operation-result"></div></section>` : ""}
+    ${canRecreate ? `<section class="panel section-spaced"><div class="section-title">Замена старой карточки</div><p class="muted">Сначала проверим, доступно ли безопасное копирование. Если Playerok скрыл данные для выдачи, используйте собственные исходные значения через Excel. Старая карточка не удаляется до проверки новой. Действуют правила площадки о дубликатах.</p><div class="action-row"><button id="recreate-preview" class="btn">Проверить возможность замены</button><button id="recreate-manual" class="btn btn-quiet">Замена из Excel</button></div><div id="recreate-box" class="operation-result"></div></section>` : ""}
     ${canAutomation ? `<section class="panel section-spaced"><div class="section-title">Автоматизации</div><div class="muted">Управление задачами, которые уже поддерживаются планировщиком.</div><div id="automation-list" class="operation-result"><div class="loader"></div></div>
       <div id="automation-create-area" class="automation-create"></div><div class="section-head"><div class="section-title">История сценариев</div><button id="workflow-history-refresh" class="btn btn-quiet">Обновить</button></div><div id="workflow-history" class="operation-result"><div class="loader"></div></div></section>` : `<section class="panel section-spaced"><div class="muted">Повторные автоматизации недоступны на текущем тарифе или выключены владельцем.</div></section>`}
-    ${canListingRules ? `<section class="panel section-spaced"><div class="section-title">Конструктор расписания создания товаров</div><p class="muted">Это не редактор существующей карточки. Здесь один раз задаёте шаблон имени, игру, категорию, цену и количество; бот затем создаёт новые карточки по расписанию. Выберите «Черновики», чтобы сначала проверить их вручную, или «Публиковать» — только если готовы размещать их автоматически. Для изменения уже сохранённого расписания используйте ту же метку правила.</p>
+    ${canListingRules ? `<details class="panel section-spaced"><summary class="section-title">Дополнительно · расписание новых карточек</summary><p class="muted">Не перевыставляет старые товары. Сохраняет шаблон нового товара и запускает его создание по расписанию. Подходит только если вам действительно нужны разные новые карточки и это разрешено правилами Playerok. Для проверки сначала используйте черновики. Не создавайте дубликаты.</p>
       <div class="builder-flow"><span>1 · Расписание</span><span class="builder-arrow">→</span><span>2 · Создать товары</span><span class="builder-arrow">→</span><span>3 · Черновик / публикация</span></div>
       <div id="listing-rule-list" class="operation-result"><div class="loader"></div></div>
-      <div id="listing-rule-builder" class="automation-create"></div></section>` : ""}
+      <div id="listing-rule-builder" class="automation-create"></div></details>` : ""}
     ${canEdit ? `<section class="panel section-spaced"><div class="section-title">Смены цен · защита от конфликтов</div><p class="muted">Это список запросов на изменение цены, а не дополнительная комиссия. Бот выполняет их по очереди, перед записью заново читает цену на Playerok и отменяет устаревшее изменение, если цена уже была изменена вручную. Здесь видны ожидание, результат и ошибки.</p><div id="price-queue" class="operation-result"><div class="loader"></div></div></section>` : ""}`;
 
   const controlRefresh = document.getElementById("control-refresh");
@@ -34,7 +36,10 @@ export function renderOperations() {
       document.getElementById("relist-box").textContent = "Проверьте список заново после изменения лимита.";
     });
   }
-  if (canRecreate) document.getElementById("recreate-preview").addEventListener("click", loadRecreatePreview);
+  if (canRecreate) {
+    document.getElementById("recreate-preview").addEventListener("click", loadRecreatePreview);
+    document.getElementById("recreate-manual")?.addEventListener("click", openManualRecreate);
+  }
   if (canAutomation) {
     loadAutomations(features); loadAutomationHistory();
     document.getElementById("workflow-history-refresh")?.addEventListener("click", loadAutomationHistory);
@@ -47,12 +52,15 @@ export async function loadControlCenter() {
   const box = document.getElementById("control-center-state");
   const refresh = document.getElementById("control-refresh");
   if (!box) return;
+  const current = beginRead(box);
   if (refresh) refresh.disabled = true;
   box.innerHTML = `<div class="loader"></div><div class="muted">Обновляем состояние очередей и диагностику…</div>`;
   try {
     const data = await api("/api/operations");
+    if (!current()) return;
     renderControlCenter(box, data);
   } catch (error) {
+    if (!current()) return;
     box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`;
   } finally {
     if (refresh) refresh.disabled = false;
@@ -71,9 +79,17 @@ export function renderControlCenter(box, data) {
     + Number(s.delivery_attention || 0) + Number(s.listing_attention || 0)
     + Number(s.recovery_failed || 0) + Number(s.recovery_unknown || 0)
     + Number(s.recovery_interrupted || 0);
-  const connected = String(s.connection_status || "").startsWith("🟢");
-  const health = !connected || attention > 0 || Number(s.price_failed || 0) > 0 || Number(s.task_errors || 0) > 0
-    ? "Требует внимания" : "Без известных проблем";
+  const status = String(s.connection_status || "");
+  const alert = status.startsWith("🔴") || activeIncidents.length > 0 || attention > 0
+    || Number(s.price_failed || 0) > 0 || Number(s.task_errors || 0) > 0;
+  const incomplete = data.snapshot_available === false || warnings.length || !status.startsWith("🟢");
+  const health = alert ? "Требует внимания" : incomplete ? "Данные неполные" : "Нет активных предупреждений";
+  const summary = document.getElementById("control-summary");
+  if (summary) summary.textContent = alert ? "Диагностика операций · требует внимания" : "Диагностика операций";
+  if (data.snapshot_available === false) {
+    box.innerHTML = `<div class="muted">${warnings.map(esc).join(" ")} Состояние очередей неизвестно.</div>`;
+    return;
+  }
   const severity = (value) => ({ critical: "Критично", high: "Важно", medium: "Проверить", info: "Информация" })[value] || "Проблема";
   const statusText = (value) => ({ active: "Активна", resolved: "Устранена" })[value] || value || "—";
   const resultText = (value) => ({ ok: "Выполнено", fail: "Ошибка", denied: "Доступ отклонён" })[value] || value || "—";
@@ -90,7 +106,7 @@ export function renderControlCenter(box, data) {
   const jobMarkup = jobs.slice(0, 8).map((job) => `
     <div class="metric-row"><div><div class="metric-name">${esc(job.action || "Операция")} · ${esc(String(job.job_id || "").slice(0, 8))}</div><div class="muted">${timestamp(Number(job.created_at) * 1000)}</div></div><div class="metric-value">${job.status === "running" ? "Выполняется" : job.status === "succeeded" ? "Выполнено" : job.status === "failed" ? "Ошибка" : "Не завершено"}</div></div>`).join("");
   box.innerHTML = `
-    <div class="status-chip ${health === "Без известных проблем" ? "success" : "danger"}">${esc(health)}</div>
+    <div class="status-chip ${alert ? "danger" : incomplete ? "" : "success"}">${esc(health)}</div>
     ${warnings.length ? `<div class="muted" style="margin-top:8px">${warnings.map(esc).join(" ")}</div>` : ""}
     <div class="kpi-grid" style="margin-top:12px">
       ${metric("Подключение", s.connection_status || "Не подключён")}
@@ -109,7 +125,7 @@ export function renderControlCenter(box, data) {
     <div class="metric-row"><span class="metric-name">Мониторинг конкурентов</span><span class="metric-value">${number(s.competitor_watches || 0)}</span></div>
     <div class="metric-row"><span class="metric-name">Восстановление · сбой, неизвестный исход, прервано</span><span class="metric-value">${number(s.recovery_failed || 0)} / ${number(s.recovery_unknown || 0)} / ${number(s.recovery_interrupted || 0)}</span></div>
     <div class="section-head"><div class="section-title">Радар продавца</div><div class="section-note">Активных проблем: ${number(activeIncidents.length)}</div></div>
-    ${incidentMarkup || `<div class="empty-state">Активных инцидентов не обнаружено.</div>`}
+    ${incidentMarkup || (warnings.length ? "" : `<div class="empty-state">Активных инцидентов не обнаружено.</div>`)}
     <div class="section-head"><div class="section-title">Фоновые задания</div><div class="section-note">Активно: ${number(runningJobs.length)}</div></div>
     ${jobMarkup || `<div class="empty-state">Заданий Mini App в текущем процессе нет.</div>`}
     <div class="section-head"><div class="section-title">Последние события</div><div class="section-note">Без технических деталей и секретов</div></div>
@@ -125,10 +141,13 @@ export function renderControlCenter(box, data) {
 
 export async function loadListingRules() {
   const list = document.getElementById("listing-rule-list");
+  if (!list) return;
+  const current = beginRead(list);
   const builder = document.getElementById("listing-rule-builder");
   if (!list || !builder) return;
   try {
     const data = await api("/api/listing-rules");
+    if (!current()) return;
     const rows = (data.items || []).map((rule) => `
       <div class="automation-row"><div class="automation-main"><strong>${esc(rule.key)} · ${esc(rule.name)}</strong>
         <div class="muted">${number(rule.per_run)} шт. · ${money(rule.price)} · ${rule.publish ? "Публикация" : "Черновики"}${rule.interval_minutes ? ` · каждые ${number(rule.interval_minutes)} мин` : " · один запуск"}</div>
@@ -149,7 +168,7 @@ export async function loadListingRules() {
       catch (error) { toast(error.message); button.disabled = false; }
     }));
     renderListingRuleBuilder(builder);
-  } catch (error) { list.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; list.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export function renderListingRuleBuilder(container) {
@@ -174,17 +193,19 @@ export function renderListingRuleBuilder(container) {
   const searchGames = async () => {
     const query = gameSearch.value.trim();
     if (query.length < 2) { toast("Введите минимум 2 символа названия игры."); return; }
+    const current = beginRead(gameSelect);
     catalogHint.textContent = "Загружаем игры из каталога Playerok…";
     gameSelect.innerHTML = `<option value="">Ищем игры…</option>`; gameSelect.disabled = true;
     categorySelect.innerHTML = `<option value="">Сначала выберите игру</option>`; categorySelect.disabled = true;
     obtainingSelect.innerHTML = `<option value="">Сначала выберите категорию</option>`; obtainingSelect.disabled = true;
     try {
       const data = await api(`/api/listing-catalog/games?q=${encodeURIComponent(query)}`);
+      if (!current()) return;
       const rows = data.items || [];
       gameSelect.innerHTML = `<option value="">${rows.length ? "Выберите игру" : "Игры не найдены"}</option>${rows.map((row) => `<option value="${esc(row.id)}">${esc(row.name)}</option>`).join("")}`;
       gameSelect.disabled = !rows.length;
       catalogHint.textContent = rows.length ? `Найдено игр: ${rows.length}. Выберите нужную.` : "Игры по запросу не найдены.";
-    } catch (error) {
+    } catch (error) { if (!current()) return;
       gameSelect.innerHTML = `<option value="">Не удалось выполнить поиск</option>`;
       catalogHint.textContent = error.message;
     }
@@ -192,25 +213,29 @@ export function renderListingRuleBuilder(container) {
   container.querySelector("#rule-game-search-btn").addEventListener("click", searchGames);
   gameSearch.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); searchGames(); } });
   gameSelect.addEventListener("change", async () => {
+    const current = beginRead(gameSelect);
     categorySelect.innerHTML = `<option value="">Загружаем категории…</option>`; categorySelect.disabled = true;
     obtainingSelect.innerHTML = `<option value="">Сначала выберите категорию</option>`; obtainingSelect.disabled = true;
     if (!gameSelect.value) return;
     try {
       const data = await api(`/api/listing-catalog/games/${encodeURIComponent(gameSelect.value)}/categories`);
+      if (!current()) return;
       categorySelect.innerHTML = `<option value="">Выберите категорию</option>${(data.items || []).map((row) => `<option value="${esc(row.id)}">${esc(row.label || row.name)}</option>`).join("")}`;
       categorySelect.disabled = !(data.items || []).length;
       catalogHint.textContent = (data.items || []).length ? `Категорий: ${(data.items || []).length}. Выберите категорию.` : "Для этой игры не вернулись категории.";
-    } catch (error) { categorySelect.innerHTML = `<option value="">Не удалось загрузить</option>`; catalogHint.textContent = error.message; }
+    } catch (error) { if (!current()) return; categorySelect.innerHTML = `<option value="">Не удалось загрузить</option>`; catalogHint.textContent = error.message; }
   });
   categorySelect.addEventListener("change", async () => {
+    const current = beginRead(gameSelect);
     obtainingSelect.innerHTML = `<option value="">Загружаем способы…</option>`; obtainingSelect.disabled = true;
     if (!categorySelect.value) return;
     try {
       const data = await api(`/api/listing-catalog/categories/${encodeURIComponent(categorySelect.value)}/obtaining`);
+      if (!current()) return;
       obtainingSelect.innerHTML = `<option value="">Выберите способ получения</option>${(data.items || []).map((row) => `<option value="${esc(row.id)}">${esc(row.name)}</option>`).join("")}`;
       obtainingSelect.disabled = !(data.items || []).length;
       catalogHint.textContent = (data.items || []).length ? `Способов получения: ${(data.items || []).length}. ID выбраны автоматически.` : "Для этой категории Playerok не вернул способы получения.";
-    } catch (error) { obtainingSelect.innerHTML = `<option value="">Не удалось загрузить</option>`; catalogHint.textContent = error.message; }
+    } catch (error) { if (!current()) return; obtainingSelect.innerHTML = `<option value="">Не удалось загрузить</option>`; catalogHint.textContent = error.message; }
   });
   const cadence = container.querySelector("#rule-cadence");
   const interval = container.querySelector("#rule-interval");
@@ -292,12 +317,26 @@ export async function runRelist() {
   } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
+export function openManualRecreate() {
+  runAppAction("navigate", "items");
+  const details = document.querySelector("details.studio-import");
+  const mode = document.getElementById("listing-upload-mode");
+  if (!details || !mode || !Array.from(mode.options).some(option => option.value === "recreate")) return;
+  details.open = true;
+  mode.value = "recreate";
+  mode.dispatchEvent(new Event("change", {bubbles:true}));
+  details.scrollIntoView?.({block:"start"});
+}
+
 export async function loadRecreatePreview() {
   const box = document.getElementById("recreate-box");
   if (!box) return;
+  const current = beginRead(box);
+  state.recreatePreview = "";
   box.innerHTML = `<div class="muted">Подбираем карточку и проверяем ограничения…</div>`;
   try {
     const data = await api("/api/actions/recreate/preview", { method: "POST", body: {} });
+    if (!current()) return;
     state.recreatePreview = data.can_confirm ? String(data.confirmation_token || "") : "";
     box.innerHTML = `<div class="preview-copy">${esc(data.message).replace(/\n/g, "<br>")}</div>${data.can_confirm ? `<div class="action-row"><button id="recreate-confirm" class="btn">Подтверждаю пересоздание</button><button id="recreate-cancel" class="btn btn-quiet">Отмена</button></div>` : ""}`;
     const confirm = document.getElementById("recreate-confirm");
@@ -307,7 +346,7 @@ export async function loadRecreatePreview() {
       try { const result = await api("/api/actions/recreate/cancel", { method: "POST", body: {} }); box.innerHTML = `<div class="muted">${esc(result.message)}</div>`; state.recreatePreview = ""; }
       catch (error) { toast(error.message); }
     });
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (current()) box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function runRecreate() {
@@ -458,23 +497,27 @@ export async function loadAutomations(features) {
 export async function loadAutomationHistory() {
   const box = document.getElementById("workflow-history");
   if (!box) return;
+  const current = beginRead(box);
   try {
     const data = await api("/api/automations/history");
+    if (!current()) return;
     const labels = { event_workflow_create: "Сценарий создан", event_workflow_run: "Событие обработано", event_workflow_action: "Отложенный шаг выполнен" };
     const rows = (data.items || []).map((item) => `<div class="metric-row"><div><strong class="metric-name">${esc(labels[item.operation] || item.operation)}</strong><div class="muted">${esc(date(item.created_at))}</div></div><span class="tag ${item.result === "ok" ? "good" : "warn"}">${esc(item.result || "—")}</span></div>`).join("");
     box.innerHTML = rows || `<div class="empty-state">Пока нет выполненных сценариев.</div>`;
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function loadPriceQueue() {
   const box = document.getElementById("price-queue");
   if (!box) return;
+  const current = beginRead(box);
   try {
     const data = await api("/api/price-queue");
+    if (!current()) return;
     const reasonLabels = { manual: "Ручное изменение", discount: "Скидка", competitor_recommendation: "Рекомендация конкурента", competitor_auto_reprice: "Автоснижение по конкуренту" };
     const rows = (data.items || []).map((row) => `<div class="metric-row"><div><div class="metric-name">#${number(row.id)} · ${esc(row.item_id)}</div><div class="muted">${esc(reasonLabels[row.reason] || row.reason || "Изменение цены")} · ${esc(row.status)}${row.error ? ` · ${esc(row.error)}` : ""}</div></div><div class="metric-value">${money(row.old_price)} → ${money(row.new_price)}</div></div>`).join("");
     box.innerHTML = rows || `<div class="empty-state">Очередь пока пуста.</div>`;
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function downloadFinanceCsv() {

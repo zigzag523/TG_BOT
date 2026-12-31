@@ -172,6 +172,7 @@ class AnalyticsOpsMixin:
             top_items.append({
                 "id": str(item.get("id") or "")[:128],
                 "name": str(item.get("name") or "Без названия")[:180],
+                "photo_url": item.get("photo_url"),
                 "status": str(item.get("status") or "UNKNOWN")[:40].upper(),
                 "views": views,
                 "deals": deals if deals is not None else local_sales_by_item.get(str(item.get("id") or "")),
@@ -210,20 +211,25 @@ class AnalyticsOpsMixin:
                     "waiting_count": waiting_count,
                     "waiting_total": round(waiting_total, 2),
                 }
-                all_start = "0001-01-01T00:00:00Z"
-                all_end = iso(now_utc + timedelta(seconds=1))
-                all_sales_count, all_revenue, all_missing_price = await asyncio.to_thread(
-                    sales_ctx.scope.period_summary, "success_at", all_start, all_end)
+                all_sales_count, all_revenue, all_missing_price, all_unknown_date = await asyncio.to_thread(
+                    sales_ctx.scope.all_time_sales_summary)
                 all_refunds, refund_amount, missing_refund_price, refund_unknown_date = await asyncio.to_thread(
                     sales_ctx.scope.category_summary, "refund")
                 all_cancellations, cancel_amount, missing_cancel_price, cancel_unknown_date = await asyncio.to_thread(
                     sales_ctx.scope.category_summary, "cancelled")
                 all_waiting, all_waiting_amount, all_waiting_missing = await asyncio.to_thread(
                     sales_ctx.scope.active_summary)
+                sync = stats_settings.get("sales_sync")
+                history_status = sync.get("state") if isinstance(sync, dict) else None
+                if stats_settings.get("sales_sync_cursor"):
+                    history_status = "partial"
+                settlement = await asyncio.to_thread(sales_ctx.scope.all_time_settlement_summary)
                 all_time = {
+                    "settlement": settlement,
                     "sales_count": int(all_sales_count),
                     "revenue": round(float(all_revenue), 2),
                     "missing_price": int(all_missing_price),
+                    "sales_unknown_date_count": int(all_unknown_date),
                     "refund_count": int(all_refunds),
                     "refund_amount": round(float(refund_amount), 2),
                     "refund_missing_price": int(missing_refund_price),
@@ -236,15 +242,15 @@ class AnalyticsOpsMixin:
                     "active_amount": round(float(all_waiting_amount), 2),
                     "active_missing_price": int(all_waiting_missing),
                     "source": "local_deal_history",
+                    "history_status": history_status if history_status in ("running", "partial", "done") else "unknown",
                 }
 
         profit = None
         profit_ctx = self._optional_feature_context(telegram_id, Feature.PROFIT)
         if profit_ctx is not None:
-            await asyncio.to_thread(self._apply_costs, profit_ctx)
             summary = await asyncio.to_thread(profit_ctx.scope.period_profit_summary, start_iso, end_iso)
             profit = {
-                "gross_profit": round(float(summary["gross_profit"]), 2),
+                "gross_profit": round(summary["gross_profit"], 2) if summary["gross_profit"] is not None else None,
                 "missing_cost": int(summary["missing_cost"]),
                 "costed_count": int(summary["costed_count"]),
             }
@@ -253,13 +259,16 @@ class AnalyticsOpsMixin:
                     profit_ctx.scope.period_profit_summary, "0001-01-01T00:00:00Z", iso(now_utc + timedelta(seconds=1)))
                 all_rows = await asyncio.to_thread(
                     profit_ctx.scope.period_profit_rows, "0001-01-01T00:00:00Z", iso(now_utc + timedelta(seconds=1)))
-                from modules.profit import net_summary
-                net = net_summary(all_rows, await asyncio.to_thread(profit_ctx.scope.get_settings))
+                from modules.profit import net_summary, profit_net_breakdown
+                all_settings = await asyncio.to_thread(profit_ctx.scope.get_settings)
+                net = net_summary(all_rows, all_settings)
+                breakdown = profit_net_breakdown(net, all_settings)
                 all_time.update({
-                    "gross_profit": round(float(all_summary["gross_profit"]), 2),
-                    "net_profit": round(float(net["net_profit"]), 2),
+                    "gross_profit": round(all_summary["gross_profit"], 2) if all_summary["gross_profit"] is not None else None,
+                    **breakdown,
                     "missing_cost": int(all_summary["missing_cost"]),
                     "costed_count": int(all_summary["costed_count"]),
+                    "profit_sales_count": int(all_summary["sales_count"]),
                 })
 
         # Mini App тоже собирает контрольную точку, но не чаще раза в 15 минут.
@@ -371,28 +380,26 @@ class AnalyticsOpsMixin:
         )
         profit = None
         if profit_ctx is not None:
-            await asyncio.to_thread(self._apply_costs, profit_ctx)
             summary = await asyncio.to_thread(
                 profit_ctx.scope.period_profit_summary, start_iso, end_iso
             )
-            from modules.profit import net_summary
+            from modules.profit import net_summary, profit_net_breakdown
             profit_rows = await asyncio.to_thread(
                 profit_ctx.scope.period_profit_rows, start_iso, end_iso
             )
             profit_settings = await asyncio.to_thread(profit_ctx.scope.get_settings)
             net = net_summary(profit_rows, profit_settings)
+            if sales is not None and summary["revenue"] is None:
+                sales["revenue"] = None
             profit = {
                 "sales_count": int(summary["sales_count"]),
-                "revenue": round(float(summary["revenue"]), 2),
+                "revenue": round(summary["revenue"], 2) if summary["revenue"] is not None else None,
                 "recorded_cost": round(float(summary["recorded_cost"]), 2),
-                "gross_profit": round(float(summary["gross_profit"]), 2),
+                "gross_profit": round(summary["gross_profit"], 2) if summary["gross_profit"] is not None else None,
                 "costed_count": int(summary["costed_count"]),
                 "missing_cost": int(summary["missing_cost"]),
                 "missing_price": int(summary["missing_price"]),
-                "commission": round(float(net["commission"]), 2),
-                "net_profit": round(float(net["net_profit"]), 2),
-                "net_count": int(net["net_count"]),
-                "no_commission": int(net["no_commission"]),
+                **profit_net_breakdown(net, profit_settings),
             }
         return {
             "period_days": days,
@@ -429,12 +436,13 @@ class AnalyticsOpsMixin:
                 scoped.scope.period_summary, "refund_at", start, end)
             profit = None
             if Feature.PROFIT in base.enabled_features:
-                await asyncio.to_thread(self._apply_costs, scoped)
                 summary = await asyncio.to_thread(scoped.scope.period_profit_summary, start, end)
                 profit_rows = await asyncio.to_thread(scoped.scope.period_profit_rows, start, end)
                 from modules.profit import net_summary
                 net = net_summary(profit_rows, settings)
-                profit = round(float(net.get("net_profit") or 0), 2)
+                # The portfolio shows total profit, not a partial costed subset.
+                if net["net_count"] and net["net_count"] == summary["sales_count"]:
+                    profit = round(float(net["net_profit"]), 2)
             rows.append({"connection_id": connection.id, "label": f"Аккаунт {index}", "visible": True,
                          "sales_count": int(sales_count), "revenue": round(float(revenue), 2),
                          "missing_price": int(missing), "refund_count": int(refund_count),
@@ -450,7 +458,9 @@ class AnalyticsOpsMixin:
         }
         return {"period_days": days, "start_at": start, "end_at": end, "accounts": rows,
                 "aggregate": aggregate,
-                "note": "Данные только из локальной истории сделок подключений. Отсутствующие и не синхронизированные сделки не учитываются."}
+                "note": ("Данные только из локальной истории сделок подключений. Отсутствующие и не синхронизированные сделки "
+                         "не учитываются. Итоговая прибыль доступна только при расчёте по всем продажам видимых аккаунтов; "
+                         "себестоимость при просмотре не проставляется.")}
     async def miniapp_seller_account(self, telegram_id: int) -> dict:
         """Свежий профиль собственного аккаунта и доступный баланс."""
         self._ctx(telegram_id)
@@ -535,7 +545,16 @@ class AnalyticsOpsMixin:
                     return {**cached, "stale": True, "cache_age_seconds": age, "warning": warning}
             raise
         page_data = page if isinstance(page, dict) else {}
-        items = [dict(row) for row in (page_data.get("items") or []) if isinstance(row, dict)]
+        items = []
+        seen = set()
+        for row in page_data.get("items") or []:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("id") or "").strip()
+            if key and key in seen:
+                continue
+            seen.add(key)
+            items.append(dict(row))
         # Реквизиты/props уже удалены в PlayerokClient; здесь оставляем только ленту и агрегаты страницы.
         inflow = Decimal("0")
         outflow = Decimal("0")
@@ -558,6 +577,8 @@ class AnalyticsOpsMixin:
                     amount = None
                 if amount is None or not amount.is_finite():
                     row[field] = None
+                    if field == "fee":
+                        row["invalid_fee"] = True
                     invalid_amounts += 1
                     parsed[field] = None
                 else:
@@ -573,7 +594,10 @@ class AnalyticsOpsMixin:
             if fee is not None:
                 fees += abs(fee)
         end_cursor = page_data.get("end_cursor")
-        result = {"items": items, "has_next": bool(page_data.get("has_next") and end_cursor and end_cursor != cursor),
+        can_continue = bool(page_data.get("has_next") and items and isinstance(end_cursor, str)
+                            and end_cursor.strip() and len(end_cursor) <= 512 and end_cursor != cursor)
+        result = {"items": items, "has_next": can_continue,
+                  "incomplete": bool(page_data.get("incomplete") or (page_data.get("has_next") and not can_continue)),
                   "end_cursor": end_cursor, "total": page_data.get("total"),
                   "page_summary": {"inflow": str(inflow), "outflow": str(outflow), "fees": str(fees)},
                   "invalid_amount_count": invalid_amounts, "stale": False}

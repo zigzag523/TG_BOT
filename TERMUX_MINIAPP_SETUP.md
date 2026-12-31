@@ -1,6 +1,6 @@
 # Запуск Cyber Panel Mini App на Android Termux
 
-Этот режим не требует VPS, домена или отдельной регистрации Cloudflare. Локальный aiohttp-сервер слушает `127.0.0.1:8090`, а `cloudflared` открывает к нему временный HTTPS Quick Tunnel.
+Для постоянного HTTPS-адреса настройте именованный Cloudflare Tunnel. Для тестирования без своего домена есть временный Quick Tunnel. Оба режима используют локальный сервер Mini App на `127.0.0.1:8090` по умолчанию.
 
 ## 1. Установить пакет
 
@@ -26,7 +26,46 @@ python -m pip install -r requirements.txt
 
 В `.env` должны быть заполнены обычные параметры бота, в том числе `TG_BOT_TOKEN`, `OWNER_TELEGRAM_ID` и `LICENSE_PEPPER`. Не публикуйте этот файл.
 
-`PA_MINI_APP_URL` оставьте пустым. Скрипт запуска сам включает `PA_MINI_APP_CLOUDFLARE=true` и привязывает сервер к loopback.
+### Именованный туннель с постоянным адресом
+
+В опубликованном маршруте удалённо управляемого туннеля Cloudflare укажите свой домен и сервис `http://127.0.0.1:8090`. Если меняете порт в `.env`, поменяйте его и в маршруте. Для запуска нужен `cloudflared` версии 2025.4.0 или новее. Версию показывает `cloudflared --version`.
+
+Сохраните токен этого туннеля в приватной папке Termux следующей командой. Вставьте в скрытое приглашение только токен из команды установки коннектора в панели Cloudflare.
+
+```bash
+(
+  set +x
+  set -e
+  umask 077
+  install -d -m 700 "$HOME/.cloudflared"
+  IFS= read -r -s -p 'Токен Cloudflare (ввод скрыт): ' cf_token
+  printf '\n'
+  test -n "$cf_token"
+  token_file=$(mktemp "$HOME/.cloudflared/.tg-bot-token.XXXXXX")
+  trap 'rm -f -- "$token_file"' EXIT
+  printf '%s' "$cf_token" > "$token_file"
+  unset cf_token
+  mv -fT -- "$token_file" "$HOME/.cloudflared/tg-bot.key"
+)
+```
+
+Обновите эти строки в существующем `.env`, подставив свой HTTPS-домен. Запись `~/` раскрывает лаунчер.
+
+```dotenv
+PA_MINI_APP_URL=https://app.example.com
+PA_MINI_APP_HOST=127.0.0.1
+PA_MINI_APP_PORT=8090
+PA_MINI_APP_CLOUDFLARE=false
+PA_MINI_APP_TUNNEL_TOKEN_FILE=~/.cloudflared/tg-bot.key
+```
+
+Если коннектор уже запущен вручную в другом сеансе Termux, остановите его перед первым запуском через скрипт. При завершении бота или нажатии Ctrl+C скрипт останавливает свой коннектор. Если коннектор завершается, скрипт сообщает код выхода и останавливает бота. Состояние подключения видно в панели Cloudflare. После подключения откройте `/healthz` на настроенном HTTPS-домене, затем откройте Mini App из меню бота.
+
+### Временный Quick Tunnel и внешний HTTPS-прокси
+
+Для Quick Tunnel оставьте `PA_MINI_APP_URL` и `PA_MINI_APP_TUNNEL_TOKEN_FILE` пустыми и задайте `PA_MINI_APP_CLOUDFLARE=true`. Без этой переменной лаунчер по умолчанию выбирает Quick Tunnel. Явное `false` выключает его.
+
+Если туннель или прокси уже работает отдельно, укажите только постоянный `PA_MINI_APP_URL` и нужный локальный адрес. Лаунчер запустит бота с Mini App и передаст ему этот URL.
 
 ## 3. Запуск
 

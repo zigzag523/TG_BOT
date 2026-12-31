@@ -17,7 +17,7 @@ from ..models import Connection, Deal, License, Plan, Subscription, Task, User
 
 MAX_SETTINGS_BYTES = 64 * 1024
 # Настройки, которые у каждого аккаунта Playerok свои (хранятся в settings["accounts"][<connection_id>]).
-ACCOUNT_KEYS = ("balance", "sales_sync", "sales_sync_cursor", "buyer_crm_sync_at", "stock_auto_pause",
+ACCOUNT_KEYS = ("balance", "sales_sync", "sales_sync_cursor", "sales_sync_scanned", "buyer_crm_sync_at", "stock_auto_pause",
                 "seller_review_sync_at", "seller_review_sync_error", "seller_review_sync_cursor",
                 "seller_review_sync_partial", "own_items_catalog_synced_at")
 
@@ -41,6 +41,7 @@ class UserBlockedError(LicenseError): ...
 class ConnectionLimitError(Exception): ...
 class ConnectionConflictError(Exception): ...
 class DealNotFound(Exception): ...
+class DeliveryTemplateChanged(Exception): ...  # шаблон выключен, удалён или изменён до резервирования
 class DeliveryStockEmpty(Exception): ...   # лимит выдач по шаблону исчерпан; выдача по сделке не создаётся
 
 

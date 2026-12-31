@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, esc, makeRequestId, number, pageHeader, pollJob, providerComparePrefs, state, toast, view } from "../core.js";
-import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js";
+import { api, beginRead, esc, makeRequestId, number, pageHeader, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=144";
+import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=144";
 
 export async function renderPlugins() {
   view.innerHTML = `${pageHeader("Поставщики и подключения", "Поставщики и плагины", "Внешние сервисы с отдельным подключением, защищёнными секретами и контролем платных операций.")}
@@ -15,6 +15,8 @@ export async function renderPlugins() {
     <details class="panel section-spaced provider-panel" id="provider-resellcodes"><summary>ReSellCodes REST · каталог</summary><div class="provider-panel-body"><p class="muted">Сначала выбери игру, затем регион/режим выдачи и конкретный номинал. Загружаются только выбранные подкатегории, а не весь каталог сразу. Только GET-запросы.</p><div id="resellcodes-workspace"><div class="loader"></div></div></div></details>
     <details class="panel section-spaced provider-panel" id="provider-g2bulk"><summary>G2Bulk · публичный каталог</summary><div class="provider-panel-body"><p class="muted">Два независимых каталога: прямые пополнения по играм и ваучеры/коды. У ваучеров API передаёт цену и остаток; у игровых номиналов часть полей (валюта, регион, остаток) в схеме не заявлена. Неизвестные поля не подменяются догадками.</p><div id="g2bulk-workspace"><div class="loader"></div></div></div></details>`;
   const list = document.getElementById("plugin-list"); const workspace = document.getElementById("kosell-workspace");
+  if (!list || !workspace) return;
+  const current = beginRead(list);
   const kosellPanel = document.getElementById("kosell-panel");
   let kosellWorkspaceLoaded = false;
   let kosellCanAccess = false;
@@ -33,6 +35,7 @@ export async function renderPlugins() {
     let data = { plugins: [] };
     let pluginAccessError = null;
     try { data = await api("/api/plugins"); } catch (error) { pluginAccessError = error; }
+    if (!current()) return;
     list.innerHTML = (pluginAccessError ? `<div class="muted">Каталог подключаемых сервисов доступен на ULTRA.</div>` : (data.plugins || []).map((plugin) => `<div class="metric-row"><span><strong>${esc(plugin.title)}</strong><br><span class="muted">${esc(plugin.description)}</span></span><span class="tag ${plugin.connected ? "good" : "warn"}">${plugin.connected ? "Подключён" : "Не подключён"}</span></div>`).join(""));
     const kosell = (data.plugins || []).find((plugin) => plugin.key === "kosell_rentals");
     kosellCanAccess = !pluginAccessError;
@@ -212,7 +215,7 @@ export async function renderPlugins() {
       document.getElementById("provider-compare-game")?.addEventListener("change", () => loadSupplierComparison(false));
       loadSupplierComparison(true);
     }
-  } catch (error) { list.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; workspace.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (!current()) return; list.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; workspace.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function loadKosellOfflineWorkspace() {
@@ -489,15 +492,15 @@ export function renderKosellCatalog() {
     try {
       const hours = Number(document.getElementById("kosell-rent-hours")?.value || 24);
       if (!Number.isInteger(hours) || hours < 1 || hours > 720) throw new Error("Укажите аренду от 1 до 720 часов.");
-      const quote = await api(`/api/plugins/kosell/quote?product_id=${productId}&hours=${hours}`);
       const currency = document.getElementById("kosell-currency")?.value || "RUB";
+      const preview = await api("/api/plugins/kosell/rent/preview", { method: "POST", body: { product_id: productId, hours, currency } });
       const target = document.getElementById("kosell-rentals-box");
-      target.innerHTML = `<div class="success-panel">Расчёт аренды ${hours}ч: <pre>${esc(JSON.stringify(quote, null, 2))}</pre></div><button id="kosell-rent-confirm" class="btn">Подтвердить аренду</button><div class="muted">Списание баланса KOSell произойдёт только после отдельного подтверждения.</div>`;
+      target.innerHTML = `<div class="success-panel">Расчёт аренды ${hours}ч: <pre>${esc(JSON.stringify(preview.quote ?? preview, null, 2))}</pre></div><button id="kosell-rent-confirm" class="btn">Подтвердить аренду</button><div class="muted">Списание баланса KOSell произойдёт только после отдельного подтверждения; если цена изменится, операция остановится.</div>`;
       document.getElementById("kosell-rent-confirm").addEventListener("click", async (event) => {
         const confirmButton = event.currentTarget;
         if (!confirm(`Оформить аренду на ${hours} часов в KOSell? Будет списан баланс поставщика.`)) return;
         confirmButton.disabled = true; const requestId = makeRequestId();
-        try { const job = await api("/api/plugins/kosell/rent", { method: "POST", body: { product_id: productId, hours, currency, request_id: requestId } }); await pollJob(job.job_id, target, "Аренда KOSell"); }
+        try { const job = await api("/api/plugins/kosell/rent", { method: "POST", body: { confirmation_token: preview.confirmation_token, request_id: requestId } }); await pollJob(job.job_id, target, "Аренда KOSell"); }
         catch (error) { toast(error.message); confirmButton.disabled = false; }
       });
     } catch (error) { toast(error.message); } finally { button.disabled = false; }
@@ -524,11 +527,11 @@ export async function loadKosellRentals() {
     box.querySelectorAll("[data-kosell-credentials]").forEach((button) => button.addEventListener("click", async () => { button.disabled = true; try { const result = await api(`/api/plugins/kosell/${encodeURIComponent(button.dataset.kosellCredentials)}/credentials`); box.insertAdjacentHTML("beforeend", `<section class="panel"><div class="section-title">Данные доступа (не сохраняются)</div><pre>${esc(JSON.stringify(result, null, 2))}</pre><button class="btn btn-quiet" id="clear-kosell-credentials">Скрыть данные</button></section>`); document.getElementById("clear-kosell-credentials")?.addEventListener("click", (e) => e.currentTarget.parentElement.remove()); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
     box.querySelectorAll("[data-kosell-guard]").forEach((button) => button.addEventListener("click", async () => { button.disabled = true; try { const requestId = makeRequestId(); const result = await api(`/api/plugins/kosell/${encodeURIComponent(button.dataset.kosellGuard)}/guard`, { method: "POST", body: { request_id: requestId } }); box.insertAdjacentHTML("beforeend", `<div class="success-panel">Steam Guard: <pre>${esc(JSON.stringify(result, null, 2))}</pre></div>`); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
     box.querySelectorAll("[data-kosell-rockstar]").forEach((button) => button.addEventListener("click", async () => { button.disabled = true; try { const requestId = makeRequestId(); const result = await api(`/api/plugins/kosell/${encodeURIComponent(button.dataset.kosellRockstar)}/rockstar-code`, { method: "POST", body: { request_id: requestId } }); box.insertAdjacentHTML("beforeend", `<div class="success-panel">Rockstar: <pre>${esc(JSON.stringify(result, null, 2))}</pre><button class="btn btn-quiet" data-clear-sensitive>Скрыть код</button></div>`); box.querySelector("[data-clear-sensitive]")?.addEventListener("click", (e) => e.currentTarget.parentElement.remove()); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
-    box.querySelectorAll("[data-kosell-rotate]").forEach((button) => button.addEventListener("click", async () => { if (!confirm("Запустить смену пароля аренды? Операция выполняется один раз, потом нужно смотреть статус.")) return; button.disabled = true; try { const requestId = makeRequestId(); const job = await api(`/api/plugins/kosell/${encodeURIComponent(button.dataset.kosellRotate)}/rotate-password`, { method: "POST", body: { request_id: requestId } }); await pollJob(job.job_id, box, "Смена пароля KOSell"); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
+    box.querySelectorAll("[data-kosell-rotate]").forEach((button) => button.addEventListener("click", async () => { if (!confirm("Запустить смену пароля аренды? Операция выполняется один раз, потом нужно смотреть статус.")) return; button.disabled = true; try { const requestId = makeRequestId(); const job = await api(`/api/plugins/kosell/${encodeURIComponent(button.dataset.kosellRotate)}/rotate-password`, { method: "POST", body: { request_id: requestId, confirm: true } }); await pollJob(job.job_id, box, "Смена пароля KOSell"); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
     box.querySelectorAll("[data-kosell-rotate-status]").forEach((button) => button.addEventListener("click", async () => { button.disabled = true; try { const result = await api(`/api/plugins/kosell/${encodeURIComponent(button.dataset.kosellRotateStatus)}/rotate-password/status`); box.insertAdjacentHTML("beforeend", `<div class="success-panel">Статус смены пароля: <pre>${esc(JSON.stringify(result, null, 2))}</pre></div>`); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
     box.querySelectorAll("[data-kosell-full-logout]").forEach((button) => button.addEventListener("click", async () => { if (!confirm("Сбросить все сессии аккаунта? Аренда останется активной, но текущие входы завершатся.")) return; button.disabled = true; try { const requestId = makeRequestId(); const job = await api(`/api/plugins/kosell/${encodeURIComponent(button.dataset.kosellFullLogout)}/full-logout`, { method: "POST", body: { request_id: requestId, confirm: true } }); await pollJob(job.job_id, box, "Сброс сессий KOSell"); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
     box.querySelectorAll("[data-kosell-full-logout-status]").forEach((button) => button.addEventListener("click", async () => { button.disabled = true; try { const result = await api(`/api/plugins/kosell/${encodeURIComponent(button.dataset.kosellFullLogoutStatus)}/full-logout/status`); box.insertAdjacentHTML("beforeend", `<div class="success-panel">Статус сброса сессий: <pre>${esc(JSON.stringify(result, null, 2))}</pre></div>`); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
-    box.querySelectorAll("[data-kosell-extend]").forEach((button) => button.addEventListener("click", async () => { button.disabled = true; const uid = button.dataset.kosellExtend; try { const quote = await api(`/api/plugins/kosell/${encodeURIComponent(uid)}/extend-quote?hours=1`); if (!confirm(`Продлить аренду на 1 час? ${JSON.stringify(quote)}`)) return; const requestId = makeRequestId(); const job = await api(`/api/plugins/kosell/${encodeURIComponent(uid)}/extend`, { method: "POST", body: { hours: 1, currency: document.getElementById("kosell-currency")?.value || "RUB", request_id: requestId } }); await pollJob(job.job_id, box, "Продление KOSell"); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
+    box.querySelectorAll("[data-kosell-extend]").forEach((button) => button.addEventListener("click", async () => { button.disabled = true; const uid = button.dataset.kosellExtend; try { const currency = document.getElementById("kosell-currency")?.value || "RUB"; const preview = await api(`/api/plugins/kosell/${encodeURIComponent(uid)}/extend/preview`, { method: "POST", body: { hours: 1, currency } }); if (!confirm(`Продлить аренду на 1 час? ${JSON.stringify(preview.quote ?? preview)}`)) return; const requestId = makeRequestId(); const job = await api(`/api/plugins/kosell/${encodeURIComponent(uid)}/extend`, { method: "POST", body: { confirmation_token: preview.confirmation_token, request_id: requestId } }); await pollJob(job.job_id, box, "Продление KOSell"); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
     box.querySelectorAll("[data-kosell-terminate]").forEach((button) => button.addEventListener("click", async () => { button.disabled = true; const uid = button.dataset.kosellTerminate; try { if (!confirm("Завершить аренду? Поставщик не возвращает деньги за завершение.")) return; const requestId = makeRequestId(); const job = await api(`/api/plugins/kosell/${encodeURIComponent(uid)}/terminate`, { method: "POST", body: { request_id: requestId, confirm: true } }); await pollJob(job.job_id, box, "Завершение аренды KOSell"); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
   } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
