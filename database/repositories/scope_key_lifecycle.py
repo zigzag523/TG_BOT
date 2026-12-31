@@ -22,7 +22,8 @@ class ScopeKeyLifecycleMixin:
         if ((selected is not None and (type(selected) is not int or selected != cid))
                 or (selected is None and len(rows) != 1)
                 or row is None or row["connection_status"] not in ("active","auth_failed","error")
-                or not row["playerok_account_id"] or not row["encrypted_credentials_reference"]):
+                or not row["playerok_account_id"] or row["playerok_account_id"] != row["playerok_account_id"].strip()
+                or not row["encrypted_credentials_reference"] or not row["encrypted_credentials_reference"].strip()):
             raise PermissionError("key_lifecycle_scope_changed")
         if not service_owner:
             now = self._now()

@@ -83,6 +83,25 @@ class TestKeyLifecycle(Base):
         self.now += timedelta(days=31)
         with self.assertRaises(AccessDenied): self.get(A,self.a2)
 
+    def test_malformed_previously_verified_identity_denied_without_metadata_write(self):
+        shop = self.scope(A).get_connection(self.a1)
+        for name, account, ref in (
+            ("padded_account", " account-sensitive ", shop.credentials_ref),
+            ("blank_account", " ", shop.credentials_ref),
+            ("blank_ref", shop.playerok_account_id, " "),
+        ):
+            with self.subTest(name=name):
+                with self.db.tx() as c:
+                    c.execute("UPDATE playerok_connections SET playerok_account_id=?, encrypted_credentials_reference=? WHERE id=?",
+                              (account, ref, self.a1))
+                with self.assertRaises((AccessDenied, PermissionError)):
+                    self.set(self.get(), "no_expiry")
+                with self.db.tx(write=False) as c:
+                    self.assertEqual(c.execute("SELECT count(*) FROM key_lifecycle_metadata").fetchone()[0], 0)
+                with self.db.tx() as c:
+                    c.execute("UPDATE playerok_connections SET playerok_account_id=?, encrypted_credentials_reference=? WHERE id=?",
+                              (shop.playerok_account_id, shop.credentials_ref, self.a1))
+
     def test_manual_past_date_no_auto_mutation(self):
         saved=self.set(self.get(),"date","2026-11-30")
         self.assertEqual(saved["days_remaining"],-1)
