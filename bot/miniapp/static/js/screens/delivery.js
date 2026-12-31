@@ -26,7 +26,7 @@ export function renderDelivery() {
       <section class="panel"><div id="delivery-attention"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>
       <div class="section-head"><div class="section-title">Шаблоны</div><button id="delivery-refresh" class="btn btn-quiet">Обновить</button></div>
       <section class="panel"><div id="delivery-templates"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>
-      <details class="panel studio-card-details">
+      <details class="panel studio-card-details" id="delivery-template-setup">
         <summary class="section-title">Новый шаблон выдачи</summary>
         <p class="muted">Укажите ID одного товара, * для общего шаблона на все товары или name:часть названия для правила на каждую карточку, в названии которой встречается эта часть. Например, name:аккаунт охватит все объявления со словом «аккаунт» (в том числе новые, если название совпадёт), а не одну карточку. Это широкое правило — проверьте список совпадений перед использованием. Чтобы настроить ровно один товар — используйте его ID. Содержимое хранится в защищённом хранилище секретов в зашифрованном виде и не показывается после сохранения.</p>
         <input id="delivery-item-id" class="field" maxlength="128" placeholder="ID товара, * или name:часть названия" aria-label="ID или правило товара">
@@ -53,7 +53,7 @@ KEY-002
             <option value="unknown">Срок неизвестен — удержать</option>
           </select>
         </label>
-        <input id="delivery-expiry-at" class="field" placeholder="2030-12-31T23:59:59Z" aria-label="Окончание активации в UTC">
+        <div id="delivery-expiry-date-row" hidden><label for="delivery-expiry-at">Срок активации (UTC)</label><input id="delivery-expiry-at" class="field" placeholder="2030-12-31T23:59:59Z" aria-label="Окончание активации в UTC"></div>
         <p class="muted">Выбор срока навсегда включает контроль для склада этого ID в магазине. Позиции без срока, включая старые, и просроченные останутся на сверке. Сначала выдаются ближайшие по сроку, затем бессрочные. Проверка до отправки не гарантирует активацию.</p>
         <details><summary>Проверка варианта товара и партии</summary>
           <p class="muted">Сверьте отдельно карточку и партию. Нужны точный ID и срок активации. Используйте заглавные латинские коды. Если регион или номинал неприменимы, укажите N/A (для номинала также в валюте). Неизвестные данные требуют ручной проверки.</p>
@@ -76,6 +76,7 @@ KEY-002
   document.getElementById("delivery-stock-import").addEventListener("click", importDeliveryStock);
   document.getElementById("stock-plan-read").addEventListener("click", loadStockPlan);
   document.getElementById("delivery-pool-template").addEventListener("change", resetExpiry);
+  document.getElementById("delivery-expiry-kind")?.addEventListener("change", syncExpiryField);
   loadDelivery();
 }
 
@@ -170,6 +171,10 @@ export async function loadDelivery() {
       return;
     }
     const templates = data.templates || [];
+    // A new seller should see how to get started, instead of an empty list
+    // and a closed setup disclosure. Existing sellers keep the compact view.
+    const setup = document.getElementById("delivery-template-setup");
+    if (!templates.length && setup) setup.open = true;
     document.getElementById("delivery-stock-hold").textContent = data.stock_unverified
       ? `Импорт остановлен. Без проверки: ${number(data.stock_unverified)}. Обратитесь к администратору для сверки истории.`
       : "";
@@ -263,6 +268,18 @@ function resetExpiry() {
     const field = document.getElementById(id);
     if (field) field.value = "";
   }
+  syncExpiryField();
+}
+
+// UTC is the only mode that takes a timestamp. Clearing an unused draft date
+// avoids an invisible form value preventing a valid "never"/"unknown" import.
+export function syncExpiryField() {
+  const kind = document.getElementById("delivery-expiry-kind");
+  const dateRow = document.getElementById("delivery-expiry-date-row");
+  const stamp = document.getElementById("delivery-expiry-at");
+  const show = kind?.value === "utc";
+  if (dateRow) dateRow.hidden = !show;
+  if (stamp && !show) stamp.value = "";
 }
 
 export async function importDeliveryStock() {
