@@ -12,7 +12,7 @@ class ScopeEventCalendarMixin:
         # opaque ref is only compared in SQL, never returned or decrypted.
         if self.connection_id is None or binding["connection_id"] != self.connection_id:
             raise PermissionError()
-        owner = c.execute("SELECT telegram_id FROM users WHERE id=? AND status='active'", (self.user_id,)).fetchone()
+        owner = c.execute("SELECT id AS user_id,telegram_id FROM users WHERE id=? AND status='active'", (self.user_id,)).fetchone()
         if owner is None or owner["telegram_id"] != binding["actor"] or binding["user_id"] != self.user_id:
             raise PermissionError()
         if not binding["service_owner"]:
