@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 from core.permissions import AccessDenied, PermissionService
 from database.engine import Database
 from database.models import Plan
-from database.repositories.procurement_sandbox import Balance
+from database.procurement_sandbox import Balance
 from database.repository import Repository
 from modules.procurement_sandbox.contracts import MockSupplier, Offer, Product, Result, Rule
 from playerok.listener import ListenerManager

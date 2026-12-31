@@ -8,7 +8,7 @@ import json
 from uuid import uuid4
 
 from core.deal_safety import explicit_payment_time
-from database.repositories.procurement_sandbox import SandboxStore
+from database.procurement_sandbox import SandboxStore
 from .contracts import Offer, Result, Rule, SupplierPort, eligible, identifier, money
 
 REVERSALS = frozenset({"ROLLED_BACK", "REFUNDED", "REFUND", "FAILED", "CANCELLED", "CANCELED"})

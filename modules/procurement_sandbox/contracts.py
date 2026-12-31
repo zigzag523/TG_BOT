@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from typing import Protocol, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from database.repositories.procurement_sandbox import SupplierReceipts
+    from database.procurement_sandbox import SupplierReceipts
 
 
 @dataclass(frozen=True)

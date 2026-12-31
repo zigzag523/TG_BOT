@@ -8,7 +8,7 @@ from functools import partial
 
 from core.connections import ConnectionManager
 from core.permissions import Feature, PermissionService, UserContext
-from database.repositories.procurement_sandbox import Balance, SandboxStore, SupplierReceipts
+from database.procurement_sandbox import Balance, SandboxStore, SupplierReceipts
 from modules import procurement_sandbox as flow
 from modules.procurement_sandbox.contracts import MockSupplier, Rule, SupplierPort, identifier, money
 from playerok.mock import MockPlayerokClient, MockPlayerokStore
