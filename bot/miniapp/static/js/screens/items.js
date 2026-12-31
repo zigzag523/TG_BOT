@@ -42,13 +42,30 @@ function renderCatalogObservationAge(data) {
     Последняя попытка синхронизации и текущее покрытие неизвестны.</p>`;
 }
 
+function renderRecordComparison(data, item) {
+  const row = data.record_comparison;
+  if (row?.item_id !== item.id || row.source !== "local_raw_snapshots") return "";
+  if (row.state !== "compared") return '<p class="muted">Сравнение: недостаточно двух записей с известным временем.</p>';
+  const fields = [["Цена в сохранённых записях", row.price, value =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? esc(String(value)) : null],
+    ["Статус", row.status, value => typeof value === "string" ? esc(statusName(value)) : null]];
+  return `<details class="section-spaced"><summary class="section-title">Сравнить две сохранённые записи</summary>
+    <p class="muted">${esc(timestamp(row.previous_at))} → ${esc(timestamp(row.latest_at))}. Это наблюдения, а не журнал действий, реальное время изменения или текущие данные Playerok. Валюта в этих снимках не записана.</p>
+    ${fields.map(([label, field, format]) => {
+      const old = format(field?.previous), current = format(field?.latest);
+      if (!["same", "changed"].includes(field?.state) || old === null || current === null)
+        return `<p class="muted">${label}: нет сопоставимых данных.</p>`;
+      return `<p class="muted">${label}: ${old} → ${current}${field.state === "changed" ? " · отличается" : " · совпадает"}.</p>`;
+    }).join("")}</details>`;
+}
+
 export function renderCachedSearch(data) {
   const rows = Array.isArray(data.items) ? data.items : [];
   return `<p class="muted">В кэше: ${number(data.cached_count)} · Последняя отмеченная полная синхронизация: ${data.last_full_sync_at ? esc(timestamp(data.last_full_sync_at)) : "неизвестно"}.
     Кэш может быть неполным или устаревшим даже после полной синхронизации. Учитываются активные, истёкшие, черновики и проданные; другие статусы не входят в поиск. Отсутствие результата не означает отсутствие товара на Playerok.</p>
     ${renderCatalogObservationAge(data)}
     ${data.truncated ? '<p class="muted">Первые 50 результатов. Уточните запрос.</p>' : ""}
-    ${rows.length ? rows.map(item => `<article class="crm-card"><strong>${esc(item.name)}</strong><div class="muted">${esc(item.id)} · ${esc(statusName(item.status))} · ${item.price == null ? "Цена неизвестна" : esc(money(item.price))}</div><div class="muted">Сохранено: ${esc(timestamp(item.synced_at))}</div></article>`).join("") : '<p class="muted">Нет совпадений в сохранённых данных.</p>'}`;
+    ${rows.length ? rows.map(item => `<article class="crm-card"><strong>${esc(item.name)}</strong><div class="muted">${esc(item.id)} · ${esc(statusName(item.status))} · ${item.price == null ? "Цена неизвестна" : esc(money(item.price))}</div><div class="muted">Сохранено: ${esc(timestamp(item.synced_at))}</div>${renderRecordComparison(data, item)}</article>`).join("") : '<p class="muted">Нет совпадений в сохранённых данных.</p>'}`;
 }
 
 export async function loadCachedItems() {

@@ -102,6 +102,63 @@ export async function loadSupportSnapshot(container, connection) {
   }
 }
 
+export function keyLifecycleNote(data) {
+  if (data?.mode === "no_expiry") return "По вашей отметке ключ бессрочный; Playerok это не подтверждал.";
+  if (data?.mode === "date" && Number.isInteger(data.days_remaining)) {
+    const days = data.days_remaining;
+    return days < 0 ? "Введённая дата уже прошла. Проверьте ключ в официальных настройках."
+      : days === 0 ? "Введённая дата наступает сегодня; точное время истечения неизвестно."
+      : `До введённой даты: ${number(days)} дн. Это ориентир, не проверка Playerok.`;
+  }
+  return "Срок ключа неизвестен. При желании укажите дату из официальных настроек.";
+}
+
+export async function loadKeyLifecycle(container, connection) {
+  if (!container || !Number.isSafeInteger(connection) || connection <= 0) return;
+  const read = beginRead(container);
+  const current = () => read() && state.bootstrap?.dashboard?.connections?.find(row => row.active)?.id === connection;
+  container.textContent = "Читаем локальную отметку срока…";
+  function render(data) {
+    if (!current()) return;
+    if (data.connection_id !== connection || data.actual_expiry_verified !== false
+        || !["unknown","date","no_expiry"].includes(data.mode)
+        || typeof data.generation !== "string" || !/^[a-f0-9]{64}$/.test(data.generation)
+        || !Number.isSafeInteger(data.revision)) {
+      container.textContent = "Не удалось подтвердить текущую отметку. Обновите страницу.";
+      return;
+    }
+    container.innerHTML = `<div class="muted">${esc(keyLifecycleNote(data))}</div>
+      <label>Срок действия по вашей отметке<select class="field select-field" data-key-mode>
+        <option value="unknown">Не знаю</option><option value="date">Известна дата</option><option value="no_expiry">Бессрочный</option></select></label>
+      <label>Дата из Playerok<input type="date" min="2000-01-01" max="2100-12-31" class="field" data-key-date></label>
+      <button type="button" class="btn btn-quiet" data-key-save>Сохранить отметку</button><div aria-live="polite" class="muted" data-key-status></div>
+      <p class="muted">Никаких проверок, замены или отзыва ключа. Дата вводится вручную и не доказывает действительность ключа.</p>`;
+    const mode = container.querySelector("[data-key-mode]"), dateField = container.querySelector("[data-key-date]");
+    const save=container.querySelector("[data-key-save]"), note=container.querySelector("[data-key-status]");
+    mode.value=data.mode; dateField.value=data.expiry_date || ""; dateField.disabled=data.mode!=="date";
+    mode.addEventListener("change",()=>{dateField.disabled=mode.value!=="date";});
+    save.addEventListener("click",async()=>{
+      if(!current() || save.disabled) return;
+      const value=mode.value, expiry=value==="date"?dateField.value:null;
+      if(value==="date" && !expiry){note.textContent="Укажите дату.";return;}
+      save.disabled=true;
+      try{
+        const updated=await api("/api/accounts/key-lifecycle",{method:"POST",body:{
+          connection_id:connection,generation:data.generation,revision:data.revision,mode:value,expiry_date:expiry}});
+        if(!current()) return;
+        render(updated);
+        const result=container.querySelector("[data-key-status]");
+        if(result) result.textContent="Локальная отметка сохранена.";
+      }catch(error){if(current()) note.textContent="Не удалось сохранить отметку. Обновите данные: ключ или права могли измениться.";}
+      finally{save.disabled=false;}
+    });
+  }
+  try{
+    const data=await api(`/api/accounts/key-lifecycle?connection_id=${connection}`);
+    if(current()) render(data);
+  }catch(error){if(current()) container.textContent="Не удалось проверить локальную отметку срока.";}
+}
+
 export function renderAccount() {
   const data = state.bootstrap.dashboard;
   const user = state.bootstrap.user;
@@ -123,6 +180,7 @@ export function renderAccount() {
     ${onboardingChecklist(data)}
     <div class="section-head"><div class="section-title">Подключения Playerok</div><div class="section-note">${(data.connections || []).length} шт.</div></div>
     <section class="panel">${connectionRows(data.connections, true)}</section>
+    ${data.key_lifecycle_available===true ? '<section class="panel"><details><summary class="section-title">Срок API-ключа</summary><p class="muted">Ручная отметка даты существующего ключа, без передачи или повторной авторизации.</p><button id="key-lifecycle-load" type="button" class="btn btn-quiet">Показать отметку</button><div id="key-lifecycle-content" aria-live="polite"></div></details></section>' : ""}
     <section class="panel" ${data.active_connection_status === "not_available" ? "hidden" : ""}>
       <label for="key-target">Подключение Playerok</label>
         <select id="key-target" class="field select-field">
@@ -154,6 +212,10 @@ export function renderAccount() {
   });
   bindLowDataToggle(document.getElementById("low-data-toggle"));
   bindConnectionSwitch();
+  document.getElementById("key-lifecycle-load")?.addEventListener("click",()=>{
+    const connection=state.bootstrap?.dashboard?.connections?.find(row=>row.active)?.id;
+    loadKeyLifecycle(document.getElementById("key-lifecycle-content"),connection);
+  });
   document.getElementById("support-snapshot-load")?.addEventListener("click", () => {
     const store = state.bootstrap?.dashboard?.connections?.find(row => row.active);
     loadSupportSnapshot(document.getElementById("support-snapshot-content"), store?.id);

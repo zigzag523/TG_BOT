@@ -7,6 +7,7 @@ from __future__ import annotations
 from datetime import datetime
 from datetime import timedelta
 import json
+import math
 
 from .support import (
     iso,
@@ -119,6 +120,46 @@ class ScopeCatalogMixin:
                     break
         return matches
 
+    def _catalog_record_comparison(self, c, item_id: str, as_of: datetime) -> dict:
+        """Compare two stored raw observations, never infer a marketplace event."""
+        rows = c.execute(
+            "SELECT collected_at,COUNT(*) AS n,COUNT(price) AS price_n,"
+            " MIN(price) AS price_min,MAX(price) AS price_max,"
+            " MIN(status) AS status_min,MAX(status) AS status_max"
+            " FROM item_metric_snapshots WHERE user_id=? AND connection_id=? AND item_id=?"
+            " GROUP BY collected_at ORDER BY collected_at DESC LIMIT 2",
+            (self.user_id, self.connection_id, item_id),
+        ).fetchall()
+        result = {"item_id": item_id, "source": "local_raw_snapshots",
+                  "state": "insufficient", "previous_at": None, "latest_at": None,
+                  "price": {"state": "unknown"}, "status": {"state": "unknown"}}
+        if len(rows) != 2:
+            return result
+        latest, previous = rows
+        newest = _valid_catalog_observation(latest["collected_at"], as_of)
+        oldest = _valid_catalog_observation(previous["collected_at"], as_of)
+        if newest is None or oldest is None or oldest >= newest:
+            return result
+        result.update(state="compared", previous_at=iso(oldest), latest_at=iso(newest))
+
+        def price(row):
+            value = row["price_min"]
+            return (value if row["n"] == row["price_n"] and value == row["price_max"]
+                    and type(value) in (int, float) and math.isfinite(value) and value >= 0 else None)
+
+        def status(row):
+            value = row["status_min"]
+            known = {"APPROVED", "EXPIRED", "DRAFT", "SOLD", "PENDING_APPROVAL",
+                     "PENDING_MODERATION", "DECLINED", "BLOCKED"}
+            return value if value == row["status_max"] and value in known else None
+
+        for field, fn in (("price", price), ("status", status)):
+            old, new = fn(previous), fn(latest)
+            if old is not None and new is not None:
+                result[field] = {"state": "changed" if old != new else "same",
+                                 "previous": old, "latest": new}
+        return result
+
     def items_cache_search_snapshot(self, query: str, *, limit: int = 50,
                                     include_observations: bool = True) -> dict:
         """Bounded, read-only search of the exact store's synchronized cache."""
@@ -179,6 +220,12 @@ class ScopeCatalogMixin:
                 "FROM user_settings WHERE user_id=?",
                 (f'$.accounts."{self.connection_id}".own_items_catalog_synced_at', self.user_id),
             ).fetchone()
+            # Only a single exact ID hit, and only the owner authorization
+            # projection. No scan of histories for broad name searches.
+            exact = [row["id"] for row in rows if str(row["id"]).casefold() == needle]
+            comparison = (self._catalog_record_comparison(c, exact[0], as_of)
+                          if include_observations and len(exact) == 1
+                          else None)
         observed = json.loads(counts["observation_summary"]) if counts["observation_summary"] else {
             "recent_count": 0, "older_count": 0, "unknown_count": 0, "oldest_at": None, "newest_at": None,
         }
@@ -190,6 +237,8 @@ class ScopeCatalogMixin:
         result = {"items": items, "truncated": len(rows) > limit, "cached_count": counts["count"],
                   "newest_row_at": observed["newest_at"], "statuses": list(statuses), "limit": limit,
                   "last_full_sync_at": iso(last_full) if last_full else None}
+        if comparison is not None:
+            result["record_comparison"] = comparison
         if include_observations:
             result["catalog_observations"] = {
                 **observed, "as_of": iso(as_of), "age_window_seconds": CATALOG_OBSERVATION_WINDOW_SECONDS,
