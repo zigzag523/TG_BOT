@@ -7,7 +7,7 @@ from core.event_calendar import CALENDAR_SLOTS, calendar_entry
 
 
 class ScopeEventCalendarMixin:
-    def _calendar_binding(self, c, binding):
+    def _calendar_binding(self, c, binding, required_features=("sales_stats",)):
         # Recheck grant and exact selection inside the same transaction. The
         # opaque ref is only compared in SQL, never returned or decrypted.
         if self.connection_id is None or binding["connection_id"] != self.connection_id:
@@ -20,7 +20,7 @@ class ScopeEventCalendarMixin:
             grant = c.execute("SELECT plan,enabled_features FROM subscriptions WHERE user_id=? "
                               "AND status='active' AND starts_at<=? AND expires_at>? ORDER BY expires_at DESC LIMIT 1",
                               (self.user_id, now, now)).fetchone()
-            if grant is None or grant["plan"] != binding["plan"] or "sales_stats" not in json.loads(grant["enabled_features"]):
+            if grant is None or grant["plan"] != binding["plan"] or not set(required_features).issubset(json.loads(grant["enabled_features"])):
                 raise PermissionError()
         row = c.execute("SELECT settings_json FROM user_settings WHERE user_id=?", (self.user_id,)).fetchone()
         settings = json.loads(row["settings_json"]) if row else {}
