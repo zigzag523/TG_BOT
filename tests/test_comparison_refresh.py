@@ -109,3 +109,19 @@ class ComparisonRefresh(Base):
         manager.yupay_provider.execute.assert_awaited_once()
         offers.assert_awaited_once_with("selected", family="topups")
         manager.foxreload_category_products.assert_not_awaited()
+
+    def test_voucher_refresh_uses_connected_yupay_read_only_catalog(self):
+        shop = self.connect_test_account(OWNER, "mock-voucher-shop")
+        service = PluginOpsMixin()
+        service.perms = self.perms
+        manager = service.plugin_manager = PluginManager(self.repo, Mock())
+        scope = service._plugin_ctx(OWNER).scope
+        scope.save_plugin_connection("yupay_reseller", "b" * 32)
+        manager.yupay_catalog = AsyncMock(return_value={"brands": []})
+        manager.g2bulk_catalog = AsyncMock(return_value={"products": []})
+        result = asyncio.run(service.miniapp_refresh_prices(OWNER, {"shop": str(shop), "game": "Steam"}))
+        states = {row["provider"]: row["status"] for row in result["results"]}
+        self.assertEqual(states["YuPay"], "updated")
+        self.assertEqual(states["G2Bulk"], "updated")
+        self.assertEqual(states["FoxReload"], "unsupported")
+        manager.yupay_catalog.assert_awaited_once()

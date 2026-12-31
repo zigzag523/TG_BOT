@@ -13,9 +13,10 @@ from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 from typing import Any
 
+from core.identifiers import is_uuid
 from core.permissions import UserContext
 from modules.partner_catalogs import PROVIDERS as PARTNERS, scoped_key, snapshot
-from modules.platform_vouchers import BRANDS, brand_of, identify
+from modules.platform_vouchers import BRANDS, COUNTRY as CARD_COUNTRY, REGION as CARD_REGION, EXCLUDED as CARD_EXCLUDED, brand_of, identify
 
 MOBILE_GAMES = ("PUBG Mobile", "Mobile Legends", "Free Fire", "Roblox", "Genshin Impact")
 SUPPORTED_GAMES = MOBILE_GAMES + tuple(BRANDS)
@@ -416,7 +417,7 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
     region = normalize_region(region_text)
     if game in BRANDS:
         if not ((provider == "G2Bulk" and catalog_family == "products")
-                or (provider == "ReSellCodes" and catalog_family == "gift_cards")):
+                or (provider in ("ReSellCodes", "YuPay") and catalog_family == "gift_cards")):
             return
         card = identify(game, category_text, title, price_row, region_text, provider)
         if card is None:
@@ -732,6 +733,78 @@ def _partner_offers(candidates, diag, provider, cache, game):
                      updated_at=observed or "", expires_at=expires or "")
 
 
+def _yupay_platform_vouchers(candidates, diag, brand, selected_game, cache):
+    """Only documented fixed voucher prices in the existing v1 catalogue.
+
+    v1 does not guarantee a country field. Names alone stay reference-only;
+    never infer a precise region from the currency or account login.
+    """
+    brand_name = _first_text(brand, "name", "slug")
+    if (brand.get("category_slug") != "gift-cards" or brand_of(brand_name) != selected_game
+            or CARD_EXCLUDED.search(brand_name.upper())):
+        return
+    products = brand.get("products", [])
+    for product in products if isinstance(products, list) else []:
+        if not isinstance(product, dict):
+            continue
+        product_name = _first_text(product, "name", "slug")
+        if (CARD_EXCLUDED.search(product_name.upper().replace("-", " "))
+                or brand_of(product_name) not in (None, selected_game)
+                or product.get("required_fields")
+                or any(row.get(field) and normalize_delivery(row[field]) not in ("redeem_code", "gift_card_code")
+                       for row in (brand, product) for field in ("delivery_type", "fulfillment_type"))):
+            continue
+        diag["categories"] += 1
+        skus = product.get("skus", [])
+        if isinstance(skus, list) and skus:
+            diag["offer_categories"] += 1
+        for sku in skus if isinstance(skus, list) else []:
+            if not isinstance(sku, dict):
+                continue
+            diag["raw_offers"] += 1
+            if sku.get("kind") != "fixed":
+                diag["variable_price_skus"] += 1
+                continue
+            title = _first_text(sku, "name")
+            source = sku.get("sku_id")
+            price = sku.get("price_usd")
+            if (not is_uuid(source) or not title or not isinstance(price, str)
+                    or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,6})?", price)):
+                continue
+            fields = ("region", "region_name", "region_code", "country", "country_code")
+            region = " ".join(str(row[key]) for row in (brand, product, sku)
+                              for key in fields if isinstance(row.get(key), str) and row[key].strip())
+            countries = {CARD_COUNTRY[match] for match in CARD_REGION.findall(region.upper())}
+            names = {CARD_COUNTRY[match] for match in
+                     CARD_REGION.findall(f"{brand_name} {product_name} {title}".upper())}
+            stock = sku.get("stock")
+            row = {**sku, "price": price, "currency": "USD",
+                   "stock": stock if type(stock) is int and stock >= 0 else None}
+            before = len(candidates)
+            _candidate(candidates, diag, provider="YuPay", game_value=selected_game,
+                       title=title, price_row=row, default_currency="USD", region_text=region,
+                       delivery_value="gift_card_code", source_id=source, category_text=brand_name,
+                       catalog_id=product.get("product_id"), catalog_family="gift_cards",
+                       category_slug="gift-cards", sku_kind="fixed",
+                       delivery_evidence="Поле category_slug API", cache_loaded_at=cache.get("last_success_at"))
+            if len(candidates) == before:
+                continue
+            offer = candidates[-1]
+            offer["category"] = f"{brand_name} · {product_name}"[:160]
+            # The SKU is authoritative for denomination. A product-level amount
+            # must not contradict it, nor a country embedded in any name.
+            product_identity = identify(selected_game, brand_name, product_name, row, region, "YuPay")
+            conflict = bool(product_identity and product_identity[0]
+                            and product_identity[0]["product_key"] != offer["product_key"])
+            if re.search(r"\d", product_name) and (not product_identity or not product_identity[0]):
+                conflict = True
+            if (len(countries) != 1 or names - countries or offer["region"] not in countries
+                    or product.get("required_fields") != [] or conflict
+                    or type(stock) is not int or stock <= 0):
+                offer.update(product_key=f"opaque:YuPay:{source}", quantity="", unit="", nominal=title,
+                             region=None, preview=True)
+
+
 def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                      g2bulk_currency_override: str | None = None) -> dict[str, Any]:
     """Compare cached user-scoped catalogs; optional G2Bulk currency is an explicit UI assumption."""
@@ -934,6 +1007,9 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
     brands = payload.get("brands", [])
     for brand in brands if isinstance(brands, list) else []:
         if not isinstance(brand, dict):
+            continue
+        if selected_game in BRANDS:
+            _yupay_platform_vouchers(candidates, diag, brand, selected_game, cached)
             continue
         brand_text = " ".join(str(value) for value in (brand.get("name"), brand.get("slug")) if value)
         for product in brand.get("products", []) if isinstance(brand.get("products"), list) else []:
