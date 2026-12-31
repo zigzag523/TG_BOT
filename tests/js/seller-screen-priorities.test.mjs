@@ -28,6 +28,9 @@ test("delivery attention and template management precede rare setup; safety stay
   precedes(src,'id="delivery-templates"','id="delivery-save"');
   assert.match(src,/<summary class="section-title">Новый шаблон выдачи/);
   assert.match(src,/id="delivery-stock-hold" role="status"/);
+  precedes(src,'id="delivery-stock-hold"','id="delivery-stock-setup"');
+  assert.match(src,/<details class="panel studio-card-details section-spaced" id="delivery-stock-setup">/);
+  precedes(src,'id="delivery-stock-setup"','id="delivery-stock-import"');
   assert.match(src,/Выбор срока навсегда включает контроль/);
   assert.match(src,/window.confirm\("Удалить доступные позиции/);
 });
