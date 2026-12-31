@@ -1880,7 +1880,10 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         elif which == "pr":
             reply = await self.paid_reply_toggle(telegram_id, s.get("paid_reply_enabled") is not True)
         elif which == "ac":
-            reply = await self.auto_confirm_toggle(telegram_id, s.get("auto_confirm_enabled") is not True)
+            if ctx.scope.connection_id is None:
+                return Reply("⚠ Выберите подключённый аккаунт Playerok для изменения настройки.")
+            reply = await self.auto_confirm_toggle(telegram_id, s.get("auto_confirm_enabled") is not True,
+                                                   expected_connection_id=ctx.scope.connection_id)
         else:
             return await self.auto_hub(telegram_id)
         note = reply.text if reply.text[:1] in ("🚫", "⚠") else "✅ Готово."
@@ -3199,14 +3202,20 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             log.error("paid_reply_toggle: %s", type(error).__name__)
             return Reply(GENERIC_ERROR)
 
-    async def auto_confirm_toggle(self, telegram_id: int, enabled: bool) -> Reply:
+    async def auto_confirm_toggle(self, telegram_id: int, enabled: bool, *,
+                                  expected_connection_id: int | None = None) -> Reply:
         try:
             ctx = self.perms.authorize(telegram_id, Feature.AUTO_CONFIRM)
+            if ctx.scope.connection_id is None or (expected_connection_id is not None
+                    and ctx.scope.connection_id != expected_connection_id):
+                return Reply("⚠ Выберите нужный аккаунт Playerok и повторите изменение настройки.")
             await self.auto_confirm.set_enabled(ctx, enabled)
             qualifier = "включено" if enabled else "выключено"
             return Reply(f"✅ Автоподтверждение {qualifier}. Обычные товары с данными входа в карточке Playerok подтверждаются сразу после оплаты. Для KOSell, лицензий сервиса и одноразового склада бот ждёт подтверждённую выдачу; затем переводит PAID → SENT → CONFIRMED.")
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
+        except ValueError:
+            return Reply("⚠ Выберите проверенный подключённый аккаунт Playerok и повторите изменение настройки.")
         except Exception as error:
             log.error("auto_confirm_toggle: %s", type(error).__name__)
             return Reply(GENERIC_ERROR)
