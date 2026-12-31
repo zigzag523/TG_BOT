@@ -139,6 +139,27 @@ class TestBusinessRisks(StockFixture):
         self.scope(A).replace_connection_credentials_ref(self.cid,shop.credentials_ref," ",verified_id=shop.playerok_account_id)
         with self.assertRaises(AccessDenied): self.read()
 
+    def test_ambiguous_or_stale_selection_denies_before_financial_and_stock_reads(self):
+        # The legacy repository falls back to the first store. This risk route
+        # requires an explicit selection when multiple non-disabled stores exist.
+        for selected in (None, self.foreign, str(self.cid), True):
+            with self.subTest(selected=selected):
+                self.scope(A).update_settings({"active_connection_id":selected})
+                self.assertEqual(self.repo.active_connection_id(self.uid),self.cid)
+                with patch.object(UserScope,"sku_period_rows") as financial, \
+                        patch.object(UserScope,"business_risk_paid_pools") as stock:
+                    with self.assertRaises(AccessDenied):
+                        self.read()
+                    financial.assert_not_called()
+                    stock.assert_not_called()
+                self.assertFalse(self.service.miniapp_dashboard(A)["business_risks_available"])
+        self.scope(A).set_active_connection(self.cid)
+        self.assertEqual(self.read()["connection_id"],self.cid)
+        self.scope(A).set_connection_status(self.other,"disabled")
+        self.scope(A).update_settings({"active_connection_id":None})
+        self.assertEqual(self.read()["connection_id"],self.cid)
+        self.assertTrue(self.service.miniapp_dashboard(A)["business_risks_available"])
+
     def test_no_cost_or_inventory_query_without_grants(self):
         self.repo.set_subscription_features(self.uid,[Feature.SALES_STATS.value])
         with patch.object(UserScope,"sku_period_rows",side_effect=AssertionError("no cost read")), \

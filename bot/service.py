@@ -476,6 +476,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             "business_risks_available": bool(
                 getattr(ctx, "team_role", None) is None and active and active.status == "active"
                 and getattr(ctx.scope, "connection_id", None) == active.id
+                and ((type(settings.get("active_connection_id")) is int and settings["active_connection_id"] == active.id)
+                     or (settings.get("active_connection_id") is None and len(connections) == 1
+                         and connections[0].id == active.id))
                 and isinstance(getattr(active, "credentials_ref", None), str) and active.credentials_ref
                 and active.credentials_ref == active.credentials_ref.strip()
                 and isinstance(getattr(active, "playerok_account_id", None), str) and active.playerok_account_id
@@ -788,13 +791,21 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             if (ctx.team_role is not None or ctx.telegram_id != telegram_id
                     or ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id != connection_id):
                 raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
+            settings = ctx.scope.get_settings()
+            selected = settings.get("active_connection_id")
+            if selected is None:
+                connections = ctx.scope.list_connections()
+                if len(connections) != 1 or connections[0].id != connection_id:
+                    raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
+            elif type(selected) is not int or selected != connection_id:
+                raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
             shop = ctx.scope.get_connection(connection_id)
             if (shop is None or shop.id != connection_id or shop.user_id != ctx.user_id
                     or shop.status != "active" or not isinstance(shop.credentials_ref, str)
                     or not shop.credentials_ref.strip() or shop.credentials_ref != shop.credentials_ref.strip()
                     or not isinstance(shop.playerok_account_id, str) or not shop.playerok_account_id
                     or shop.playerok_account_id != shop.playerok_account_id.strip()
-                    or ctx.scope.get_settings().get("stats_visible", True) is False):
+                    or settings.get("stats_visible", True) is False):
                 raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
             return ctx, shop, (ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.plan, ctx.enabled_features,
                               connection_id, shop.playerok_account_id, shop.credentials_ref)
