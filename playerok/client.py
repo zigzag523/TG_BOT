@@ -32,6 +32,20 @@ DEAL_DETAIL_CACHE_SIZE = 500
 DEAL_DETAIL_CACHE_TTL = 300.0
 HISTORY_READ_BUDGET_SECONDS = 25.0
 
+# SDK 0.6.1 Chats query, minimal subset of the existing documented selection.
+# One GraphQL page rather than SDK collect() (which can fetch extra short pages).
+_CHAT_OBSERVATION_PAGE = """
+query Chats($pagination: Pagination, $filter: ChatFilter) {
+    chats(pagination: $pagination, filter: $filter) {
+        edges { node { id participants { id } unreadMessagesCounter
+                       lastMessage { createdAt } deals { id status direction } } }
+        pageInfo { hasNextPage }
+    }
+}
+"""
+_CHAT_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+_CHAT_OBSERVED_STATUSES = frozenset({"PAID","SENT","CONFIRMED","ROLLED_BACK","CANCELLED","FAILED"})
+
 
 _RECREATE_EXTRAS_QUERY = """
 query RecreateItemExtras($id: UUID) {
@@ -2246,6 +2260,81 @@ class PlayerokClient:
             raise
         except Exception as error:  # noqa: BLE001
             raise _translate(error) from None
+
+    @staticmethod
+    def _chat_observation_time(value: Any) -> str | None:
+        # Require actual explicit-offset timestamp, not a defaulted or inferred date.
+        if not isinstance(value,str) or len(value)>40 or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})",value
+        ):
+            return None
+        try:
+            parsed=datetime.fromisoformat(value.replace("Z","+00:00"))
+            return parsed.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00","Z")
+        except (ValueError,OverflowError):
+            return None
+
+    async def list_chat_observation_page(self, first: int = 20) -> dict:
+        """Exactly one minimal read, never starts recovery, marks read or sends."""
+        if type(first) is not int or not 1<=first<=24:
+            raise ClientValidationError("Некорректный размер страницы.")
+        owner=self.verified_account_id()
+        if not isinstance(owner,str) or not owner.strip() or owner!=owner.strip():
+            raise ClientAuthError("Не подтверждён аккаунт.")
+        chats_api=getattr(self._account,"chats",None)
+        graphql=getattr(self._account,"graphql",None) or getattr(chats_api,"_graphql",None)
+        execute=getattr(graphql,"execute",None)
+        if not callable(execute):
+            raise ClientTransientError("Ограниченный просмотр чатов недоступен.")
+        try:
+            data=await self._api_call(execute,_CHAT_OBSERVATION_PAGE,
+                {"pagination":{"first":first},"filter":{}},operation_name="Chats",auth=True,_max_attempts=1)
+        except ClientError:
+            raise
+        except Exception as error:
+            raise _translate(error) from None
+        if self.verified_account_id()!=owner:
+            raise ClientAuthError("Аккаунт изменился.")
+        page=data.get("chats") if isinstance(data,dict) else None
+        edges=page.get("edges") if isinstance(page,dict) else None
+        if not isinstance(edges,list) or len(edges)>first:
+            raise ClientTransientError("Некорректная страница чатов.")
+        page_info=page.get("pageInfo")
+        more=page_info.get("hasNextPage") if isinstance(page_info,dict) else None
+        if type(more) is not bool:
+            more=None
+        nodes=[edge.get("node") if isinstance(edge,dict) else None for edge in edges]
+        counts={}
+        for node in nodes:
+            chat_id=node.get("id") if isinstance(node,dict) else None
+            if isinstance(chat_id,str) and _CHAT_UUID.fullmatch(chat_id):
+                counts[chat_id]=counts.get(chat_id,0)+1
+        items=[]
+        for node in nodes:
+            if not isinstance(node,dict):
+                continue
+            chat_id=node.get("id")
+            if not isinstance(chat_id,str) or counts.get(chat_id)!=1:
+                continue
+            participants=node.get("participants")
+            if (not isinstance(participants,list) or not 1<=len(participants)<=64
+                    or not any(isinstance(p,dict) and p.get("id")==owner for p in participants)):
+                continue
+            unread=node.get("unreadMessagesCounter")
+            if type(unread) is not int or not 0<=unread<=100000:
+                unread=None
+            last=node.get("lastMessage")
+            timestamp=self._chat_observation_time(last.get("createdAt")) if isinstance(last,dict) else None
+            statuses=set()
+            deals=node.get("deals")
+            if isinstance(deals,list) and len(deals)<=100:
+                statuses={d["status"] for d in deals if isinstance(d,dict) and d.get("direction")=="OUT"
+                          and isinstance(d.get("status"),str) and d["status"] in _CHAT_OBSERVED_STATUSES}
+            # No participant IDs, deal IDs, text, credentials, or action links.
+            items.append({"id":chat_id,"unread":unread,"last_message_at":timestamp,
+                          "observed_deal_statuses":sorted(statuses)})
+        return {"items":items,"loaded_count":len(edges),"excluded_count":len(edges)-len(items),
+                "has_next":more,"coverage":"first_page_only"}
 
     async def list_chats(self, cursor: str | None = None, first: int = 20) -> dict:
         """Страница чатов через документированный PlayerokAPI 0.6.1 chats.search."""

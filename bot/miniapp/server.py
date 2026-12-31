@@ -1189,6 +1189,16 @@ def create_app(config: Config, service) -> web.Application:
         status = 403 if result.get("status") == "refused" else 202
         return web.json_response(result, status=status)
 
+    async def multi_store_inbox(request: web.Request) -> web.Response:
+        actor=identity(request)
+        if set(request.query)!={"connection_id"}:
+            raise ValueError("invalid_inbox_stores")
+        raw=request.query.getall("connection_id")
+        if not 2<=len(raw)<=3 or not all(re.fullmatch(r"[1-9][0-9]{0,18}",value) for value in raw):
+            raise ValueError("invalid_inbox_stores")
+        result=await service.miniapp_multi_store_inbox(actor.telegram_id,[int(value) for value in raw])
+        return web.json_response(result,headers={"Cache-Control":"no-store, private"})
+
     async def chats(request: web.Request) -> web.Response:
         current = identity(request)
         cursor = request.query.get("cursor")
@@ -2666,6 +2676,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/items/{item_id}/promotion-options", item_promotion_options)
     app.router.add_post("/api/items/{item_id}/promotion/preview", item_promotion_preview)
     app.router.add_post("/api/items/{item_id}/promotion/purchase", item_promotion_purchase)
+    app.router.add_get("/api/chats/store-preview", multi_store_inbox)
     app.router.add_get("/api/chats", chats)
     app.router.add_get("/api/chats/{chat_id}", chat_detail)
     app.router.add_post("/api/chats/{chat_id}/messages", chat_send)

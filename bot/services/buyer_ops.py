@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
 from bot.replies import Reply
 from core.connections import ClientAuthError, ClientError, ClientForbidden, ClientRateLimited, ClientNotSent, ClientValidationError, ConnectionNotFound
-from core.permissions import Feature
+from core.permissions import AccessDenied, Feature
 from modules.auto_replies import MAX_REPLY
 from modules.chat_resolver import is_direct_chat
 from database.repository import iso
@@ -168,6 +168,127 @@ class BuyerOpsMixin:
         # Не подписываем собственного продавца как покупателя: возвращаем только известные CRM-профили.
         return [{"id": user_id[:128], "label": buyer_labels[user_id]}
                 for user_id in user_ids[:8] if user_id in buyer_labels]
+    async def miniapp_multi_store_inbox(self, telegram_id: int, connection_ids: list[int]) -> dict:
+        """Explicit owner stores only, one bounded warm read each; no writes or recovery."""
+        if (not isinstance(connection_ids,list) or not 2<=len(connection_ids)<=3
+                or not all(type(cid) is int and 1<=cid<2**63 for cid in connection_ids)
+                or len(set(connection_ids))!=len(connection_ids)):
+            raise ValueError("invalid_inbox_stores")
+        selected=tuple(connection_ids)
+
+        def binding():
+            ctx=self.perms.authorize(telegram_id,Feature.NEW_MESSAGES,audit=False)
+            if ctx.team_role is not None or ctx.telegram_id!=telegram_id or ctx.scope.user_id!=ctx.user_id:
+                raise AccessDenied("inbox_owner_only","Обзор нескольких магазинов доступен только владельцу.")
+            shops={row.id:row for row in ctx.scope.list_connections() if row.user_id==ctx.user_id}
+            rows=[]
+            for cid in selected:
+                row=shops.get(cid)
+                if (row is None or row.status!="active"
+                        or not isinstance(row.playerok_account_id,str) or not row.playerok_account_id.strip()
+                        or row.playerok_account_id!=row.playerok_account_id.strip()
+                        or not isinstance(row.credentials_ref,str) or not row.credentials_ref.strip()
+                        or row.credentials_ref!=row.credentials_ref.strip()):
+                    raise AccessDenied("inbox_store_unverified","Выберите собственные подтверждённые магазины.")
+                rows.append(row)
+            stamp=(ctx.user_id,ctx.telegram_id,ctx.plan,ctx.enabled_features,tuple(
+                (row.id,row.playerok_account_id,row.credentials_ref) for row in rows))
+            return ctx,{row.id:row for row in rows},stamp
+
+        ctx,shops,original=await asyncio.to_thread(binding)
+        client_by_store={}
+        for cid in selected:
+            try:
+                client_by_store[cid]=self.connections.verified_cached_client(ctx.for_connection(cid),shops[cid])
+            except ConnectionNotFound:
+                client_by_store[cid]=None
+        def empty(cid, status):
+            return {"connection_id":cid,"status":status,"items":[],"loaded_count":None,
+                    "excluded_count":None,"has_next":None,"coverage":"unknown","observed_at":None}
+
+        def projection(page,cid,received_at):
+            if not isinstance(page,dict) or page.get("coverage")!="first_page_only":
+                return empty(cid,"error")
+            items=page.get("items");loaded=page.get("loaded_count");excluded=page.get("excluded_count")
+            if (not isinstance(items,list) or type(loaded) is not int or not 0<=loaded<=20
+                    or type(excluded) is not int or excluded<0 or excluded+len(items)!=loaded):
+                return empty(cid,"error")
+            seen=set();safe=[]
+            for row in items:
+                iid=row.get("id") if isinstance(row,dict) else None
+                if (not isinstance(iid,str) or not re.fullmatch(
+                    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",iid
+                ) or iid in seen):
+                    return empty(cid,"error")
+                seen.add(iid)
+                unread=row.get("unread")
+                if type(unread) is not int or not 0<=unread<=100000:
+                    unread=None
+                last=row.get("last_message_at")
+                try:
+                    parsed=datetime.strptime(last,"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                    last=last if iso(parsed)==last and last<=received_at else None
+                except (TypeError,ValueError,OverflowError):
+                    last=None
+                statuses=row.get("observed_deal_statuses")
+                allowed={"PAID","SENT","CONFIRMED","ROLLED_BACK","CANCELLED","FAILED"}
+                statuses=sorted(set(v for v in statuses if isinstance(v,str) and v in allowed)) if isinstance(statuses,list) and len(statuses)<=16 else []
+                safe.append({"id":iid,"unread":unread,"last_message_at":last,"observed_deal_statuses":statuses})
+            more=page.get("has_next")
+            return {"connection_id":cid,"status":"observed","items":safe,"loaded_count":loaded,
+                    "excluded_count":excluded,"has_next":more if type(more) is bool else None,
+                    "coverage":"first_page_only","observed_at":received_at}
+
+        async def read_one(cid):
+            client=client_by_store[cid]
+            if client is None:
+                return empty(cid,"unavailable")
+            current,rows,stamp=await asyncio.to_thread(binding)
+            if stamp!=original:
+                raise AccessDenied("inbox_scope_changed","Магазины или права изменились. Повторите запрос.")
+            try:
+                if self.connections.verified_cached_client(current.for_connection(cid),rows[cid]) is not client:
+                    raise AccessDenied("inbox_scope_changed","Подключение изменилось. Повторите запрос.")
+                async with asyncio.timeout(8):
+                    method=getattr(client,"list_chat_observation_page",None)
+                    if not callable(method):
+                        return empty(cid,"unavailable")
+                    page=await method(first=20)
+                return projection(page,cid,self.repo.now_iso())
+            except AccessDenied:
+                raise
+            except TimeoutError:
+                return empty(cid,"timeout")
+            except ClientRateLimited:
+                return empty(cid,"rate_limited")
+            except (ClientAuthError,ClientForbidden):
+                return empty(cid,"denied")
+            except (ClientError,ConnectionNotFound):
+                return empty(cid,"unavailable")
+            except Exception as error:
+                log.debug("multi_store_inbox: %s",type(error).__name__)
+                return empty(cid,"error")
+
+        # Each subrequest has its own response and fixed deadline; one store
+        # failure does not suppress other stores. Scope change invalidates all.
+        stores=await asyncio.gather(*(read_one(cid) for cid in selected),return_exceptions=True)
+        for result in stores:
+            if isinstance(result,BaseException):
+                raise result
+        final,rows,last_stamp=await asyncio.to_thread(binding)
+        if last_stamp!=original:
+            raise AccessDenied("inbox_scope_changed","Магазины или права изменились. Повторите запрос.")
+        for cid,client in client_by_store.items():
+            if client is not None:
+                try:
+                    same=self.connections.verified_cached_client(final.for_connection(cid),rows[cid]) is client
+                except ConnectionNotFound:
+                    same=False
+                if not same:
+                    raise AccessDenied("inbox_scope_changed","Подключение изменилось. Повторите запрос.")
+        return {"version":1,"selected_connection_ids":list(selected),"stores":stores,
+                "as_of":self.repo.now_iso(),"read_only":True,"coverage":"selected_first_pages_only"}
+
     async def miniapp_chats(self, telegram_id: int, cursor: str | None = None) -> dict:
         """Inbox: список чатов только текущего подключения; персональные подписи — из CRM-кэша."""
         ctx, _connection_id, client = await self._api(telegram_id, Feature.NEW_MESSAGES)
