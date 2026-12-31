@@ -550,8 +550,8 @@ def _group_reasons(offers: list[dict[str, Any]]) -> list[str]:
         if not _same_platform(offers):
             reasons.append("платформа не подтверждена у всех поставщиков")
         for row in offers:
-            if row["provider"] == PARTNERS["shop2topup"] and row.get("reason"):
-                reasons.append("SHOP2TOPUP — " + row["reason"])
+            if row["provider"] in (PARTNERS["shop2topup"], PARTNERS["gamesdrop"]) and row.get("reason"):
+                reasons.append(row["provider"] + " — " + row["reason"])
         if any(row.get("preview") and (row["provider"] != PARTNERS["shop2topup"] or not row.get("reason"))
                for row in offers):
             reasons.append("условия или время цены API не подтверждены")
@@ -794,6 +794,14 @@ def _partner_offers(candidates, diag, provider, cache, game):
                 # do not establish the same country.
                 offer.update(product_key=f"opaque:{provider}:{row['source_id']}",
                              region=None, quantity="", unit="", nominal=row["title"])
+        if provider == PARTNERS["gamesdrop"]:
+            cost_status = row.get("gamesdrop_cost_status")
+            if cost_status != "same_currency":
+                preview = True
+                offer["reason"] = {
+                    "wallet_fx": "Валюта баланса отличается: итоговое списание зависит от конвертации",
+                    "wallet_profile": "Профиль расчётов в котировке не совпадает с балансом",
+                }.get(cost_status, "Валюта и режим баланса не подтверждены; обновите каталог")
         if provider == PARTNERS["gamesdrop"] and row.get("activation_country"):
             country = row.get("activation_country")
             compatibility = row.get("country_compatibility")
@@ -1338,7 +1346,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
             continue
         standalone.append({**offer, "link_ref": ref})
     paired_sources = {(offer["provider"], offer["source_id"]) for group in groups for offer in group["offers"]}
-    unmatched: dict[str, list[dict[str, str]]] = {}
+    unmatched: dict[str, list[dict[str, Any]]] = {}
     for provider in provider_cache_keys:
         provider_rows = [row for row in selected_candidates if row["provider"] == provider]
         recognized_units = sorted({
@@ -1359,6 +1367,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                 "country_compatibility": row.get("country_compatibility"),
                                 "cache_loaded_at": row.get("cache_loaded_at"), "price": row["price"], "currency": row["currency"], "title": row["title"], "nominal": row["nominal"],
                                 **(_shop_preview(row) if provider == PARTNERS["shop2topup"] else
+                                   {"reason": row.get("reason") or "Нет подтверждённой пары или не проверены условия цены.",
+                                    "preview": bool(row.get("preview"))} if provider == PARTNERS["gamesdrop"] else
                                    {"reason": "Нет подтверждённой пары или не проверены условия цены."}),
                                 "region": row["region"], "delivery": row["delivery"]}
                                for row in unpaired[:40]]

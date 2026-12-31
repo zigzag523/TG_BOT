@@ -9,12 +9,15 @@ import sys
 import tempfile
 
 
-def prepare_env(root: Path, source: dict[str, str], port: int) -> dict[str, str]:
-    from playerok.mock_ui import MARKER
+def prepare_env(root: Path, source: dict[str, str], port: int, *,
+                reuse: Path | None = None, home: Path | None = None) -> dict[str, str]:
+    from playerok.mock_ui import MARKER, reusable_test_settings
 
+    settings = reusable_test_settings(reuse, home=home) if reuse is not None else None
     marker = root / ".tg-mock-ui"
-    marker.write_text(MARKER + "\n", encoding="ascii")
-    marker.chmod(0o600)
+    with os.fdopen(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                   "w", encoding="ascii") as stream:
+        stream.write(MARKER + "\n")
     env = {key: value for key, value in source.items()
            if not key.startswith(("PA_", "PLAYEROK_", "PLK_"))
            and key not in {"TG_BOT_TOKEN", "OWNER_TELEGRAM_ID", "LICENSE_PEPPER"}}
@@ -23,19 +26,32 @@ def prepare_env(root: Path, source: dict[str, str], port: int) -> dict[str, str]
                PA_SECRET_STORE_PATH=str(root / "secrets"), PA_BACKUP_DIR=str(root / "backups"),
                PA_MINI_APP_HOST="127.0.0.1", PA_MINI_APP_PORT=str(port),
                PA_MINI_APP_CLOUDFLARE="1", PA_MINI_APP_NOTIFICATION_LINKS="1")
+    if settings is not None:
+        seed = root / "smoke.env"
+        with os.fdopen(os.open(seed, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                       "w", encoding="ascii") as stream:
+            stream.writelines(f"{key}={value}\n" for key, value in settings.items())
+        env["PA_ISOLATED_MOCK_UI_REUSE_SETTINGS"] = "1"
     return env
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8091)
+    parser.add_argument("--reuse-test-settings", type=Path,
+                        help="reuse a previous isolated test bot token and owner; creates a fresh test DB")
     args = parser.parse_args()
     if not 1024 <= args.port <= 65535:
         parser.error("port must be 1024–65535")
     from playerok.mock_ui import ROOT_PREFIX
     root = Path(tempfile.mkdtemp(prefix=ROOT_PREFIX, dir=Path.home())).resolve()
-    env = prepare_env(root, dict(os.environ), args.port)
-    print("Только новый тестовый Telegram-бот. Не вводите токен боевого бота или ключ Playerok.")
+    try:
+        env = prepare_env(root, dict(os.environ), args.port, reuse=args.reuse_test_settings)
+    except (OSError, ValueError):
+        parser.error("Не удалось безопасно прочитать прежние настройки тестового бота.")
+    print("Только отдельный тестовый Telegram-бот. Не используйте боевой токен или ключ Playerok.")
+    if args.reuse_test_settings:
+        print("Переиспользованы настройки тестового Telegram-бота; база и секреты созданы заново.")
     print("Создана отдельная тестовая папка:", root)
     project = Path(__file__).resolve().parents[1]
     return subprocess.call([sys.executable, str(project / "main.py")], cwd=project, env=env)

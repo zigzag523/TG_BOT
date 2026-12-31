@@ -16,9 +16,10 @@ class Contracts(unittest.TestCase):
         self.price = dict(quote="a" * 64, total="2.5000", currency="USDT",
                           cancellation_policy="Final sale", expires_at="2099-01-01T00:00:00Z")
         self.created = dict(order_id=7, reference="ord-7", status="processing", wallet_debited=True)
-        self.status = dict(id=7, status="completed", wallet_debited=True, codes=["hidden"])
+        self.status = dict(id=7, reference="ord-7", status="completed", wallet_debited=True,
+                           total_label="2.5000 USDT", delivery_status="completed", can_reveal=True)
         self.bulk_code = 201
-        self.select("gtd", "topups", {"product": "p", "variant": "v"}, {"player_id": "00003"})
+        self.select("gtd", "topups", {"product": "a" * 24, "variant": "b" * 24}, {"player_id": "00003"})
 
     def select(self, provider, kind, selection, fields, qty=1):
         currency = "USD" if provider == "bulkepin" else "USDT"
@@ -36,6 +37,9 @@ class Contracts(unittest.TestCase):
         data = self.price if route == "quote" else (
             self.created if route in ("orders", "order-create") else self.status)
         if self.item.provider == "gtd":
+            data = data.copy()
+            if route == "order-status" and json.loads(req.content).get("reveal"):
+                data.setdefault("codes", [{"label": "Code", "value": "TEST-FIXTURE-NOT-REDEEMABLE"}])
             return httpx.Response(200, json={"success": True, "data": data})
         return httpx.Response(self.bulk_code if route == "orders" else 200, json=data)
 
@@ -55,8 +59,8 @@ class Contracts(unittest.TestCase):
 
     def test_gtd_pack_and_services(self):
         for kind, selection, fields in [
-            ("topups", dict(product="p", variant="v"), dict(player_id="00003")),
-            ("giftcards", dict(product="p", variant="v"), {}),
+            ("topups", dict(product="a" * 24, variant="b" * 24), dict(player_id="00003")),
+            ("giftcards", dict(product="a" * 24, variant="b" * 24), {}),
             ("steam-topup", dict(currency="USD", amount="5"), dict(steam_login="user")),
             ("steam-gifts", dict(app_id=1, sub_id=2, region="US"), dict(invite_url="https://example.invalid")),
             ("game-keys", dict(offer_id=2), {}),
@@ -78,10 +82,13 @@ class Contracts(unittest.TestCase):
                 else:
                     root += "/services/" + kind
                     body["selection"] = selection
-                self.assertEqual(self.calls[-3:], [
+                expected = [
                     ("POST", root + "/quote", body),
                     ("POST", root + "/order-create", dict(quote=q.token, confirmed=True)),
-                    ("POST", root + "/order-status", dict(order_id=7, reveal=False))])
+                    ("POST", root + "/order-status", dict(order_id=7, reveal=False))]
+                if kind in ("giftcards", "game-keys"):
+                    expected.append(("POST", root + "/order-status", dict(order_id=7, reveal=True)))
+                self.assertEqual(self.calls[-len(expected):], expected)
 
     def test_bulk_manual_only(self):
         for kind, selection, fields, qty in [
@@ -158,15 +165,86 @@ class Contracts(unittest.TestCase):
         for status, state in [("refund_pending", "pending"), ("under_review", "unknown"),
                               ("failed", "unknown"), ("cancelled", "unknown"), ("new", "unknown"),
                               ("refunded", "refunded")]:
-            self.status.update(status=status)
+            self.status.update(status=status, delivery_status="processing")
             self.assertEqual(poll(self.order, self.transport, reference="7").state, state)
         self.assertEqual(poll(self.order, self.transport, reference="8").state, "unknown")
 
     def test_partial_never_delivered(self):
         for provider in ("gtd", "bulkepin"):
-            self.select(provider, "giftcards", dict(product="p", variant="v"), {})
+            self.select(provider, "giftcards", dict(product="a" * 24, variant="b" * 24), {})
             self.status.update(partial=True)
             self.assertEqual(poll(self.order, self.transport, reference="7").state, "unknown")
+
+    def test_gtd_requires_documented_ids_and_currency(self):
+        for selection in (dict(product="p", variant="v"), dict(product="A" * 24, variant="b" * 24)):
+            with self.assertRaises(ValueError):
+                quote(replace(self.item, selection=selection), self.order, self.transport)
+        with self.assertRaises(ValueError):
+            quote(replace(self.item, currency="USD"), replace(self.order, currency="USD"), self.transport)
+        self.assertFalse(self.calls)
+
+    def test_gtd_completion_and_price_evidence(self):
+        q = quote(self.item, self.order, self.transport)
+        self.created.update(status="completed")
+        self.assertEqual(self.confirm(q).state, "pending")
+        original = self.status.copy()
+        for changes in (dict(total_label="2.5001 USDT"), dict(total_label="2.50 USD"),
+                        dict(total_label=None), dict(delivery_status=None),
+                        dict(wallet_debited=False), dict(total="2.49"), dict(reference=None)):
+            self.status = {**original, **changes}
+            self.assertEqual(poll(self.order, self.transport, reference="7", kind="topups").state, "unknown")
+        self.status = original
+        self.assertEqual(poll(self.order, self.transport, reference="7", kind="topups").state, "delivered")
+        self.assertEqual(poll(self.order, self.transport, reference="7").state, "unknown")
+
+    def test_gtd_code_receipt_not_inferred(self):
+        self.select("gtd", "giftcards", dict(product="a" * 24, variant="b" * 24), {})
+        for fields in (dict(can_reveal=False), dict(codes=[]), dict(codes=[{}]), dict(codes=["fake"])):
+            with self.subTest(fields=fields):
+                self.status = dict(id=7, reference="ord-7", status="completed", wallet_debited=True,
+                                   total_label="2.5000 USDT", delivery_status="completed", can_reveal=True)
+                self.status.update(fields)
+                self.assertEqual(poll(self.order, self.transport, reference="7", kind="giftcards").state, "unknown")
+        self.status.pop("codes")
+        result = poll(self.order, self.transport, reference="7", kind="giftcards")
+        self.assertEqual(result.state, "delivered")
+        self.assertNotIn("TEST-FIXTURE", repr(result))
+
+    def test_gtd_reveal_must_match_reference_and_price(self):
+        self.select("gtd", "giftcards", dict(product="a" * 24, variant="b" * 24), {})
+        for updates in (dict(reference="ord-8"), dict(id=8), dict(total_label="3.0000 USDT"),
+                        dict(total_label="2.4000 USDT"),
+                        dict(status="refunded", delivery_status="processing", codes=[])):
+            def changed(request):
+                result = self.handle(request)
+                if json.loads(request.content).get("reveal"):
+                    envelope = result.json()
+                    envelope["data"].update(updates)
+                    return httpx.Response(200, json=envelope)
+                return result
+            self.assertEqual(poll(self.order, httpx.MockTransport(changed), reference="7",
+                                  kind="giftcards").state, "unknown")
+
+    def test_gtd_same_decimal_receipt_is_accepted(self):
+        self.select("gtd", "giftcards", dict(product="a" * 24, variant="b" * 24), {})
+        def same_value(request):
+            result = self.handle(request)
+            if json.loads(request.content).get("reveal"):
+                envelope = result.json()
+                envelope["data"]["total_label"] = "2.50 USDT"
+                return httpx.Response(200, json=envelope)
+            return result
+        self.assertEqual(poll(self.order, httpx.MockTransport(same_value), reference="7",
+                              kind="giftcards").state, "delivered")
+
+    def test_gtd_duplicate_json_fields_are_ambiguous(self):
+        response = httpx.Response(200, content=b'{"success":true,"success":false,"data":{}}')
+        transport = httpx.MockTransport(lambda request: response)
+        self.assertEqual(poll(self.order, transport, reference="7", kind="topups").state, "unknown")
+
+    def test_gtd_refund_cannot_overrule_completed_delivery(self):
+        self.status.update(status="refunded", delivery_status="completed")
+        self.assertEqual(poll(self.order, self.transport, reference="7", kind="topups").state, "unknown")
 
     def test_lost_confirmation_never_retries(self):
         q = quote(self.item, self.order, self.transport)
@@ -197,7 +275,7 @@ class SharedPort(unittest.IsolatedAsyncioTestCase):
         for provider in ("bulkepin", "gtd"):
             mock = Contracts()
             mock.setUp()
-            mock.select(provider, "giftcards", dict(product="p", variant="v"), {})
+            mock.select(provider, "giftcards", dict(product="a" * 24, variant="b" * 24), {})
             offer = Offer(provider, "sku", product, 100, 1, 2, "RUB", True, True, True,
                           1, 5000000000, "fixture")
             args = (mock.item, mock.order, offer, mock.transport)
@@ -215,5 +293,5 @@ class SharedPort(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await port.status("other"), Result("UNKNOWN"))
             for status, expected in [("completed", "SUCCESS"), ("processing", "UNKNOWN"),
                                      ("partial", "UNKNOWN"), ("refunded", "REFUNDED")]:
-                mock.status.update(status=status)
+                mock.status.update(status=status, delivery_status="completed" if status == "completed" else "processing")
                 self.assertEqual(await port.status("store-1234"), Result(expected))

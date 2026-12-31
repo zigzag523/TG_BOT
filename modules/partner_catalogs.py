@@ -315,6 +315,21 @@ async def _gamesdrop(client, game, country_code=""):
     # Sync supports up to 5000 groups, but stay bounded and quote only ten
     # relevant, distinct groups. Search is by product text, not exact game.
     catalogue_limit = 100
+    # The provider may convert the actual prepaid debit when balance and quote
+    # currencies differ. Settlement compatibility alone does not prove cost.
+    # Optional read: preserve useful catalogue prices if balance cannot be read.
+    try:
+        async with asyncio.timeout(3):
+            wallet = await _read(client, base + "/balance")
+    except (httpx.HTTPError, TimeoutError, ValueError, TypeError):
+        wallet = {}
+    currency = wallet.get("currency")
+    wallet_currency = currency.get("code") if isinstance(currency, dict) else None
+    profile = wallet.get("balanceProfile")
+    prepaid = wallet.get("isPostpaid") is False
+    verified_wallet = (type(wallet.get("shopId")) is int and wallet["shopId"] > 0
+                       and isinstance(wallet_currency, str) and re.fullmatch("[A-Z]{3}", wallet_currency)
+                       and profile in ("FIAT", "USDT", "MIXED") and prepaid)
     data = await _read(client, base + "/sync", {"search": game, "page": 1, "limit": catalogue_limit, **country})
     rows = []
     seen = set()
@@ -378,12 +393,21 @@ async def _gamesdrop(client, game, country_code=""):
                 compatibility = "allowed"
             else:
                 compatibility = "unverified"
+        if not verified_wallet:
+            cost_status = "wallet_unverified"
+        elif quote.get("currency") != wallet_currency:
+            cost_status = "wallet_fx"
+        elif quote.get("balanceProfile") != profile:
+            cost_status = "wallet_profile"
+        else:
+            cost_status = "same_currency"
         rows.append(_row(identifier, item["productName"], item["offerGroupName"], quote["price"],
                          quote.get("currency"), quote.get("canFulfillQuantity"),
                          "GLOBAL" if region == "GLB" else region, quote.get("platformCode"), delivery,
                          observed=quote.get("quoteCheckedAt"), expires=quote.get("quoteExpiresAt"),
                          activation_country=country_code or None, country_compatibility=compatibility,
-                         preview=(bool(country_code) and compatibility != "allowed") or not exact_amount or not consistent or not server_free
+                         gamesdrop_cost_status=cost_status,
+                         preview=cost_status != "same_currency" or (bool(country_code) and compatibility != "allowed") or not exact_amount or not consistent or not server_free
                          or restricted or item.get("inStock") is not True
                          or quote.get("isPriceFresh") is not True or not quote.get("quoteExpiresAt")
                          or quote.get("isSettlementCompatible") is not True))
