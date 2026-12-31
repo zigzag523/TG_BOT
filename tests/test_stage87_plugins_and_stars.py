@@ -206,7 +206,8 @@ class TestPluginManagerStage87(Base):
             calls = 0
             rent = fake_rent
         fake = Fake()
-        self.plugins._kosell = lambda ctx: fake
+        self.ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
+        self.plugins._kosell = lambda ctx, **kwargs: fake
         first = asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "11111111-1111-4111-8111-111111111111"))
         second = asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "11111111-1111-4111-8111-111111111111"))
         self.assertEqual(fake.calls, 1)
@@ -321,7 +322,8 @@ class TestPluginManagerStage87(Base):
                     raise PluginError("network_unknown")
                 return {"rental_uid": "r-123", "status": "ready"}
         fake = Fake()
-        self.plugins._kosell = lambda ctx: fake
+        self.ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
+        self.plugins._kosell = lambda ctx, **kwargs: fake
         key = "22222222-2222-4222-8222-222222222222"
         with self.assertRaises(PluginError):
             asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", key))
