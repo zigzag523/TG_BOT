@@ -12,7 +12,7 @@ import time
 from decimal import Decimal, InvalidOperation
 from typing import Awaitable, Callable
 
-from core.deal_safety import requires_manual_delivery
+from core.deal_safety import explicit_payment_time, requires_manual_delivery
 from core.connections import (ClientAuthError, ClientError, ClientRateLimited, ClientTransientError, ConnectionManager, ConnectionNotFound)
 from modules.chat_resolver import resolve_chat_id
 from core.permissions import Feature, PermissionService, UserContext
@@ -39,15 +39,14 @@ def _safe_error_detail(error: Exception) -> str:
     return type(error).__name__
 
 
-def ingest_deal(scope: UserScope, deal: dict, *, historical: bool = False) -> str:
+def ingest_deal(scope: UserScope, deal: dict, *, historical: bool = False,
+                guard: Callable[[], bool] | None = None) -> str:
     """Исходящие сделки -> БД; у истории неизвестное время возврата не подменяется временем импорта."""
     if deal.get("direction") != "OUT":
         return "ignored"
-    # Оплата: только явный paid_at; для PAID без него берём завершение сделки
-    # (completedAt), но не created_at — иначе дедлайн считается от даты создания.
-    paid_at = deal.get("paid_at")
-    if paid_at is None and deal.get("status") == "PAID":
-        paid_at = deal.get("completed_at")
+    # completedAt is not a payment timestamp in the documented SDK contract.
+    # Missing or invalid explicit payment evidence remains unknown.
+    paid_at = explicit_payment_time(deal)
     result = scope.record_deal(
         deal.get("id"), deal.get("status"), deal.get("item_name", ""), deal.get("item_price"),
         item_id=deal.get("item_id"), success_at=deal.get("completed_at"), paid_at=paid_at,
@@ -55,7 +54,12 @@ def ingest_deal(scope: UserScope, deal: dict, *, historical: bool = False) -> st
         buyer_id=deal.get("buyer_id"), transaction_fee=deal.get("transaction_fee"),
         amount_basis=deal.get("amount_basis"),
         confirmed_at=deal.get("confirmed_at") if not deal.get("quantity") else None,
+        guard=guard,
     )
+    if guard is not None:
+        # Guarded reconciliation needs only the deal event; do not do separate
+        # profile writes after the proof transaction has completed.
+        return result
     buyer_id = str(deal.get("buyer_id") or "").strip()
     if buyer_id and (deal.get("buyer_name") or deal.get("buyer_username")):
         # Имя/ник уже присутствуют в публичной модели сделки; отдельный запрос не нужен.
@@ -555,6 +559,9 @@ class ListenerManager:
         bound = await self._authorize_event(ctx, client, cid, Feature.AUTO_CONFIRM, audit=False)
         if (await asyncio.to_thread(bound.scope.get_settings)).get("auto_confirm_enabled") is not True:
             return False
+        binding = await self.auto_confirm.review_snapshot(bound, client)
+        if binding is None:
+            return False
         if paid and await self.auto_confirm.current_candidate(bound, client, deal_id, item_id) is not True:
             return False
         fresh = await client.get_deal(deal_id)
@@ -567,8 +574,12 @@ class ListenerManager:
             return False
         if paid and await self.auto_confirm.current_delivery(bound, client, fresh) is not True:
             return False
-        await asyncio.to_thread(ingest_deal, bound.scope, fresh)
-        return True
+        if await self.auto_confirm.review_snapshot(bound, client) != binding:
+            return False
+        result = await asyncio.to_thread(
+            ingest_deal, bound.scope, fresh,
+            guard=lambda: self.auto_confirm.review_snapshot_now(bound, client) == binding)
+        return result != "binding_changed"
 
     async def _auto_confirm_recovery_loop(self, ctx: UserContext, client, connection_id: int) -> None:
         """Периодически добирает SENT-сделки, если WebSocket-событие подтверждения потерялось."""

@@ -19,6 +19,14 @@ class AutoConfirm:
     def __init__(self, customer_delivery: CustomerDelivery | None = None):
         self.customer_delivery = customer_delivery
 
+    def review_snapshot_now(self, ctx: UserContext, client: PlayerokReadPort) -> tuple[int, str, str] | None:
+        if self.customer_delivery is None:
+            return None
+        return self.customer_delivery.review_snapshot(ctx, client)
+
+    async def review_snapshot(self, ctx: UserContext, client: PlayerokReadPort) -> tuple[int, str, str] | None:
+        return await asyncio.to_thread(self.review_snapshot_now, ctx, client)
+
     async def current_delivery(self, ctx: UserContext, client: PlayerokReadPort, deal: dict) -> bool:
         if (self.customer_delivery is None or requires_manual_delivery(deal)
                 or deal.get("direction") != "OUT"):
@@ -118,12 +126,20 @@ class AutoConfirm:
         # may prompt a readback but is not evidence permitting a write.
         if not bound:
             return "needs_review"
+        # The production composition injects the canonical scoped cache. A
+        # detached reviewer has no authority to persist anything; listener
+        # readback below always requires the canonical snapshot.
+        binding = await self.review_snapshot(ctx, client) if self.customer_delivery is not None else None
+        if self.customer_delivery is not None and binding is None:
+            return "needs_review"
         try:
             fresh = await client.get_deal(deal_id)
         except asyncio.CancelledError:
             raise
         except Exception:
             return "retry"
+        if self.customer_delivery is not None and await self.review_snapshot(ctx, client) != binding:
+            return "needs_review"
         if not self._exact_deal(fresh, deal_id, str(deal.get("item_id") or "")):
             return "stale"
         if requires_manual_delivery(fresh):
@@ -164,7 +180,14 @@ class AutoConfirm:
                 paid = row.status == "PAID"
                 if paid and not await self.current_candidate(ctx, client, deal_id, str(row.item_id or "")):
                     continue
+                binding = await self.review_snapshot(ctx, client) if self.customer_delivery is not None else None
+                if self.customer_delivery is not None and binding is None:
+                    outcome = "needs_review"
+                    continue
                 fresh = await client.get_deal(deal_id)
+                if self.customer_delivery is not None and await self.review_snapshot(ctx, client) != binding:
+                    outcome = "needs_review"
+                    continue
                 if not self._exact_deal(fresh, deal_id, str(row.item_id or "")):
                     outcome = "stale"
                     continue

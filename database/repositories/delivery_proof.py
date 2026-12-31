@@ -63,10 +63,29 @@ CLAIMABLE = """
 ) AND """ + SOURCE_PROVEN
 
 
-def recover_verified_pending(c, user_id, connection_id, now, cutoff):
+def recover_verified_pending(c, user_id, connection_id, now, cutoff, actor_telegram_id=None):
     return c.execute(
         "UPDATE customer_deliveries AS d SET status='failed',error='interrupted_before_send',"
         "updated_at=?,next_attempt_at=NULL WHERE d.user_id=? AND d.connection_id=? "
-        "AND d.status='pending' AND d.updated_at<? AND " + CLAIMABLE,
-        (now, user_id, connection_id, cutoff),
+        "AND d.status='pending' AND d.updated_at<? "
+        "AND (? IS NULL OR EXISTS (SELECT 1 FROM customer_delivery_bindings b "
+        "WHERE b.delivery_id=d.id AND b.actor_telegram_id=?)) AND " + CLAIMABLE,
+        (now, user_id, connection_id, cutoff, actor_telegram_id, actor_telegram_id),
     ).rowcount
+
+
+def select_auto_confirm_candidates(c, user_id: int, connection_id: int, limit: int):
+    """Fixed proof query scoped by both bound user and connection parameters."""
+    return c.execute(
+        "SELECT * FROM deals WHERE user_id=? AND connection_id=? "
+        "AND category='active' AND (status='SENT' OR (status='PAID' AND "
+        "EXISTS (SELECT 1 FROM customer_deliveries d WHERE d.user_id=deals.user_id "
+        "AND d.connection_id=deals.connection_id AND d.playerok_deal_id=deals.playerok_deal_id "
+        "AND d.item_id=deals.item_id AND d.chat_id<>'' AND d.status='sent' "
+        "AND d.sent_at IS NOT NULL AND " + BINDING_PROVEN + "))) "
+        "AND NOT EXISTS (SELECT 1 FROM processed_events pe WHERE pe.user_id=deals.user_id "
+        "AND pe.event_type='auto_confirm_unknown' AND pe.event_id="
+        "CAST(deals.connection_id AS TEXT)||':'||deals.playerok_deal_id) "
+        "ORDER BY updated_at DESC,id DESC LIMIT ?",
+        (user_id, connection_id, limit),
+    ).fetchall()

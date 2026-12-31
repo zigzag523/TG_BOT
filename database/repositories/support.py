@@ -42,6 +42,7 @@ class ConnectionLimitError(Exception): ...
 class ConnectionConflictError(Exception): ...
 class DealNotFound(Exception): ...
 class DealCostScopeChanged(Exception): ...  # stale actor/store/deal during local manual costing
+class DeliveryBindingChanged(Exception): ...  # исходные права или подключение больше не подтверждены
 class DeliveryTemplateChanged(Exception): ...  # шаблон выключен, удалён или изменён до резервирования
 class DeliveryStockEmpty(Exception): ...   # лимит выдач по шаблону исчерпан; выдача по сделке не создаётся
 
@@ -114,7 +115,9 @@ def _deal(r: sqlite3.Row) -> Deal:
     return Deal(r["id"], r["user_id"], r["playerok_deal_id"], r["item_id"], r["item_name"],
                 r["status"], r["category"], r["price"], r["paid_at"], r["success_at"],
                 r["refund_at"], r["cancel_at"], r["buyer_id"] if "buyer_id" in r.keys() else None,
-                bool(r["paid_at_verified"]) if "paid_at_verified" in r.keys() else False)
+                bool(r["paid_at_verified"]) and r["paid_at_source"] == "explicit_paid_at"
+                if {"paid_at_verified", "paid_at_source"} <= set(r.keys()) else False,
+                r["paid_at_source"] if "paid_at_source" in r.keys() else None)
 
 
 def _task(r: sqlite3.Row) -> Task:

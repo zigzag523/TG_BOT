@@ -88,6 +88,17 @@ class DeliveryReviewProofTests(StockFixture, unittest.IsolatedAsyncioTestCase):
         self.client.get_deal.assert_awaited_once()
         self.client.confirm_deal.assert_not_awaited()
 
+    async def test_sent_rekey_during_read_discards_confirmation_without_receipt(self):
+        self.ctx.scope.record_deal("shared", "SENT", "fixture", 100, item_id="item")
+        event = dict(self.deal, status="SENT")
+        async def rotate(_):
+            self.rekey()
+            return dict(event, status="CONFIRMED")
+        self.client.get_deal.side_effect = rotate
+        self.assertEqual(await self.review.recover_pending(self.ctx, self.client), [])
+        self.client.get_deal.assert_awaited_once()
+        self.client.confirm_deal.assert_not_awaited()
+
     async def test_current_nonselected_customer_store_allows_only_review(self):
         self.sent()
         other = self.connect_test_account(A, "other-shop")

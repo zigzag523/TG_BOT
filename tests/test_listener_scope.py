@@ -1,6 +1,6 @@
 """Synthetic events through ListenerManager.start with two shops and real permission checks."""
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from database.models import Plan
 from tests.base import A, B, OWNER
@@ -141,6 +141,34 @@ class ListenerScopeTests(ListenerBase):
         self.assertFalse(await self.lm._sync_review(self.ctx1, self.client, "paid", "item", paid=True))
         self.client.get_deal.assert_awaited_once()
         self.assertEqual(self.ctx1.scope.get_deal_by_playerok_id("paid").status, "PAID")
+
+    async def test_sent_review_rekey_during_read_cannot_ingest_confirmation(self):
+        self.seed_receipt()
+        self.ctx1.scope.record_deal("paid", "SENT", "fixture", 100, item_id="item")
+        async def rotate(_):
+            connection = self.ctx1.scope.get_connection(self.source)
+            self.assertTrue(self.ctx1.scope.replace_connection_credentials_ref(
+                self.source, connection.credentials_ref, "replacement", verified_id=connection.playerok_account_id))
+            return dict(deal("paid", "CONFIRMED"), chat_id="chat", item_id="item")
+        self.client.get_deal = AsyncMock(side_effect=rotate)
+        self.assertFalse(await self.lm._sync_review(self.ctx1, self.client, "paid", "item", paid=False))
+        self.client.get_deal.assert_awaited_once()
+        self.assertEqual(self.ctx1.scope.get_deal_by_playerok_id("paid").status, "SENT")
+
+    async def test_sent_review_binding_guard_rejects_rekey_at_record_boundary(self):
+        self.seed_receipt()
+        self.ctx1.scope.record_deal("paid", "SENT", "fixture", 100, item_id="item")
+        self.client.get_deal = AsyncMock(return_value=dict(deal("paid", "CONFIRMED"), chat_id="chat", item_id="item"))
+        scope_type=type(self.ctx1.scope)
+        original=scope_type.record_deal
+        def rotate_before_record(scope, *args, **kwargs):
+            connection = self.ctx1.scope.get_connection(self.source)
+            self.assertTrue(self.ctx1.scope.replace_connection_credentials_ref(
+                self.source, connection.credentials_ref, "replacement", verified_id=connection.playerok_account_id))
+            return original(scope, *args, **kwargs)
+        with patch.object(scope_type, "record_deal", rotate_before_record):
+            self.assertFalse(await self.lm._sync_review(self.ctx1, self.client, "paid", "item", paid=False))
+        self.assertEqual(self.ctx1.scope.get_deal_by_playerok_id("paid").status, "SENT")
 
     async def test_rekey_after_callback_does_not_promote_old_success(self):
         self.seed_receipt()

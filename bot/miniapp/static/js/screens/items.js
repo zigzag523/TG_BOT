@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, downloadListingTemplate, esc, makeRequestId, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, timestamp, toast, uploadListingWorkbook, view } from "../core.js?v=144";
+import { api, beginRead, date, downloadListingTemplate, esc, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, timestamp, toast, uploadListingWorkbook, view } from "../core.js?v=144";
 
 import { isLowData } from "../display-prefs.js?v=1";
 import { catalogViewStore, renderCatalogViews } from "../catalog-views.js?v=1";
@@ -374,7 +374,7 @@ export function paintItems() {
       <input type="file" id="cost-file" accept=".csv,.tsv,.txt"><button class="btn btn-quiet" id="cost-import">Проверить файл</button>
       <div id="cost-result"></div></details>` : ""}
     ${canBulk ? `<details class="panel bulk-toolbar studio-bulk-details"><summary class="section-title">Массовое управление · ${number(state.selectedItemIds.size)}</summary><div class="muted">Можно выбрать до 50 своих карточек за один пакет. Переключайте страницы — выбранные товары остаются отмеченными. Сначала бот покажет, что именно изменится; запись начнётся только после подтверждения, каждый товар перепроверяется.</div><div class="muted" style="margin-top:7px">Выбрано: <strong>${state.selectedItemIds.size} / 50</strong></div><div class="bulk-form"><select id="bulk-field" class="field select-field"><option value="price">Цена</option><option value="name">Название</option><option value="description">Описание</option></select><input id="bulk-value" class="field" type="text" maxlength="10000" placeholder="Новое значение"><button id="bulk-preview" class="btn" ${state.selectedItemIds.size === 0 ? "disabled" : ""}>Предпросмотр изменений</button></div><div id="bulk-preview-box" class="operation-result"></div></details>` : ""}
-    ${canPromote ? `<details class="panel bulk-toolbar studio-bulk-details"><summary class="section-title">Массовое продвижение карточек · ${number(state.selectedItemIds.size)}</summary><p class="muted">Выберите до 50 активных карточек выше. Бот найдёт общий тариф, покажет стоимость по каждой карточке и общую сумму. До отдельного подтверждения списаний нет. Это разовый запуск; автоматическое повторное платное продвижение не включается.</p><div class="muted">Выбрано: <strong>${state.selectedItemIds.size} / 50</strong></div><button id="bulk-promotion-preview" class="btn" ${state.selectedItemIds.size === 0 ? "disabled" : ""}>Проверить тарифы и сумму</button><div id="bulk-promotion-box" class="operation-result"></div></details>` : ""}
+    ${canPromote ? `<details class="panel bulk-toolbar studio-bulk-details"><summary class="section-title">Массовое продвижение карточек · ${number(state.selectedItemIds.size)}</summary><p class="muted">Выберите до 50 активных карточек выше. Бот найдёт общий тариф, покажет стоимость по каждой карточке и общую сумму. Доступен только расчёт. Покупка отключена.</p><div class="muted">Выбрано: <strong>${state.selectedItemIds.size} / 50</strong></div><button id="bulk-promotion-preview" class="btn" ${state.selectedItemIds.size === 0 ? "disabled" : ""}>Проверить тарифы и сумму</button><div id="bulk-promotion-box" class="operation-result"></div></details>` : ""}
     ${canSelect ? "</details>" : ""}
     <datalist id="item-folder-suggestions">${state.itemFolders.map((folder) => `<option value="${esc(folder)}"></option>`).join("")}</datalist>
     ${cards ? `<div class="product-list">${cards}</div>` : `<div class="empty-state"><div class="empty-icon">▦</div>${needle ? "На текущей странице совпадений нет. Переключите страницу или очистите поиск." : "На этой странице карточек нет."}</div>`}
@@ -511,29 +511,8 @@ export function paintItems() {
     button.disabled = true; box.innerHTML = `<div class="muted">Запрашиваем актуальные тарифы продвижения…</div>`;
     try {
       const data = await api(`/api/items/${encodeURIComponent(itemId)}/promotion-options`);
-      const rows = (data.options || []).map((option) => `<div class="metric-row"><div><strong>${esc(option.name || option.type || "Статус")}</strong><div class="muted">${esc(option.type || "—")} · ${option.period_days == null ? "срок не указан" : `${number(option.period_days)} дн.`}</div>${option.min_item_price != null ? `<div class="muted">Цена товара: ${money(option.min_item_price)}–${money(option.max_item_price)}</div>` : ""}</div><div style="text-align:right"><strong>${option.is_free ? "Бесплатно" : money(option.price)}</strong>${data.purchase_available && !option.is_free && Number(option.price) > 0 ? `<button class="btn btn-quiet" data-promotion-buy="${esc(itemId)}" data-status-id="${esc(option.id)}" data-price="${esc(option.price)}">Купить</button>` : ""}</div></div>`).join("");
+      const rows = (data.options || []).map((option) => `<div class="metric-row"><div><strong>${esc(option.name || option.type || "Статус")}</strong><div class="muted">${esc(option.type || "—")} · ${option.period_days == null ? "срок не указан" : `${number(option.period_days)} дн.`}</div>${option.min_item_price != null ? `<div class="muted">Цена товара: ${money(option.min_item_price)}–${money(option.max_item_price)}</div>` : ""}</div><div style="text-align:right"><strong>${option.is_free ? "Бесплатно" : money(option.price)}</strong></div></div>`).join("");
       box.innerHTML = `<div class="success-panel">Актуальные варианты для «${esc(data.item_name || itemId)}» · цена товара ${money(data.item_price)}</div>${rows || `<div class="empty-state">Для этой карточки Playerok не вернул варианты.</div>`}<div class="muted">${esc(data.note || "Информация справочная.")}</div>`;
-      box.querySelectorAll("[data-promotion-buy]").forEach((buyButton) => buyButton.addEventListener("click", async () => {
-        const price = Number(buyButton.dataset.price);
-        if (!Number.isFinite(price) || price <= 0) return;
-        buyButton.disabled = true;
-        try {
-          const preview = await api(`/api/items/${encodeURIComponent(itemId)}/promotion/preview`, {
-            method: "POST", body: { priority_status_id: buyButton.dataset.statusId }
-          });
-          if (box.isConnected === false || buyButton.isConnected === false) return;
-          const serverPrice = Number(preview.price);
-          if (!Number.isFinite(serverPrice) || serverPrice <= 0) throw new Error("Не удалось подтвердить цену продвижения.");
-          if (!window.confirm(`Купить продвижение за ${money(serverPrice)}? Средства будут списаны с кошелька Playerok.`)) { buyButton.disabled = false; return; }
-          const requestId = (window.crypto && typeof window.crypto.randomUUID === "function")
-            ? window.crypto.randomUUID().replace(/-/g, "") : `${Date.now()}${Math.random().toString(16).slice(2)}`;
-          const job = await api(`/api/items/${encodeURIComponent(itemId)}/promotion/purchase`, {
-            method: "POST", body: { confirmation_token: preview.confirmation_token, request_id: requestId }
-          });
-          await pollJob(job.job_id, box, "Покупка продвижения");
-          await loadItems();
-        } catch (error) { toast(error.message); buyButton.disabled = false; }
-      }));
     } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
     finally { button.disabled = false; }
   }));
@@ -578,45 +557,22 @@ export async function createBulkPromotionPreview() {
       method: "POST", body: { item_ids: Array.from(state.selectedItemIds) },
     });
     if (box.isConnected === false) return;
-    if (!data.ready || !data.confirmation_token || !Array.isArray(data.options) || !data.options.length) {
+    if (!Array.isArray(data.options) || !data.options.length) {
       box.innerHTML = `<div class="error-panel">Общий тариф для выбранных карточек не найден.</div>`;
       return;
     }
     const options = data.options;
     const optionRows = options.map((option) => `<option value="${esc(option.id)}">${esc(option.name)}${option.period_days ? ` · ${number(option.period_days)} дн.` : ""} · всего ${money(option.total_price)}</option>`).join("");
-    box.innerHTML = `<div class="success-panel">Предпросмотр готов: ${number(data.count)} активных карточек. Доступно в кошельке: ${money(data.available_balance)}. ${esc(data.note || "")}</div><label class="field-label">Общий тариф для всех выбранных карточек<select id="bulk-promotion-option" class="field select-field">${optionRows}</select></label><div id="bulk-promotion-details" class="preview-copy"></div><div class="action-row"><button id="bulk-promotion-confirm" class="btn">Подтвердить платное продвижение</button><button id="bulk-promotion-cancel" class="btn btn-quiet">Отмена</button></div>`;
+    box.innerHTML = `<div class="muted">${esc(data.note || "Доступен только расчёт.")}</div><label class="field-label">Общий тариф<select id="bulk-promotion-option" class="field select-field">${optionRows}</select></label><div id="bulk-promotion-details" class="preview-copy"></div>`;
     const select = document.getElementById("bulk-promotion-option");
     const details = document.getElementById("bulk-promotion-details");
-    const confirm = document.getElementById("bulk-promotion-confirm");
     const renderDetails = () => {
       const option = options.find((row) => row.id === select.value);
       if (!option) return;
-      details.innerHTML = `<strong>Итого к списанию: ${money(option.total_price)}</strong>\n${option.items.map((row) => `${esc(row.name)} — ${money(row.price)}`).join("\n")}`;
-      confirm.textContent = `Подтвердить списание ${money(option.total_price)} за ${number(data.count)} карточек`;
-      confirm.disabled = Number(option.total_price) > Number(data.available_balance);
+      details.innerHTML = `<strong>Ориентировочно ${money(option.total_price)}</strong>\n${option.items.map((row) => `${esc(row.name)} — ${money(row.price)}`).join("\n")}`;
     };
     select.addEventListener("change", renderDetails);
     renderDetails();
-    confirm.addEventListener("click", async () => {
-      const option = options.find((row) => row.id === select.value);
-      if (!option) return;
-      if (!window.confirm(`Playerok спишет до ${money(option.total_price)} за продвижение ${number(data.count)} карточек. Продолжить?`)) return;
-      confirm.disabled = true;
-      try {
-        const job = await api("/api/items/promotion/bulk/confirm", {
-          method: "POST", body: { confirmation_token: data.confirmation_token,
-            priority_status_id: option.id, request_id: makeRequestId() },
-        });
-        await pollJob(job.job_id, box, "Массовое продвижение");
-        state.selectedItemIds.clear();
-        await loadItems();
-      } catch (error) {
-        box.innerHTML = `<div class="error-panel">${esc(error.message)}. Проверьте карточки и кошелёк Playerok перед повтором.</div>`;
-      }
-    });
-    document.getElementById("bulk-promotion-cancel").addEventListener("click", () => {
-      box.innerHTML = `<div class="muted">Предпросмотр отменён. Деньги не списаны.</div>`;
-    });
   } catch (error) {
     box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`;
   }
