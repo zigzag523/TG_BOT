@@ -27,7 +27,9 @@ AND (
     (
         EXISTS (
             SELECT 1 FROM customer_delivery_stock_items s
-            JOIN customer_stock_coverage v ON v.id=s.id AND v.verified
+            JOIN customer_stock_eligibility v ON v.id=s.id AND v.eligible
+              AND (v.policy_version IS NULL OR (s.expiry_writer=1 AND s.template_item_id=d.item_id
+                AND (d.status<>'sending' OR d.expiry_attempt=d.attempts)))
             WHERE s.user_id=d.user_id AND s.connection_id=d.connection_id
               AND s.deal_id=d.playerok_deal_id AND s.secret_ref=d.secret_ref AND s.status='reserved'
         )
