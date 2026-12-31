@@ -51,7 +51,7 @@ async def _refresh(manager, ctx, game, ref):
     offers.extend(result.get("standalone_offers", []))
     matches = [offer for offer in offers if offer.get("link_ref") == ref]
     if len(matches) != 1:
-        raise ValueError("Предложение изменилось. Обновите сравнение.")
+        raise ValueError("Предложение изменилось. Обновите сравнение и выберите предложение заново.")
     offer, = matches
     name = offer["provider"]
     stats = result["stats"][name]

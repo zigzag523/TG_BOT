@@ -3,7 +3,7 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { api, beginRead, esc, makeRequestId, number, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=202";
-import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=253";
+import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=258";
 
 import { mountSteamGifts } from "./steam_gifts.js?v=244";
 import { mountProcurementTest } from "./procurement_test.js?v=235";

@@ -9,10 +9,12 @@ from datetime import datetime, timezone
 from modules.partner_catalogs import PROVIDERS, manage_catalog, scoped_key, snapshot
 from modules.platform_vouchers import BRANDS
 from modules.provider_comparison import SUPPORTED_GAMES
+from plugins.g2bulk_fields import catalog_deadline
 
 LEGACY = {"g2bulk_public": "G2Bulk", "resellcodes_rest": "ReSellCodes",
           "foxreload_rest": "FoxReload", "yupay_reseller": "YuPay"}
 MAX_CATEGORIES = 3
+SOURCE_SECONDS = 15
 
 
 def _recent(value, seconds):
@@ -193,8 +195,14 @@ async def _run(service, actor, ctx, body):
     async def one(key, title):
         report = {"provider": title}
         try:
-            async with asyncio.timeout_at(deadline), slots, asyncio.timeout(15):
-                report["status"] = await _source(service, actor, ctx, key, body, report)
+            async with asyncio.timeout_at(deadline), slots, asyncio.timeout(SOURCE_SECONDS) as source:
+                # Pass the actual enclosing budget through the fixed provider port.
+                token = catalog_deadline.set(min(deadline, source.when())) if key == "g2bulk_public" else None
+                try:
+                    report["status"] = await _source(service, actor, ctx, key, body, report)
+                finally:
+                    if token is not None:
+                        catalog_deadline.reset(token)
         except TimeoutError:
             report["status"] = "timeout"
         except Exception:
