@@ -449,7 +449,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn("export const state", body)
         entry = await (await self.client.get("/static/app.js")).text()
         operations = await (await self.client.get("/static/js/screens/operations.js")).text()
-        self.assertIn("screens/operations.js?v=199", entry)
+        self.assertIn("screens/operations.js?v=203", entry)
         self.assertIn("workflow-preview.js?v=191", operations)
 
     async def test_workspace_navigation_covers_every_rendered_section(self):
