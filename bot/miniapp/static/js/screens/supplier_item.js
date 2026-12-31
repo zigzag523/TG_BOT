@@ -1,4 +1,5 @@
 /** Explicit, device-local links. Only opaque versioned references are persisted. */
+import { priceChangeLabel } from "./supplier_price_history.js?v=212";
 import { api, esc, state } from "../core.js?v=202";
 
 const sessions = new WeakMap();
@@ -155,7 +156,8 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
         offer.region, offer.delivery, offer.platform, offer.variant].filter(Boolean).join(" · ")) : "SKU исчез или изменился"}</strong>
         ${offer ? `<div>${esc(offer.price)} ${esc(offer.currency)} · ${date(offer.cache_loaded_at)}
           · ${!offer.stock_known ? "остаток неизвестен" : offer.available ? "в наличии" : "нет в наличии"}</div>
-          ${entry.pair.standalone ? '<p class="muted">Нет сравнимого аналога. Это оценка одного предложения, а не лучший поставщик.</p>' : ""}` : ""}
+          ${entry.pair.standalone ? '<p class="muted">Нет сравнимого аналога. Это оценка одного предложения, а не лучший поставщик.</p>' : ""}
+          ${offer.priceChange ? `<div class="muted">${esc(priceChangeLabel(offer.priceChange))}</div>` : ""}` : ""}
         ${estimate.issue ? `<p class="muted">Нужно проверить · ${esc(offer?.rateIssue || estimate.issue)}</p>`
           : `<div>Закупка с расходами ${rub(offer.comparablePrice)} · Полная себестоимость ${rub(estimate.full)}</div>
             <strong>Оценочная маржа ${rub(estimate.margin)} (${estimate.percent.toFixed(2)}%)</strong>
