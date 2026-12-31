@@ -313,6 +313,14 @@ class CustomerDelivery:
         record = await asyncio.to_thread(self.repo.claim_customer_delivery, delivery_id, ctx.user_id,
                                          MAX_ATTEMPTS, ctx.scope.connection_id)
         if record is None:
+            # The state may have changed after the earlier caller precheck.
+            # Report a terminal/current send state only for the exact queue row.
+            current = await asyncio.to_thread(self.repo.get_customer_delivery, ctx.user_id, deal_id,
+                                               ctx.scope.connection_id)
+            if (current and current.get("id") == delivery_id
+                    and current.get("connection_id") == ctx.scope.connection_id
+                    and current.get("status") in ("sent", "sending", "unknown", "abandoned")):
+                return str(current["status"])
             return "already_claimed"
         try:
             payload = await asyncio.to_thread(self.secrets.get, record["secret_ref"], ctx.user_id)
