@@ -130,7 +130,8 @@ def _gamesdrop(item, order, transport):
             and q.get("countryCompatibility") == "allowed"
             and isinstance(q.get("excludedCountryCodes"), list)
             and item.country not in q["excludedCountryCodes"], "quote_mismatch")
-    require(q.get("isRequiredGameUserId") is ("gameUserId" in order.fields)
+    require(q.get("isReturnDataForCustomer") is (not order.fields)
+            and q.get("isRequiredGameUserId") is ("gameUserId" in order.fields)
             and q.get("isRequiredGameServerId") is ("gameServerId" in order.fields),
             "quote_requirements")
     require(all(q.get(k) is True for k in ("canFulfillQuantity", "isPriceFresh", "isSettlementCompatible"))
@@ -149,74 +150,141 @@ def _gamesdrop(item, order, transport):
 _CREATE = {"yupay_reseller": _yupay, "shop2topup": _shop2topup, "ogpixelpay": _ogpixelpay, "gamesdrop": _gamesdrop}
 
 
-def _normalize(order, data, *, creating, reference=""):
-    """Discard raw responses (including delivery artifacts). Never infer refunds from cancellation."""
-    unknown = Result("unknown")
-    key = order.operation_id
-    provider = order.provider
-    if provider == "shop2topup":
-        for _ in range(2 if creating else 1):
-            if data.get("success") is not True or not isinstance(data.get("data"), dict) or data.get("error"):
-                return unknown
-            data = data["data"]
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _single(value):
+    return type(value) is int and value == 1
+
+
+def _yupay_state(order, data, creating):
     status = data.get("status")
-    if not isinstance(status, str) or data.get("error"):
-        return unknown
-    if data.get("currency", order.currency) != order.currency:
-        return unknown
-    try:
-        cap = amount(order.unit_cap)
-        if provider == "yupay_reseller" and "price_usd" in data and amount(data["price_usd"]) > cap:
-            return unknown
-        if provider == "shop2topup" and "charged_amount" in data:
-            if amount(data["charged_amount"]) > cap * order.quantity:
-                return unknown
-        if provider == "gamesdrop" and "price" in data and amount(data["price"]) > cap:
-            return unknown
-    except ValueError:
-        return unknown
-    if provider == "yupay_reseller":
-        if data.get("order_id") != key or data.get("sku_id") != order.source_id:
-            return unknown
-        reason = data.get("failure_reason")
-        if status == "failed" and reason == "fulfillment_failed_refunded":
-            return Result("refunded", key)
-        if status == "fulfilling" and reason in (None, "fulfillment_failed", "fulfillment_delayed"):
-            return Result("pending", key)
-        if reason is not None or (status == "delivered" and "failure_reason" not in data):
-            return unknown
-        states = {"paid": "accepted", "delivered": "delivered"}
-    elif provider == "shop2topup":
-        if (data.get("order_id") != key or data.get("quantity", order.quantity) != order.quantity
-                or str(data.get("sub_category_id", order.source_id)) != order.source_id):
-            return unknown
-        if status == "partial":
-            return Result("unknown", key, partial=True)
-        states = {"pending": "pending", "completed": "delivered", "refunded": "refunded"}
-    elif provider == "ogpixelpay":
-        key = data.get("id")
-        if not token(key) or (not creating and key != reference):
-            return unknown
-        states = {"new": "accepted", "processing": "pending", "done": "delivered"}
-    elif provider == "gamesdrop":
-        if (data.get("transactionId") != key or type(data.get("offerGroupId")) is not int
-                or str(data["offerGroupId"]) != order.source_id
-                or str(data.get("offerId", order.source_id)) != order.source_id
-                or data.get("count", order.quantity) != order.quantity):
-            return unknown
-        states = {"SUBMITTED": "accepted", "PROCESSING": "pending", "COMPLETED": "delivered",
-                  "DELIVERED": "delivered", "REFUND": "refunded"}
+    reason = data.get("failure_reason")
+    if status == "paid" and reason is None:
+        return "accepted"
+    if status == "fulfilling" and reason in (None, "fulfillment_failed", "fulfillment_delayed"):
+        return "pending"
+    # Require the full order read. Webhooks and create acknowledgements are insufficient.
+    require(not creating and order.currency == "USD" and "failure_reason" in data)
+    paid = amount(data.get("price_usd"))
+    require(paid <= amount(order.unit_cap) and _text(data.get("paid_at")))
+    refund = data.get("refunded_usd")
+    if status == "failed" and reason == "fulfillment_failed_refunded":
+        require(not data.get("delivered_at") and not data.get("delivery") and amount(refund) == paid)
+        return "refunded"
+    require(status == "delivered" and reason is None and _text(data.get("delivered_at"))
+            and isinstance(refund, str) and re.fullmatch(r"0(?:\.0+)?", refund))
+    if order.fields:
+        require(data.get("fields") == order.fields)
     else:
-        return unknown
-    return Result(states.get(status, "unknown"), key)
+        delivery = data.get("delivery")
+        require(isinstance(delivery, dict) and delivery.get("artifact_kind") == "voucher_code"
+                and _text(delivery.get("delivered_at")))
+        artifact = delivery.get("artifact")
+        require(isinstance(artifact, dict) and ("code" in artifact) != ("codes" in artifact))
+        codes = [artifact["code"]] if "code" in artifact else artifact["codes"]
+        require(isinstance(codes, list) and len(codes) == 1 and _text(codes[0]))
+    return "delivered"
+
+
+def _shop_state(order, data, creating):
+    if data.get("status") == "pending":
+        return "pending"
+    # The public example lacks a SKU echo. Only stronger fixtures can prove execution.
+    require(not creating and data.get("status") == "completed" and _single(data.get("quantity"))
+            and data.get("sub_category_id") == numeric_id(order.source_id)
+            and data.get("currency") == order.currency and _text(data.get("completed_at")))
+    rows = data.get("sub_transactions")
+    require(isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict))
+    child = rows[0]
+    require(set(order.fields) == {"player_id"})
+    player = order.fields.get("player_id")
+    require(_text(player) and data.get("player_id") == child.get("player_id") == player
+            and _single(child.get("id")) and child.get("status") == "completed"
+            and _text(child.get("completed_at"))
+            and amount(child.get("amount")) == amount(data.get("charged_amount")) <= amount(order.unit_cap))
+    summary = data.get("sub_transaction_summary")
+    require(isinstance(summary, dict) and _single(summary.get("total")) and _single(summary.get("completed"))
+            and all(type(summary.get(k)) is int and summary[k] == 0
+                    for k in ("pending", "refunded", "failed", "processing", "retrying")))
+    return "delivered"
+
+
+def _games_state(order, data):
+    # Even a COMPLETED batch may contain PROCESSING children. No ledger in these fixtures.
+    bulk = {"bulkOrder", "batchId", "totalRequested", "completedOrders", "failedOrders",
+            "chargedTotal", "orders", "errors", "keys", "keyCount", "subOrders", "suborders"}
+    require(not bulk.intersection(data) and _single(data.get("count"))
+            and type(data.get("orderId")) is int and data["orderId"] > 0
+            and type(data.get("offerGroupId")) is int and data["offerGroupId"] == numeric_id(order.source_id)
+            and ("offerId" not in data or (type(data["offerId"]) is int
+                                           and data["offerId"] == data["offerGroupId"])))
+    if "price" in data:
+        require(amount(data["price"]) <= amount(order.unit_cap))
+    status = data.get("status")
+    if status in ("SUBMITTED", "PROCESSING"):
+        return "accepted" if status == "SUBMITTED" else "pending"
+    require(status in ("COMPLETED", "DELIVERED") and data.get("currency") == order.currency
+            and amount(data.get("price")) <= amount(order.unit_cap))
+    if order.fields:
+        require(data.get("isReturnDataForCustomer") is False and data.get("customer") == order.fields)
+    else:
+        require(data.get("isReturnDataForCustomer") is True and data.get("selectedKeyFormat") == "text"
+                and _text(data.get("key")))
+    return "delivered"
+
+
+def _normalize(order, data, *, creating, reference=""):
+    """Return only correlated state and reference, never delivery material."""
+    key = order.operation_id
+    try:
+        require(_single(order.quantity))
+        if order.provider == "shop2topup":
+            for _ in range(2 if creating else 1):
+                require(data.get("success") is True and isinstance(data.get("data"), dict)
+                        and not data.get("error"))
+                data = data["data"]
+        require(not data.get("error") and data.get("success", True) is True
+                and data.get("currency", order.currency) == order.currency
+                and _single(data.get("quantity", 1)))
+        if order.provider == "yupay_reseller":
+            require(data.get("order_id") == key and data.get("sku_id") == order.source_id)
+            if "price_usd" in data:
+                require(amount(data["price_usd"]) <= amount(order.unit_cap))
+            state = _yupay_state(order, data, creating)
+        elif order.provider == "shop2topup":
+            require(data.get("order_id") == key)
+            if "sub_category_id" in data:
+                require(type(data["sub_category_id"]) is int and data["sub_category_id"] == numeric_id(order.source_id))
+            if data.get("status") == "partial":
+                return Result("unknown", key, partial=True)
+            if "charged_amount" in data:
+                require(amount(data["charged_amount"]) <= amount(order.unit_cap))
+            state = _shop_state(order, data, creating)
+        elif order.provider == "ogpixelpay":
+            key = data.get("id")
+            require(token(key) and (creating or key == reference)
+                    and token(data.get("gameSlug")) and token(data.get("pkgId"))
+                    and data["gameSlug"] + ":" + data["pkgId"] == order.source_id
+                    and _single(data.get("qty")))
+            # No documented execution evidence or refund reconciliation.
+            state = {"new": "accepted", "processing": "pending"}.get(data.get("status"), "unknown")
+        elif order.provider == "gamesdrop":
+            require(data.get("transactionId") == key)
+            state = _games_state(order, data)
+        else:
+            return Result("unknown")
+        return Result(state, key)
+    except (ValueError, TypeError):
+        return Result("unknown")
 
 
 def create(item: Item, order: Order, transport: httpx.MockTransport) -> Result:
     require(item.provider in _CREATE and item.provider == order.provider
             and item.source_id == order.source_id and item.currency == order.currency
             and re.fullmatch("[A-Z]{3}", item.currency), "sku_or_currency_mismatch")
-    require(token(order.operation_id) and type(order.quantity) is int
-            and 1 <= order.quantity <= (300 if item.provider == "gamesdrop" else 100))
+    require(token(order.operation_id) and _single(order.quantity))
     require(isinstance(item.required, tuple) and isinstance(order.fields, dict)
             and all(token(k) for k in item.required) and set(order.fields) == set(item.required)
             and all(isinstance(v, str) and v.strip() for v in order.fields.values()), "requirements")
@@ -227,7 +295,7 @@ def create(item: Item, order: Order, transport: httpx.MockTransport) -> Result:
 def poll(order: Order, transport: httpx.MockTransport, *, reference="") -> Result:
     """Status only, including after a lost response. Never call create here."""
     key = order.operation_id
-    require(token(key))
+    require(token(key) and _single(order.quantity))
     if order.provider == "yupay_reseller":
         data = _mock(transport, "GET", "/merchant/v2/orders/" + key)
     elif order.provider == "shop2topup":
