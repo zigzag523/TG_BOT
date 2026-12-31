@@ -323,6 +323,27 @@ def _enum(value) -> str:
     return str(raw).strip().upper() if raw is not None else ""
 
 
+
+# Only explicit SDK chat kinds and documented platform events. The SDK's
+# is_system also considers a missing user, which is not enough to identify
+# an author when a response omits participant information.
+def _chat_type(chat: Any) -> str | None:
+    kind = _enum(_value(chat, "type"))
+    return kind if kind in {"PM", "GROUP", "SUPPORT", "NOTIFICATIONS"} else None
+
+
+def _chat_platform_message(message: Any) -> bool:
+    event = _enum(_value(message, "event"))
+    if event in {"CHAT_STARTED", "CHAT_FINISHED", "CHAT_REASSIGNMENT",
+                 "ASK_FOR_EXTERNAL_REVIEW", "INVITE_FRIEND",
+                 "PHONE_VERIFICATION_COMPLETED", "PL_TOKEN_CREDITED"}:
+        return True
+    # system_code is a documented SDK property; it requires a deal association.
+    # Do not parse arbitrary human-authored text or absent sender IDs ourselves.
+    return bool(not isinstance(message, dict) and _value(message, "deal") is not None
+                and _value(message, "system_code") in ("ITEM_PAID", "ITEM_SENT", "DEAL_CONFIRMED"))
+
+
 def _transaction_amount(value: Any) -> Decimal | None:
     try:
         amount = Decimal(str(value))
@@ -2277,9 +2298,11 @@ class PlayerokClient:
                         "id": str(_value(raw_message, "id", "") or "")[:128],
                         "text": text[:2000], "sender_id": sender_id[:128],
                         "created_at": str(created or "")[:40],
+                        **({"system_message": True} if _chat_platform_message(raw_message) else {}),
                     })
             return {
                 "id": str(getattr(chat, "id", "") or ""),
+                **({"chat_type": kind} if (kind := _chat_type(chat)) else {}),
                 "user_ids": [str(getattr(user, "id", "") or "") for user in
                              (getattr(chat, "participants", None) or getattr(chat, "users", None) or [])],
                 "deal_ids": [str(getattr(deal, "id", deal) or "") for deal in deals],
@@ -2380,6 +2403,7 @@ class PlayerokClient:
             if single is not None and single not in deals:
                 deals.append(single)
             items.append({"id": str(getattr(chat, "id", "") or ""),
+                          **({"chat_type": kind} if (kind := _chat_type(chat)) else {}),
                           "user_ids": [str(getattr(u, "id", "") or "") for u in
                                        (getattr(chat, "participants", None) or getattr(chat, "users", None) or [])],
                           "deal_ids": [str(getattr(d, "id", d) or "") for d in deals],

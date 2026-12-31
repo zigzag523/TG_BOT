@@ -15,7 +15,7 @@ const core=await import("../../bot/miniapp/static/js/core.js?v=191");
 const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
 const items=await import("../../bot/miniapp/static/js/screens/items.js?v=194");
 const wallet=await import("../../bot/miniapp/static/js/screens/wallet.js?v=193");
-const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=191");
+const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=196");
 const response=data=>({ok:true,status:200,json:async()=>data});
 function resolve(path,data) {const i=pending.findIndex(x=>x.path===path);assert.notEqual(i,-1,"Missing "+path);pending.splice(i,1)[0].resolve(response(data));}
 function setup(){pending=[];core.state.bootstrap={dashboard:{features:[],connections:[{id:1,active:true}]}};core.state.selectedItemIds.clear();core.state.items=[];core.state.itemPage=1;core.state.itemStatus="ALL";core.state.itemQuery="";core.state.itemFolders=[];core.state.itemFavoritesOnly=false;core.state.itemFolderFilter="";nodes.clear();}
