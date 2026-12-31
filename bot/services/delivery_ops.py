@@ -9,12 +9,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from datetime import timedelta
 
 from bot.replies import DENIED_OWNER, GENERIC_ERROR, Reply
 from core.deal_safety import QUANTITY_NOTICE, QUANTITY_REVIEW
 from core.permissions import AccessDenied, Feature
 from core.stock_identity import StockImportError
 from database.models import Plan
+from database.repository import iso
 from modules.customer_delivery import NAME_PREFIX, CustomerDeliveryError
 
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
@@ -24,6 +26,34 @@ NAME_LOOKUP_SECONDS = 3
 
 
 class DeliveryOpsMixin:
+    async def miniapp_stock_observed(self, telegram_id: int, connection_id: int) -> dict:
+        """Read-only stock planning snapshot; no Playerok calls or mutations."""
+        def current():
+            ctx = self.perms.authorize(telegram_id, Feature.AUTO_DELIVERY, audit=False)
+            if ctx.team_role is not None or ctx.scope.connection_id != connection_id:
+                raise PermissionError()
+            shop = ctx.scope.get_connection(connection_id)
+            if not shop or shop.status != "active" or not shop.playerok_account_id:
+                raise PermissionError()
+            return ctx, shop
+
+        def snapshot():
+            ctx, shop = current()
+            now = self.repo.clock()
+            start, end = iso(now - timedelta(days=30)), iso(now)
+            data = ctx.scope.customer_delivery_stock_observed(start, end, shop.playerok_account_id)
+            latest, latest_shop = current()
+            if (latest.user_id, latest.telegram_id, latest_shop.playerok_account_id, latest_shop.credentials_ref) != (
+                ctx.user_id, ctx.telegram_id, shop.playerok_account_id, shop.credentials_ref
+            ):
+                raise PermissionError()
+            return {**data, "connection_id": connection_id, "period_start": start, "period_end": end,
+                    "coverage": "partial", "automatic_runway": None}
+
+        if type(connection_id) is not int or connection_id <= 0:
+            raise ValueError("invalid_connection_id")
+        return await asyncio.to_thread(snapshot)
+
     async def miniapp_delivery_state(self, telegram_id: int) -> dict:
         """Метаданные шаблонов и проблемных выдач; содержимое секретов не читается и не возвращается."""
         ctx = self.perms.authorize(telegram_id, Feature.AUTO_DELIVERY)

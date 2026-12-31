@@ -3,6 +3,7 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { api, beginRead, date, esc, number, pageHeader, state, toast, view } from "../core.js?v=144";
+import { manualStockPlan } from "../stock-planning.js?v=1";
 
 export function renderDelivery() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -28,6 +29,12 @@ KEY-002
         <button id="delivery-stock-import" class="btn" style="width:100%;margin-top:9px">Зашифровать и добавить позиции</button>
         <div id="delivery-stock-result" class="muted" style="margin-top:8px"></div>
       </section>
+      <section class="panel section-spaced">
+        <div class="section-title">План пополнения склада</div>
+        <p class="muted">Только сохранённые подтверждённые позиции и локально подтверждённые выдачи за 30 дней. Это не объём заказов или полный спрос. История может быть неполной; автоматический прогноз недоступен.</p>
+        <button id="stock-plan-read" class="btn btn-quiet">Посмотреть план</button>
+        <div id="stock-plan-panel" role="status"></div>
+      </section>
       <div class="section-head"><div class="section-title">Требуют внимания</div><div class="section-note">ошибка, неизвестный исход, отмена</div></div>
       <section class="panel"><div id="delivery-attention"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>
     ` : `<section class="panel"><div class="empty-state">Автовыдача недоступна для текущей подписки или отключена владельцем.</div></section>`}`;
@@ -35,10 +42,55 @@ KEY-002
   document.getElementById("delivery-save").addEventListener("click", saveDeliveryTemplate);
   document.getElementById("delivery-refresh").addEventListener("click", loadDelivery);
   document.getElementById("delivery-stock-import").addEventListener("click", importDeliveryStock);
+  document.getElementById("stock-plan-read").addEventListener("click", loadStockPlan);
   loadDelivery();
 }
 
+async function loadStockPlan() {
+  const panel = document.getElementById("stock-plan-panel");
+  if (!panel) return;
+  const current = beginRead(panel);
+  const connection = (state.bootstrap?.dashboard?.connections || []).find(row => row.active);
+  if (!connection) { panel.textContent = "Выберите магазин."; return; }
+  panel.textContent = "Загрузка…";
+  try {
+    const data = await api(`/api/delivery/stock/observed?connection_id=${encodeURIComponent(connection.id)}`);
+    if (!current() || Number(data.connection_id) !== Number(connection.id)) return;
+    const pools = data.pools || [];
+    panel.innerHTML = `<p class="muted">Период: ${date(data.period_start)} — ${date(data.period_end)}. Автоматический прогноз: н/д (неполная история).</p>
+      ${data.unverified ? '<p class="muted">Есть непроверенные позиции магазина. Расчёт пополнения недоступен до сверки.</p>' : ''}
+      ${pools.length ? pools.map((pool, index) => `<div class="delivery-template"><div class="delivery-template-title">${esc(pool.item_id)}</div>
+        <p class="muted">Подтверждённый доступный остаток: ${number(pool.available)}; подтверждённые локальные выдачи: ${pool.observed_sent > 0 ? 'не менее ' + number(pool.observed_sent) : 'н/д'}.</p>
+        ${data.unverified ? '' : `<div data-stock-plan="${index}"><p class="muted">Ручной сценарий (ваша оценка расхода, не прогноз)</p>
+          <label>Позиций/день <input class="field" data-rate type="number" min="0.01" max="1000000" step="any"></label>
+          <label>Дней поставки <input class="field" data-lead type="number" min="1" max="365" step="1"></label>
+          <label>Страховой остаток <input class="field" data-safety type="number" min="0" max="1000000" step="1" value="0"></label>
+          <div data-plan-result class="muted" role="status">Введите расход и срок поставки.</div>
+          </div>`}</div>`).join('') : '<p class="muted">Нет одноразовых складов.</p>'}`;
+    panel.querySelectorAll("[data-stock-plan]").forEach(form => {
+      const pool = pools[Number(form.dataset.stockPlan)];
+      const output = form.querySelector("[data-plan-result]");
+      const update = () => {
+        if (!current()) return;
+        const fields = ["rate", "lead", "safety"].map(name => form.querySelector(`[data-${name}]`).value);
+        const plan = fields.every(value => value.trim() !== "") ? manualStockPlan(pool.available, ...fields.map(Number)) : null;
+        output.textContent = plan
+          ? `При заданном расходе: около ${number(Math.floor(plan.days * 10) / 10)} дн.; пополнить на ${number(plan.replenish)} позиций. Проверьте актуальный остаток.`
+          : "Введите корректный расход, срок и страховой остаток.";
+      };
+      form.addEventListener("input", update);
+    });
+  } catch (error) {
+    if (current()) panel.textContent = "Данные плана недоступны: " + error.message;
+  }
+}
+
 export async function loadDelivery() {
+  const planPanel = document.getElementById("stock-plan-panel");
+  if (planPanel) {
+    beginRead(planPanel);
+    planPanel.textContent = "";
+  }
   const templatesBox = document.getElementById("delivery-templates");
   if (!templatesBox) return;
   const current = beginRead(templatesBox);
