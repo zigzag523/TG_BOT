@@ -16,7 +16,7 @@ export function partnerControls(data) {
     return `<div class="toolbar" data-partner="${esc(key)}"><strong>${esc(name)}</strong>${controls}<span role="status"></span></div>`;
   });
   return `<details class="comparison-diagnostics"><summary>Каталоги партнёров · только чтение</summary>
-    <p class="muted">Ключ сохраняется для текущего магазина без проверки. Ручное обновление заменяет снимок выбранной игрой. Интервал для Digiflazz — 15 минут, для остальных — минута. Для Topix нужны зарегистрированный Origin и разрешённый IP сервера. Кроме OGPixelPay, каждый каталог показывает до 10 позиций. GTD, Digiflazz и Reloadly показаны в исходной валюте.</p>
+    <p class="muted">Ключ сохраняется для текущего магазина без проверки. Ручное обновление заменяет снимок выбранной игрой. Интервал для Digiflazz — 15 минут, для остальных — минута. Для Topix нужны зарегистрированный Origin и разрешённый IP сервера. Кроме OGPixelPay, каждый каталог показывает до 10 позиций. Справочные цены можно пересчитать в рубли без участия в рейтинге.</p>
     ${rows.join("")}</details>`;
 }
 
