@@ -192,6 +192,7 @@ class Config:
     mini_app_host: str = "127.0.0.1"
     mini_app_port: int = 8090
     mini_app_cloudflare: bool = False
+    mini_app_notification_links: bool = False
     mini_app_auth_max_age_seconds: int = 3600
     connect_timeout_seconds: float = 20.0
     connect_retries: int = 3
@@ -328,5 +329,6 @@ class Config:
             mini_app_host=_env_text(env, "PA_MINI_APP_HOST", "127.0.0.1"),
             mini_app_port=_env_int(env, "PA_MINI_APP_PORT", 8090, minimum=1, maximum=65_535),
             mini_app_cloudflare=_env_bool(env, "PA_MINI_APP_CLOUDFLARE", False),
+            mini_app_notification_links=_env_bool(env, "PA_MINI_APP_NOTIFICATION_LINKS", False),
             mini_app_auth_max_age_seconds=_env_int(env, "PA_MINI_APP_AUTH_MAX_AGE", 3600, minimum=60),
         )

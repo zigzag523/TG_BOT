@@ -15,12 +15,16 @@ import { renderPlugins } from "./js/screens/plugins.js?v=145";
 import { renderTools } from "./js/screens/tools.js?v=162";
 import { renderWallet } from "./js/screens/wallet.js?v=151";
 
+import { takeNotificationRef, loadNotificationTarget } from "./js/notification-target.js?v=1";
 import { initStudioSelects, initStudioTheme } from "./js/studio.js?v=149";
 
+let navigationRevision = 0;
+let notificationRef = takeNotificationRef(window);
 function navigate(name) {
   if (!state.bootstrap) return;
   const allowedViews = new Set(["home", "items", "operations", "delivery", "analytics", "tools", "wallet", "crm", "competitors", "plugins", "account"]);
   const target = allowedViews.has(name) ? name : "home";
+  navigationRevision++;
   setActiveNav(target);
   view.setAttribute("aria-busy", "false");
   if (target === "home") renderHome();
@@ -52,6 +56,14 @@ async function bootstrap() {
     applyBootstrap(data);
     updateWorkspaceChrome();
     navigate(state.active);
+    if (notificationRef) {
+      const ref = notificationRef;
+      notificationRef = null;
+      const revision = navigationRevision;
+      await loadNotificationTarget(ref, api,
+        () => request === bootstrapRequest && revision === navigationRevision,
+        html => view.insertAdjacentHTML("afterbegin", html));
+    }
   } catch (error) { if (request === bootstrapRequest) showError(view, error.message); }
 }
 document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => navigate(button.dataset.view)));

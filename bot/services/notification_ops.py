@@ -14,6 +14,7 @@ from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
 from bot.replies import GENERIC_ERROR, Reply
 from core.connections import ConnectionNotFound
 from core.permissions import AccessDenied, Feature
+from core.notification_targets import NotificationTarget, credential_binding, notification_url, valid_ref
 from database.repository import account_label
 from modules.automation import AutomationInputError, describe_task
 from modules.event_workflows import validate_workflow
@@ -33,6 +34,77 @@ class NotificationOpsMixin:
     NOTIFY_LABELS = {"sound": "🔔 со звуком", "silent": "🤫 без звука", "off": "⚪ выключено"}
 
     NOTIFY_NEXT = {"sound": "silent", "silent": "off", "off": "sound"}
+
+    def _notification_deal_context(self, telegram_id: int, connection_id: int):
+        ctx = self.perms.authorize(telegram_id, Feature.NEW_SALES, audit=False)
+        if ctx.team_role is not None or ctx.telegram_id != telegram_id:
+            raise PermissionError()
+        ctx = ctx.for_connection(connection_id)
+        shop = ctx.scope.get_connection(connection_id)
+        if (ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id != connection_id
+                or not shop or shop.user_id != ctx.user_id or shop.id != connection_id
+                or shop.status != "active" or not shop.playerok_account_id
+                or shop.playerok_account_id != shop.playerok_account_id.strip()
+                or not shop.credentials_ref or not shop.credentials_ref.strip()):
+            raise PermissionError()
+        return ctx, shop
+
+    async def issue_notification_deal_ref(self, origin, deal_id: str) -> str | None:
+        """Only for an existing owner notification; never create a new message."""
+        if (not self.config.mini_app_notification_links or origin.scope.connection_id is None
+                or origin.team_role is not None or not isinstance(deal_id, str)
+                or not deal_id or deal_id != deal_id.strip() or len(deal_id) > 128):
+            return None
+        if notification_url(self.mini_app_url, "A" * 24) is None:
+            return None
+
+        def issue():
+            try:
+                ctx, shop = self._notification_deal_context(origin.telegram_id, origin.scope.connection_id)
+                if ctx.user_id != origin.user_id:
+                    return None
+                if ctx.scope.get_deal_by_playerok_id(deal_id) is None:
+                    return None
+                latest, current = self._notification_deal_context(origin.telegram_id, shop.id)
+                if latest.user_id != ctx.user_id or current != shop:
+                    return None
+                target = NotificationTarget(ctx.user_id, ctx.telegram_id, shop.id, shop.playerok_account_id,
+                                            credential_binding(shop.credentials_ref), deal_id)
+                return self.notification_targets.issue(target)
+            except (AccessDenied, PermissionError):
+                return None
+        return await asyncio.to_thread(issue)
+
+    async def miniapp_notification_target(self, telegram_id: int, ref: str) -> dict:
+        """Read-only exact-store local view; never changes the selected account."""
+        unavailable = {"available": False}
+        if not self.config.mini_app_notification_links or not valid_ref(ref):
+            return unavailable
+
+        def read():
+            target = self.notification_targets.get(ref, telegram_id)
+            if target is None:
+                return unavailable
+            try:
+                ctx, shop = self._notification_deal_context(telegram_id, target.connection_id)
+                if (ctx.user_id != target.user_id or shop.playerok_account_id != target.account_id
+                        or credential_binding(shop.credentials_ref) != target.binding):
+                    return unavailable
+                deal = ctx.scope.get_deal_by_playerok_id(target.deal_id)
+                if deal is None or deal.user_id != ctx.user_id or deal.playerok_deal_id != target.deal_id:
+                    return unavailable
+                store_label = ctx.scope.account_tag() or account_label(shop, 1)
+                latest, current = self._notification_deal_context(telegram_id, target.connection_id)
+                if (latest.user_id != ctx.user_id or current != shop
+                        or self.notification_targets.get(ref, telegram_id) != target):
+                    return unavailable
+                return {"available": True, "kind": "deal", "connection_id": shop.id,
+                        "store_label": store_label,
+                        "deal_id": deal.playerok_deal_id, "item_name": deal.item_name[:180],
+                        "status": deal.status}
+            except (AccessDenied, PermissionError):
+                return unavailable
+        return await asyncio.to_thread(read)
 
     async def miniapp_automations(self, telegram_id: int) -> dict:
         ctx = self.perms.authorize(telegram_id, Feature.AUTOMATION_REPEAT)
