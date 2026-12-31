@@ -3,6 +3,7 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { api, beginRead, date, esc, metric, money, number, pageHeader, pollJob, state, timestamp, toast, view } from "../core.js?v=144";
+import { bindPeerPrices } from "../peer-prices.js?v=1";
 
 export function renderCompetitors() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -24,6 +25,7 @@ export function renderCompetitors() {
       <div class="field-row competitor-threshold" style="margin-top:9px"><label class="field-label" for="competitor-threshold">Порог уведомления, %</label><input id="competitor-threshold" class="field" type="number" min="1" max="50" value="5"></div>
       <button id="competitor-add" class="btn" style="width:100%;margin-top:9px">Добавить наблюдение</button></section>
     <div class="section-head"><div class="section-title">Наблюдения и правила</div><button id="competitor-refresh" class="btn btn-quiet">Обновить</button></div>
+    <div id="competitor-peer-prices"></div>
     <div id="competitor-watch-list"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем публичные цены</div></section></div>
     <section class="panel section-spaced"><div class="section-title">Рекомендации цены</div><p class="muted">Только рекомендации. Применение требует отдельного нажатия и проходит через защищённую очередь изменения цены.</p><div id="competitor-recommendations"><div class="loader"></div></div></section>`;
   document.querySelector('[data-search-own-item="single"]').addEventListener("click", () => searchCompetitorOwnItems("single"));
@@ -38,6 +40,8 @@ export async function loadCompetitors() {
   if (!list) return;
   const current = beginRead(list);
   const recBox = document.getElementById("competitor-recommendations");
+  const peerBox = document.getElementById("competitor-peer-prices");
+  if (peerBox) peerBox.textContent = "";
   if (!list || !recBox) return;
   const recommendationsRequest = api("/api/competitors/recommendations").then(data => ({data}), error => ({error}));
   try {
@@ -45,6 +49,8 @@ export async function loadCompetitors() {
     if (!current()) return;
     const canAutoReprice = (state.bootstrap.dashboard.features || []).includes("edit_items");
     const rows = data.items || [];
+    const activeConnection = state.bootstrap?.dashboard?.connections?.find(row=>row.active)?.id;
+    if (activeConnection != null && data.comparison_connection_id === activeConnection) bindPeerPrices(data, peerBox);
     list.innerHTML = rows.length ? rows.map((item) => {
       const points = (item.history || []).map((point) => `<span class="tag">${money(point.price)} · ${esc(date(point.recorded_at))}</span>`).join(" ");
       const rule = item.rule;

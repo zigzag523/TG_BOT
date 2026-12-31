@@ -6,6 +6,7 @@ import { bindInteractiveBars, renderInteractiveBars } from "../chart.js?v=146";
 import { api, beginRead, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js?v=144";
 
 import { isLowData } from "../display-prefs.js?v=1";
+import { bindCashPlan, cashPlanCard } from "../cash-plan.js?v=1";
 
 const MAX_WALLET_PAGES = 10;
 const periods = [[7, "7 дней"], [30, "30 дней"], [90, "90 дней"], [0, "Всё время"]];
@@ -18,7 +19,8 @@ export function renderWallet() {
   }
   view.innerHTML = `${pageHeader("Финансы магазина", "Кошелёк", "Все движения средств в одном месте: поступления, списания, комиссии и статус каждой операции.")}
     <section class="wallet-intro panel"><div class="wallet-intro-icon" aria-hidden="true">₽</div><div><strong>История операций Playerok</strong><p>Это режим просмотра. Панель не отправляет платежи, не выводит деньги и не меняет баланс.</p></div></section>
-    <section class="panel wallet-panel"><div class="section-head wallet-heading"><div><div class="section-title">Движение средств</div><div class="section-note">История загружается напрямую из подключённого аккаунта</div></div><button id="seller-transactions-refresh" class="btn btn-quiet">Обновить</button></div><div id="seller-transactions-content" aria-live="polite"><div class="loading-inline"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="muted">Подключаемся к истории кошелька Playerok…</div></div></div></section>`;
+    <section class="panel wallet-panel"><div class="section-head wallet-heading"><div><div class="section-title">Движение средств</div><div class="section-note">История загружается напрямую из подключённого аккаунта</div></div><button id="seller-transactions-refresh" class="btn btn-quiet">Обновить</button></div><div id="seller-transactions-content" aria-live="polite"><div class="loading-inline"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="muted">Подключаемся к истории кошелька Playerok…</div></div></div></section>
+    ${cashPlanCard()}`;
   state.sellerTransactionsLoading = false;
   state.sellerTransactions = [];
   state.sellerTransactionsCursor = null;
@@ -33,6 +35,7 @@ export function renderWallet() {
   state.sellerTransactionsTotal = null;
   const refresh = document.getElementById("seller-transactions-refresh");
   refresh.addEventListener("click", () => loadWalletHistory());
+  bindCashPlan();
   loadWalletHistory();
 }
 

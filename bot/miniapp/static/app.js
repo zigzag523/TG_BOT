@@ -4,7 +4,7 @@
  */
 import { renderAccount } from "./js/screens/account.js?v=156";
 import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=150";
-import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?v=147";
+import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?v=148";
 import { api, applyBootstrap, closeMoreMenu, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, toggleMoreMenu, updateWorkspaceChrome, view } from "./js/core.js?v=144";
 import { renderCrm } from "./js/screens/crm.js?v=148";
 import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=146";
@@ -13,7 +13,7 @@ import { loadItems, renderItems } from "./js/screens/items.js?v=151";
 import { renderOperations } from "./js/screens/operations.js?v=148";
 import { renderPlugins } from "./js/screens/plugins.js?v=144";
 import { renderTools } from "./js/screens/tools.js?v=155";
-import { renderWallet } from "./js/screens/wallet.js?v=148";
+import { renderWallet } from "./js/screens/wallet.js?v=149";
 
 import { initStudioSelects, initStudioTheme } from "./js/studio.js?v=147";
 

@@ -96,6 +96,9 @@ class TestReadPerformance(Base):
             self.assertEqual(stock_ids, list(range(start, start - 50, -1)))
         self.assertNotIn("fixture", repr(delivery))
         self.assertEqual(len(watches["items"]), 40)
+        self.assertEqual(watches["comparison_connection_id"], self.shop)
+        self.assertEqual(watches["comparison_as_of"], self.repo.now_iso())
+        self.assertNotIn("other", repr(watches["items"]))
         for watch in watches["items"]:
             self.assertEqual([point["price"] for point in watch["history"]], list(range(129, 141)))
         client = await PlayerokClientFactory().create(KEY)

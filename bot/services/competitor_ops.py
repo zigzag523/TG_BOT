@@ -33,6 +33,8 @@ class CompetitorOpsMixin:
     async def miniapp_competitors(self, telegram_id: int) -> dict:
         """Public competitor prices, scoped links to own items and bounded price history."""
         ctx = self.perms.authorize(telegram_id, Feature.COMPETITOR_PRICES)
+        comparison_connection_id = (ctx.scope.connection_id if ctx.team_role is None else None)
+        comparison_as_of = self.repo.now_iso() if comparison_connection_id is not None else None
         watches = await asyncio.to_thread(ctx.scope.competitor_watches, 60)
         rules = {int(row["watch_id"]): row for row in await asyncio.to_thread(ctx.scope.competitor_price_rules)}
         linked_item_ids = [str(row.get("own_item_id") or "") for row in rules.values()]
@@ -60,6 +62,7 @@ class CompetitorOpsMixin:
                          if rule else None),
             })
         return {"items": items, "count": len(items), "active_count": sum(item["enabled"] for item in items),
+                "comparison_as_of": comparison_as_of, "comparison_connection_id": comparison_connection_id,
                 "note": "Цены берутся из успешных проверок публичных карточек; между циклами изменения могут быть пропущены."}
     async def miniapp_competitor_own_items(self, telegram_id: int, query: str) -> dict:
         """Ищет только свои карточки: свежий полный кэш либо полный проход Playerok."""
