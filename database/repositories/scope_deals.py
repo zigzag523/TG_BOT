@@ -383,7 +383,7 @@ class ScopeDealsMixin:
             ).fetchone() is None:
                 raise PermissionError()
             rows = [dict(row) for row in c.execute(
-                "SELECT buyer_id,paid_at,paid_at_verified,paid_at_source FROM deals "
+                "SELECT buyer_id,paid_at,paid_at_verified,paid_at_source,price,transaction_fee,amount_basis FROM deals "
                 "WHERE user_id=? AND connection_id=? AND status='CONFIRMED' AND category='success' "
                 "LIMIT ?", (self.user_id, self.connection_id, MAX_COHORT_ROWS + 1),
             )]

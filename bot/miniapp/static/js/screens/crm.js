@@ -63,6 +63,55 @@ export function applyBuyerProfileUpdate(buyers, buyerId, updated, card) {
   return true;
 }
 
+const cohortWindows = [7, 30, 60, 90];
+const cohortCount = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : "";
+const cohortDecimal = value => Number.isFinite(value) && value >= 0 ? String(value) : "";
+const cohortMoney = value => typeof value === "string" && /^[0-9]{1,315}\.[0-9]{2}$/.test(value) ? value : "";
+
+export function buyerCohortCsv(data) {
+  if (data?.status !== "observed" || !data.summary) return null;
+  const headings = ["coverage","cohort_utc","observed_buyers","repeat_buyers","median_repeat_days",
+    ...cohortWindows.flatMap(days => [`mature_${days}d`,`repeat_${days}d`,`repeat_pct_${days}d`]),
+    "sample_sales","known_credit_rows","unknown_credit_rows","known_credit_rub",
+    "complete_credit_buyers","median_complete_buyer_credit_rub","older_cohorts_omitted"];
+  const rows = [];
+  const build = (name, entry, total) => {
+    const money = data.monetary || {};
+    return ["partial",name,cohortCount(entry.buyers),cohortCount(entry.observed_repeat_buyers),cohortDecimal(entry.median_repeat_days),
+      ...cohortWindows.flatMap(days => {
+        const value = Array.isArray(entry.windows) ? entry.windows.find(w => w.days === days) : null;
+        return [cohortCount(value?.mature_buyers),cohortCount(value?.repeat_buyers),cohortDecimal(value?.repeat_percent)];
+      }),
+      ...(total ? [cohortCount(data.sample_sales),cohortCount(money.known_credit_rows),cohortCount(money.unknown_credit_rows),
+        money.currency === "RUB" ? cohortMoney(money.known_credit_total) : "",
+        cohortCount(money.complete_credit_buyers),
+        money.currency === "RUB" ? cohortMoney(money.median_complete_buyer_credit) : "",
+        cohortCount(data.older_cohorts_omitted)] : Array(7).fill(""))].join(";");
+  };
+  rows.push(build("total", data.summary, true));
+  for (const entry of Array.isArray(data.cohorts) ? data.cohorts.slice(0,12) : []) {
+    if (typeof entry?.month === "string" && /^[0-9]{4}-(0[1-9]|1[0-2])$/.test(entry.month))
+      rows.push(build(entry.month, entry, false));
+  }
+  // Every nonliteral field is a validated month or nonnegative number.
+  return "\ufeff" + [headings.join(";"), ...rows].join("\r\n") + "\r\n";
+}
+
+function downloadBuyerCohorts(data) {
+  const csv = buyerCohortCsv(data);
+  if (csv === null) return;
+  let url;
+  try {
+    url = URL.createObjectURL(new Blob([csv], {type:"text/csv;charset=utf-8"}));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "buyer-cohorts-observed.csv";
+    document.body.appendChild(anchor);
+    try { anchor.click(); } finally { anchor.remove(); }
+  } catch (_) { toast("В этом клиенте не удалось сохранить CSV."); }
+  finally { if (url) URL.revokeObjectURL(url); }
+}
+
 export function buyerCohortCard(data) {
   if (data?.status === "history_too_large") return '<p class="muted">История превышает предел расчёта; неполную выборку не выдаём за результат.</p>';
   if (data?.status !== "observed" || !data.summary) return '<p class="muted">Расчёт недоступен.</p>';
@@ -81,9 +130,11 @@ export function buyerCohortCard(data) {
     <p>В выборке ${count(data.sample_sales)} покупок, ${count(data.sample_buyers)} покупателей; повторных — ${count(data.summary.observed_repeat_buyers)}. Медиана до второй покупки: ${median}.</p>
     ${data.cadence ? `<p>Медиана с последней наблюдаемой покупки: ${Number.isFinite(data.cadence.median_recency_days) ? decimal(data.cadence.median_recency_days) + " дн." : "—"} · Покупок на покупателя (медиана): ${Number.isFinite(data.cadence.median_observed_purchases) ? decimal(data.cadence.median_observed_purchases) : "—"}.</p>
       <p class="muted">${Number.isSafeInteger(data.cadence.review_after_days) ? `Среди ${count(data.cadence.repeat_buyer_sample)} наблюдаемых повторных покупателей у ${count(data.cadence.repeat_buyers_without_observed_purchase)} нет следующей наблюдаемой покупки ≥ ${count(data.cadence.review_after_days)} дн. Порог — 2× типичный интервал повторных покупок, минимум 7 дней. Это ориентир для ручной оценки, не факт оттока.` : "Для оценки паузы повторных покупок пока недостаточно данных."}</p>` : ""}
+    ${data.monetary?.currency === "RUB" ? `<p>Известные поступления продавцу: ${cohortMoney(data.monetary.known_credit_total) ? esc(data.monetary.known_credit_total) + " ₽" : "—"} · С известным поступлением: ${count(data.monetary.known_credit_rows)} · Неизвестно: ${count(data.monetary.unknown_credit_rows)}.</p>
+    <p class="muted">Медиана поступлений по покупателю: ${cohortMoney(data.monetary.median_complete_buyer_credit) ? esc(data.monetary.median_complete_buyer_credit) + " ₽" : "—"}; покупателей со всеми известными суммами: ${count(data.monetary.complete_credit_buyers)}. Только сумма после комиссии в валюте учёта, не расходы покупателя, прибыль или остаток кошелька.</p>` : ""}
     <p class="muted">n — число покупателей, у которых уже прошло соответствующее число дней с первой наблюдаемой оплаты. Для n &lt; ${count(data.min_sample)} процент скрыт.</p>
     <div class="table-wrap"><table><thead><tr><th>Когорта (UTC)</th><th>Покупатели</th><th>7д</th><th>30д</th><th>60д</th><th>90д</th></tr></thead><tbody>${row("Всего", data.summary)}${(Array.isArray(data.cohorts) ? data.cohorts : []).map(entry => row(entry.month, entry)).join("")}</tbody></table></div>
-    ${data.older_cohorts_omitted ? `<p class="muted">Более ранние когорты: ${count(data.older_cohorts_omitted)}. В строке «Всего» они учтены.</p>` : ""}`;
+    ${data.older_cohorts_omitted ? `<p class="muted">Более ранние когорты: ${count(data.older_cohorts_omitted)}. В строке «Всего» они учтены.</p>` : ""}<button type="button" id="buyer-cohorts-export" class="btn btn-quiet">Скачать CSV (без данных покупателей)</button>`;
 }
 
 async function loadBuyerCohorts(connectionId, node, button) {
@@ -95,6 +146,9 @@ async function loadBuyerCohorts(connectionId, node, button) {
     const data = await api(`/api/buyers/cohorts?connection_id=${connectionId}`);
     if (!current() || state.buyerConnection !== connectionId || data.connection_id !== connectionId) return;
     node.innerHTML = buyerCohortCard(data);
+    node.querySelector("#buyer-cohorts-export")?.addEventListener("click", () => {
+      if (current() && state.buyerConnection === connectionId) downloadBuyerCohorts(data);
+    });
   } catch (_error) {
     if (current() && state.buyerConnection === connectionId) node.textContent = "Не удалось получить расчёт. Проверьте выбранный магазин.";
   } finally {
