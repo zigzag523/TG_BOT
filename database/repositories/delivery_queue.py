@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from ..models import Plan
 
+from .delivery_proof import CLAIMABLE, SOURCE_PROVEN
 from .support import (
     DeliveryStockEmpty,
     DeliveryTemplateChanged,
@@ -63,6 +64,13 @@ class RepositoryDeliveryMixin:
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (user_id, connection_id, str(deal_id), str(item_id), str(chat_id), selected_secret_ref, now, now),
             )
+            # Validate the actual reserved source before committing the decrement.
+            # A failed check rolls back both the queue insert and the reservation.
+            if (require_current_template or (stock and stock["stock_left"] is not None)) and not c.execute(
+                "SELECT 1 FROM customer_deliveries d WHERE d.id=? AND d.user_id=? AND d.connection_id=? AND "
+                + SOURCE_PROVEN, (cur.lastrowid, user_id, connection_id),
+            ).fetchone():
+                raise DeliveryTemplateChanged(delivery_key)
             return int(cur.lastrowid), True
 
     def claim_customer_delivery(self, delivery_id: int, user_id: int, max_attempts: int = 5,
@@ -70,21 +78,38 @@ class RepositoryDeliveryMixin:
         """Claim only pending or known-unsent failed rows, in the exact queue scope."""
         now = self.now_iso()
         with self.db.tx() as c:
-            # None denotes the legacy unbound queue, not all stores. The status
-            # predicate and rowcount are part of the atomic claim, not a caller precheck.
             if c.execute(
-                "UPDATE customer_deliveries SET status='sending',attempts=attempts+1,updated_at=? "
-                "WHERE id=? AND user_id=? AND connection_id IS ? "
-                "AND status IN ('pending','failed') AND attempts < ? "
-                "AND (next_attempt_at IS NULL OR next_attempt_at <= ?)",
+                "UPDATE customer_deliveries AS d SET status='sending',attempts=attempts+1,updated_at=? "
+                "WHERE d.id=? AND d.user_id=? AND d.connection_id=? AND d.attempts < ? "
+                "AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?) AND " + CLAIMABLE,
                 (now, delivery_id, user_id, connection_id, max_attempts, now),
             ).rowcount != 1:
                 return None
             updated = c.execute(
-                "SELECT * FROM customer_deliveries WHERE id=? AND user_id=? AND connection_id IS ?",
+                "SELECT d.*,p.playerok_account_id AS claim_account, "
+                "(SELECT t.item_id FROM customer_delivery_items t WHERE t.user_id=d.user_id "
+                "AND t.connection_id=d.connection_id AND t.secret_ref=d.secret_ref "
+                "AND t.stock_mode='static' AND t.stock_left IS NOT NULL) AS limited_template "
+                "FROM customer_deliveries d "
+                "JOIN playerok_connections p ON p.user_id=d.user_id AND p.id=d.connection_id "
+                "WHERE d.id=? AND d.user_id=? AND d.connection_id=?",
                 (delivery_id, user_id, connection_id),
             ).fetchone()
             return dict(updated) if updated else None
+
+    def customer_delivery_claim_current(self, record: dict) -> bool:
+        """Recheck the attempt and its source after awaits, without reading secrets."""
+        with self.db.tx(write=False) as c:
+            return c.execute(
+                "SELECT 1 FROM customer_deliveries d JOIN playerok_connections p "
+                "ON p.user_id=d.user_id AND p.id=d.connection_id "
+                "WHERE d.id=? AND d.user_id=? AND d.connection_id=? AND p.playerok_account_id=? "
+                "AND d.status='sending' AND d.attempts=? AND d.playerok_deal_id=? "
+                "AND d.secret_ref=? AND d.item_id=? AND d.chat_id=? AND " + SOURCE_PROVEN,
+                (record["id"], record["user_id"], record["connection_id"], record["claim_account"],
+                 record["attempts"], record["playerok_deal_id"], record["secret_ref"],
+                 record["item_id"], record["chat_id"]),
+            ).fetchone() is not None
 
     def finish_customer_delivery(self, delivery_id: int, user_id: int, status: str, error: str = "",
                                  next_attempt_at: str | None = None, connection_id: int | None = None, *,
@@ -142,8 +167,9 @@ class RepositoryDeliveryMixin:
         now = self.now_iso()
         with self.db.tx(write=False) as c:
             rows = c.execute(
-                "SELECT id FROM customer_deliveries WHERE user_id=? AND status='failed' AND attempts < ? "
-                "AND connection_id IS ? AND (next_attempt_at IS NULL OR next_attempt_at <= ?) ORDER BY id",
+                "SELECT d.id FROM customer_deliveries d WHERE d.user_id=? AND d.status='failed' AND d.attempts < ? "
+                "AND d.connection_id=? AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?) "
+                "AND " + CLAIMABLE + " ORDER BY d.id",
                 (user_id, max_attempts, connection_id, now),
             ).fetchall()
             return [int(row["id"]) for row in rows]

@@ -64,6 +64,7 @@ class TestDeliveryLimit(ServiceBase):
 
         async def notify(tid, text): told.append(text)
         cd = CustomerDelivery(self.secrets, self.repo, notify=notify)
+        self.connect_test_account(A)
         ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
 
         async def go():
