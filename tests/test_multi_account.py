@@ -115,14 +115,16 @@ class TestMultiAccount(Base):
         self.assertEqual([r["id"] for r in s1.price_claim_due(10, "2026-12-01T11:00:00Z")], [p1])
         self.assertEqual([r["id"] for r in s2.price_claim_due(10, "2026-12-01T11:00:00Z")], [p2])
 
+        s1.set_customer_delivery_item("item", "secret1")
+        s2.set_customer_delivery_item("item", "secret2")
         d1, made1 = self.repo.begin_customer_delivery(uid, "same-deal-id", "item", "chat", "secret1",
                                                       connection_id=c1)
         d2, made2 = self.repo.begin_customer_delivery(uid, "same-deal-id", "item", "chat", "secret2",
                                                       connection_id=c2)
         self.assertTrue(made1 and made2)
         self.assertNotEqual(d1, d2)
-        self.repo.finish_customer_delivery(d1, uid, "failed", connection_id=c1)
-        self.repo.finish_customer_delivery(d2, uid, "failed", connection_id=c2)
+        self.repo.finish_customer_delivery(d1, uid, "failed", "interrupted_before_send", connection_id=c1)
+        self.repo.finish_customer_delivery(d2, uid, "failed", "interrupted_before_send", connection_id=c2)
         self.assertEqual(self.repo.due_customer_deliveries(uid, connection_id=c1), [d1])
         self.assertEqual(self.repo.due_customer_deliveries(uid, connection_id=c2), [d2])
         self.assertEqual(self.repo.get_customer_delivery(uid, "same-deal-id", c1)["secret_ref"], "secret1")

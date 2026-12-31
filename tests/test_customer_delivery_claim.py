@@ -73,10 +73,11 @@ class CustomerDeliveryClaimTests(Base):
         self.repo.finish_customer_delivery(did, self.uid, "failed", connection_id=self.cid)
         self.assertEqual(self.repo.due_customer_deliveries(self.uid), [])
         self.assertEqual(self.repo.due_customer_deliveries(self.uid, connection_id=self.cid2), [])
-        self.assertEqual(self.repo.due_customer_deliveries(self.uid, connection_id=self.cid), [did])
+        self.assertEqual(self.repo.due_customer_deliveries(self.uid, connection_id=self.cid), [])
+        self.assertIsNone(self.claim(did))
         legacy, _ = self.repo.begin_customer_delivery(self.uid, "legacy", "item", "chat", self.ref)
         self.assertIsNone(self.claim(legacy))
-        self.assertIsNotNone(self.repo.claim_customer_delivery(legacy, self.uid))
+        self.assertIsNone(self.repo.claim_customer_delivery(legacy, self.uid))
 
     def test_concurrent_claim_has_one_winner(self):
         did = self.begin("concurrent")

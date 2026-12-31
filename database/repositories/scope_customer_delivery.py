@@ -235,6 +235,19 @@ class ScopeCustomerDeliveryMixin:
                       (self.user_id, str(item_id), *self._cxp))
             return str(row["secret_ref"])
 
+    def pause_exhausted_static_template(self, item_id: str, secret_ref: str) -> bool:
+        """A prior concurrent reservation may still need the enabled template."""
+        with self._db.tx() as c:
+            return c.execute(
+                "UPDATE customer_delivery_items SET enabled=0,updated_at=? "
+                "WHERE user_id=? AND connection_id=? AND item_id=? AND secret_ref=? "
+                "AND enabled=1 AND stock_mode='static' AND stock_left=0 "
+                "AND NOT EXISTS (SELECT 1 FROM customer_deliveries d WHERE d.user_id=? "
+                "AND d.connection_id=? AND d.secret_ref=? AND d.status IN ('pending','sending','failed'))",
+                (self._now(), self.user_id, self.connection_id, item_id, secret_ref,
+                 self.user_id, self.connection_id, secret_ref),
+            ).rowcount == 1
+
     def toggle_customer_delivery_item(self, item_id: str, enabled: bool) -> bool:
         with self._db.tx() as c:
             return c.execute("UPDATE customer_delivery_items SET enabled=?,updated_at=? "

@@ -49,8 +49,10 @@ class UpgradeTests(Base):
 class StaleCustomerDeliveryTests(Base):
     def test_stale_sending_becomes_unknown(self):
         uid = self.repo.find_user_by_telegram_id(A).id
-        did, _ = self.repo.begin_customer_delivery(uid, "deal1", "item1", "chat1", "ref")
-        self.repo.claim_customer_delivery(did, uid)
+        cid = self.connect_test_account(A)
+        self.repo.scope(uid, cid).set_customer_delivery_item("item1", "ref")
+        did, _ = self.repo.begin_customer_delivery(uid, "deal1", "item1", "chat1", "ref", connection_id=cid)
+        self.assertIsNotNone(self.repo.claim_customer_delivery(did, uid, connection_id=cid))
         self.assertEqual(self.repo.recover_stale_customer_sending("2000-01-01T00:00:00Z"), 0)
         self.now += timedelta(minutes=30)
         from database.repository import iso
