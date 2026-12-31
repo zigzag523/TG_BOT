@@ -17,7 +17,7 @@ globalThis.fetch = async url => {
     ? { connection_id: Number(data.shop), items: [{ name: card.title, id: card.item_id }] } : card };
 };
 const { state } = await import("../bot/miniapp/static/js/core.js?v=202");
-const { supplierCost, setRate } = await import("../bot/miniapp/static/js/screens/supplier_cost.js?v=207");
+const { supplierCost, setRate } = await import("../bot/miniapp/static/js/screens/supplier_cost.js?v=211");
 const { renderItemPanel, itemEstimate } = await import("../bot/miniapp/static/js/screens/supplier_item.js?v=207");
 setRate("USD", 100);
 state.providerComparisonData = lone;
