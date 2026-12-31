@@ -236,12 +236,14 @@ class TestBusinessRiskLegacyStock(StockFixture):
     def test_unverified_legacy_inventory_suppresses_signal_not_zero(self):
         scope=self.ctx.scope
         scope.set_customer_delivery_item("exact",self.ref)
-        scope.record_deal("waiting","PAID",item_id="exact",paid_at=iso(self.now-timedelta(days=1)),historical=True)
         with self.db.tx() as c:
             c.execute("UPDATE customer_delivery_items SET stock_mode='pool' WHERE user_id=? AND item_id='exact'",(self.uid,))
             c.execute("INSERT INTO customer_delivery_stock_items(user_id,connection_id,template_item_id,secret_ref,status,created_at,updated_at) "
                       "VALUES (?,?,'exact','legacy-private','available','t','t')",(self.uid,self.cid))
         self.assertIn("060_stock_history",self.db.migrate())
+        # Observe payment using current application code only after schema upgrade;
+        # legacy inventory remains unverified independently of payment provenance.
+        scope.record_deal("waiting","PAID",item_id="exact",paid_at=iso(self.now-timedelta(days=1)),historical=True)
         service=object.__new__(BotService)
         service.perms=self.perms
         service.repo=self.repo
