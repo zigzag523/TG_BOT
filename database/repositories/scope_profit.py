@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 
@@ -27,7 +28,7 @@ class ScopeProfitMixin:
             c.execute(
                 "INSERT INTO profit_records(user_id, deal_id, cost_price, profit) VALUES (?,?,?,?) "
                 "ON CONFLICT(deal_id) DO UPDATE SET cost_price = excluded.cost_price, profit = excluded.profit, "
-                "is_default = 0 WHERE profit_records.user_id = excluded.user_id",
+                "is_default = 0, cost_version_id = NULL, cost_event_at = NULL WHERE profit_records.user_id = excluded.user_id",
                 (self.user_id, deal_id, cost, profit))
             return profit
 
@@ -74,6 +75,51 @@ class ScopeProfitMixin:
             "source_currency=excluded.source_currency,fx_rate=excluded.fx_rate,updated_at=excluded.updated_at",
             (self.user_id, self.connection_id, item, rub, amount, currency, rate, self._now()),
         )
+        self._append_cost_version(c, item, rub)
+
+    def _append_cost_version(self, c, item, rub):
+        if item.startswith("catalog:"):  # Template key, not a sold listing.
+            return
+        effective = self._repo.clock().astimezone(timezone.utc).isoformat(timespec="microseconds")
+        c.execute(
+            "INSERT INTO item_cost_versions(user_id,connection_id,account_id,item_id,effective_at,cost_price_rub) "
+            "SELECT user_id,id,playerok_account_id,?,?,? FROM playerok_connections "
+            "WHERE user_id=? AND id=? AND playerok_account_id<>''",
+            (item, effective, rub, self.user_id, self.connection_id),
+        )
+
+    def _capture_sale_cost(self, c, deal_id, item_id, confirmed_at):
+        """Called only on first live confirmation, in the deal write transaction."""
+        if not self.connection_id or not item_id or not confirmed_at:
+            return
+        try:
+            event = (confirmed_at if isinstance(confirmed_at, datetime) else
+                     datetime.fromisoformat(str(confirmed_at).replace("Z", "+00:00")))
+            if event.tzinfo is None or event > self._repo.clock():
+                return
+            stamp = event.astimezone(timezone.utc).isoformat(timespec="microseconds")
+        except (TypeError, ValueError, OverflowError):
+            return
+        # Match the persisted item too. A conflicting confirmation must not
+        # attach the cost of a different listing to an existing PAID deal.
+        c.execute(
+            """
+            INSERT INTO profit_records(user_id, deal_id, cost_price, profit, cost_version_id, cost_event_at)
+            SELECT d.user_id, d.id, v.cost_price_rub, d.price-v.cost_price_rub, v.id, ?
+            FROM deals d JOIN playerok_connections p ON p.user_id=d.user_id AND p.id=d.connection_id
+            JOIN item_cost_versions v ON v.id=(
+                SELECT id FROM item_cost_versions
+                WHERE user_id=d.user_id AND connection_id=d.connection_id
+                  AND account_id=p.playerok_account_id AND item_id=d.item_id AND effective_at<=?
+                ORDER BY effective_at DESC, id DESC LIMIT 1
+            )
+            WHERE d.user_id=? AND d.connection_id=? AND d.id=? AND d.item_id=?
+              AND p.connection_status='active' AND d.category='success'
+              AND d.price IS NOT NULL AND v.cost_price_rub IS NOT NULL
+            ON CONFLICT(deal_id) DO NOTHING
+            """,
+            (stamp, stamp, self.user_id, self.connection_id, deal_id, item_id),
+        )
 
     def apply_cost_preview(self, rows: list[dict]) -> None:
         """Compare and write all approved values under one SQLite write lock."""
@@ -113,6 +159,8 @@ class ScopeProfitMixin:
                 "DELETE FROM playerok_item_cost_defaults WHERE user_id=? AND connection_id=? AND item_id=?",
                 (self.user_id, self.connection_id, item),
             )
+            if cur.rowcount:
+                self._append_cost_version(c, item, None)
         return cur.rowcount > 0
 
     def catalog_item_cost(self, item_id: str) -> dict | None:
