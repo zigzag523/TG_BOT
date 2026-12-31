@@ -37,6 +37,7 @@ class TestDealEvidence(Base):
         data=self.read()
         self.assertEqual(data["connection_id"],self.one)
         self.assertTrue(data["read_only"])
+        self.assertEqual(data["observed_status"], "SENT")
         self.assertIn("ID сделки: deal-one",data["text"])
         self.assertIn("Сохранённый статус: SENT",data["text"])
         self.assertIn("не подтверждены этим снимком",data["text"])
@@ -68,6 +69,33 @@ class TestDealEvidence(Base):
             return row
         with patch.object(cls,"observed_deal_evidence",switched):
             with self.assertRaises(AccessDenied): self.read()
+
+    def test_allowlisted_observed_status_and_exact_same_deal_in_two_stores(self):
+        self.scope(A).bind(self.two).record_deal("deal-one", "PAID", item_name="other")
+        self.assertEqual(self.read()["observed_status"], "SENT")
+        with self.assertRaises(AccessDenied):
+            self.read(cid=self.two)
+        self.scope(A).set_active_connection(self.two)
+        self.assertEqual(self.read(cid=self.two)["observed_status"], "PAID")
+        self.scope(A).bind(self.two).record_deal("deal-one", "CONFIRMED")
+        self.assertEqual(self.read(cid=self.two)["observed_status"], "CONFIRMED")
+        with self.db.tx() as c:
+            c.execute("UPDATE deals SET status='unknown-private' WHERE user_id=? AND connection_id=? "
+                      "AND playerok_deal_id='deal-one'", (self.scope(A).user_id,self.two))
+        self.assertEqual(self.read(cid=self.two)["observed_status"], "UNKNOWN")
+
+    def test_unverified_ref_and_rotation_denied(self):
+        cls=type(self.scope(A))
+        original=cls.observed_deal_evidence
+        def rotated(scope,deal_id):
+            row=original(scope,deal_id)
+            old=scope.get_connection(self.one).credentials_ref
+            self.assertTrue(scope.replace_connection_credentials_ref(self.one,old,"new-synthetic-ref",verified_id="one"))
+            return row
+        with patch.object(cls,"observed_deal_evidence",rotated):
+            with self.assertRaises(AccessDenied): self.read()
+        self.scope(A).set_connection_status(self.one,"active",clear_credentials_ref=True)
+        with self.assertRaises(AccessDenied): self.read()
 
     def test_authenticated_route_only(self):
         async def run():

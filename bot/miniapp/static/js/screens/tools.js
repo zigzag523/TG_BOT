@@ -6,7 +6,7 @@ import { api, beginRead, esc, money, number, pageHeader, state, view } from "../
 import { calculatePremium, checkComplianceText, loadDealDeadlines, loadSalesHeatmap, loadSellerReviews } from "./wallet.js?v=148";
 
 import { enhancePeriodSelect } from "../studio.js?v=147";
-import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=2";
+import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=3";
 import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=1";
 
 // Exact kopecks, not binary floating point. Blank is unknown, never zero.
