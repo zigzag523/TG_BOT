@@ -498,7 +498,10 @@ export function renderSupplierComparison() {
   const selector = document.getElementById("provider-comparison-region");
   if (selector?.options) {
     if (!selector.dataset.original) selector.dataset.original = selector.innerHTML;
-    const regions = [...new Set(allPairs.map(pair => pair.region).filter(Boolean))].sort();
+    const retained = selector.dataset.game === game ? state.providerComparisonRegion : null;
+    selector.dataset.game = game;
+    const regions = [...new Set([...allPairs.map(pair => pair.region), retained]
+      .filter(code => code && code !== "all"))].sort();
     selector.innerHTML = data.vouchers
       ? '<option value="all">Все страны</option>' + regions.map(code => `<option>${esc(code)}</option>`).join("")
       : selector.dataset.original;

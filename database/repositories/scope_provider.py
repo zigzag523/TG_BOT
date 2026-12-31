@@ -8,6 +8,14 @@ import json
 import re
 
 
+def _check_revision(c, user_id, key, expected_ref):
+    if expected_ref is not None and not c.execute(
+        "SELECT 1 FROM plugin_connections WHERE user_id=? AND plugin_key=? AND secret_ref=? AND status='active'",
+        (user_id, key, expected_ref),
+    ).fetchone():
+        raise ValueError("Подключение поставщика изменилось.")
+
+
 class ScopeProviderMixin:
     """Подключения поставщиков и снимки каталогов."""
 
@@ -49,7 +57,7 @@ class ScopeProviderMixin:
             "last_error_code": row["last_error_code"],
         }
 
-    def save_provider_catalog_cache(self, provider_key: str, payload: dict) -> dict:
+    def save_provider_catalog_cache(self, provider_key: str, payload: dict, *, expected_ref=None) -> dict:
         provider_key = str(provider_key).strip().lower()
         if not re.fullmatch(r"[a-z0-9_]{2,40}", provider_key) or not isinstance(payload, dict):
             raise ValueError("Некорректный снимок каталога.")
@@ -58,6 +66,7 @@ class ScopeProviderMixin:
             raise ValueError("Каталог поставщика превышает допустимый размер.")
         now = self._now()
         with self._db.tx() as c:
+            _check_revision(c, self.user_id, provider_key, expected_ref)
             c.execute(
                 "INSERT INTO provider_catalog_cache(user_id,provider_key,payload_json,sync_status,last_attempt_at,"
                 "last_success_at,last_error_code,updated_at) VALUES(?,?,?,'ok',?,?,NULL,?) "
@@ -69,13 +78,14 @@ class ScopeProviderMixin:
         return {"payload": payload, "sync_status": "ok", "last_attempt_at": now,
                 "last_success_at": now, "last_error_code": None}
 
-    def mark_provider_catalog_sync_error(self, provider_key: str, error_code: str) -> dict:
+    def mark_provider_catalog_sync_error(self, provider_key: str, error_code: str, *, expected_ref=None) -> dict:
         provider_key = str(provider_key).strip().lower()
         if not re.fullmatch(r"[a-z0-9_]{2,40}", provider_key):
             raise ValueError("Некорректный ключ поставщика.")
         safe_code = re.sub(r"[^A-Za-z0-9_.-]", "_", str(error_code or "upstream_error"))[:80] or "upstream_error"
         now = self._now()
         with self._db.tx() as c:
+            _check_revision(c, self.user_id, provider_key, expected_ref)
             c.execute(
                 "INSERT INTO provider_catalog_cache(user_id,provider_key,payload_json,sync_status,last_attempt_at,"
                 "last_success_at,last_error_code,updated_at) VALUES(?,?, '{}','error',?,NULL,?,?) "
