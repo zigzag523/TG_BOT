@@ -28,7 +28,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from config import Config
 from core.event_calendar import calendar_brief
-from core.listing_safety import PROMOTION_NOTICE, QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
+from core.listing_safety import LISTING_POLICY_NOTICE, PROMOTION_NOTICE, QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
 from core.connections import (ClientAuthError, ClientForbidden, ClientItemNotFound, ClientItemNotOwned,
                               ClientNotSent, ClientRateLimited, ClientTransientError, ClientValidationError,
                               ConnectionManager, ConnectionNotFound)
@@ -314,37 +314,12 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
 
     async def miniapp_recreate_preview(self, telegram_id: int) -> dict:
         reply = await self.recreate_old_preview(telegram_id, 1)
-        can_confirm = bool(reply.menu)
-        token = secrets.token_urlsafe(24) if can_confirm else ""
-        if can_confirm:
-            pending = self._recreate_old_pending.get(int(telegram_id)) or {}
-            self._miniapp_recreate_pending[int(telegram_id)] = {
-                "token": token, "user_id": pending.get("user_id"),
-                "connection_id": pending.get("connection_id"), "expires_at": time.monotonic() + 300,
-            }
-        else:
-            self._miniapp_recreate_pending.pop(int(telegram_id), None)
-        return {"message": reply.text, "can_confirm": can_confirm, "confirmation_token": token,
-                "expires_in": 300, "limit": 1}
+        return {"message": reply.text, "can_confirm": False, "confirmation_token": "", "expires_in": 0, "limit": 1}
 
     async def miniapp_recreate_confirm(self, telegram_id: int, confirmation_token: str) -> dict:
-        tid = int(telegram_id)
-        pending = self._miniapp_recreate_pending.get(tid)
-        if (not pending or not isinstance(confirmation_token, str)
-                or not secrets.compare_digest(str(pending.get("token") or ""), confirmation_token)):
-            raise ValueError("recreate_preview_missing")
-        self._miniapp_recreate_pending.pop(tid, None)
-        if time.monotonic() > float(pending.get("expires_at") or 0):
-            self._recreate_old_pending.pop(tid, None)
-            raise ValueError("recreate_preview_expired")
-        source = self._recreate_old_pending.get(tid) or {}
-        if source.get("user_id") != pending.get("user_id") or source.get("connection_id") != pending.get("connection_id"):
-            raise ValueError("active_connection_changed")
-        reply = await self.recreate_old_confirm(telegram_id)
-        completed = reply.text.startswith("♻️ Пересоздание старых товаров завершено.")
-        no_failures = "⚠️ Не завершено: 0." in reply.text
-        no_skips = "⏭ Пропущено: 0." in reply.text
-        return {"message": reply.text, "success": completed and no_failures and no_skips}
+        pending = self._miniapp_recreate_pending.get(int(telegram_id))
+        reply = self._listing_policy_reply(telegram_id, Feature.RECREATE_ITEMS, pending)
+        return {"success": False, "message": reply.text}
 
     def miniapp_recreate_cancel(self, telegram_id: int) -> dict:
         self._miniapp_recreate_pending.pop(int(telegram_id), None)
@@ -1566,18 +1541,18 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                      "/excel — меню Excel с выбором статуса и операций\n"
                      "/reconcile — включить сверку загруженного Excel с Playerok (PRO)\n"
                      "/excel_export [STATUS] — выгрузить ALL, APPROVED, SOLD, EXPIRED, DRAFT и другие статусы\n"
-                     "/excel_import — шаблон и импорт новых карточек в черновики (PRO)\n"
+                     "/excel_import — шаблон и локальная проверка новых карточек (PRO)\n"
                      "/recreate_items — шаблон пересоздания карточек из Excel (ULTRA)\n"
-                     "/recreate [1-15] — найти карточки, близкие к окончанию срока, и пересоздать после подтверждения (ULTRA)\n"
+                     "/recreate [1-15] — почему пересоздание доступно только вручную (ULTRA)\n"
                      "/recreate_age [1-29] — за сколько дней до окончания начинать пересоздание (по умолчанию 15)\n"
                      "/autoreply_on|off, /autoreply_add УСЛОВИЕ => ОТВЕТ, /autoreply_list, /autoreply_del N (PRO)\n"
                      
                      "/client_delivery_add ID ТЕКСТ, /client_delivery_list, /client_delivery_on|off ID, /client_delivery_del ID (ULTRA)\n"
                      "/automation_add MINUTES [LIMIT], /automation_list, /automation_on|off ID, /automation_del ID (ULTRA)\n"
-                     "/excel_import_confirm TOKEN, /recreate_confirm TOKEN — выполнить предпросмотр\n"
-                     "/recreate_old_confirm, /recreate_old_stop — подтвердить/остановить пересоздание старых товаров\n"
+                     "/excel_import_confirm TOKEN — подтвердить правки существующих карточек\n"
+                     "/recreate_old_stop — остановить пересоздание старых товаров\n"
                      "/price_set ID ЦЕНА, /price_queue, /price_cancel №, /discount_add ID % ЧАСОВ МИН, /discount_list, /discount_del № — цены и скидки (PRO/ULTRA)\n"
-                     "/duplicates — поиск дублей карточек (PRO), /recreate_retry — повтор неудачных публикаций (ULTRA)\n"
+                     "/duplicates — поиск дублей карточек (PRO)\n"
                      "/auto_confirm_on|off — проверка статуса; автоматические переходы приостановлены (PRO)\n"
                      "/edit_item ID name|price|description ЗНАЧЕНИЕ — изменить одну карточку (PRO)\n"
                      "/bulk_edit ID1,ID2 FIELD VALUE — массовое изменение (ULTRA, до 50 товаров)\n"
@@ -3191,20 +3166,24 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         except (ValueError, TypeError):
             return Reply("Формат: /discount_del НОМЕР")
 
-    async def recreate_retry(self, telegram_id: int) -> Reply:
+    def _listing_policy_reply(self, telegram_id: int, feature: Feature, pending: dict | None = None) -> Reply:
+        """Authorize locally without acquiring a client, advancing a draft or claiming a job."""
         try:
-            ctx, _cid, client = await self._api(telegram_id, Feature.RECREATE_ITEMS)
-            rep = await self.recreate.retry_pending(ctx, client)
-        except Exception as error:   # noqa: BLE001
-            return await self._api_error(telegram_id, error)
-        lines = [f"Повтор публикаций: завершено {len(rep['done'])}, не завершено {len(rep['failed'])}."]
-        lines += [f"• {old}: {why}" for old, why in rep["failed"][:10]]
-        if rep["stopped"]:
-            lines.append("⛔ " + rep["stopped"])
-        return Reply("\n".join(lines))
+            ctx = self.perms.authorize(telegram_id, feature)
+            if pending:
+                if (pending.get("user_id", ctx.user_id) != ctx.user_id
+                        or pending.get("connection_id") != ctx.scope.connection_id):
+                    return Reply("Данные недоступны для текущего аккаунта.")
+                if pending.get("interval"):
+                    self.perms.authorize(telegram_id, Feature.AUTOMATION_REPEAT)
+            return Reply(LISTING_POLICY_NOTICE)
+        except AccessDenied as error:
+            return Reply(f"🚫 {error}")
+
+    async def recreate_retry(self, telegram_id: int) -> Reply:
+        return self._listing_policy_reply(telegram_id, Feature.RECREATE_ITEMS)
 
     async def recreate_old_preview(self, telegram_id: int, limit: int = 1, progress=None) -> Reply:
-        """Read-only preview. Delete/create starts only after a separate per-user confirmation."""
         try:
             self._ctx(telegram_id)
             auth = self.perms.authorize(telegram_id, Feature.RECREATE_ITEMS)   # отказ по тарифу важнее ошибки формата
@@ -3218,67 +3197,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         if not 1 <= limit <= MAX_OLD_ITEMS_PER_RUN:
             await self._log(auth, "recreate_old_preview", "fail", f"out_of_range:{limit}")
             return Reply(f"⚠️ За один запуск — от 1 до {MAX_OLD_ITEMS_PER_RUN} товаров (вы указали {limit}).")
-        try:
-            ctx, connection_id, client = await self._api(telegram_id, Feature.RECREATE_ITEMS)
-            # Не ломаем привязку автовыдачи: ID такого товара является ключом шаблона в настройках.
-            delivery_items = await asyncio.to_thread(ctx.scope.list_customer_delivery_items)
-            protected_ids = {str(row["item_id"]) for row in delivery_items if str(row["item_id"]) != "*"}
-            settings = await asyncio.to_thread(ctx.scope.get_settings)
-            age = age_days_from_settings(settings)
-            expiry_window = expiry_days_from_settings(settings)
-            self._recreate_old_pending.pop(int(telegram_id), None)
-            candidates, checked, truncated = await self.recreate.find_older_than(
-                client, limit, protected_ids, age, ctx=ctx, progress=progress
-            )
-            # The Mini App previews a single card. Check copy availability
-            # now, before offering an irreversible confirm that will only skip.
-            # This is a read-only owner-scoped snapshot; never store private
-            # delivery fields in the pending preview or return them to the UI.
-            snapshot_reader = getattr(client, "get_recreate_snapshot", None)
-            if limit == 1 and candidates and callable(snapshot_reader):
-                snapshot = await snapshot_reader(candidates[0]["id"])
-                if snapshot.get("masked"):
-                    return Reply("Playerok скрыл данные для выдачи товара. Автоматическая замена невозможна, "
-                                 "старая карточка сохранена. Используйте «Замена из Excel» с вашими "
-                                 "исходными значениями, если замена разрешена правилами Playerok.")
-                if snapshot.get("blockers"):
-                    return Reply("Карточка не подходит для автоматической замены. Старая карточка сохранена. "
-                                 "Причина: " + ", ".join(str(reason) for reason in snapshot["blockers"])[:400])
-        except Exception as error:  # noqa: BLE001
-            await self._log(auth, "recreate_old_preview", "fail", type(error).__name__)
-            return await self._api_error(telegram_id, error)
-        if not candidates:
-            suffix = " Список ограничен 15 страницами." if truncated else ""
-            return Reply(f"Активных карточек в кэше: {checked}. Не найдено карточек, у которых ориентировочно осталось не больше {expiry_window} дн. по расчётной модели 30 дней от approvalDate.{suffix}\nИзменить окно ({MIN_AGE_DAYS}–{MAX_AGE_DAYS}): /recreate_age N")
-
-        now_mono = time.monotonic()
-        self._recreate_old_pending = {key: value for key, value in self._recreate_old_pending.items()
-                                      if value.get("expires_at", 0) > now_mono}
-        self._recreate_old_pending[int(telegram_id)] = {
-            "telegram_id": int(telegram_id), "user_id": ctx.user_id, "connection_id": connection_id,
-            "items": [{"id": x["id"], "name": x["name"], "approval_date": x["approval_date"],
-                       "remaining_days": x.get("remaining_days")} for x in candidates],
-            "age_days": age, "expiry_days": expiry_window, "expires_at": time.monotonic() + 300,
-        }
-        lines = [
-            f"♻️ Найдено карточек, у которых ориентировочно осталось ≤ {expiry_window} дн.: {len(candidates)}.",
-            f"Проверено APPROVED-карточек: {checked}. В работу пойдут самые старые первыми.",
-        ]
-        if truncated:
-            lines.append("⚠️ Сканирование ограничено 15 страницами — список может быть неполным.")
-        lines.extend(
-            f"• {x['name'][:48]} — ориентировочно {x['remaining_days']} дн. до EXPIRED "
-            f"(approvalDate {x['approval_date'][:10]})" for x in candidates
-        )
-        lines.extend([
-            "",
-            "Расчёт остатка: 30 дней от approvalDate — это оценка проекта, не подтверждённый универсальный срок Playerok.",
-            "Для каждого товара: создать копию со всеми данными и фото → бесплатно опубликовать → дождаться APPROVED → сверить поля → удалить старый.",
-            "Старая карточка не удаляется, пока новая не опубликована и не проверена. Секретные поля не сохраняются в БД.",
-            "⚠️ Это необратимая операция. Если список верный, подтвердите в течение 5 минут.",
-        ])
-        return Reply("\n".join(lines), (("✅ Подтвердить пересоздание", "m:recreate:confirm:"),
-                                         ("❌ Отмена", "m:recreate:cancel:")))
+        return Reply(LISTING_POLICY_NOTICE)
 
     def recreate_running(self, telegram_id: int) -> bool:
         return int(telegram_id) in self._recreate_old_running
@@ -3336,29 +3255,17 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         head = (note + "\n\n") if note else ""
         task = info["task"]
         if task is None:
-            return Reply(head + f"🗓 Авто-пересоздание\nБот сам пересоздаёт карточки, которым до окончания осталось ≤ {expiry_window} дн., по расписанию: "
-                         "понемногу, с остановкой при любой ошибке.\n"
-                         "Условие: сначала один раз вручную выполните «🔍 Пересоздание» и проверьте результат на Playerok.\n\nВыберите режим:",
-                         (("Каждые 6 ч · по 1 · до 3 в сутки", "m:recreate:auto_new:360_1_3"),
-                          ("Каждые 12 ч · по 1 · до 2 в сутки", "m:recreate:auto_new:720_1_2"),
-                          ("Раз в сутки · по 2", "m:recreate:auto_new:1440_2_2")))
+            return Reply(head + LISTING_POLICY_NOTICE)
 
         st = task.settings
         mins = int(st.get("interval_minutes") or 0)
         every = f"{mins // 60} ч" if mins % 60 == 0 else f"{mins} мин"
-        lines = [f"🗓 Авто-пересоздание: {'🟢 работает' if task.enabled else '⏸ выключено'}",
-                 f"• Запуск каждые {every}, за раз до {st.get('per_run')}, в сутки до {st.get('per_day')} (за 24 ч сделано: {info['done_24h']})",
-                 f"• Берёт карточки, которым до окончания осталось ≤ {expiry_window} дн.",
-                 f"• Следующий запуск: {_fmt_time(st.get('next_run_at'))}"]
-        menu = [("⏸ Выключить" if task.enabled else "▶️ Включить", "m:recreate:auto_tg:"), ("🗑 Удалить расписание", "m:recreate:auto_del:")]
-        if st.get("quarantine_until") and st["quarantine_until"] > self.repo.now_iso():
-            lines.append(f"⛔ Пауза после ошибки до {_fmt_time(st['quarantine_until'])} (ошибок подряд: {st.get('consecutive_failures', 0)}). "
-                         "Проверьте карточки на Playerok и снимите паузу.")
-            menu.insert(0, ("⛔ Снять паузу", "m:recreate:auto_free:"))
+        lines = [LISTING_POLICY_NOTICE, f"Сохранённое расписание: каждые {every}, порог {expiry_window} дн."]
+        menu = [("🗑 Удалить расписание", "m:recreate:auto_del:")]
+        if task.enabled:
+            menu.insert(0, ("⏸ Выключить", "m:recreate:auto_tg:"))
         if info["blocking"]:
-            lines.append(f"⏸ Запуск ждёт: {len(info['blocking'])} незавершённых операций (исход неясен — возможна копия-дубль). "
-                         "Проверьте черновики на Playerok и нажмите «Повторить неудачные».")
-            menu.append(("🔄 Повторить неудачные", "m:recreate:retry:"))
+            lines.append(f"Незавершённых операций: {len(info['blocking'])}. Проверьте черновики на Playerok.")
         if st.get("last_result"):
             lines.append(f"• Последний запуск: {st['last_result']}")
         return Reply(head + "\n".join(lines), tuple(menu))
@@ -3431,41 +3338,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             log.error("operation log: %s", type(error).__name__)
 
     async def recreate_old_confirm(self, telegram_id: int) -> Reply:
-        tid = int(telegram_id)
-        if tid in self._recreate_old_running:
-            return Reply("Пересоздание уже выполняется. Остановить: /recreate_old_stop")
-        pending = self._recreate_old_pending.pop(tid, None)      # одноразово; между проверкой и add нет await → нет гонки двойного тапа
-        if not pending:
-            return Reply("Предпросмотр не найден или уже использован. Запустите /recreate заново.")
-        if time.monotonic() > pending["expires_at"]:
-            return Reply("Подтверждение истекло. Запустите /recreate ещё раз.")
-        self._recreate_old_running.add(tid)
-        self._recreate_old_stop.discard(tid)
-        try:
-            ctx, connection_id, client = await self._api(telegram_id, Feature.RECREATE_ITEMS)
-            if ctx.user_id != pending["user_id"] or connection_id != pending["connection_id"]:
-                return Reply("Подключение Playerok изменилось. Выполните /recreate заново.")
-            rep = await self.recreate.run_older_items(
-                ctx, client, [x["id"] for x in pending["items"]],
-                should_stop=lambda: tid in self._recreate_old_stop,
-                age_days=pending.get("age_days", OLD_ITEM_AGE_DAYS),
-            )
-        except Exception as error:  # noqa: BLE001
-            return await self._api_error(telegram_id, error)
-        finally:
-            self._recreate_old_running.discard(tid)
-            self._recreate_old_stop.discard(tid)
-        await self._log(ctx, "recreate_old_15d_batch", "ok" if not rep["failed"] else "fail",
-                        f"done={len(rep['done'])};failed={len(rep['failed'])};skipped={len(rep['skipped'])}")
-        lines = [f"♻️ Пересоздание старых товаров завершено.",
-                 f"✅ Новая карточка проверена, старая удалена: {len(rep['done'])}.",
-                 f"⚠️ Не завершено: {len(rep['failed'])}.",
-                 f"⏭ Пропущено: {len(rep['skipped'])}."]
-        lines += [f"• {old_id}: {reason}" for old_id, reason in rep["failed"][:10]]
-        lines += [f"• {old_id}: {reason}" for old_id, reason in rep["skipped"][:10]]
-        if rep["stopped"]:
-            lines.append("⛔ " + rep["stopped"])
-        return Reply("\n".join(lines))
+        pending = self._recreate_old_pending.get(int(telegram_id))
+        return self._listing_policy_reply(telegram_id, Feature.RECREATE_ITEMS, pending)
 
     def recreate_old_stop(self, telegram_id: int) -> Reply:
         try:
@@ -3657,10 +3531,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 "excel_upload_mode": "rules", "excel_upload_started_at": self.repo.now_iso(),
             })
             return Reply(
-                "📄 Шаблон массового выставления готов.\nЗаполните только лист «Правила» и отправьте файл сюда. "
-                "Одна строка задаёт количество товаров за запуск, а интервал — повтор по расписанию. "
-                "Сначала будет предпросмотр; создание начнётся только после подтверждения."
-                , document=await asyncio.to_thread(build_rules_template_workbook),
+                "📄 Шаблон для проверки правил в Excel. " + LISTING_POLICY_NOTICE,
+                document=await asyncio.to_thread(build_rules_template_workbook),
                 document_name="playerok_listing_rules.xlsx",
             )
         except AccessDenied as error:

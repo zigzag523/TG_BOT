@@ -18,7 +18,7 @@ export function renderOperations() {
       <button id="control-refresh" class="btn btn-quiet">Обновить</button>
       <div id="control-center-state" class="operation-result"></div></details>
     ${canRelist ? `<section class="panel section-spaced"><div class="section-title">Массовое автоподнятие просроченных карточек</div><p class="muted">Автоподнятие здесь означает повторную публикацию только товаров со статусом «истёк», а не покупку платного продвижения. Можно выбрать до 20 карточек за запуск (для первого пробного запуска — 1); перед каждой операцией проверяется статус и доступность бесплатного тарифа. Для регулярного запуска создайте автоматизацию ниже.</p><label class="field-label">Лимит за запуск (1–20, сохранится при проверке)<input id="relist-limit" class="field" type="number" min="1" max="20" step="1" required value="${esc(state.bootstrap.dashboard.relist_limit ?? 20)}"></label><button id="relist-preview" class="btn">Проверить истёкшие</button><div id="relist-box" class="operation-result"></div></section>` : ""}
-    ${canRecreate ? `<section class="panel section-spaced"><div class="section-title">Замена старой карточки</div><p class="muted">Сначала проверим, доступно ли безопасное копирование. Если Playerok скрыл данные для выдачи, используйте собственные исходные значения через Excel. Старая карточка не удаляется до проверки новой. Действуют правила площадки о дубликатах.</p><div class="action-row"><button id="recreate-preview" class="btn">Проверить возможность замены</button><button id="recreate-manual" class="btn btn-quiet">Замена из Excel</button></div><div id="recreate-box" class="operation-result"></div></section>` : ""}
+    ${canRecreate ? `<section class="panel section-spaced"><div class="section-title">Замена старой карточки</div><p class="muted">Автоматическая замена запрещена правилами Playerok. Подготовьте данные в Excel и проверьте карточки вручную на playerok.com.</p><div class="action-row"><button id="recreate-preview" class="btn">Условия замены</button><button id="recreate-manual" class="btn btn-quiet">Шаблон Excel</button></div><div id="recreate-box" class="operation-result"></div></section>` : ""}
     ${canAutomation ? `<section class="panel section-spaced"><div class="section-title">Автоматизации</div><div class="muted">Управление задачами, которые уже поддерживаются планировщиком.</div><div id="automation-list" class="operation-result"><div class="loader"></div></div>
       <div id="automation-create-area" class="automation-create"></div><div class="section-head"><div class="section-title">История сценариев</div><button id="workflow-history-refresh" class="btn btn-quiet">Обновить</button></div><div id="workflow-history" class="operation-result"><div class="loader"></div></div></section>` : `<section class="panel section-spaced"><div class="muted">Повторные автоматизации недоступны на текущем тарифе или выключены владельцем.</div></section>`}
     ${canListingRules ? `<details class="panel section-spaced"><summary class="section-title">Шаблоны и прежние правила</summary><p class="muted">Правила Playerok запрещают автоматическое создание карточек, включая черновики. Прежние расписания не выполняются. Проверьте карточки вручную на playerok.com.</p>
@@ -306,32 +306,12 @@ export async function loadRecreatePreview() {
   if (!box) return;
   const current = beginRead(box);
   state.recreatePreview = "";
-  box.innerHTML = `<div class="muted">Подбираем карточку и проверяем ограничения…</div>`;
+  box.innerHTML = `<div class="muted">Проверяем доступ…</div>`;
   try {
     const data = await api("/api/actions/recreate/preview", { method: "POST", body: {} });
     if (!current()) return;
-    state.recreatePreview = data.can_confirm ? String(data.confirmation_token || "") : "";
-    box.innerHTML = `<div class="preview-copy">${esc(data.message).replace(/\n/g, "<br>")}</div>${data.can_confirm ? `<div class="action-row"><button id="recreate-confirm" class="btn">Подтверждаю пересоздание</button><button id="recreate-cancel" class="btn btn-quiet">Отмена</button></div>` : ""}`;
-    const confirm = document.getElementById("recreate-confirm");
-    const cancel = document.getElementById("recreate-cancel");
-    if (confirm) confirm.addEventListener("click", runRecreate);
-    if (cancel) cancel.addEventListener("click", async () => {
-      try { const result = await api("/api/actions/recreate/cancel", { method: "POST", body: {} }); box.innerHTML = `<div class="muted">${esc(result.message)}</div>`; state.recreatePreview = ""; }
-      catch (error) { toast(error.message); }
-    });
+    box.textContent = data.message;
   } catch (error) { if (current()) box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
-}
-
-export async function runRecreate() {
-  const box = document.getElementById("recreate-box");
-  if (!box || !state.recreatePreview) return;
-  const token = state.recreatePreview;
-  state.recreatePreview = "";
-  box.innerHTML = `<div class="muted">Создаём задание на пересоздание…</div>`;
-  try {
-    const job = await api("/api/actions/recreate/confirm", { method: "POST", body: { confirmation_token: token } });
-    await pollJob(job.job_id, box, "Пересоздание");
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
 export async function loadAutomations(features) {
@@ -364,10 +344,9 @@ export async function loadAutomations(features) {
     }));
 
     const canCreateRelist = features.has("relist_expired");
-    const canCreateRecreate = features.has("recreate_items");
     const canCreateDiscount = features.has("edit_items") && features.has("automation_repeat");
     const canCreateWorkflow = features.has("automation_repeat");
-    const options = `${canCreateRelist ? `<option value="relist_expired">Автоподнятие EXPIRED (повторная публикация)</option>` : ""}${canCreateRecreate ? `<option value="recreate_auto">Авто-пересоздание</option>` : ""}${canCreateDiscount ? `<option value="auto_discount">Автоскидка с защитной ценой</option>` : ""}${canCreateWorkflow ? `<option value="event_workflow">Сценарий по событию</option>` : ""}`;
+    const options = `${canCreateRelist ? `<option value="relist_expired">Автоподнятие EXPIRED (повторная публикация)</option>` : ""}${canCreateDiscount ? `<option value="auto_discount">Автоскидка с защитной ценой</option>` : ""}${canCreateWorkflow ? `<option value="event_workflow">Сценарий по событию</option>` : ""}`;
     createArea.innerHTML = options ? `<div class="section-title" style="margin:15px 0 9px">Новое правило автоматизации</div><div class="toolbar"><select id="automation-type" class="field">${options}</select><div id="automation-interval-wrap"><input id="automation-interval" class="field" type="number" min="60" max="10080" step="1" value="360" aria-label="Интервал в минутах"></div></div><div class="toolbar" id="automation-extra"></div><button id="automation-create" class="btn">Создать правило</button><p id="automation-hint" class="muted"></p>` : `<div class="muted">Нет функций, для которых можно создать расписание.</div>`;
     const typeSelect = document.getElementById("automation-type");
     if (typeSelect) {

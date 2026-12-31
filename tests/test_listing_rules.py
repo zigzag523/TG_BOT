@@ -411,14 +411,10 @@ class TestRulesBotFlow(Base, unittest.IsolatedAsyncioTestCase):
         preview = await self.svc.excel_process_upload(A, self.filled(tpl.document, **{"Метка правила": "k", "Количество": 4}))
         self.assertIn("Предпросмотр правил", preview.text)
         self.assertIn("4 шт.", preview.text)
-        token = preview.menu[0][1].split(":")[-1]
-        self.assertEqual(self.client.create_calls, 0)                  # до подтверждения ничего не создано
-        result = await self.svc.excel_write_confirm(A, token)
-        self.assertIn("вручную", result.text)
-        again = await self.svc.excel_write_confirm(A, token)
+        self.assertFalse(preview.menu)
+        self.assertIn("вручную", preview.text)
         self.assertEqual(self.client.create_calls, 0)
         self.assertFalse(self.scope(A).list_tasks())
-        self.assertNotIn("создано", again.text.lower())
 
     async def test_bad_file_shows_row_and_column_and_keeps_upload_mode(self):
         self.give(A, Plan.PRO)
@@ -440,8 +436,8 @@ class TestRulesBotFlow(Base, unittest.IsolatedAsyncioTestCase):
         tpl = await self.svc.rules_write_template(A)
         preview = await self.svc.excel_process_upload(A, self.filled(tpl.document, **{
             "Метка правила": "k30", "Количество": 2, "Интервал, мин": 30, "Название (шаблон)": "Акк {time} {n}"}))
-        result = await self.svc.excel_write_confirm(A, preview.menu[0][1].split(":")[-1])
-        self.assertIn("вручную", result.text)
+        self.assertFalse(preview.menu)
+        self.assertIn("вручную", preview.text)
         self.assertEqual(self.client.create_calls, 0)
         self.scope(A).create_task("listing_rule", {"connection_id": 1, "rule_key": "k30",
                                     "interval_minutes": 30, "state": "active", "history": []}, True)

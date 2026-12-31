@@ -312,7 +312,7 @@ class FakeService:
 
     async def miniapp_recreate_preview(self, telegram_id: int):
         self.calls.append(("recreate_preview", telegram_id))
-        return {"can_confirm": True, "confirmation_token": "recreate-token-for-tests-long-enough", "message": "Preview"}
+        return {"can_confirm": False, "confirmation_token": "", "message": "Preview"}
 
     async def miniapp_recreate_confirm(self, telegram_id: int, confirmation_token: str):
         self.calls.append(("recreate_confirm", telegram_id, confirmation_token))
@@ -1188,34 +1188,44 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.calls[-1], ("relist_run", 777, token))
 
 
-    async def test_recreate_confirm_requires_preview_token_and_is_idempotent(self):
+    async def test_recreate_confirm_denies_stale_token_without_job(self):
         origin = str(self.client.make_url("/").origin())
         headers = {"Authorization": "tma " + signed_init_data(), "Origin": origin}
         preview = await self.client.post("/api/actions/recreate/preview", headers=headers, json={})
         self.assertEqual(preview.status, 200)
-        token = (await preview.json())["confirmation_token"]
+        self.assertFalse((await preview.json())["confirmation_token"])
+        token = "recreate-token-for-tests-long-enough"
 
         invalid = await self.client.post("/api/actions/recreate/confirm", headers=headers, json={"confirm": True})
         self.assertEqual(invalid.status, 400)
         self.assertEqual(self.service.calls, [("recreate_preview", 777)])
 
-        first = await self.client.post("/api/actions/recreate/confirm", headers=headers,
-                                       json={"confirmation_token": token})
-        self.assertEqual(first.status, 202)
-        first_job = (await first.json())["job_id"]
-        second = await self.client.post("/api/actions/recreate/confirm", headers=headers,
-                                        json={"confirmation_token": token})
-        self.assertEqual(second.status, 202)
-        self.assertEqual((await second.json())["job_id"], first_job)
+        for _ in range(2):
+            response = await self.client.post("/api/actions/recreate/confirm", headers=headers,
+                                              json={"confirmation_token": token})
+            self.assertEqual(response.status, 403)
+            self.assertIn("вручную", (await response.json())["message"])
+        self.assertEqual(self.service.calls, [("recreate_preview", 777)])
 
-        for _ in range(20):
-            result = await self.client.get(f"/api/jobs/{first_job}", headers={"Authorization": "tma " + signed_init_data()})
-            body = await result.json()
-            if body.get("status") != "running":
-                break
-            await asyncio.sleep(0.01)
-        self.assertEqual(body["status"], "succeeded")
-        self.assertEqual(self.service.calls[-1], ("recreate_confirm", 777, token))
+    async def test_legacy_listing_jobs_cannot_start_or_replay(self):
+        from unittest.mock import AsyncMock
+        from core.permissions import Feature
+        for action, feature in (("excel_listing", Feature.EXCEL_IMPORT_LISTING.value),
+                                ("excel_listing", Feature.RECREATE_ITEMS.value),
+                                ("excel_listing", None), ("recreate", Feature.RECREATE_ITEMS.value)):
+            jobs = MiniAppJobManager()
+            runner = AsyncMock()
+            with self.assertRaises(ListingPolicyError):
+                jobs.start(777, action, runner, required_features=feature)
+            self.assertFalse(jobs._jobs)
+            job = {"action": action, "required_features": feature, "status": "running",
+                   "result": {"message": "unknown"}}
+            jobs._jobs["old"] = job
+            for _ in range(2):
+                await jobs._execute("old", runner)
+            self.assertEqual(job["status"], "interrupted")
+            self.assertEqual(job["result"], {"message": "unknown"})
+            runner.assert_not_called()
 
     async def test_listing_rule_api_uses_signed_identity_and_requires_same_origin_for_writes(self):
         signed = {"Authorization": "tma " + signed_init_data()}

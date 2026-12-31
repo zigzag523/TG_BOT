@@ -127,7 +127,10 @@ class TestTermux(ServiceBase, unittest.IsolatedAsyncioTestCase):
                 patch.object(client, "create_recreated_item", side_effect=ClientNotSent("offline")) as create, \
                 patch.object(client, "remove_item") as remove:
             preview = await self.svc.miniapp_recreate_preview(A)
-            self.assertTrue(preview["can_confirm"], preview["message"])
+            self.assertFalse(preview["can_confirm"])
+            self.assertFalse(preview["confirmation_token"])
+            self.svc._api.assert_not_called()
+            self.assertEqual(ops, [])
             result = await self.svc.miniapp_recreate_confirm(A, preview["confirmation_token"])
             self.assertFalse(result["success"])
             remove.assert_not_called()
