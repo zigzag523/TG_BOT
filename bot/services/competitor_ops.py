@@ -33,6 +33,17 @@ class CompetitorOpsMixin:
     async def miniapp_competitors(self, telegram_id: int) -> dict:
         """Public competitor prices, scoped links to own items and bounded price history."""
         ctx = self.perms.authorize(telegram_id, Feature.COMPETITOR_PRICES)
+        def comparison_binding(current):
+            if getattr(current,"team_role","unknown") is not None:
+                return None
+            reader = getattr(current.scope,"competitor_comparison_binding",None)
+            binding = reader() if callable(reader) else None
+            if binding is None:
+                return None
+            return (current.user_id,current.telegram_id,current.plan,binding)
+
+        original_comparison = await asyncio.to_thread(comparison_binding,ctx)
+        comparison_as_of = self.repo.now_iso() if original_comparison is not None else None
         watches = await asyncio.to_thread(ctx.scope.competitor_watches, 60)
         rules = {int(row["watch_id"]): row for row in await asyncio.to_thread(ctx.scope.competitor_price_rules)}
         linked_item_ids = [str(row.get("own_item_id") or "") for row in rules.values()]
@@ -59,7 +70,20 @@ class CompetitorOpsMixin:
                           "updated_at": rule.get("updated_at")}
                          if rule else None),
             })
+        comparison_connection_id = None
+        if original_comparison is not None:
+            def recheck():
+                try:
+                    latest = self.perms.authorize(telegram_id,Feature.COMPETITOR_PRICES,audit=False)
+                    return comparison_binding(latest)
+                except AccessDenied:
+                    return None
+            if await asyncio.to_thread(recheck) == original_comparison:
+                comparison_connection_id = original_comparison[3][0]
+            else:
+                comparison_as_of = None
         return {"items": items, "count": len(items), "active_count": sum(item["enabled"] for item in items),
+                "comparison_as_of": comparison_as_of, "comparison_connection_id": comparison_connection_id,
                 "note": "Цены берутся из успешных проверок публичных карточек; между циклами изменения могут быть пропущены."}
     async def miniapp_competitor_own_items(self, telegram_id: int, query: str) -> dict:
         """Ищет только свои карточки: свежий полный кэш либо полный проход Playerok."""

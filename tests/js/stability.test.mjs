@@ -675,6 +675,78 @@ test("exact cached card comparison shows observed records, no currency or curren
   assert.doesNotMatch(items.renderCachedSearch(data),/Сравнить две/);
 });
 
+const plan=await import("../../bot/miniapp/static/js/cash-plan.js?v=1");
+test("cash plan sums exact cents and compares planned receipts with none", () => {
+  const result=plan.cashPlan({horizon:7,opening:"1000",reserve:"200",flows:[
+    {day:2,kind:"expense",amount:"850,01"},
+    {day:3,kind:"income",amount:"500.20"},
+    {day:4,kind:"expense",amount:"100.19"}
+  ]});
+  assert.deepEqual(result.base,{end:55000,minimum:14999,firstBelow:2,missing:5001});
+  assert.deepEqual(result.conservative,{end:4980,minimum:4980,firstBelow:2,missing:15020});
+  assert.equal(result.rows.length,7);
+  assert.equal(result.rows[2].income,50020);
+  const output=plan.cashPlanResult(result);
+  assert.match(output,/Базовый план/); assert.match(output,/Консервативный план/);
+  assert.match(output,/день 2/); assert.match(output,/реальные даты зачисления/);
+});
+test("cash plan distinguishes no inputs, zero, initial reserve deficit, and malformed rows", () => {
+  const base={horizon:14,opening:"0",reserve:"10",flows:[]};
+  const result=plan.cashPlan(base);
+  assert.equal(result.base.firstBelow,0);
+  assert.equal(result.conservative.missing,1000);
+  assert.equal(plan.cashPlan({...base,opening:""}),null);
+  assert.equal(plan.cashPlan({...base,horizon:8}),null);
+  for (const row of [{day:15,kind:"expense",amount:"2"},{day:1,kind:"expense",amount:"0"},{day:1,kind:"bad",amount:"5"},
+    {day:1,kind:"expense",amount:"1e3"},{day:1,kind:"income",amount:"-5"},{day:1,kind:"income",amount:"1.001"}]) {
+    assert.equal(plan.cashPlan({...base,flows:[row]}),null);
+  }
+  assert.equal(plan.cashPlan({...base,flows:Array.from({length:31},()=>({day:1,kind:"expense",amount:"5"}))}),null);
+  assert.equal(plan.planMinor("1000000000.01"),null);
+  assert.equal(plan.planMinor("0,01"),1);
+  assert.match(plan.cashPlanCard(),/не читает баланс/);
+});
+test("cash plan is local, deterministic and adds same-day expenses without double rounding", () => {
+  const args={horizon:30,opening:"1",reserve:"0.10",flows:[
+    {day:1,kind:"expense",amount:"0.20"},{day:1,kind:"expense",amount:"0.30"},{day:2,kind:"income",amount:"0.01"}]};
+  assert.deepEqual(plan.cashPlan(args),plan.cashPlan(args));
+  assert.equal(plan.cashPlan(args).base.end,51);
+  assert.equal(plan.cashPlan(args).conservative.end,50);
+  assert.equal(pending.length,0);
+});
+
+const peerPrices=await import("../../bot/miniapp/static/js/peer-prices.js?v=1");
+test("peer comparison uses distinct manually confirmed same-card stored observations and configured floors", () => {
+  const row=(peer,amount,own="mine",at="2026-12-31T01:00:00Z",enabled=true,floor=100)=>({
+    item_id:peer,label:"<peer>",last_price:amount,last_checked_at:at,enabled,
+    rule:{own_item_id:own,own_item_name:"Product <x>",min_price:floor}
+  });
+  const groups=peerPrices.linkedPeerGroups([
+    row("a",100),row("b",120,"mine","2026-12-31T01:30:00Z",true,110),row("c",160),
+    row("d",1,"mine","2026-12-31T00:59:59Z"),row("e",1,"mine","2026-12-31T01:30:01Z"),
+    row("dup",77),row("DUP",88),row("mine",5),row("off",10,"mine","2026-12-31T01:30:00Z",false),
+    row("different",110,"other")
+  ],"2026-12-31T01:30:00Z");
+  assert.equal(groups.length,2);const g=groups.find(v=>v.own==="mine");
+  assert.deepEqual(g.rows.map(r=>r.reason),[null,null,null,"older","unknown","duplicate","duplicate","own","disabled"]);
+  assert.equal(peerPrices.peerPriceSummary(g,["a","b","c"],false),null);
+  assert.equal(peerPrices.peerPriceSummary(g,["a","b","d"],true),null);
+  assert.equal(peerPrices.peerPriceSummary(g,["a","a","c"],true),null);
+  assert.equal(peerPrices.peerPriceSummary(g,["a","b","different"],true),null);
+  assert.deepEqual(peerPrices.peerPriceSummary(g,["a","b","c"],true),
+    {count:3,min:100,max:160,median:120,configuredFloor:110});
+  assert.match(peerPrices.peerPriceCard(groups,"2026-12-31T01:30:00Z"),/Product &lt;x&gt;/);
+  assert.match(peerPrices.peerPriceCard(groups,"2026-12-31T01:30:00Z"),/не весь рынок/);
+});
+test("price comparison fails closed on unknown dates, malformed prices, missing floors and oversized lists",()=>{
+  const row=(item_id,last_price,last_checked_at,min_price)=>({item_id,last_price,last_checked_at,enabled:true,rule:{own_item_id:"mine",min_price}});
+  const t="2026-12-31T01:30:00Z";
+  assert.deepEqual(peerPrices.linkedPeerGroups([row("a",1,t,1)],"invalid"),[]);
+  assert.deepEqual(peerPrices.linkedPeerGroups(Array.from({length:61},(_,i)=>row(String(i),1,t,1)),t),[]);
+  const g=peerPrices.linkedPeerGroups([row("a",1,t,1),row("b",2,t,2),row("c",3,t,null),row("d",4,t,1),row("bad","5",t,1),row("bad2",1,"2026-02-30T01:00:00Z",1)],t)[0];
+  assert.equal(g.rows[4].reason,"unknown");assert.equal(g.rows[5].reason,"unknown");
+  assert.deepEqual(peerPrices.peerPriceSummary(g,["a","b","c","d"],true),{count:4,min:1,max:4,median:2.5,configuredFloor:null});
+});
 
 test("recorded-sales scenario displays coverage and rolling error without confidence or actual revenue claim", async () => {
   const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=152");
