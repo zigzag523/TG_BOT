@@ -1023,6 +1023,14 @@ def create_app(config: Config, service) -> web.Application:
             raise ValueError("invalid_review_cursor")
         return web.json_response(await service.miniapp_seller_reviews(current.telegram_id, cursor))
 
+    async def seller_review_quality(request: web.Request) -> web.Response:
+        current = identity(request)
+        try:
+            connection_id = int(request.query["connection_id"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("invalid_connection_id") from None
+        return web.json_response(await service.miniapp_review_quality(current.telegram_id, connection_id))
+
     async def seller_transactions(request: web.Request) -> web.Response:
         current = identity(request)
         cursor = request.query.get("cursor")
@@ -2565,6 +2573,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_patch("/api/buyers/{buyer_id}", buyer_profile)
     app.router.add_get("/api/seller/account", seller_account)
     app.router.add_get("/api/seller/reviews", seller_reviews)
+    app.router.add_get("/api/seller/review-quality", seller_review_quality)
     app.router.add_get("/api/seller/transactions", seller_transactions)
     app.router.add_get("/api/deals/{deal_id}/problem-templates", deal_problem_templates)
     app.router.add_post("/api/deals/{deal_id}/problem", deal_problem_report)
