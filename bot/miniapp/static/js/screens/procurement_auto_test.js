@@ -1,4 +1,4 @@
-import { api, esc } from "../core.js?v=202";
+import { api, esc, makeRequestId } from "../core.js?v=202";
 
 const prefix = "/api/procurement/mock/auto/";
 const amount = value => Number.isSafeInteger(value) ? `${value} TEST` : "—";
@@ -16,7 +16,8 @@ function saveEventId(key, id) {
   } catch { /* Keep the pending ID while this Mini App remains open. */ }
 }
 const statuses = {
-  UNKNOWN: "Нужна сверка", SUCCESS: "Подтверждён", DECLINED: "Отклонён", REFUNDED: "Резерв возвращён",
+  UNKNOWN: "Сумма TEST в резерве до сверки.", BLOCKED: "Заказ остановлен проверками",
+  SUCCESS: "Подтверждён", DECLINED: "Отклонён", REFUNDED: "Резерв возвращён",
   delivered: "Тестовая выдача подтверждена", delivery_review: "Выдача требует проверки",
   duplicate: "Событие уже обработано", ignored: "Нет действия для этой сделки"
 };
@@ -36,12 +37,14 @@ export async function mountAutoTest(host, orders, current, shop) {
   if (!capabilities?.available || !Array.isArray(capabilities.items) || !capabilities.items.length || !current()) return;
 
   const items = capabilities.items;
+  const itemLabel = item => item?.identity?.unit === "points"
+    ? `Демо · ${esc(item.identity.amount)} единиц` : esc(item?.product || "Демо-товар");
   host.innerHTML = `<summary>Автозакупка · TEST</summary>
     <p>Демо-магазин · общий источник. Тестовая оплата запускается отдельно.</p>
     <div data-balance></div>
     <button type="button" data-setup class="btn btn-quiet">Открыть тестовый остаток</button>
     <label class="field-label">Карточка тестового магазина<select class="field" data-item>
-      ${items.map((row, i) => `<option value="${i}">${esc(row.item_id)} · ${esc(row.product)}</option>`).join("")}
+      ${items.map((row, i) => `<option value="${i}">${itemLabel(row)} · ${esc(row.item_id)}</option>`).join("")}
     </select></label><div data-rule></div><div role="status"></div>`;
   orders.innerHTML = `<summary>Автозаказы TEST</summary><div data-auto-history></div><div role="status"></div>`;
   host.hidden = orders.hidden = false;
@@ -56,7 +59,7 @@ export async function mountAutoTest(host, orders, current, shop) {
   let ruleTicket = 0;
   let historyTicket = 0;
   function showBalance(balance) {
-    balanceBox.innerHTML = `<p>Доступно ${amount(balance.available)} · в резерве ${amount(balance.held)} · израсходовано ${amount(balance.spent)}</p>
+    balanceBox.innerHTML = `<p><strong>Остаток TEST</strong><br>Доступно ${amount(balance.available)} · в резерве ${amount(balance.held)} · израсходовано ${amount(balance.spent)}</p>
       ${balance.loss ? `<p>Потери в составе расходов · ${amount(balance.loss)}</p>` : ""}`;
     setup.hidden = Boolean(balance.available || balance.held || balance.spent || balance.loss);
   }
@@ -66,7 +69,11 @@ export async function mountAutoTest(host, orders, current, shop) {
     showBalance(data.balance);
   }
   const refreshBalance = () => {
-    if (host.open) balance().catch(() => { if (current()) balanceBox.textContent = "Баланс TEST недоступен."; });
+    if (host.open) balance().catch(() => {
+      if (!current()) return;
+      setup.hidden = true;
+      balanceBox.textContent = "Баланс TEST недоступен. Откройте автозакупку повторно.";
+    });
   };
   host.ontoggle = refreshBalance;
   host.parentElement.addEventListener("test-balance-changed", refreshBalance);
@@ -78,7 +85,11 @@ export async function mountAutoTest(host, orders, current, shop) {
     status.textContent = "Выполняем действие TEST…";
     try { await fn(); }
     catch { if (current()) status.textContent = failure; }
-    finally { working = false; pick.disabled = button.disabled = false; }
+    finally {
+      working = false;
+      pick.disabled = button.disabled = false;
+      if (current() && status.getClientRects().length) status.scrollIntoView({ block: "nearest" });
+    }
   }
   setup.onclick = () => action(setup, async () => {
     const data = await send("setup", {});
@@ -96,11 +107,14 @@ export async function mountAutoTest(host, orders, current, shop) {
       for (const row of data.orders) {
         const card = document.createElement("article");
         card.className = "procurement-row";
-        card.innerHTML = `<strong>${esc(row.item_id)} · ${amount(row.total)}</strong>
-          <div>${esc(row.provider)} · ${statuses[row.result] || "Состояние уточняется"}</div>
+        const item = items.find(entry => entry.item_id === row.item_id);
+        const time = Number.isSafeInteger(row.created_at) ? new Date(row.created_at * 1000).toLocaleString("ru-RU") : "";
+        card.innerHTML = `<strong>${item ? itemLabel(item) : esc(row.item_id)} · ${amount(row.total)}</strong>
+          ${time ? `<div class="muted">${esc(time)}</div>` : ""}
+          <div>${esc(row.provider)} · ${row.result === "UNKNOWN" ? "Нужна сверка" : statuses[row.result] || "Состояние уточняется"}</div>
           <div class="muted">${row.delivered_at ? "Тестовая выдача записана" : row.review ? "Нужна проверка выдачи" : ""}</div>`;
         if (row.result === "UNKNOWN") {
-          card.insertAdjacentHTML("beforeend", '<button type="button" class="btn btn-quiet">Сверить автозаказ TEST</button>');
+          card.insertAdjacentHTML("beforeend", '<p class="procurement-notice">Резерв сохраняется до сверки. Проверка не создаёт новый заказ.</p><button type="button" class="btn btn-quiet">Сверить автозаказ TEST</button>');
           const button = card.querySelector("button");
           button.onclick = () => action(button, async () => {
             const data = await send("reconcile", { connection_id: cid, deal_id: row.deal_id });
@@ -110,9 +124,15 @@ export async function mountAutoTest(host, orders, current, shop) {
         }
         orderList.append(card);
       }
-    } catch { if (current() && ticket === historyTicket) orderList.textContent = "История автозаказов TEST недоступна."; }
+    } catch { if (current() && ticket === historyTicket) orderList.textContent = "Не удалось загрузить автозаказы TEST. Закройте и снова откройте список."; }
   }
-  orders.ontoggle = () => { if (orders.open) void loadHistory(); };
+  orders.ontoggle = async () => {
+    if (!orders.open) return;
+    await loadHistory();
+    if (current() && orders.open && orders.getClientRects().length) {
+      orderList.querySelector("article")?.scrollIntoView({ block: "nearest" });
+    }
+  };
 
   async function loadRule() {
     const ticket = ++ruleTicket;
@@ -123,7 +143,7 @@ export async function mountAutoTest(host, orders, current, shop) {
       const { rule } = await send("rule", undefined, { item_id });
       if (ticket !== ruleTicket) return;
       paintRule(item, rule);
-    } catch { if (current() && ticket === ruleTicket) ruleBox.textContent = "Правило TEST недоступно."; }
+    } catch { if (current() && ticket === ruleTicket) ruleBox.textContent = "Правило TEST недоступно. Выберите карточку повторно."; }
   }
 
   function paintRule(item, rule) {
@@ -131,21 +151,25 @@ export async function mountAutoTest(host, orders, current, shop) {
     const scope = { connection_id: cid, item_id: item.item_id };
     const selected = (provider, sku) => rule?.routes?.some(pair => pair[0] === provider && pair[1] === sku);
     const identity = item.identity;
-    ruleBox.innerHTML = `<p class="muted">${esc([identity.game, identity.kind, identity.amount, identity.unit,
-      identity.region, identity.platform, identity.fulfillment, identity.variant, identity.terms].filter(Boolean).join(" · "))}</p>
-      <p>${rule ? "Правило TEST включено" : "Правило TEST выключено"}</p>
+    const terms = { Demo: "Демо", voucher: "Ваучер", GLOBAL: "Все регионы", Web: "Веб",
+      code: "Код активации", standard: "Стандартный", fast: "Быстрый", single: "Разовый" };
+    const features = [identity.game, identity.kind, identity.region, identity.platform,
+      identity.fulfillment, identity.variant, identity.terms].filter(Boolean).map(value => terms[value] || value);
+    ruleBox.innerHTML = `<p class="muted">${esc(features.join(" · "))}</p>
+      <strong>${rule ? "Правило TEST включено" : "Правило TEST выключено"}</strong>
       <form class="bulk-form">
         <fieldset><legend>Разрешённые предложения TEST</legend>${item.routes.map(([provider, sku], i) =>
-          `<label><input type="checkbox" name="route" value="${i}" ${selected(provider, sku) ? "checked" : ""}>
-          ${esc(provider)} · ${esc(sku)} · ${amount(item.offers?.find(o => o.provider === provider && o.sku === sku)?.total)}</label>`).join("<br>")}</fieldset>
-        <label class="field-label">На заказ, TEST<input class="field" name="max_minor" type="number" min="1" step="1" required value="${esc(rule?.max_minor)}"></label>
-        <label class="field-label">На сутки, TEST<input class="field" name="daily_minor" type="number" min="1" step="1" required value="${esc(rule?.daily_minor)}"></label>
+          `<label class="procurement-choice"><input type="checkbox" name="route" value="${i}" ${selected(provider, sku) ? "checked" : ""}>
+          <span>${esc(provider)} · ${esc(sku)}</span>
+          <strong>${amount(item.offers?.find(o => o.provider === provider && o.sku === sku)?.total)}</strong></label>`).join("")}</fieldset>
+        <label class="field-label procurement-half">На заказ, TEST<input class="field" name="max_minor" inputmode="numeric" type="number" min="1" step="1" required value="${esc(rule?.max_minor)}"></label>
+        <label class="field-label procurement-half">На сутки, TEST<input class="field" name="daily_minor" inputmode="numeric" type="number" min="1" step="1" required value="${esc(rule?.daily_minor)}"></label>
         <label class="field-label">Заказов в сутки<input class="field" name="daily_count" type="number" min="1" step="1" required value="${esc(rule?.daily_count)}"></label>
         <label class="field-label">Лимит от выручки после комиссии, %<input class="field" name="net_percent" type="number" min="0.01" max="100" step="0.01" required value="${rule ? rule.net_bps / 100 : 80}"></label>
         <label class="field-label">После подтверждённого отказа или возврата<select class="field" name="fallback">
-          <option value="STOP">Остановиться</option><option value="NEXT" ${rule?.fallback === "NEXT" ? "selected" : ""}>Проверить другого поставщика</option>
+          <option value="STOP">Остановиться</option><option value="NEXT" ${rule?.fallback === "NEXT" ? "selected" : ""}>Следующий в лимите</option>
         </select></label>
-        <label><input type="checkbox" name="consent" required> Разрешаю автозакупку TEST для этой карточки</label>
+        <label class="procurement-choice"><input type="checkbox" name="consent" required> Разрешаю автозакупку TEST для этой карточки</label>
         <button class="btn">Сохранить правило TEST</button>
       </form>
       ${rule ? '<button class="btn btn-quiet" data-disable>Выключить правило TEST</button>' : ""}
@@ -154,7 +178,11 @@ export async function mountAutoTest(host, orders, current, shop) {
     form.onsubmit = event => {
       event.preventDefault();
       const routes = [...form.querySelectorAll('input[name="route"]:checked')].map(input => item.routes[Number(input.value)]);
-      if (!routes.length) { actionStatus.textContent = "Выберите хотя бы одно предложение TEST."; return; }
+      if (!routes.length) {
+        actionStatus.textContent = "Выберите хотя бы одно предложение TEST.";
+        form.querySelector('[name="route"]')?.focus();
+        return;
+      }
       return action(form.querySelector("button"), async () => {
         await send("rule", { ...scope, enabled: true, consent: form.elements.consent.checked, product: item.product,
           routes, source: "SHARED", fallback: form.elements.fallback.value,
@@ -178,7 +206,7 @@ export async function mountAutoTest(host, orders, current, shop) {
       const previous = eventIdFor(key);
       if (!window.confirm(previous ? "Повторить отправку того же события TEST?" : "Создать новое событие оплаты TEST для этой карточки?")) return;
       return action(paid, async () => {
-        const event_id = previous || crypto.randomUUID();
+        const event_id = previous || makeRequestId();
         saveEventId(key, event_id);
         paid.textContent = "Проверить то же событие TEST";
         let data;

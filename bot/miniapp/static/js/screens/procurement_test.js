@@ -1,5 +1,5 @@
-import { api, beginRead, esc, state } from "../core.js?v=202";
-import { mountAutoTest } from "./procurement_auto_test.js?v=232";
+import { api, beginRead, esc, makeRequestId, state } from "../core.js?v=202";
+import { mountAutoTest } from "./procurement_auto_test.js?v=233";
 
 export const root = "/api/procurement/mock";
 export const isDemo = data => data?.demo === true && data.currency === "TEST";
@@ -30,27 +30,31 @@ function remember(shop, id) {
   } catch { /* The open Mini App can still check the saved in-memory ID. */ }
 }
 
-function quoteRow(row) {
-  return `<div class="procurement-row">
+function quoteRow(row, best = false) {
+  return `<div class="procurement-row${best ? " procurement-total" : ""}">
+    ${best ? '<div>Итого с расходами</div>' : ""}
     <strong>${esc(row.provider)} · ${testAmount(row.total)}</strong>
-    <div class="muted">Цена ${testAmount(row.base)} · сбор ${testAmount(row.fee)} · наценка ${testAmount(row.markup)}</div>
+    <div class="muted">Цена ${testAmount(row.base)} · сбор ${testAmount(row.fee)}<br>Наценка ${testAmount(row.markup)}</div>
     ${row.within_limit === false ? '<small>Выше лимита</small>' : ""}
   </div>`;
 }
 
 function manualForm(host, orders, current, shop) {
   host.innerHTML = `<form class="bulk-form">
-    <label class="field-label">Тестовый товар<select class="field" name="product">
+    <label class="field-label procurement-half">Тестовый товар<select class="field" name="product">
       <option value="demo-60">60 единиц</option><option value="demo-120">120 единиц</option></select></label>
-    <label class="field-label">Лимит, TEST<input class="field" name="ceiling" type="number" min="1" max="1000000000" step="1" required></label>
-    <label class="field-label">После отказа или возврата<select class="field" name="policy">
-      <option value="STOP">Остановиться</option><option value="NEXT">Проверить другого поставщика</option></select></label>
+    <label class="field-label procurement-half">Лимит, TEST<input class="field" inputmode="numeric" name="ceiling" type="number" min="1" max="1000000000" step="1" required></label>
+    <label class="field-label">После подтверждённого отказа или возврата<select class="field" name="policy">
+      <option value="STOP">Остановиться</option><option value="NEXT">Следующий в лимите</option></select></label>
     <button class="btn">Проверить цену TEST</button>
   </form><div data-quote class="operation-result" aria-live="polite"></div>
   <div data-manual-state aria-live="polite"></div>`;
   const form = host.querySelector("form");
   const quote = host.querySelector("[data-quote]");
   const status = host.querySelector("[data-manual-state]");
+  const reveal = box => {
+    if (host.closest("details")?.open && host.getClientRects().length) box.scrollIntoView({ block: "nearest" });
+  };
   let busy = false;
   let revision = 0;
   form.oninput = () => { revision++; quote.replaceChildren(); };
@@ -60,29 +64,35 @@ function manualForm(host, orders, current, shop) {
   async function checkRequest(action, request_id, box) {
     try {
       const data = await post(root + "/" + action, { request_id });
-      if (!current() || !isDemo(data) || data.request_id !== request_id) return;
+      if (!current()) return;
+      if (!isDemo(data) || data.request_id !== request_id) throw new Error("invalid demo status");
       if (["SUCCESS", "DECLINED", "REFUNDED"].includes(data.state) && readPending(shop) === request_id) {
         remember(shop, null);
         if (status.contains(box)) { status.textContent = resultName(data.state) + " · " + testAmount(data.total); return; }
         paintPending();
       }
       if (action === "reconcile") refreshBalance();
-      box.textContent = resultName(data.state) + " · " + testAmount(data.total);
+      box.textContent = resultName(data.state) + " · " + testAmount(data.total)
+        + (data.state === "UNKNOWN" ? ". Резерв сохраняется до сверки в разделе «Заказы»." : "");
+      return true;
     } catch {
       if (current()) box.textContent = "Состояние пока не подтверждено. Проверьте историю и повторите проверку статуса.";
     }
   }
 
-  function paintPending() {
+  function paintPending(held = false) {
     status.replaceChildren();
     const requestId = readPending(shop);
     if (!requestId) return;
-    status.innerHTML = `<p>Есть неподтверждённый результат TEST. Сначала проверьте статус этой попытки.</p>
+    status.innerHTML = `<p>${held ? "Сумма TEST в резерве до сверки." : "Результат TEST не подтверждён."} Повторная закупка заблокирована. Проверьте статус или откройте «Заказы».</p>
       <button class="btn btn-quiet">Проверить статус TEST</button><div role="status"></div>`;
     const button = status.querySelector("button");
     button.onclick = async () => {
       button.disabled = true;
-      await checkRequest("status", requestId, status.querySelector("[role=status]"));
+      const response = status.querySelector("[role=status]");
+      response.textContent = "Проверяем статус TEST…";
+      await checkRequest("status", requestId, response);
+      reveal(status);
       button.disabled = false;
       refreshHistory();
     };
@@ -104,11 +114,17 @@ function manualForm(host, orders, current, shop) {
         return;
       }
       const best = data.recommended;
-      quote.innerHTML = `<p>${esc(data.message)} Проверено ${esc(data.checked)}.</p>
-        ${best ? quoteRow(best) + `<div class="muted">Действует до ${esc(new Date(best.expires_at * 1000).toLocaleTimeString("ru-RU"))}</div>` : ""}
-        ${data.alternatives?.length ? `<details class="comparison-diagnostics"><summary>Другие предложения TEST</summary>
-          ${data.alternatives.map(quoteRow).join("")}</details>` : ""}`;
-      if (!best || !/^[a-f0-9]{64}$/.test(data.version || "") || data.can_submit !== true || !shop || readPending(shop)) return;
+      const allowed = best && data.can_submit === true && shop && /^[a-f0-9]{64}$/.test(data.version || "");
+      const hint = !best ? (data.alternatives?.length ? "Проверьте лимит и предложения." : "Проверьте цену позже.")
+        : !allowed ? "Доступен только расчёт. Подтверждение TEST недоступно." : "";
+      quote.innerHTML = `<p>${esc(data.message)}</p>
+        <div class="muted">Проверено ${esc(data.checked)} · лимит ${testAmount(body.ceiling)}</div>
+        ${best ? quoteRow(best, true) + `<div class="muted">Цена до ${esc(new Date(best.expires_at * 1000).toLocaleTimeString("ru-RU"))}</div>` : ""}
+        ${data.alternatives?.length ? `<details class="procurement-more"><summary>Другие предложения TEST · ${data.alternatives.length}</summary>
+          ${data.alternatives.map(row => quoteRow(row)).join("")}</details>` : ""}
+        ${hint ? `<p class="procurement-notice">${hint}</p>` : ""}`;
+      quote.querySelector("details")?.addEventListener("toggle", () => reveal(quote));
+      if (!allowed || readPending(shop)) return;
       quote.insertAdjacentHTML("beforeend", '<button class="btn" type="button">Подтвердить закупку TEST</button>');
       const button = quote.querySelector("button");
       button.onclick = async () => {
@@ -117,14 +133,18 @@ function manualForm(host, orders, current, shop) {
           quote.textContent = "Срок цены истёк. Проверьте цену заново.";
           return;
         }
-        if (!window.confirm(`Подтвердить закупку у ${best.provider} за ${testAmount(best.total)}? Лимит ${testAmount(body.ceiling)}. Реальные деньги не списываются.`)) return;
-        const request_id = crypto.randomUUID().replaceAll("-", "");
+        const fallback = body.policy === "NEXT" ? "После подтверждённого отказа или возврата возможен другой поставщик в пределах лимита." : "Без смены поставщика.";
+        if (!window.confirm(`${productLabel(body.product)}. Подтвердить закупку у ${best.provider} за ${testAmount(best.total)}? Лимит ${testAmount(body.ceiling)}. ${fallback} Реальные деньги не списываются.`)) return;
+        const request_id = makeRequestId().replace(/-/g, "");
         remember(shop, request_id);
         busy = true;
         button.disabled = true;
+        button.textContent = "Подтверждаем закупку TEST…";
+        let held = false;
         try {
           const result = await post(root + "/execute", { ...body, version: data.version, confirm: true, request_id });
           if (isDemo(result) && result.request_id === request_id) {
+            held = result.state === "UNKNOWN";
             if (["SUCCESS", "DECLINED", "REFUNDED"].includes(result.state)) remember(shop, null);
             if (current()) quote.textContent = resultName(result.state) + " · " + testAmount(result.total);
           } else if (current()) quote.textContent = "Исход не подтверждён. Проверьте статус.";
@@ -135,11 +155,18 @@ function manualForm(host, orders, current, shop) {
             : "Закупка TEST не подтверждена. Проверьте историю заказов.";
         } finally {
           busy = false;
-          if (current()) { paintPending(); refreshHistory(); refreshBalance(); }
+          if (current()) {
+            paintPending(held);
+            if (status.childElementCount) reveal(status);
+            refreshHistory();
+            refreshBalance();
+          }
         }
       };
     } catch {
       if (current() && ticket === revision) quote.textContent = "Предпросмотр TEST недоступен. Проверьте активный тестовый магазин.";
+    } finally {
+      if (current() && ticket === revision) reveal(quote);
     }
   };
 
@@ -164,12 +191,13 @@ function manualForm(host, orders, current, shop) {
           <div>${esc(row.provider)} · ${resultName(row.state)}</div>
           <div class="muted">${esc(new Date(row.timestamp * 1000).toLocaleString("ru-RU"))}</div>`;
         if (row.state === "UNKNOWN") {
-          card.insertAdjacentHTML("beforeend", '<button class="btn btn-quiet">Сверить попытку TEST</button><div role="status"></div>');
+          card.insertAdjacentHTML("beforeend", '<p class="procurement-notice">Резерв сохраняется до сверки. Проверка не создаёт новый заказ.</p><button class="btn btn-quiet">Сверить попытку TEST</button><div role="status"></div>');
           const button = card.querySelector("button");
           button.onclick = async () => {
             button.disabled = true;
-            await checkRequest("reconcile", row.request_id, card.querySelector("[role=status]"));
-            await loadHistory();
+            const response = card.querySelector("[role=status]");
+            response.textContent = "Сверяем заказ TEST…";
+            if (await checkRequest("reconcile", row.request_id, response)) await loadHistory();
             button.disabled = false;
           };
         }
@@ -180,13 +208,19 @@ function manualForm(host, orders, current, shop) {
         list.querySelector("[data-more]").onclick = () => loadHistory(data.next_cursor);
       }
     } catch {
-      if (current() && !cursor) list.textContent = "История ручных заказов TEST недоступна.";
+      if (current() && !cursor) list.textContent = "Не удалось загрузить ручные заказы TEST. Закройте и снова откройте список.";
     } finally {
       loading = false;
       if (oldMore) oldMore.disabled = false;
     }
   }
-  orders.ontoggle = () => { if (orders.open) void loadHistory(); };
+  orders.ontoggle = async () => {
+    if (!orders.open) return;
+    await loadHistory();
+    if (current() && orders.open && orders.getClientRects().length) {
+      list.querySelector("article")?.scrollIntoView({ block: "nearest" });
+    }
+  };
 }
 
 export async function mountProcurementTest(host, history, autoHistory, ordersNote) {
@@ -196,9 +230,11 @@ export async function mountProcurementTest(host, history, autoHistory, ordersNot
   const catalogue = await api("/api/shared-catalog/prices").catch(() => null);
   if (!current() || catalogue?.mock !== true || !Array.isArray(catalogue.items)) return;
   host.hidden = history.hidden = false;
-  ordersNote.textContent = "Здесь показываются заказы TEST. Оформление реальных закупок недоступно.";
+  const banner = host.closest(".supplier-nav")?.querySelector(".procurement-status");
+  if (banner) banner.textContent = "Демо · TEST · без реальной оплаты";
+  ordersNote.textContent = "Только тестовые заказы без списания денег.";
   host.innerHTML = `<summary>Тестовые закупки · TEST</summary>
-    <p>Демо · реальные деньги не списываются.</p>
+    <p>TEST — условные единицы. Реальные деньги не списываются.</p>
     <details class="comparison-diagnostics"><summary>Общий каталог TEST</summary>
       <p class="muted">Справочные цены. Котировка рассчитывается отдельно.</p>
       ${catalogue.items.filter(row => row.mock === true && row.currency === "TEST").map(row =>
