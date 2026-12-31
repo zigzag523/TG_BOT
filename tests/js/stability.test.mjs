@@ -163,3 +163,20 @@ test("listing wizard discards old category responses and downloads without askin
  assert.doesNotMatch(byId("listing-data-fields").innerHTML,/<input|<textarea/);
  assert.equal(byId("listing-template").disabled,false);
 });
+
+
+test("cached search is read-only, local-only and escapes cached names",async()=>{
+ setup();core.state.items=[{id:"live"}];core.state.selectedItemIds.add("live");
+ byId("cached-search-query").value="abc";
+ const search=items.loadCachedItems();
+ assert.deepEqual(pending.map(x=>x.path),["/api/items/cached-search?connection_id=1&q=abc"]);
+ resolve(pending[0].path,{connection_id:1,items:[{id:"abc",name:"<script>bad</script>",status:"APPROVED",price:1}],cached_count:51,truncated:true});
+ await search;
+ const markup=byId("cached-search-results").innerHTML;
+ assert.match(markup,/&lt;script&gt;/);
+ assert.match(markup,/неполным/);
+ assert.match(markup,/Первые 50/);
+ assert.doesNotMatch(markup,/data-item-select|<button/);
+ assert.deepEqual(core.state.items.map(x=>x.id),["live"]);
+ assert.deepEqual([...core.state.selectedItemIds],["live"]);
+});

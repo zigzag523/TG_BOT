@@ -49,6 +49,10 @@ class FakeService:
         self.calls.append(("items", telegram_id, status, page))
         return {"items": [], "page": page, "status": status}
 
+    async def miniapp_cached_items(self, telegram_id, *, query, connection_id):
+        self.calls.append(("cached_items", telegram_id, query, connection_id))
+        return {"items": [], "coverage": "unknown", "connection_id": connection_id}
+
     async def miniapp_listing_catalog_obtaining(self, telegram_id: int, category_id: str, mode: str = "create"):
         self.calls.append(("listing_obtaining", telegram_id, category_id, mode))
         return []
@@ -428,8 +432,8 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
         self.assertIn("styles.css?v=150", body)
-        self.assertIn('type="module" src="/static/app.js?v=147"', body)
-        self.assertIn("app.js?v=147", body)
+        self.assertIn('type="module" src="/static/app.js?v=148"', body)
+        self.assertIn("app.js?v=148", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
 
@@ -622,6 +626,17 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.calls[-1], ("items", 777, "APPROVED", 3))
         bad = await self.client.get("/api/items?page=1000", headers=headers)
         self.assertEqual(bad.status, 400)
+
+    async def test_cached_items_endpoint_uses_signed_identity(self):
+        headers = {"Authorization": "tma " + signed_init_data()}
+        response = await self.client.get("/api/items/cached-search?q=abc&connection_id=1", headers=headers)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.service.calls[-1], ("cached_items", 777, "abc", 1))
+        for path in ("/api/items/cached-search?q=a&connection_id=1",
+                     "/api/items/cached-search?q=abc&connection_id=0",
+                     "/api/items/cached-search?q=abc&connection_id=1&telegram_id=999"):
+            self.assertEqual((await self.client.get(path, headers=headers)).status, 400)
+        self.assertEqual((await self.client.get("/api/items/cached-search?q=abc&connection_id=1")).status, 401)
 
     async def test_analytics_endpoint_uses_verified_identity(self):
         response = await self.client.get(

@@ -9,7 +9,7 @@ import { api, applyBootstrap, closeMoreMenu, initData, pageHeader, registerAppAc
 import { renderCrm } from "./js/screens/crm.js?v=147";
 import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=144";
 import { renderHome } from "./js/screens/home.js?v=147";
-import { loadItems, renderItems } from "./js/screens/items.js?v=147";
+import { loadItems, renderItems } from "./js/screens/items.js?v=148";
 import { renderOperations } from "./js/screens/operations.js?v=147";
 import { renderPlugins } from "./js/screens/plugins.js?v=144";
 import { renderTools } from "./js/screens/tools.js?v=147";

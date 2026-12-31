@@ -181,6 +181,40 @@ class ItemOpsMixin:
                 cursor = next_cursor
         return data or {"items": [], "has_next": False, "end_cursor": None, "total": None}
 
+    async def miniapp_cached_items(self, telegram_id: int, *, query: str, connection_id: int) -> dict:
+        """Local-only results never participate in live catalog mutations."""
+        if (type(connection_id) is not int or connection_id <= 0
+                or not isinstance(query, str) or len(query) > 128
+                or len(" ".join(query.split())) < 2 or any(ord(ch) < 32 for ch in query)):
+            raise ValueError("invalid_catalog_query")
+
+        def scope():
+            ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST, audit=False)
+            connection = ctx.scope.get_connection(connection_id)
+            if (ctx.scope.connection_id != connection_id or connection is None
+                    or connection.status != "active" or not connection.playerok_account_id):
+                raise AccessDenied("catalog_connection_changed", "Выберите проверенный аккаунт Playerok.")
+            return ctx
+
+        ctx = scope()
+        result = await asyncio.to_thread(ctx.scope.items_cache_search_snapshot, query)
+        settings = await asyncio.to_thread(ctx.scope.get_settings)
+        current = scope()
+        if (current.user_id, current.scope.connection_id) != (ctx.user_id, connection_id):
+            raise AccessDenied("catalog_connection_changed", "Активный аккаунт изменился.")
+        # A previous complete run does not prove current completeness: partial
+        # synchronization and ordinary item reads may update only some rows.
+        result.update({"connection_id": connection_id,
+                       "last_full_sync_at": settings.get("own_items_catalog_synced_at"),
+                       "coverage": "unknown", "source": "local_cache"})
+        for item in result["items"]:
+            try:
+                price = float(item["price"])
+                item["price"] = round(price, 2) if math.isfinite(price) else None
+            except (TypeError, ValueError, OverflowError):
+                item["price"] = None
+        return result
+
     async def miniapp_items(self, telegram_id: int, *, status: str = "ALL", page: int = 1) -> dict:
         """Read-only paginated own-items data for Mini App. Search is applied client-side to this page."""
         status = str(status or "ALL").strip().upper()
