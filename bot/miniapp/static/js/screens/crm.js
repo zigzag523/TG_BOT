@@ -16,13 +16,18 @@ export function renderCrm() {
   }
   view.innerHTML = `
     ${pageHeader("Покупатели", "Клиенты и чаты", "Покупатели, диалоги и автоответы.")}
-    <div class="crm-tabs"><button id="crm-chats-tab" class="btn crm-tab ${state.crmTab === "chats" ? "" : "btn-quiet"}" ${!canChats ? "disabled" : ""}>Чаты</button><button id="crm-buyers-tab" class="btn crm-tab ${state.crmTab === "buyers" ? "" : "btn-quiet"}" ${!canBuyers ? "disabled" : ""}>Покупатели</button><button id="crm-autoreply-tab" class="btn crm-tab ${state.crmTab === "autoreply" ? "" : "btn-quiet"}" ${!canAutoReply ? "disabled" : ""}>Автоответы</button></div>
+    <div class="crm-tabs"><button id="crm-chats-tab" class="btn crm-tab ${state.crmTab === "chats" ? "" : "btn-quiet"}" aria-pressed="${state.crmTab === "chats"}" ${!canChats ? "disabled" : ""}>Чаты</button><button id="crm-buyers-tab" class="btn crm-tab ${state.crmTab === "buyers" ? "" : "btn-quiet"}" aria-pressed="${state.crmTab === "buyers"}" ${!canBuyers ? "disabled" : ""}>Покупатели</button><button id="crm-autoreply-tab" class="btn crm-tab ${state.crmTab === "autoreply" ? "" : "btn-quiet"}" aria-pressed="${state.crmTab === "autoreply"}" ${!canAutoReply ? "disabled" : ""}>Автоответы</button></div>
     <div id="crm-content"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем клиентов</div></section></div>
     ${state.crmTab === "chats" && canChats ? multiStoreInboxCard(state.bootstrap.dashboard) : ""}
 `;
-  document.getElementById("crm-buyers-tab").addEventListener("click", () => { state.crmTab = "buyers"; renderCrm(); });
-  document.getElementById("crm-chats-tab").addEventListener("click", () => { state.crmTab = "chats"; renderCrm(); });
-  document.getElementById("crm-autoreply-tab").addEventListener("click", () => { state.crmTab = "autoreply"; renderCrm(); });
+  for (const tab of Object.keys(availableTabs)) {
+    const id = `crm-${tab}-tab`;
+    document.getElementById(id).addEventListener("click", () => {
+      state.crmTab = tab;
+      renderCrm();
+      document.getElementById(id)?.focus?.({ preventScroll: true });
+    });
+  }
   if (state.crmTab === "chats" && canChats) bindMultiStoreInbox(state.bootstrap.dashboard);
   if (state.crmTab === "buyers" && canBuyers) loadBuyerCRM();
   else if (state.crmTab === "chats" && canChats) loadChatInbox();
