@@ -209,16 +209,69 @@ def _product_identity(game: str, title: Any, context: str = "", *, delivery: str
 
 
 def normalize_region(value: Any) -> str | None:
-    text = f" {str(value or '').casefold()} "
+    """Country, store region and wider server region are not interchangeable."""
+    raw = str(value or "").strip().casefold()
+    # Short codes such as ID/IN/MY/NA can occur in ordinary product text.
+    # Only treat these as country/region evidence when the whole field is the code.
+    exact_codes = {
+        "ae": "UAE", "sg": "SINGAPORE", "id": "INDONESIA", "in": "INDIA",
+        "my": "MALAYSIA", "ph": "PHILIPPINES", "th": "THAILAND", "vn": "VIETNAM",
+        "jp": "JAPAN", "kr": "SOUTH_KOREA", "tw": "TAIWAN", "hk": "HONG_KONG",
+        "br": "BRAZIL", "mx": "MEXICO", "gb": "UK", "ca": "CANADA", "au": "AUSTRALIA",
+        "na": "NORTH_AMERICA",
+    }
+    if raw in exact_codes:
+        return exact_codes[raw]
+    text = f" {raw} "
+    # Match whole regional phrases first so that e.g. Southeast Asia does not
+    # also match the broader word Asia, nor MENA the Middle East alone.
+    phrases = (
+        (r"\b(?:south[ -]?east asia|southeast asia)\b|юго[ -]восточная азия", " sea_region "),
+        (r"\bmiddle east\s*(?:and|&)\s*north africa\b|ближний восток и северная африка", " mena_region "),
+        (r"\beuropean union\b|европейский союз", " eu_region "),
+        (r"\b(?:north|northern) america\b|северная америка", " north_america_region "),
+        (r"\bsouth america\b|южная америка", " south_america_region "),
+        (r"\blatin america\b|латинская америка", " latam_region "),
+        (r"\bsouth korea\b|южная корея", " south_korea_region "),
+        (r"\bnorth korea\b|северная корея", " north_korea_region "),
+    )
+    for pattern, replacement in phrases:
+        text = re.sub(pattern, replacement, text)
     groups = {
-        "GLOBAL": (r"\bglobal\b", r"\bworldwide\b", "глобал", "глобальн", "весь мир"),
-        "EUROPE": (r"\beurope\b", r"\beu\b", "европ"),
+        "GLOBAL": (r"\bglobal\b", r"\bworldwide\b", "глобал", "весь мир"),
+        "EUROPE": (r"\beurope\b", r"\beuropean\b", "европ"),
+        "EU": (r"\beu\b", r"\beu_region\b", r"\bес\b"),
         "TURKEY": (r"\bturkey\b", r"\bturkiye\b", r"\btr\b", "турц"),
-        "USA": (r"\busa\b", r"\bunited states\b", r"\bus\b", "сша", "америк"),
+        "USA": (r"\busa\b", r"\bunited states\b", r"\bus\b", "сша"),
         "RUSSIA": (r"\brussia\b", r"\brussian\b", r"\bru\b", "росси", "рф"),
         "CIS": (r"\bcis\b", r"\bsng\b", "снг"),
-        "ASIA": (r"\basia\b", r"\bsea\b", r"southeast asia", "ази"),
-        "MENA": (r"\bmena\b", r"middle east", r"\buae\b", "ближн.*восток", "оаэ"),
+        "ASIA": (r"\basia\b", "ази"),
+        "SEA": (r"\bsea\b", r"\bsea_region\b", r"\bюва\b"),
+        "MENA": (r"\bmena\b", r"\bmena_region\b"),
+        "MIDDLE_EAST": (r"\bmiddle east\b", "ближн.*восток"),
+        "UAE": (r"\buae\b", r"\bunited arab emirates\b", "оаэ"),
+        "LATAM": (r"\blatam\b", r"\blatam_region\b"),
+        "NORTH_AMERICA": (r"\bnorth_america_region\b",),
+        "SOUTH_AMERICA": (r"\bsouth_america_region\b",),
+        "UK": (r"\buk\b", r"\bunited kingdom\b", "великобрит"),
+        "BRAZIL": (r"\bbrazil\b", "бразил"),
+        "MEXICO": (r"\bmexico\b", "мексик"),
+        "INDONESIA": (r"\bindonesia\b", "индонез"),
+        "INDIA": (r"\bindia\b", "индия"),
+        "SINGAPORE": (r"\bsingapore\b", "сингапур"),
+        "MALAYSIA": (r"\bmalaysia\b", "малайз"),
+        "PHILIPPINES": (r"\bphilippines\b", "филиппин"),
+        "THAILAND": (r"\bthailand\b", "таиланд"),
+        "VIETNAM": (r"\bvietnam\b", "вьетнам"),
+        "JAPAN": (r"\bjapan\b", "япони"),
+        "KOREA": (r"\bkorea\b", "корея"),
+        "SOUTH_KOREA": (r"\bsouth_korea_region\b",),
+        "NORTH_KOREA": (r"\bnorth_korea_region\b",),
+        "TAIWAN": (r"\btaiwan\b", "тайван"),
+        "HONG_KONG": (r"\bhong kong\b", "гонконг"),
+        "CANADA": (r"\bcanada\b", "канад"),
+        "AUSTRALIA": (r"\baustralia\b", "австрал"),
+        "SAUDI_ARABIA": (r"\bsaudi arabia\b", "саудовская аравия"),
     }
     matches = [name for name, patterns in groups.items()
                if any(re.search(pattern, text) is not None for pattern in patterns)]
