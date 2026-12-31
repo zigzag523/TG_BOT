@@ -34,18 +34,23 @@ export async function mountAutoTest(host, orders, current, shop) {
     return data;
   }
   const capabilities = await send("capabilities").catch(() => null);
-  if (!capabilities?.available || !Array.isArray(capabilities.items) || !capabilities.items.length || !current()) return;
+  if (!current() || typeof capabilities?.available !== "boolean" || !Array.isArray(capabilities.items)
+      || !["available", "held", "spent"].every(key => Number.isSafeInteger(capabilities.balance?.[key]))) return;
 
   const items = capabilities.items;
+  const eligibleItems = capabilities.available
+    ? items.filter(item => Array.isArray(item.routes) && item.routes.length > 0) : [];
   const itemLabel = item => item?.identity?.unit === "points"
     ? `Демо · ${esc(item.identity.amount)} единиц` : esc(item?.product || "Демо-товар");
   host.innerHTML = `<summary>Автозакупка · TEST</summary>
     <p>Демо-магазин · общий источник. Тестовая оплата запускается отдельно.</p>
     <div data-balance></div>
-    <button type="button" data-setup class="btn btn-quiet">Открыть тестовый остаток</button>
+    ${eligibleItems.length ? `<button type="button" data-setup class="btn btn-quiet">Открыть тестовый остаток</button>
     <label class="field-label">Карточка тестового магазина<select class="field" data-item>
-      ${items.map((row, i) => `<option value="${i}">${itemLabel(row)} · ${esc(row.item_id)}</option>`).join("")}
-    </select></label><div data-rule></div><div role="status"></div>`;
+      ${eligibleItems.map((row, i) => `<option value="${i}">${itemLabel(row)} · ${esc(row.item_id)}</option>`).join("")}
+    </select></label><div data-rule></div>`
+      : '<p>Сейчас нет предложений для автозакупки TEST. Сохранённые заказы доступны для сверки.</p>'}
+    <div role="status"></div>`;
   orders.innerHTML = `<summary>Автозаказы TEST</summary><div data-auto-history></div><div role="status"></div>`;
   host.hidden = orders.hidden = false;
   const pick = host.querySelector("[data-item]");
@@ -61,7 +66,7 @@ export async function mountAutoTest(host, orders, current, shop) {
   function showBalance(balance) {
     balanceBox.innerHTML = `<p><strong>Остаток TEST</strong><br>Доступно ${amount(balance.available)} · в резерве ${amount(balance.held)} · израсходовано ${amount(balance.spent)}</p>
       ${balance.loss ? `<p>Потери в составе расходов · ${amount(balance.loss)}</p>` : ""}`;
-    setup.hidden = Boolean(balance.available || balance.held || balance.spent || balance.loss);
+    if (setup) setup.hidden = Boolean(balance.available || balance.held || balance.spent || balance.loss);
   }
   showBalance(capabilities.balance);
   async function balance() {
@@ -71,7 +76,7 @@ export async function mountAutoTest(host, orders, current, shop) {
   const refreshBalance = () => {
     if (host.open) balance().catch(() => {
       if (!current()) return;
-      setup.hidden = true;
+      if (setup) setup.hidden = true;
       balanceBox.textContent = "Баланс TEST недоступен. Откройте автозакупку повторно.";
     });
   };
@@ -81,17 +86,19 @@ export async function mountAutoTest(host, orders, current, shop) {
   async function action(button, fn, status = actionStatus) {
     if (!current() || working) return;
     working = true;
-    pick.disabled = button.disabled = true;
+    button.disabled = true;
+    if (pick) pick.disabled = true;
     status.textContent = "Выполняем действие TEST…";
     try { await fn(); }
     catch { if (current()) status.textContent = failure; }
     finally {
       working = false;
-      pick.disabled = button.disabled = false;
+      button.disabled = false;
+      if (pick) pick.disabled = false;
       if (current() && status.getClientRects().length) status.scrollIntoView({ block: "nearest" });
     }
   }
-  setup.onclick = () => action(setup, async () => {
+  if (setup) setup.onclick = () => action(setup, async () => {
     const data = await send("setup", {});
     showBalance(data.balance);
     actionStatus.textContent = "Тестовый остаток открыт.";
@@ -136,7 +143,7 @@ export async function mountAutoTest(host, orders, current, shop) {
 
   async function loadRule() {
     const ticket = ++ruleTicket;
-    const item = items[Number(pick.value)];
+    const item = eligibleItems[Number(pick.value)];
     const item_id = item.item_id;
     ruleBox.textContent = "Загружаем правило TEST…";
     try {
@@ -225,6 +232,8 @@ export async function mountAutoTest(host, orders, current, shop) {
       });
     };
   }
-  pick.onchange = loadRule;
-  void loadRule();
+  if (pick) {
+    pick.onchange = loadRule;
+    void loadRule();
+  }
 }

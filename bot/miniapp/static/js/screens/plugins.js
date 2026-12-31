@@ -5,7 +5,7 @@
 import { api, beginRead, esc, makeRequestId, number, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=202";
 import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=231";
 
-import { mountProcurementTest } from "./procurement_test.js?v=233";
+import { mountProcurementTest } from "./procurement_test.js?v=234";
 import { bindPriceRefresh } from "./refresh_prices.js?v=207";
 import { initRoster } from "./partner_controls.js?v=231";
 import { partnerFees } from "./supplier_cost.js?v=221";
