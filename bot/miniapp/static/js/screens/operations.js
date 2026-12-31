@@ -336,37 +336,99 @@ export async function loadRecreatePreview() {
 export async function loadAutomations(features) {
   const box = document.getElementById("automation-list");
   const createArea = document.getElementById("automation-create-area");
+  if (!box || !createArea) return;
+  const current = beginRead(box);
+  const duration = (minutes) => {
+    const value = Number(minutes);
+    if (minutes == null || !Number.isFinite(value) || value <= 0) return "не указан";
+    if (value % 1440 === 0) return `${number(value / 1440)} сут.`;
+    if (value % 60 === 0) return `${number(value / 60)} ч`;
+    return `${number(value)} мин`;
+  };
+  const scheduleText = minutes => duration(minutes) === "не указан" ? "Когда: интервал не указан" : `Когда: каждые ${duration(minutes)}`;
+  const resultText = (value) => {
+    const text = String(value || "");
+    if (!text) return "";
+    const labels = {sold_recently: "Пропущено: недавняя продажа", not_active: "Пропущено: карточка неактивна",
+      floor_reached: "Снижение остановлено на защитной цене"};
+    if (labels[text]) return labels[text];
+    if (text.startsWith("queued:")) return "Запрос цены добавлен в очередь; применение ещё не подтверждено";
+    if (text.startsWith("error:")) return "Ошибка проверки; подробности в журнале";
+    return text;
+  };
+  const taskNames = {
+    relist_expired: "Повторная публикация истёкших карточек",
+    recreate_auto: "Старое правило пересоздания",
+    auto_discount: "Регулярное снижение цены",
+    event_workflow: "Уведомление по событию сделки"
+  };
+  const triggerNames = {deal_paid: "Покупатель оплатил", deal_confirmed: "Сделка подтверждена",
+    deal_refund: "Возврат", deal_failed: "Сделка не состоялась"};
   try {
     const data = await api("/api/automations");
-    const rows = (data.items || []).map((task) => {
-      const typeName = ({ relist_expired: "Автоподнятие истёкших (повторная публикация)", recreate_auto: "Авто-пересоздание", auto_discount: "Автоскидка", event_workflow: "Сценарий по событию" })[task.type] || task.type;
-      const triggerName = ({ deal_paid: "Оплата", deal_confirmed: "Подтверждение", deal_refund: "Возврат", deal_failed: "Неуспешная сделка" })[task.trigger] || task.trigger;
-      const stepsPreview = task.type === "event_workflow" ? `<details class="workflow-preview"><summary>Цепочка действий</summary>${(task.actions || []).map((step, index) => `<div class="workflow-preview-step"><span>${index + 1}. ${Number(step.delay_minutes) > 0 ? `через ${number(step.delay_minutes)} мин` : "сразу"}</span><span>${esc(step.message || "Уведомление владельцу")}</span></div>`).join("") || `<div class="muted">Старый сценарий: одно уведомление сразу.</div>`}</details>` : "";
-      const details = task.type === "auto_discount"
-        ? `Товар ${task.item_id} · −${number(task.percent)}% каждые ${number(task.interval_hours)} ч · нижняя граница ${money(task.min_price)}${task.min_profit ? ` · прибыль от ${money(task.min_profit)}` : ""}`
-        : task.type === "event_workflow"
-          ? `${triggerName}${task.item_id ? ` · карточка ${task.item_id}` : " · все карточки"}${task.buyer_id ? ` · покупатель ${task.buyer_id}` : ""}${task.min_price ? ` · от ${money(task.min_price)}` : ""}${task.max_price ? ` · до ${money(task.max_price)}` : ""} · шагов ${Math.max(1, (task.actions || []).length)}${task.pending_steps ? ` · в очереди ${number(task.pending_steps)}` : ""}`
-          : `${task.interval_minutes ? `Каждые ${number(task.interval_minutes)} мин` : "Интервал не указан"}${task.limit ? ` · лимит ${number(task.limit)}` : ""}${task.per_day ? ` · в сутки ${number(task.per_day)}` : ""}`;
-      return `<div class="automation-row"><div class="automation-main"><strong>${esc(typeName)} · #${number(task.id)}</strong><div class="muted">${details}</div>${stepsPreview}<div class="muted">${task.last_result ? `Последний результат: ${esc(task.last_result)} · ` : ""}${task.quarantine_until ? `Карантин до ${date(task.quarantine_until)}` : `Следующий запуск: ${date(task.next_run_at)}`}</div></div><div class="automation-actions"><button class="btn btn-quiet" data-task-toggle="${task.id}" data-enabled="${task.enabled ? "1" : "0"}">${task.enabled ? "Пауза" : "Включить"}</button><button class="btn btn-danger" data-task-delete="${task.id}">Удалить</button></div></div>`;
+    if (!current()) return;
+    if (data.available === false) {
+      box.innerHTML = '<div class="empty-state">Сервис автоматизаций сейчас недоступен. Попробуйте обновить экран.</div>';
+      createArea.innerHTML = "";
+      return;
+    }
+    const items = Array.isArray(data.items) ? data.items : [];
+    const rows = items.map((task) => {
+      const obsolete = task.type === "recreate_auto";
+      const known = Object.hasOwn(taskNames, task.type);
+      const typeName = taskNames[task.type] || "Неизвестное правило";
+      const status = obsolete ? "Не выполняется" : !known ? "Тип неизвестен" : task.quarantine_until ? "Ограничение" : task.enabled ? "Включено" : "На паузе";
+      const statusClass = !obsolete && known && task.enabled && !task.quarantine_until ? "good" : "warn";
+      const event = task.type === "event_workflow";
+      const actions = Array.isArray(task.actions) ? task.actions : [];
+      const lines = [];
+      if (obsolete) {
+        lines.push("Автоматическая замена карточек запрещена. Это сохранённое старое правило; используйте ручную подготовку в «Разовые действия».");
+      } else if (task.type === "relist_expired") {
+        lines.push(scheduleText(task.interval_minutes),
+          "Что: повторная публикация только истёкших карточек при доступной бесплатной опции",
+          `Лимит за запуск: ${task.limit == null ? "не указан" : number(task.limit)}`);
+      } else if (task.type === "auto_discount") {
+        lines.push(`Карточка: ${task.item_id || "ID неизвестен"}`,
+          scheduleText(task.interval_hours == null ? null : Number(task.interval_hours) * 60),
+          `Что: снизить цену на ${!(Number(task.percent) > 0) ? "неизвестный процент" : number(task.percent) + "%"} через очередь`,
+          `Защитная цена: ${task.min_price > 0 ? money(task.min_price) : "не подтверждена"}${task.min_profit > 0 ? " · прибыль от " + money(task.min_profit) : ""}`);
+      } else if (event) {
+        lines.push(`Когда: ${triggerNames[task.trigger] || "событие неизвестно"}`,
+          `Условия: ${task.item_id ? "карточка " + task.item_id : "все карточки"} · ${task.buyer_id ? "покупатель " + task.buyer_id : "любой покупатель"}`,
+          `Сумма: ${task.min_price > 0 ? "от " + money(task.min_price) : "без минимума"}${task.max_price > 0 ? " · до " + money(task.max_price) : " · без максимума"}`,
+          `Что: уведомления владельцу, шагов ${Math.max(1, actions.length)}`);
+        if (task.pending_steps != null) lines.push(`Отложено шагов: ${number(task.pending_steps)}`);
+      } else {
+        lines.push("Тип правила не распознан. Уточните в журнале перед использованием.");
+      }
+      const stepsPreview = event ? `<details class="workflow-preview"><summary>Текст и порядок уведомлений</summary>${actions.map((step, index) =>
+        `<div class="workflow-preview-step"><span>${index + 1}. ${Number(step.delay_minutes) > 0 ? "через " + duration(step.delay_minutes) + " после предыдущего" : "без паузы"}</span><span>${step.type === "notify_owner" ? esc(step.message || "Уведомление владельцу") : "Неизвестное действие"}</span></div>`).join("") || '<div class="muted">Старый сценарий: одно уведомление сразу.</div>'}</details>` : "";
+      const latest = resultText(task.last_result);
+      const next = obsolete ? "Запуск заблокирован правилами площадки." : !known ? "Запуск не подтверждён." : !task.enabled ? "Возобновится только после включения."
+        : event ? "Срабатывает при новом подходящем событии." : `Следующая проверка: ${task.next_run_at ? timestamp(task.next_run_at) : "время неизвестно"}`;
+      const quarantine = task.quarantine_until ? `<div class="muted">Ограничение до ${esc(timestamp(task.quarantine_until))}. Проверьте журнал.</div>` : "";
+      return `<div class="automation-row"><div class="automation-main"><div class="section-head" style="margin:0 0 6px"><strong>${esc(typeName)}</strong><span class="tag ${statusClass}">${status}</span></div>${lines.map(line => `<div class="muted">${esc(line)}</div>`).join("")}${stepsPreview}<div class="muted">${esc(next)}</div>${quarantine}${latest ? `<div class="muted">Последняя проверка: ${esc(latest)}</div>` : ""}<div class="muted">Правило #${number(task.id)}</div></div><div class="automation-actions"><button class="btn btn-quiet" data-task-toggle="${esc(task.id)}" data-enabled="${task.enabled ? "1" : "0"}" ${!known || (obsolete && !task.enabled) ? "disabled" : ""}>${task.enabled ? "Пауза" : "Включить"}</button><button class="btn btn-danger" data-task-delete="${esc(task.id)}">Удалить</button></div></div>`;
     }).join("");
-    box.innerHTML = rows || `<div class="empty-state">Активных расписаний не найдено.</div>`;
+    box.innerHTML = rows || '<div class="empty-state">Правил пока нет. Создайте первое правило ниже: публикация истёкших, снижение цены или уведомление по событию (в зависимости от доступных функций).</div>';
     box.querySelectorAll("[data-task-toggle]").forEach((button) => button.addEventListener("click", async () => {
+      if (!current()) return;
       button.disabled = true;
-      try { await api(`/api/automations/${button.dataset.taskToggle}`, { method: "PATCH", body: { enabled: button.dataset.enabled !== "1" } }); toast("Состояние задачи обновлено."); loadAutomations(features); }
+      try { await api(`/api/automations/${button.dataset.taskToggle}`, { method: "PATCH", body: { enabled: button.dataset.enabled !== "1" } }); toast("Состояние задачи обновлено."); if (current()) loadAutomations(features); }
       catch (error) { toast(error.message); button.disabled = false; }
     }));
     box.querySelectorAll("[data-task-delete]").forEach((button) => button.addEventListener("click", async () => {
-      if (!window.confirm("Удалить это расписание?")) return;
+      if (!current() || !window.confirm("Удалить это правило автоматизации?")) return;
       button.disabled = true;
-      try { await api(`/api/automations/${button.dataset.taskDelete}`, { method: "DELETE" }); toast("Задача удалена."); loadAutomations(features); }
+      try { await api(`/api/automations/${button.dataset.taskDelete}`, { method: "DELETE" }); toast("Задача удалена."); if (current()) loadAutomations(features); }
       catch (error) { toast(error.message); button.disabled = false; }
     }));
 
-    const canCreateRelist = features.has("relist_expired");
+    const canCreateRelist = features.has("relist_expired") && features.has("automation_repeat");
     const canCreateDiscount = features.has("edit_items") && features.has("automation_repeat");
     const canCreateWorkflow = features.has("automation_repeat");
-    const options = `${canCreateRelist ? `<option value="relist_expired">Автоподнятие EXPIRED (повторная публикация)</option>` : ""}${canCreateDiscount ? `<option value="auto_discount">Автоскидка с защитной ценой</option>` : ""}${canCreateWorkflow ? `<option value="event_workflow">Сценарий по событию</option>` : ""}`;
-    createArea.innerHTML = options ? `<div class="section-title" style="margin:15px 0 9px">Новое правило автоматизации</div><div class="toolbar"><select id="automation-type" class="field">${options}</select><div id="automation-interval-wrap"><input id="automation-interval" class="field" type="number" min="60" max="10080" step="1" value="360" aria-label="Интервал в минутах"></div></div><div class="toolbar" id="automation-extra"></div><button id="automation-create" class="btn">Создать правило</button><p id="automation-hint" class="muted"></p>` : `<div class="muted">Нет функций, для которых можно создать расписание.</div>`;
+    const options = `${canCreateRelist ? `<option value="relist_expired">Повторно публиковать истёкшие карточки</option>` : ""}${canCreateDiscount ? `<option value="auto_discount">Снижать цену по расписанию</option>` : ""}${canCreateWorkflow ? `<option value="event_workflow">Получать уведомления о сделках</option>` : ""}`;
+    createArea.innerHTML = options ? `<div class="section-title" style="margin:12px 0 9px">1. Что должен делать бот?</div><label class="field-label">Тип правила<select id="automation-type" class="field select-field">${options}</select></label><p id="automation-hint" class="muted" role="status" aria-live="polite"></p><div class="section-title" style="margin:12px 0 9px">2. Когда и при каких условиях?</div><div id="automation-interval-wrap"></div><div id="automation-extra"></div><p class="muted">3. После сохранения правило будет включено. Для проверки уведомлений используйте вымышленный пример; он не запускает правило.</p><button id="automation-create" class="btn">Создать и включить правило</button>` : `<div class="muted">Нет функций, для которых можно создать расписание.</div>`;
     const typeSelect = document.getElementById("automation-type");
     if (typeSelect) {
       const intervalWrap = document.getElementById("automation-interval-wrap");
@@ -379,16 +441,16 @@ export async function loadAutomations(features) {
           extra.innerHTML = `
             <div class="workflow-config">
               <div class="workflow-grid">
-                <label class="field-label">Событие<select id="workflow-trigger" class="field"><option value="deal_paid">Покупатель оплатил</option><option value="deal_confirmed">Сделка подтверждена</option><option value="deal_refund">Возврат</option><option value="deal_failed">Неуспешная сделка</option></select></label>
-                <label class="field-label">ID карточки<input id="workflow-item-id" class="field" maxlength="128" placeholder="Любая карточка"></label>
-                <label class="field-label">ID покупателя<input id="workflow-buyer-id" class="field" maxlength="128" placeholder="Любой покупатель"></label>
+                <label class="field-label">Когда произошло<select id="workflow-trigger" class="field"><option value="deal_paid">Покупатель оплатил</option><option value="deal_confirmed">Сделка подтверждена</option><option value="deal_refund">Возврат</option><option value="deal_failed">Неуспешная сделка</option></select></label>
+                <label class="field-label">ID карточки (необязательно)<input id="workflow-item-id" class="field" maxlength="128" placeholder="Любая карточка"></label>
+                <label class="field-label">ID покупателя (необязательно)<input id="workflow-buyer-id" class="field" maxlength="128" placeholder="Любой покупатель"></label>
                 <label class="field-label">Сумма от, ₽<input id="workflow-min-price" class="field" type="number" min="0" max="1000000000" value="0"></label>
                 <label class="field-label">Сумма до, ₽<input id="workflow-max-price" class="field" type="number" min="0" max="1000000000" placeholder="Без ограничения"></label>
               </div>
-              <div class="workflow-steps-head"><div><strong>Цепочка действий</strong><div class="muted">Шаги выполняются по порядку. Задержки переживают перезапуск.</div></div><button type="button" id="workflow-add-step" class="btn btn-quiet">＋ Добавить шаг</button></div>
+              <div class="workflow-steps-head"><div><strong>Уведомления владельцу</strong><div class="muted">До 5 сообщений вам, не покупателю. Паузы считаются от предыдущего шага и сохраняются при перезапуске.</div></div><button type="button" id="workflow-add-step" class="btn btn-quiet">＋ Добавить шаг</button></div>
               <div id="workflow-step-list" class="workflow-step-list"></div>
-              <details class="workflow-preview" open>
-                <summary>Тестовый пример (без запуска)</summary>
+              <details class="workflow-preview">
+                <summary>Проверить на примере (без запуска)</summary>
                 <p class="muted">Используйте вымышленные данные. Пустые поля считаются неизвестными. Проверка ничего не отправляет и не сохраняет.</p>
                 <div class="workflow-grid">
                   <label class="field-label">Статус примера<select id="workflow-sample-status" class="field"><option value="PAID">Оплачен</option><option value="CONFIRMED">Подтверждён</option><option value="REFUNDED">Возврат</option><option value="FAILED">Неуспешный</option><option value="SENT">Отправлен (без триггера)</option><option value="">Неизвестен</option></select></label>
@@ -418,30 +480,26 @@ export async function loadAutomations(features) {
           invalidatePreview = mountWorkflowPreview(extra.querySelector(".workflow-config"), {
             api, beginRead, connectionId, esc
           });
-          hint.textContent = "Доступно до 5 уведомлений в цепочке. Паузы накопительные: каждый шаг стартует после предыдущего; до 7 дней на шаг. Очередь сохраняется и автоматически продолжается после перезапуска. Условия проверяются по событию, товару, покупателю и сумме. Пока поддерживаются только безопасные уведомления владельцу.";
+          hint.textContent = "Бот отправит вам уведомление при подходящем новом событии продажи. Сообщения покупателю настраиваются в «Чаты → Автоответы». ID товара и покупателя можно скопировать из карточки или чата; пустые поля означают все товары и покупателей. Действия с товаром или ценой здесь не выполняются.";
         } else if (type === "auto_discount") {
           intervalWrap.innerHTML = "";
-          extra.innerHTML = `<input id="discount-item-id" class="field" maxlength="128" placeholder="ID товара Playerok" aria-label="ID товара"><input id="discount-percent" class="field" type="number" min="1" max="50" value="5" aria-label="Шаг снижения в процентах"><input id="discount-interval-hours" class="field" type="number" min="1" max="2160" value="24" aria-label="Интервал в часах"><input id="discount-min-price" class="field" type="number" min="1" max="1000000000" placeholder="Минимальная цена, ₽" aria-label="Минимальная цена"><input id="discount-min-profit" class="field" type="number" min="1" max="1000000000" placeholder="Минимальная прибыль (необязательно)" aria-label="Минимальная прибыль">`;
+          extra.innerHTML = `<div class="workflow-grid"><label class="field-label">ID вашей карточки<input id="discount-item-id" class="field" maxlength="128" placeholder="Скопируйте ID из «Товары»" aria-label="ID товара"></label><label class="field-label">Снизить за один шаг, % (1–50)<input id="discount-percent" class="field" type="number" min="1" max="50" value="5" aria-label="Шаг снижения в процентах"></label><label class="field-label">Проверять каждые, часов (1–2160)<input id="discount-interval-hours" class="field" type="number" min="1" max="2160" value="24" aria-label="Интервал в часах"></label><label class="field-label">Защитная цена, ₽<input id="discount-min-price" class="field" type="number" min="1" max="1000000000" placeholder="Ниже неё не снижать" aria-label="Минимальная цена"></label><label class="field-label">Минимальная прибыль, ₽ (необязательно)<input id="discount-min-profit" class="field" type="number" min="1" max="1000000000" placeholder="Не задана" aria-label="Минимальная прибыль"></label></div>`;
           hint.textContent = "Скидка пропускает недавно проданные и неактивные товары. Новая цена применяется через проверяемую очередь. При заданной минимальной прибыли защитная цена рассчитывается из сохранённой себестоимости и комиссии и имеет приоритет над минимальной ценой.";
         } else {
-          intervalWrap.innerHTML = `<input id="automation-interval" class="field" type="number" min="60" max="10080" step="1" value="360" aria-label="Интервал в минутах">`;
-          const recreate = type === "recreate_auto";
-          extra.innerHTML = recreate
-            ? `<input id="automation-limit" class="field" type="number" min="1" max="30" value="1" aria-label="Количество примеров"><input id="automation-per-day" class="field" type="number" min="1" max="200" value="3" aria-label="Количество за сутки">`
-            : `<label class="field-label">Количество истёкших карточек за запуск<input id="automation-limit" class="field" type="number" min="1" max="20" value="20" aria-label="Количество истёкших карточек за запуск"></label>`;
-          hint.textContent = recreate
-            ? "Авто-пересоздание доступно только после успешного ручного пересоздания и проверки результата."
-            : "Регулярная повторная публикация только истёкших карточек: до 20 за запуск. Первый пробный автоматический запуск защищён лимитом в 1 карточку; платное продвижение активных товаров здесь не покупается.";
+          intervalWrap.innerHTML = `<label class="field-label">Проверять каждые, минут (15–1440)<input id="automation-interval" class="field" type="number" min="15" max="1440" step="1" value="360" aria-label="Интервал в минутах"></label>`;
+          extra.innerHTML = `<label class="field-label">Не больше карточек за запуск (1–20)<input id="automation-limit" class="field" type="number" min="1" max="20" value="20" aria-label="Количество истёкших карточек за запуск"></label>`;
+          hint.textContent = "Бот повторно публикует только истёкшие карточки и только при подтверждённой бесплатной опции. Первый пробный запуск — не больше одной карточки. Платное продвижение не покупается. Для ручной проверки откройте «Разовые действия и прежние правила».";
         }
       };
       typeSelect.addEventListener("change", updateExtra);
       updateExtra();
       document.getElementById("automation-create").addEventListener("click", async () => {
+        if (!current()) return;
         let settings;
-        if (typeSelect.value === "event_workflow") {
+        if (typeSelect.value === "event_workflow" && canCreateWorkflow) {
           try { settings = readWorkflowDraft(extra); }
           catch (error) { toast(error.message); return; }
-        } else if (typeSelect.value === "auto_discount") {
+        } else if (typeSelect.value === "auto_discount" && canCreateDiscount) {
           const val = (id) => document.getElementById(id).value.trim();
           settings = { item_id: val("discount-item-id"), percent: Number(val("discount-percent")),
             interval_hours: Number(val("discount-interval-hours")), min_price: Number(val("discount-min-price")),
@@ -452,20 +510,24 @@ export async function loadAutomations(features) {
               || (settings.min_profit !== null && (!Number.isSafeInteger(settings.min_profit) || settings.min_profit <= 0))) {
             toast("Проверьте ID товара, процент, интервал и защитные цены."); return;
           }
-        } else {
+        } else if (typeSelect.value === "relist_expired" && canCreateRelist) {
           const interval = Number(document.getElementById("automation-interval").value);
           const limit = Number(document.getElementById("automation-limit").value);
-          settings = typeSelect.value === "recreate_auto"
-            ? { interval_minutes: interval, per_run: limit, per_day: Number(document.getElementById("automation-per-day").value), quarantine_hours: 24 }
-            : { interval_minutes: interval, limit };
+          if (!Number.isSafeInteger(interval) || interval < 15 || interval > 1440
+              || !Number.isSafeInteger(limit) || limit < 1 || limit > 20) {
+            toast("Укажите целые числа: интервал 15–1440 минут, лимит 1–20 карточек."); return;
+          }
+          settings = { interval_minutes: interval, limit };
+        } else {
+          toast("Этот тип автоматизации недоступен."); return;
         }
         const button = document.getElementById("automation-create"); button.disabled = true;
-        try { const result = await api("/api/automations", { method: "POST", body: { type: typeSelect.value, settings } }); toast(result.message || "Правило создано."); loadAutomations(features); }
+        try { const result = await api("/api/automations", { method: "POST", body: { type: typeSelect.value, settings } }); toast(result.message || "Правило создано."); if (current()) loadAutomations(features); }
         catch (error) { toast(error.message); button.disabled = false; }
       });
     }
   } catch (error) {
-    if (box) box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`;
+    if (current()) box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`;
   }
 }
 
