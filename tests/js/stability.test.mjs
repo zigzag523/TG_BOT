@@ -989,3 +989,16 @@ test("promotion estimate never renders purchase control even for a stale ready r
   assert.match(byId("bulk-promotion-details").innerHTML,/25/);
   assert.equal(pending.length,0);
 });
+
+
+test("shop team account controls never expose owner switch or credential form", async () => {
+  const mod = await import("../../bot/miniapp/static/js/screens/account.js?v=160");
+  const rows = [{id:1,label:"Активный",status:"active",active:true},{id:2,label:"Другой",status:"active",active:false}];
+  const deny = mod.accountConnectionControls({connections:rows,active_connection_status:"active",can_manage_connections:false});
+  assert.doesNotMatch(deny,/data-connection-switch|id="playerok-key"|id="save-key"/);
+  assert.match(deny,/выбирает владелец/);
+  assert.doesNotMatch(mod.accountConnectionControls({connections:rows,active_connection_status:"active"}), /data-connection-switch|id="save-key"/);
+  const allow = mod.accountConnectionControls({connections:rows,active_connection_status:"active",can_manage_connections:true});
+  assert.match(allow,/data-connection-switch="2"/);
+  assert.match(allow,/id="playerok-key"/);
+});
