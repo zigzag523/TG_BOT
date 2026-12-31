@@ -127,8 +127,62 @@ class Manual(Base, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(row["state"], expected)
             self.assertEqual(row["sequence"], 2 if expected == "SUCCESS" else 1)
         self.assertEqual(row["balance"]["spent"], 220)
+        orders = (await self.api("history", {}))["orders"]
+        self.assertEqual(len(orders), 4)
+        self.assertEqual((orders[0]["state"], orders[0]["provider"], orders[0]["total"]), ("SUCCESS", "Demo-A", 110))
+
+    async def test_history_recovers_lost_response_after_reopen(self):
+        original = MockSupplier.submit
+
+        async def lost(supplier, attempt, offer):
+            await original(supplier, attempt, offer)
+            raise TimeoutError
+
+        with patch.object(MockSupplier, "submit", lost):
+            await self.api("execute", await self.quote())
+        await self.http.close()
+        self.http = TestClient(TestServer(create_app(self.config, self.service)))
+        await self.http.start_server()
+        self.addAsyncCleanup(self.http.close)
+        with patch.object(MockSupplier, "submit") as submit:
+            page = await self.api("history", {})
+            self.assertIsNone(page["next_cursor"])
+            order, = page["orders"]
+            self.assertEqual(set(order), {"request_id", "product", "state", "provider", "total", "timestamp"})
+            self.assertEqual(order["state"], "UNKNOWN")
+            self.assertEqual(order["timestamp"], int(self.now.timestamp()))
+            await self.api("reconcile", {"request_id": order["request_id"]})
+            self.assertEqual((await self.api("history", {}))["orders"][0]["state"], "SUCCESS")
+            submit.assert_not_called()
+
+    async def test_history_scope_and_pagination(self):
+        for i, product in enumerate(("demo-60", "demo-120")):
+            params = dict(product=product, ceiling=110, policy="STOP")
+            quote = await self.api("preview", params)
+            await self.api("execute", dict(params, request_id=str(i)*32, confirm=True, version=quote["version"]))
+        page = await self.api("history", {"limit": 1})
+        cursor = page["next_cursor"]
+        self.assertEqual(cursor, "1"*32)
+        self.assertEqual(page["orders"][0]["product"], "demo-120")
+        last = await self.api("history", {"cursor": cursor, "limit": 1})
+        self.assertEqual(last["orders"][0]["product"], "demo-60")
+        self.assertIsNone(last["next_cursor"])
+        self.assertEqual((await self.api("history", {}, user=B))["orders"], [])
+        await self.api("history", {"cursor": cursor}, 400, B)
+        for body in ({"limit": True}, {"limit": 51}, {"limit": 0}, {"cursor": 1}, {"user_id": 1}):
+            await self.api("history", body, 400)
+        cid = self.connect_test_account(A, "another-shop")
+        self.scope(A).set_active_connection(cid)
+        ctx = self.perms.authorize_basic(A)
+        shop = ctx.scope.get_connection(cid)
+        client = MockPlayerokClient(MockPlayerokStore(self.db), ctx.user_id)
+        with patch.object(client, "verified_account_id", return_value=shop.playerok_account_id):
+            self.service.connections._install_verified_client(ctx, cid, shop.credentials_ref, shop.playerok_account_id, client)
+            self.assertEqual((await self.api("history", {}))["orders"], [])
+        self.service.connections._verified_clients.clear()
+        await self.api("history", {}, 403)
 
     async def test_production_404(self):
         async with TestClient(TestServer(create_app(replace(self.config, mock_mode=False), self.service))) as http:
-            for action in ("preview", "execute", "status", "reconcile"):
+            for action in ("preview", "execute", "status", "reconcile", "history"):
                 self.assertEqual((await http.post(ROOT + action, json={})).status, 404)

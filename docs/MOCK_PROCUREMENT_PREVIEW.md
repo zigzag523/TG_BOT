@@ -27,3 +27,13 @@ application/json. Нужны владелец проверенного акти�
 Нет сообщений покупателю, реального товара, платежа или вызовов внешних API.
 
 Проверка — python -m unittest tests.test_manual_procurement tests.test_procurement_preview tests.test_procurement_sandbox tests.test_miniapp_server
+
+## Восстановление после закрытия Mini App
+
+POST /api/procurement/mock/history принимает {} или {"limit":20,"cursor":"…"}.
+Лимит от 1 до 50. В ответе orders содержит одну строку на ручной заказ
+активного магазина, начиная с новых. Поля — request_id, product, state,
+provider, total и timestamp (время согласия в секундах Unix).
+Передавайте next_cursor как cursor следующей страницы, пока он не равен null.
+Для UNKNOWN отправьте найденный request_id в reconcile. Чтение истории
+не обращается к поставщику и не изменяет баланс.

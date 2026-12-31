@@ -390,7 +390,8 @@ def create_app(config: Config, service) -> web.Application:
     async def security_middleware(request: web.Request, handler):
         if not config.mock_mode and request.path in {
                 "/api/procurement/mock/preview", "/api/procurement/mock/execute",
-                "/api/procurement/mock/status", "/api/procurement/mock/reconcile"}:
+                "/api/procurement/mock/status", "/api/procurement/mock/reconcile",
+                "/api/procurement/mock/history"}:
             return web.Response(status=404)
         request[IDENTITY_KEY] = None
         response: web.StreamResponse
@@ -2848,7 +2849,7 @@ def create_app(config: Config, service) -> web.Application:
                 raise web.HTTPNotFound() from None
             return web.json_response(data)
 
-        app.router.add_post("/api/procurement/mock/{action:execute|status|reconcile}", procurement_manual)
+        app.router.add_post("/api/procurement/mock/{action:execute|status|reconcile|history}", procurement_manual)
 
         app.router.add_post("/api/procurement/mock/preview", procurement_preview)
 
