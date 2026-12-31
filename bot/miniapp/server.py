@@ -1373,6 +1373,14 @@ def create_app(config: Config, service) -> web.Application:
         current = identity(request)
         return web.json_response(await service.miniapp_delivery_state(current.telegram_id))
 
+    async def delivery_stock_observed(request: web.Request) -> web.Response:
+        current = identity(request)
+        try:
+            connection_id = int(request.query["connection_id"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("invalid_connection_id") from None
+        return web.json_response(await service.miniapp_stock_observed(current.telegram_id, connection_id))
+
     async def delivery_auto_pause(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
@@ -2587,6 +2595,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/team", team_add)
     app.router.add_delete("/api/team/{member_id}", team_remove)
     app.router.add_get("/api/delivery", delivery_state)
+    app.router.add_get("/api/delivery/stock/observed", delivery_stock_observed)
     app.router.add_patch("/api/delivery/auto-pause", delivery_auto_pause)
     app.router.add_post("/api/delivery/templates", delivery_save)
     app.router.add_patch("/api/delivery/templates/toggle", delivery_toggle)

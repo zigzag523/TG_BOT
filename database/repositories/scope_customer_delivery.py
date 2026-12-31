@@ -140,6 +140,41 @@ class ScopeCustomerDeliveryMixin:
                 ("available", "reserved", "sent", "unknown", "abandoned", "quarantined")}}
                 for key, values in sorted(grouped.items())]
 
+    def customer_delivery_stock_observed(self, start: str, end: str, account_id: str) -> dict:
+        """Read verified inventory and proven sent positions in one local snapshot.
+
+        A retained row is evidence of a position, not coverage of historical demand.
+        No content, secret reference or identifier of a buyer/deal is returned.
+        """
+        if self.connection_id is None or not account_id:
+            raise PermissionError()
+        with self._db.tx(write=False) as c:
+            shop = c.execute(
+                "SELECT 1 FROM playerok_connections WHERE user_id=? AND id=? "
+                "AND connection_status='active' AND playerok_account_id=?",
+                (self.user_id, self.connection_id, account_id),
+            ).fetchone()
+            if shop is None:
+                raise PermissionError()
+            rows = c.execute(
+                "SELECT t.item_id, "
+                "SUM(CASE WHEN v.verified AND v.status='available' THEN 1 ELSE 0 END) available, "
+                "SUM(CASE WHEN v.verified AND v.status='sent' AND EXISTS ("
+                "SELECT 1 FROM customer_deliveries d JOIN customer_delivery_stock_items s ON s.id=v.id "
+                "WHERE d.user_id=v.user_id AND d.connection_id=v.connection_id "
+                "AND d.playerok_deal_id=s.deal_id AND d.secret_ref=s.secret_ref "
+                "AND d.status='sent' AND d.sent_at=s.updated_at AND d.sent_at>=? AND d.sent_at<=? "
+                "AND strftime('%Y-%m-%dT%H:%M:%SZ',d.sent_at)=d.sent_at "
+                "AND d.attempts>0 AND d.playerok_deal_id<>''"
+                ") THEN 1 ELSE 0 END) observed_sent "
+                "FROM customer_delivery_items t LEFT JOIN customer_stock_coverage v "
+                "ON v.user_id=t.user_id AND v.connection_id=t.connection_id AND v.template_item_id=t.item_id "
+                "WHERE t.user_id=? AND t.connection_id=? AND t.stock_mode='pool' "
+                "GROUP BY t.item_id ORDER BY t.item_id",
+                (start, end, self.user_id, self.connection_id),
+            ).fetchall()
+            return {"pools": [dict(row) for row in rows], "unverified": self._stock_unverified(c)}
+
     def delivery_stock_preview(self) -> dict[str, list[dict]]:
         """Newest 50 available IDs per template, using the scoped stock index."""
         grouped: dict[str, list[dict]] = {}
