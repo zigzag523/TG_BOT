@@ -11,7 +11,7 @@ from tests.test_miniapp_server import signed_init_data
 from tools.procurement_test_ui_smoke import DEMO, STATIC, fixture
 
 
-def check(browser, width, height, theme, unavailable=False, capability_status=200, capability_shop=7):
+def check(browser, width, height, theme, unavailable=False, capability_status=200, capability_shop=7, partial=False):
     page = browser.new_page(viewport={"width": width, "height": height}, is_mobile=True,
                             has_touch=True, reduced_motion="reduce")
     page.set_default_timeout(5000)
@@ -25,11 +25,17 @@ def check(browser, width, height, theme, unavailable=False, capability_status=20
     """)
     item = fixture("item-001")
     case_requests = []
+    saved_rule = dict(routes=item["routes"], net_bps=8000, max_minor=110,
+                      daily_minor=500, daily_count=3, fallback="STOP")
+    catalog_items = [dict(item, routes=[], offers=[])]
+    if partial:
+        catalog_items.append(fixture("item-002"))
     deal_id = "auto-demo-37c2638a-71ec-4446-987a-20bfd91296cd"
     order = dict(provider="Demo-B", item_id=item["item_id"], deal_id=deal_id, result="UNKNOWN",
                  total=100, created_at=1735732800)
 
     def route(r):
+        nonlocal saved_rule
         url = urlsplit(r.request.url)
         path = url.path
         if url.hostname != "test.local":
@@ -56,14 +62,21 @@ def check(browser, width, height, theme, unavailable=False, capability_status=20
                 if capability_status != 200:
                     return r.fulfill(status=capability_status, json={})
                 return r.fulfill(json=dict(
-                    DEMO, connection_id=capability_shop, available=False,
-                    items=[dict(item, routes=[], offers=[])],
+                    DEMO, connection_id=capability_shop, available=partial,
+                    items=catalog_items,
                     balance=dict(available=900, held=100, spent=0, loss=0)))
             if name == "preview":
                 data.update(**body, recommended=None, alternatives=[], checked=0, can_submit=False,
                             message="Полная цена или наличие не подтверждены.")
             elif name == "balance":
                 data["balance"] = dict(available=900, held=100, spent=0, loss=0)
+            elif name == "rule":
+                if r.request.method == "POST":
+                    assert body == {"connection_id": 7, "item_id": "item-001", "enabled": False}
+                    saved_rule = None
+                    data["rule"] = None
+                else:
+                    data["rule"] = saved_rule if "item_id=item-001" in url.query else None
             elif name == "history":
                 data["orders"] = [order]
             elif name == "reconcile":
@@ -121,7 +134,19 @@ def check(browser, width, height, theme, unavailable=False, capability_status=20
             return
         page.click("[data-auto] > summary")
         assert "в резерве 100 TEST" in page.locator("[data-auto] [data-balance]").inner_text()
-        assert not page.locator("[data-auto] form, [data-paid]").count()
+        picker = page.locator("[data-auto] [data-item]")
+        picker.select_option(label="Демо · 60 единиц · item-001 · нет предложений")
+        disable = page.locator("[data-auto] [data-disable]")
+        disable.wait_for()
+        assert not page.locator("[data-auto] form, [data-auto] [data-paid]").count()
+        assert not any(method == "POST" for method, _, _ in case_requests)
+        disable.click()
+        page.locator("[data-rule]").get_by_text("Правило TEST выключено", exact=True).wait_for()
+        assert not disable.count()
+        assert not page.locator("[data-auto] form, [data-auto] [data-paid]").count()
+        if partial:
+            picker.select_option(label="Демо · 120 единиц · item-002")
+            page.locator("[data-auto] form").wait_for()
         page.fill("[name=ceiling]", "110")
         page.click("[data-manual] form button")
         page.locator("[data-quote]").get_by_text("Полная цена или наличие не подтверждены.", exact=True).wait_for()
@@ -134,11 +159,12 @@ def check(browser, width, height, theme, unavailable=False, capability_status=20
         page.get_by_role("button", name="Сверить автозаказ TEST").click()
         orders.get_by_text("Сумма TEST в резерве до сверки.", exact=True).wait_for()
         assert [(name, body) for method, name, body in case_requests if method == "POST" and name != "preview"] == [
-            ("reconcile", {"connection_id": 7, "deal_id": deal_id})
+            ("rule", {"connection_id": 7, "item_id": "item-001", "enabled": False}),
+            ("reconcile", {"connection_id": 7, "deal_id": deal_id}),
         ]
         assert not errors, errors
         page.close()
-        print("No offers: balance, history, reconcile OK")
+        print(f"Withdrawn offers (partial={partial}): disable, balance, history and reconcile OK")
         return
     page.fill("[name=ceiling]", "110")
     page.click("[data-manual] form button")
@@ -189,7 +215,8 @@ if __name__ == "__main__":
     with sync_playwright() as pw:
         chromium = pw.chromium.launch(executable_path=os.getenv("CHROMIUM", "/usr/bin/chromium"))
         if "--no-offers" in sys.argv:
-            check(chromium, 360, 800, "dark", unavailable=True)
+            for partial in (False, True):
+                check(chromium, 360, 800, "dark", unavailable=True, partial=partial)
             for status, shop in ((403, 7), (404, 7), (200, 8)):
                 check(chromium, 360, 800, "dark", unavailable=True, capability_status=status, capability_shop=shop)
             print("Forbidden, missing and wrong-shop capabilities remain hidden")

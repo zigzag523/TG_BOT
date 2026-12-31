@@ -38,18 +38,18 @@ export async function mountAutoTest(host, orders, current, shop) {
       || !["available", "held", "spent"].every(key => Number.isSafeInteger(capabilities.balance?.[key]))) return;
 
   const items = capabilities.items;
-  const eligibleItems = capabilities.available
-    ? items.filter(item => Array.isArray(item.routes) && item.routes.length > 0) : [];
+  const canOrder = item => capabilities.available && Array.isArray(item.routes) && item.routes.length > 0;
+  const firstAvailable = items.findIndex(canOrder);
   const itemLabel = item => item?.identity?.unit === "points"
     ? `Демо · ${esc(item.identity.amount)} единиц` : esc(item?.product || "Демо-товар");
   host.innerHTML = `<summary>Автозакупка · TEST</summary>
     <p>Демо-магазин · общий источник. Тестовая оплата запускается отдельно.</p>
     <div data-balance></div>
-    ${eligibleItems.length ? `<button type="button" data-setup class="btn btn-quiet">Открыть тестовый остаток</button>
-    <label class="field-label">Карточка тестового магазина<select class="field" data-item>
-      ${eligibleItems.map((row, i) => `<option value="${i}">${itemLabel(row)} · ${esc(row.item_id)}</option>`).join("")}
-    </select></label><div data-rule></div>`
+    ${firstAvailable >= 0 ? '<button type="button" data-setup class="btn btn-quiet">Открыть тестовый остаток</button>'
       : '<p>Сейчас нет предложений для автозакупки TEST. Сохранённые заказы доступны для сверки.</p>'}
+    ${items.length ? `<label class="field-label">Карточка тестового магазина<select class="field" data-item>
+      ${items.map((row, i) => `<option value="${i}" ${i === firstAvailable ? "selected" : ""}>${itemLabel(row)} · ${esc(row.item_id)}${canOrder(row) ? "" : " · нет предложений"}</option>`).join("")}
+    </select></label><div data-rule></div>` : ""}
     <div role="status"></div>`;
   orders.innerHTML = `<summary>Автозаказы TEST</summary><div data-auto-history></div><div role="status"></div>`;
   host.hidden = orders.hidden = false;
@@ -143,7 +143,7 @@ export async function mountAutoTest(host, orders, current, shop) {
 
   async function loadRule() {
     const ticket = ++ruleTicket;
-    const item = eligibleItems[Number(pick.value)];
+    const item = items[Number(pick.value)];
     const item_id = item.item_id;
     ruleBox.textContent = "Загружаем правило TEST…";
     try {
@@ -162,9 +162,10 @@ export async function mountAutoTest(host, orders, current, shop) {
       code: "Код активации", standard: "Стандартный", fast: "Быстрый", single: "Разовый" };
     const features = [identity.game, identity.kind, identity.region, identity.platform,
       identity.fulfillment, identity.variant, identity.terms].filter(Boolean).map(value => terms[value] || value);
+    const hasOffers = canOrder(item);
     ruleBox.innerHTML = `<p class="muted">${esc(features.join(" · "))}</p>
       <strong>${rule ? "Правило TEST включено" : "Правило TEST выключено"}</strong>
-      <form class="bulk-form">
+      ${hasOffers ? `<form class="bulk-form">
         <fieldset><legend>Разрешённые предложения TEST</legend>${item.routes.map(([provider, sku], i) =>
           `<label class="procurement-choice"><input type="checkbox" name="route" value="${i}" ${selected(provider, sku) ? "checked" : ""}>
           <span>${esc(provider)} · ${esc(sku)}</span>
@@ -178,10 +179,17 @@ export async function mountAutoTest(host, orders, current, shop) {
         </select></label>
         <label class="procurement-choice"><input type="checkbox" name="consent" required> Разрешаю автозакупку TEST для этой карточки</label>
         <button class="btn">Сохранить правило TEST</button>
-      </form>
+      </form>` : '<p>Для этой карточки сейчас нет предложений TEST.</p>'}
       ${rule ? '<button class="btn btn-quiet" data-disable>Выключить правило TEST</button>' : ""}
-      ${rule || eventIdFor(key) ? '<button class="btn btn-quiet" data-paid>Создать тестовую оплату</button>' : ""}`;
+      ${hasOffers && (rule || eventIdFor(key)) ? '<button class="btn btn-quiet" data-paid>Создать тестовую оплату</button>' : ""}`;
+    const disable = ruleBox.querySelector("[data-disable]");
+    if (disable) disable.onclick = () => action(disable, async () => {
+      await send("rule", { ...scope, enabled: false });
+      actionStatus.textContent = "Правило TEST выключено.";
+      await loadRule();
+    });
     const form = ruleBox.querySelector("form");
+    if (!form) return;
     form.onsubmit = event => {
       event.preventDefault();
       const routes = [...form.querySelectorAll('input[name="route"]:checked')].map(input => item.routes[Number(input.value)]);
@@ -199,12 +207,6 @@ export async function mountAutoTest(host, orders, current, shop) {
         await loadRule();
       });
     };
-    const disable = ruleBox.querySelector("[data-disable]");
-    if (disable) disable.onclick = () => action(disable, async () => {
-      await send("rule", { ...scope, enabled: false });
-      actionStatus.textContent = "Правило TEST выключено.";
-      await loadRule();
-    });
     const paid = ruleBox.querySelector("[data-paid]");
     if (!paid) return;
     if (eventIdFor(key)) paid.textContent = "Проверить то же событие TEST";

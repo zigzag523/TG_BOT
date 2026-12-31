@@ -1,5 +1,5 @@
 import { api, beginRead, esc, makeRequestId, state } from "../core.js?v=202";
-import { mountAutoTest } from "./procurement_auto_test.js?v=234";
+import { mountAutoTest } from "./procurement_auto_test.js?v=235";
 
 export const root = "/api/procurement/mock";
 export const isDemo = data => data?.demo === true && data.currency === "TEST";
