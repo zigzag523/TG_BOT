@@ -9,7 +9,7 @@ MAX_SOURCE_ROWS = 10000
 MAX_ITEMS = 100
 
 
-def _amount(value):
+def observed_amount(value):
     if value is None or isinstance(value, bool):
         return None
     try:
@@ -17,6 +17,17 @@ def _amount(value):
         return d if d.is_finite() and 0 <= d <= Decimal("1000000000000") else None
     except (InvalidOperation, ValueError, TypeError):
         return None
+
+
+def sale_evidence(row: dict):
+    """Same observed-sale evidence for SKU and store summaries; no current-rate estimate."""
+    price, fee, cost = (observed_amount(row.get("price")), observed_amount(row.get("transaction_fee")),
+                        observed_amount(row.get("cost_price")))
+    if price is not None and (row.get("transaction_fee") is None or (fee is not None and fee <= price)):
+        gross, actual_fee, credit = sale_amounts({**row, "price": price, "transaction_fee": fee})
+    else:
+        gross = actual_fee = credit = None
+    return gross, actual_fee, credit, cost
 
 
 def _group_rows(rows: list[dict], start: str, end: str):
@@ -40,13 +51,7 @@ def _group_rows(rows: list[dict], start: str, end: str):
         if not sold:
             continue
         g["sales"] += 1
-        price, fee, cost = (_amount(row.get("price")), _amount(row.get("transaction_fee")),
-                            _amount(row.get("cost_price")))
-        # Refuse malformed fee pairs; do not apply today's rates to old sales.
-        if price is not None and (row.get("transaction_fee") is None or (fee is not None and fee <= price)):
-            gross, actual_fee, credit = sale_amounts({**row, "price": price, "transaction_fee": fee})
-        else:
-            gross = actual_fee = credit = None
+        gross, actual_fee, credit, cost = sale_evidence(row)
         for name, value in (("gross", gross), ("fee", actual_fee), ("credit", credit), ("cost", cost)):
             if value is not None:
                 g[name] += value

@@ -473,6 +473,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 and getattr(active, "credentials_ref", None) and str(getattr(active, "playerok_account_id", None) or "").strip()
                 and self.perms.allows(ctx, Feature.SALES_STATS)
             ),
+            "portfolio_coverage_available": bool(
+                getattr(ctx, "team_role", None) is None and self.perms.allows(ctx, Feature.SALES_STATS)
+            ),
             "catalog_saved_views_available": bool(
                 getattr(ctx, "team_role", None) is None and active and active.status == "active"
                 and getattr(active, "credentials_ref", None) and str(getattr(active, "playerok_account_id", None) or "").strip()
