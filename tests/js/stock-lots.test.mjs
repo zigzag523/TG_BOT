@@ -1,0 +1,43 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+const fields = {
+  toast: { classList: { add() {}, remove() {} } },
+  "delivery-pool-template": { value: "*", dataset: { connectionId: "12" } },
+  "delivery-stock-entries": {}, "delivery-stock-cost": {},
+  "delivery-stock-import": {}, "delivery-stock-result": {}
+};
+globalThis.window = { Telegram: { WebApp: { initData: "synthetic" } }, setTimeout() {}, clearTimeout() {} };
+globalThis.document = { getElementById: id => fields[id] };
+const { importDeliveryStock, stockCostSummary } = await import("../../bot/miniapp/static/js/screens/delivery.js");
+
+test("stock import sends the typed amount exactly and resets both fields on success", async () => {
+  for (const price of ["0", "1,01", ""]) {
+    fields["delivery-stock-entries"].value = "synthetic";
+    fields["delivery-stock-cost"].value = price;
+    let request;
+    globalThis.fetch = async (path, options) => {
+      request = [path, options.method, JSON.parse(options.body)];
+      return Response.json({ added: 1 });
+    };
+    await importDeliveryStock();
+    assert.deepEqual(request, ["/api/delivery/stock/import", "POST", {
+      connection_id: 12, item_id: "*", entries: "synthetic",
+      lot: { version: 1, currency: "RUB", unit_cost: price || null }
+    }]);
+    assert.equal(fields["delivery-stock-cost"].value, "");
+    assert.equal(fields["delivery-stock-entries"].value, "");
+    assert.equal(fields["delivery-stock-import"].disabled, false);
+  }
+});
+
+test("report escapes labels and distinguishes unknown, free and exact partial values", () => {
+  const render = known_minor => stockCostSummary([{ item_id: "<img>", state: "available",
+    known_minor, known: known_minor === null ? 0 : 1, unknown: 2 }]);
+  assert.match(render(null), /н\/д/);
+  assert.doesNotMatch(render(null), /0,00 ₽/);
+  assert.match(render("0"), /0,00 ₽/);
+  assert.match(render("9007199254740993"), /90071992547409,93 ₽/);
+  assert.match(render("101"), /неизвестна: 2/);
+  assert.doesNotMatch(render("101"), /<img>/);
+});
