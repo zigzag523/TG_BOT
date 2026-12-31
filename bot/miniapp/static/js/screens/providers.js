@@ -2,6 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
+import { renderItemPanel } from "./supplier_item.js?v=203";
 import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=202";
 import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=202";
 import { bindPartners, partnerControls } from "./partner_controls.js?v=202";
@@ -362,6 +363,8 @@ export async function loadSupplierComparison(silent = false) {
   if (!box) return;
   const game = document.getElementById("provider-compare-game")?.value || "PUBG Mobile";
   const requestId = ++state.providerComparisonRequest;
+  const itemPanel = document.getElementById("supplier-item-panel");
+  if (itemPanel) itemPanel.hidden = true;
   if (!silent) box.innerHTML = `<div class="loader"></div><div class="muted">Сверяем сохранённые каталоги поставщиков…</div>`;
   try {
     const g2bulkCurrency = document.getElementById("provider-g2bulk-currency")?.value || "";
@@ -370,6 +373,7 @@ export async function loadSupplierComparison(silent = false) {
     const result = await api(`/api/plugins/comparison?${query.toString()}`);
     if (requestId !== state.providerComparisonRequest) return;
     state.providerComparisonData = result;
+    if (itemPanel) itemPanel.hidden = false;
     renderSupplierComparison();
   } catch (error) {
     if (requestId !== state.providerComparisonRequest) return;
@@ -446,7 +450,10 @@ export function renderSupplierComparison() {
     const offers = (group.offers || []).map(calculate);
     if (offers.length < 2) continue;
     const rankable = group.confirmed === true && group.prices_fresh === true
-      && offers.every(offer => offer.eligible) ? offers.slice() : [];
+      && offers.every(offer => {
+        const stats = data.stats?.[offer.provider];
+        return offer.eligible && (!stats || (stats.sync_status === "ok" && (stats.connected || stats.available)));
+      }) ? offers.slice() : [];
     rankable.sort((a, b) => a.comparablePrice - b.comparablePrice);
     const identityConfirmed = Boolean(group.identity_confirmed ?? group.confirmed);
     const best = identityConfirmed && rankable.length >= 2 ? rankable[0] : null;
@@ -470,6 +477,7 @@ export function renderSupplierComparison() {
         ? (high.comparablePrice - best.comparablePrice) / high.comparablePrice * 100 : 0 });
   }
 
+  nextExpiry = Math.min(nextExpiry, renderItemPanel(data, allPairs, renderSupplierComparison, loadSupplierComparison, now));
   const confirmedPairs = allPairs.filter(pair => pair.confirmed && pair.priceComparable);
   const previewPairs = allPairs.filter(pair => !pair.confirmed);
   const metadataIncompletePairs = allPairs.filter(pair => !pair.identityConfirmed);

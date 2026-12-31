@@ -11,7 +11,7 @@ import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=192";
 import { renderHome } from "./js/screens/home.js?v=198";
 import { loadItems, renderItems } from "./js/screens/items.js?v=197";
 import { renderOperations } from "./js/screens/operations.js?v=199";
-import { renderPlugins } from "./js/screens/plugins.js?v=202";
+import { renderPlugins } from "./js/screens/plugins.js?v=203";
 import { renderTools } from "./js/screens/tools.js?v=199";
 import { renderWallet } from "./js/screens/wallet.js?v=193";
 
