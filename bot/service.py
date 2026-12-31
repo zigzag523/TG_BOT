@@ -466,6 +466,11 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             "analytics_snapshot": self._dashboard_metrics(telegram_id, active)
                                   if active and active.status == "active" else None,
             "active_connection_status": "not_available" if is_read_only_team_member else (active.status if active else "not_connected"),
+            "catalog_saved_views_available": bool(
+                getattr(ctx, "team_role", None) is None and active and active.status == "active"
+                and getattr(active, "credentials_ref", None) and str(getattr(active, "playerok_account_id", None) or "").strip()
+                and self.perms.allows(ctx, Feature.ITEMS_LIST)
+            ),
             "sales": sales,
             "sales_sync_state": sales_sync_state,
             "stats_visible": settings.get("stats_visible", True) is not False,

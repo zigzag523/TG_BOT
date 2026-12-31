@@ -5,6 +5,7 @@
 import { api, beginRead, date, downloadListingTemplate, esc, makeRequestId, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, toast, uploadListingWorkbook, view } from "../core.js?v=144";
 
 import { isLowData } from "../display-prefs.js?v=1";
+import { catalogViewStore, renderCatalogViews } from "../catalog-views.js?v=1";
 
 function productPhotoUrl(item) {
   const url = item.photo_url;
@@ -56,6 +57,7 @@ export function renderItems() {
   view.innerHTML = `
     ${pageHeader("Каталог", "Мои товары", "Поиск, цены и управление карточками.")}
     <div class="toolbar studio-items-toolbar"><input id="item-search" class="field" type="search" placeholder="Поиск на текущей странице…" value="${esc(state.itemQuery)}" aria-label="Поиск по карточкам"><select id="item-status" class="field select-field" aria-label="Фильтр статуса"><option value="ALL">Все статусы</option><option value="APPROVED">Активные</option><option value="DRAFT">Черновики</option><option value="EXPIRED">Истёкшие</option><option value="SOLD">Проданные</option><option value="PENDING_APPROVAL">На проверке</option><option value="PENDING_MODERATION">Модерация</option><option value="DECLINED">Отклонённые</option><option value="BLOCKED">Заблокированные</option></select><select id="item-folder-filter" class="field select-field" aria-label="Фильтр папки"><option value="">Все папки</option></select><label class="muted" style="display:flex;align-items:center;gap:7px;white-space:nowrap"><input id="item-favorites-only" type="checkbox" ${state.itemFavoritesOnly ? "checked" : ""}> Избранное</label></div>
+    ${catalogViewStore() ? '<div class="action-row section-spaced"><button id="catalog-views-open" class="btn btn-quiet" type="button">Личные виды · только просмотр</button></div>' : ""}
     <details class="panel section-spaced" id="cached-search"><summary class="section-title">Синхронизированные товары · только просмотр</summary><p class="muted">Поиск сохранённых названий и ID по всему локальному кэшу, без обращения к Playerok. Текущая страница и выбор карточек не меняются.</p><form id="cached-search-form" class="toolbar"><input id="cached-search-query" class="field" type="search" minlength="2" maxlength="128" required placeholder="Название или точный ID" aria-label="Поиск по синхронизированным товарам"><button class="btn btn-quiet" type="submit">Найти</button></form><div id="cached-search-results" aria-live="polite"></div></details>
     ${listingModes ? `<details class="panel section-spaced studio-import"><summary class="section-title">Excel · создание и пересоздание</summary><p class="muted"><strong>Выберите, в какую игру и категорию создавать товары:</strong> найдите игру, затем категорию и способ получения по понятным названиям. Их технические ID бот подставит в шаблон сам — вручную искать и копировать ID не нужно.</p><div class="bulk-form"><label>Поиск игры Playerok<input id="listing-game-search" class="field" maxlength="100" placeholder="Например, PUBG Mobile"></label><button id="listing-game-search-btn" class="btn btn-quiet">Найти игру</button></div><div class="bulk-form"><label>Игра<select id="listing-game" class="field select-field" disabled><option value="">Сначала найдите игру</option></select></label><label>Категория<select id="listing-category" class="field select-field" disabled><option value="">Сначала выберите игру</option></select></label><label>Способ получения<select id="listing-obtaining" class="field select-field" disabled><option value="">Сначала выберите категорию</option></select></label></div><div id="listing-option-fields"></div><div id="listing-data-fields"></div><p class="muted"><strong>Что делать с файлом:</strong> скачайте его → откройте лист «Импорт» → одна строка = один товар → заполните название, цену и описание → загрузите файл обратно. Категория, способ получения, параметры и описания обязательных полей сохраняются в шаблоне; ID спрятаны в служебной вкладке. Значения данных товара вводите только в скачанный Excel для каждой строки. Листы «Инструкция», «Пример строки» и «Примеры JSON» только для пояснения.</p><div class="toolbar"><select id="listing-upload-mode" class="field select-field">${listingModes}</select><input id="listing-workbook" class="field" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"></div><div class="action-row"><button id="listing-template" class="btn btn-quiet" disabled>Скачать готовый шаблон</button><button id="listing-upload" class="btn">Проверить заполненный файл</button></div><p class="muted">Загрузка сначала показывает предпросмотр. Создание черновиков или пересоздание старых карточек начинается только после отдельного подтверждения.</p><div id="listing-upload-result" class="operation-result"></div></details>` : ""}
     <div id="items-results"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем каталог</div></section></div>`;
@@ -70,6 +72,7 @@ export function renderItems() {
   document.getElementById("item-folder-filter").addEventListener("change", (event) => {
     state.itemFolderFilter = event.currentTarget.value; paintItems();
   });
+  document.getElementById("catalog-views-open")?.addEventListener("click", () => renderCatalogViews(renderItems));
   const cachedForm = document.getElementById("cached-search-form");
   cachedForm.addEventListener("submit", event => { event.preventDefault(); void loadCachedItems(); });
   const listingMode = document.getElementById("listing-upload-mode");
@@ -484,6 +487,7 @@ export function paintItems() {
           const preview = await api(`/api/items/${encodeURIComponent(itemId)}/promotion/preview`, {
             method: "POST", body: { priority_status_id: buyButton.dataset.statusId }
           });
+          if (box.isConnected === false || buyButton.isConnected === false) return;
           const serverPrice = Number(preview.price);
           if (!Number.isFinite(serverPrice) || serverPrice <= 0) throw new Error("Не удалось подтвердить цену продвижения.");
           if (!window.confirm(`Купить продвижение за ${money(serverPrice)}? Средства будут списаны с кошелька Playerok.`)) { buyButton.disabled = false; return; }
@@ -521,6 +525,7 @@ export async function createBulkPreview() {
   if (box) box.innerHTML = `<div class="muted">Проверяем выбранные карточки…</div>`;
   try {
     const result = await api("/api/bulk/preview", { method: "POST", body: { item_ids: Array.from(state.selectedItemIds), field, value } });
+    if (box?.isConnected === false) return;
     if (!result.ready) { if (box) box.innerHTML = `<div class="error-panel">${esc(result.message)}</div>`; return; }
     if (box) {
       box.innerHTML = `<div class="preview-copy">${esc(result.preview).replace(/\n/g, "<br>")}</div><div class="action-row"><button id="bulk-confirm" class="btn">Подтвердить изменения</button><button id="bulk-cancel" class="btn btn-quiet">Закрыть</button></div>`;
@@ -538,6 +543,7 @@ export async function createBulkPromotionPreview() {
     const data = await api("/api/items/promotion/bulk/preview", {
       method: "POST", body: { item_ids: Array.from(state.selectedItemIds) },
     });
+    if (box.isConnected === false) return;
     if (!data.ready || !data.confirmation_token || !Array.isArray(data.options) || !data.options.length) {
       box.innerHTML = `<div class="error-panel">Общий тариф для выбранных карточек не найден.</div>`;
       return;
@@ -635,7 +641,9 @@ export async function previewCosts(fromFile) {
       items = Array.from(state.selectedItemIds, id => ({ id, cost_price: amount }));
     }
     if (!items.length || items.length > 20) throw new Error("Укажите от 1 до 20 товаров.");
+    if (box.isConnected === false) return;
     const data = await api("/api/items/costs/preview", { method: "POST", body: { items }, timeoutMs: 60000 });
+    if (box.isConnected === false) return;
     box.innerHTML = data.items.map(row => `<p>${esc(row.name)} · ID ${esc(row.id)}<br>
       ${row.old_cost == null ? "Не задана" : money(row.old_cost)} → ${money(row.cost_price)}</p>`).join("") +
       `<p class="muted">Суммы действуют для новых продаж с подтверждённой датой и исправляют прошлые продажи выбранных карточек без себестоимости или с общей настройкой. Ручные суммы и суммы по версии товара сохранятся.</p><button id="cost-apply" class="btn">Сохранить себестоимость · ${number(data.items.length)}</button>`;

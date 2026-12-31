@@ -125,6 +125,20 @@ class TestCatalogSavedViews(Base):
         with self.assertRaises(AccessDenied):
             self.set(revision=1)
 
+    def test_dashboard_advertises_views_only_for_verified_personal_seller(self):
+        self.service._ctx = self.perms.authorize_basic
+        self.service.repo = self.repo
+        self.service.config = self.config
+        self.service._dashboard_metrics = lambda *_args: None
+        self.scope(A).set_active_connection(self.a1)
+        self.assertTrue(self.service.miniapp_dashboard(A)["catalog_saved_views_available"])
+        actor = 771235
+        self.scope(A).team_member_add(actor, "operator")
+        self.accept_team_invite(actor)
+        self.assertFalse(self.service.miniapp_dashboard(actor)["catalog_saved_views_available"])
+        self.scope(A).set_connection_status(self.a1, "pending")
+        self.assertFalse(self.service.miniapp_dashboard(A)["catalog_saved_views_available"])
+
     def test_signed_http_route_and_current_authorization(self):
         async def run():
             config = replace(self.config, telegram_bot_token=TOKEN, mini_app_auth_max_age_seconds=3600)
