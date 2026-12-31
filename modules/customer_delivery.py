@@ -5,8 +5,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from datetime import timedelta
+from functools import partial
 from typing import Any
 
 from core.deal_safety import QUANTITY_REVIEW, requires_manual_delivery
@@ -20,6 +22,7 @@ NAME_PREFIX = "name:"           # правило по названию: ключ
 MAX_BULK_IDS = 200
 MAX_PAYLOAD = 8000
 MAX_ATTEMPTS = 5
+FINALIZE_TIMEOUT = 5.0  # seconds to drain a local write, never the transport
 MAX_STOCK = 100000
 DEFAULT_ALERT_AT, MAX_ALERT_AT = 3, 1000
 
@@ -266,6 +269,34 @@ class CustomerDelivery:
                                     f"item={item_id};enabled={bool(enabled)}")
         return changed
 
+    async def _finish_send(self, ctx: UserContext, record: dict, status: str, error: str = "", *,
+                           attempt_id: int | None = None, cancelled: asyncio.CancelledError | None = None) -> bool:
+        """Submit one local write. Propagate cancellation after a bounded drain, including repeated cancel()."""
+        loop = asyncio.get_running_loop()
+        write = loop.run_in_executor(None, partial(
+            self.repo.finish_customer_delivery, record["id"], ctx.user_id, status, error,
+            connection_id=ctx.scope.connection_id, expected_attempt=record["attempts"], retry_attempt_id=attempt_id,
+        ))
+        deadline = loop.time() + FINALIZE_TIMEOUT
+        # asyncio.wait does not forward cancellation to the executor future. A worker still
+        # queued at the deadline can only commit while its exact claim is still sending.
+        while not write.done() and (remaining := deadline - loop.time()) > 0:
+            try:
+                await asyncio.wait((write,), timeout=remaining)
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        if not write.done() or cancelled is not None:
+            def observe_result(done):
+                if not done.cancelled() and done.exception() is not None:
+                    logging.getLogger(__name__).error("Customer delivery finalization failed: %s",
+                                                      type(done.exception()).__name__)
+
+            write.add_done_callback(observe_result)
+            if cancelled is not None:
+                raise cancelled
+            raise TimeoutError("Customer delivery finalization still pending")
+        return write.result()
+
     async def handle(self, ctx: UserContext, client: PlayerokWritePort, deal: dict[str, Any]) -> str:
         self._require(ctx)
         if deal.get("direction") != "OUT" or deal.get("status") not in ("PAID", "SENT"):
@@ -325,18 +356,16 @@ class CustomerDelivery:
         try:
             payload = await asyncio.to_thread(self.secrets.get, record["secret_ref"], ctx.user_id)
             await client.send_message(chat_id, payload)
-        except asyncio.CancelledError:
-            await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
-                                    "unknown", "cancelled_during_send", connection_id=ctx.scope.connection_id)
+        except asyncio.CancelledError as exc:
+            await self._finish_send(ctx, record, "unknown", "cancelled_during_send", cancelled=exc)
             raise
         except Exception as error:
             # Не повторяем автоматически: сетевой сбой может произойти уже после отправки.
-            await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
-                                    "unknown", type(error).__name__, connection_id=ctx.scope.connection_id)
+            await self._finish_send(ctx, record, "unknown", type(error).__name__)
             await asyncio.to_thread(ctx.scope.log, "customer_delivery", "unknown", f"deal={deal_id}")
             return "unknown"
-        await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id, "sent",
-                                connection_id=ctx.scope.connection_id)
+        if not await self._finish_send(ctx, record, "sent"):
+            return "unknown"
         await asyncio.to_thread(ctx.scope.log, "customer_delivery", "ok", f"deal={deal_id};item={item_id}")
         return "sent"
 
@@ -437,22 +466,19 @@ class CustomerDelivery:
                 continue
             try:
                 await client.send_message(record["chat_id"], payload)
-            except asyncio.CancelledError:
-                await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
-                                        "unknown", "cancelled_during_send", connection_id=ctx.scope.connection_id)
+            except asyncio.CancelledError as exc:
+                await self._finish_send(ctx, record, "unknown", "cancelled_during_send",
+                                        attempt_id=attempt_id, cancelled=exc)
                 raise
             except Exception as error:  # noqa: BLE001 — API мог принять сообщение до сетевой ошибки
-                await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
-                                        "unknown", type(error).__name__, connection_id=ctx.scope.connection_id)
+                await self._finish_send(ctx, record, "unknown", type(error).__name__, attempt_id=attempt_id)
                 await asyncio.to_thread(ctx.scope.log, "customer_delivery", "unknown",
                                         f"deal={record['playerok_deal_id']}")
-                await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "unknown", type(error).__name__)
             else:
-                await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id, "sent",
-                                        connection_id=ctx.scope.connection_id)
+                if not await self._finish_send(ctx, record, "sent", attempt_id=attempt_id):
+                    continue
                 await asyncio.to_thread(ctx.scope.log, "customer_delivery", "ok",
                                         f"deal={record['playerok_deal_id']};item={record['item_id']}")
-                await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "succeeded")
                 count += 1
         return count
 
