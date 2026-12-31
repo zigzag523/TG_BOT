@@ -24,7 +24,7 @@ export function readProviderComparePrefs() {
 
 export const providerComparePrefs = readProviderComparePrefs();
 
-function initialWorkspaceState() { return { active: "home", moreOpen: false, bootstrap: null, items: [], itemPage: 1, itemStatus: "ALL", itemQuery: "", itemFolders: [], itemFavoritesOnly: false, itemFolderFilter: "", analytics: null, loading: false, relistPreview: null, recreatePreview: "", selectedItemIds: new Set(), crmTab: "buyers", buyerSearch: "", buyerSegmentFilter: "all", buyerSort: "spent", buyers: [], buyerHasMore: false, buyersTotal: 0, chats: [], chatCursor: null, chatHasNext: false, selectedChat: "", sellerReviews: [], sellerReviewsCursor: null, sellerReviewsHasNext: false, sellerTransactions: [], sellerTransactionsCursor: null, sellerTransactionsHasNext: false, sellerTransactionsTotal: null, sellerTransactionsInvalidCount: 0, sellerTransactionsFilter: "all", sellerTransactionsLoading: false, sellerTransactionsLoaded: false, sellerTransactionsError: "", sellerTransactionsErrorCode: "", sellerTransactionsFailedAppend: false, sellerTransactionsStale: false, sellerTransactionsWarning: "", kosellOfflineBuyers: [], kosellOfflineBuyerCursor: null, kosellOfflineGuardKeys: new Map(), kosellCatalog: null, kosellCatalogPage: 1, kosellCategory: "", yupayCatalog: null, yupayGame: "", yupayProduct: "", foxreloadCatalog: null, foxreloadCategories: [], foxreloadCategory: null, foxreloadLoadedProducts: [], resellcodesCatalog: null, resellcodesCategories: [], resellcodesOffers: null, resellcodesCategory: null, resellcodesLoadedOffers: [], g2bulkCatalog: null, providerPages: {}, providerComparisonData: null, providerComparisonRequest: 0,
+function initialWorkspaceState() { return { active: "home", moreOpen: false, bootstrap: null, items: [], itemPage: 1, itemStatus: "ALL", itemQuery: "", itemFolders: [], itemFavoritesOnly: false, itemFolderFilter: "", analytics: null, loading: false, relistPreview: null, recreatePreview: "", selectedItemIds: new Set(), crmTab: "chats", buyerSearch: "", buyerSegmentFilter: "all", buyerSort: "spent", buyers: [], buyerHasMore: false, buyersTotal: 0, chats: [], chatCursor: null, chatHasNext: false, selectedChat: "", sellerReviews: [], sellerReviewsCursor: null, sellerReviewsHasNext: false, sellerTransactions: [], sellerTransactionsCursor: null, sellerTransactionsHasNext: false, sellerTransactionsTotal: null, sellerTransactionsInvalidCount: 0, sellerTransactionsFilter: "all", sellerTransactionsLoading: false, sellerTransactionsLoaded: false, sellerTransactionsError: "", sellerTransactionsErrorCode: "", sellerTransactionsFailedAppend: false, sellerTransactionsStale: false, sellerTransactionsWarning: "", kosellOfflineBuyers: [], kosellOfflineBuyerCursor: null, kosellOfflineGuardKeys: new Map(), kosellCatalog: null, kosellCatalogPage: 1, kosellCategory: "", yupayCatalog: null, yupayGame: "", yupayProduct: "", foxreloadCatalog: null, foxreloadCategories: [], foxreloadCategory: null, foxreloadLoadedProducts: [], resellcodesCatalog: null, resellcodesCategories: [], resellcodesOffers: null, resellcodesCategory: null, resellcodesLoadedOffers: [], g2bulkCatalog: null, providerPages: {}, providerComparisonData: null, providerComparisonRequest: 0,
   providerComparisonPage: 1, providerComparisonSearch: "", providerComparisonStatus: "all",
   providerComparisonType: "all", providerComparisonDelivery: "all", providerComparisonRegion: "all",
   providerComparisonGroupBy: "type_region_delivery", resellcodesOffersSearch: "" }; }
@@ -304,7 +304,8 @@ export function closeMoreMenu() {
 
 export function setActiveNav(name) {
   state.active = name;
-  const primary = ["home", "items", "crm", "analytics"];
+  // Keep active More state in sync with the actual mobile navigation.
+  const primary = Array.from(document.querySelectorAll(".bottom-nav [data-view]"), button => button.dataset.view);
   document.querySelectorAll("[data-view]").forEach((button) => {
     const active = button.dataset.view === name;
     button.classList.toggle("active", active);
@@ -348,7 +349,7 @@ export function pageHeader(kicker, title, description) {
 export function updateWorkspaceChrome() {
   const labels = {
     home: "Обзор", items: "Мои товары", operations: "Автоматизации", analytics: "Аналитика",
-    crm: "Клиенты и чаты", delivery: "Автовыдача", tools: "Помощники продавца", wallet: "Кошелёк",
+    crm: "Клиенты и чаты", delivery: "Автовыдача", tools: "Заказы и инструменты", wallet: "Кошелёк",
     competitors: "Конкуренты", plugins: "Поставщики и плагины", account: "Аккаунт и настройки"
   };
   const current = document.getElementById("topbar-current-view");

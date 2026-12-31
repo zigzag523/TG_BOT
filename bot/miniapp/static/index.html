@@ -8,10 +8,10 @@
   <meta name="description" content="Рабочее пространство продавца Playerok">
   <title>Playerok Assistant · Рабочее пространство продавца</title>
   <link rel="preconnect" href="https://telegram.org">
-  <script src="/static/js/theme-init.js?v=144"></script>
+  <script src="/static/js/theme-init.js?v=191"></script>
   <link rel="stylesheet" href="/static/styles.css?v=150">
   <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
-  <script type="module" src="/static/app.js?v=189"></script>
+  <script type="module" src="/static/app.js?v=191"></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" class="studio-sprite" aria-hidden="true"><symbol id="studio-logo" viewBox="0 0 24 24"><path d="M5 20 9 4h6a5 5 0 0 1 0 10h-7"/></symbol><symbol id="studio-home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10h-6v-7H9v7H3z"/></symbol><symbol id="studio-box" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 8v8l9 5 9-5V8m-9 5v8"/></symbol><symbol id="studio-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 19v-2a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v2M16 5a3 3 0 0 1 0 6m1 2a4 4 0 0 1 4 4v2"/></symbol><symbol id="studio-chart" viewBox="0 0 24 24"><path d="M4 20V4m0 16h16M8 16v-4m5 4V7m5 9v-7"/></symbol><symbol id="studio-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol><symbol id="studio-zap" viewBox="0 0 24 24"><path d="m13 2-9 12h7l-1 8 10-12h-7z"/></symbol><symbol id="studio-wallet" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="14" rx="3"/><path d="m3 8 13-5v3m5 5h-5a2 2 0 0 0 0 4h5"/></symbol><symbol id="studio-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></symbol><symbol id="studio-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/></symbol><symbol id="studio-warning" viewBox="0 0 24 24"><path d="M10.3 4.5 2.7 18a2 2 0 0 0 1.7 3h15.2a2 2 0 0 0 1.7-3L13.7 4.5a2 2 0 0 0-3.4 0ZM12 9v4m0 4h.01"/></symbol><symbol id="studio-message" viewBox="0 0 24 24"><path d="M4 4h16v12H9l-5 4V4Z"/><path d="M8 8h8m-8 4h5"/></symbol><symbol id="studio-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol><symbol id="studio-moon" viewBox="0 0 24 24"><path d="M20.5 15A9 9 0 0 1 9 3.5 9 9 0 1 0 20.5 15Z"/></symbol><symbol id="studio-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol><symbol id="studio-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol><symbol id="studio-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="m9 3-1 3-3 1-2 3 2 2-1 3 2 3 3-1 3 2 3-2 3 1 2-3-1-3 2-2-2-3-3-1-1-3Z"/></symbol><symbol id="studio-refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-2 8m2-14v6h-6"/></symbol><symbol id="studio-calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18m-13 5h2m4 0h2"/></symbol><symbol id="studio-layers" viewBox="0 0 24 24"><path d="m12 3 10 6-10 6L2 9l10-6ZM3 14l9 5 9-5M3 18l9 5 9-5"/></symbol><symbol id="studio-spark" viewBox="0 0 24 24"><path d="m12 3 2 6 6 3-6 2-2 7-2-7-6-2 6-3 2-6Z"/></symbol></svg>
@@ -39,13 +39,13 @@
       <aside class="desktop-sidebar" aria-label="Разделы приложения">
         <div class="sidebar-caption">Рабочее место</div>
         <button class="sidebar-link active" type="button" data-view="home" aria-current="page"><span class="sidebar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-home"></use></svg></span><span>Обзор</span></button>
+        <button class="sidebar-link" type="button" data-view="tools"><span class="sidebar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-clock"></use></svg></span><span>Заказы и инструменты</span></button>
         <button class="sidebar-link" type="button" data-view="items"><span class="sidebar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-box"></use></svg></span><span>Мои товары</span></button>
         <button class="sidebar-link" type="button" data-view="crm"><span class="sidebar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-users"></use></svg></span><span>Клиенты и чаты</span></button>
 
         <div class="sidebar-caption">Управление</div>
         <button class="sidebar-link" type="button" data-view="operations"><span class="sidebar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-settings"></use></svg></span><span>Автоматизации</span></button>
         <button class="sidebar-link" type="button" data-view="delivery"><span class="sidebar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-zap"></use></svg></span><span>Автовыдача</span></button>
-        <button class="sidebar-link" type="button" data-view="tools"><span class="sidebar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-spark"></use></svg></span><span>Помощники продавца</span></button>
 
         <div class="sidebar-caption">Финансы и аналитика</div>
         <button class="sidebar-link" type="button" data-view="wallet" data-wallet-link hidden><span class="sidebar-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-wallet"></use></svg></span><span>Кошелёк</span></button>
@@ -78,9 +78,9 @@
 
     <nav class="bottom-nav" aria-label="Основная навигация">
       <button class="nav-item active" type="button" data-view="home" aria-current="page"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-home"></use></svg></span><span>Обзор</span></button>
-      <button class="nav-item" type="button" data-view="items"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-box"></use></svg></span><span>Мои товары</span></button>
-      <button class="nav-item" type="button" data-view="crm"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-users"></use></svg></span><span>Клиенты и чаты</span></button>
-      <button class="nav-item" type="button" data-view="analytics"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-chart"></use></svg></span><span>Аналитика</span></button>
+      <button class="nav-item" type="button" data-view="items"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-box"></use></svg></span><span>Товары</span></button>
+      <button class="nav-item" type="button" data-view="operations"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-settings"></use></svg></span><span>Автоматизации</span></button>
+      <button class="nav-item" type="button" data-view="crm"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-users"></use></svg></span><span>Чаты</span></button>
       <button class="nav-item nav-more" type="button" data-more-toggle aria-expanded="false" aria-haspopup="dialog" aria-controls="more-menu"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-more"></use></svg></span><span>Ещё</span></button>
     </nav>
 
@@ -92,10 +92,10 @@
         <button type="button" class="more-close" data-more-close aria-label="Закрыть меню">×</button>
       </div>
       <div class="more-caption">Работа</div>
-      <button class="more-link" type="button" data-view="operations"><span class="more-link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-settings"></use></svg></span><span><strong>Автоматизации</strong><small>Состояние операций, цены и очередь задач</small></span></button>
+      <button class="more-link" type="button" data-view="tools"><span class="more-link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-clock"></use></svg></span><span><strong>Заказы и инструменты</strong><small>Сроки выполнения и очередь</small></span></button>
       <button class="more-link" type="button" data-view="delivery"><span class="more-link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-zap"></use></svg></span><span><strong>Автовыдача</strong><small>Шаблоны и склад товаров</small></span></button>
-      <button class="more-link" type="button" data-view="tools"><span class="more-link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-spark"></use></svg></span><span><strong>Помощники продавца</strong><small>Сроки, калькуляторы и проверка текста</small></span></button>
       <div class="more-caption">Деньги и рынок</div>
+      <button class="more-link" type="button" data-view="analytics"><span class="more-link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-chart"></use></svg></span><span><strong>Аналитика</strong><small>Продажи, прибыль и показатели</small></span></button>
       <button class="more-link" type="button" data-view="wallet" data-wallet-link hidden><span class="more-link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-wallet"></use></svg></span><span><strong>Кошелёк</strong><small>Пополнения, списания и комиссии</small></span></button>
       <button class="more-link" type="button" data-view="competitors"><span class="more-link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-target"></use></svg></span><span><strong>Конкуренты</strong><small>Мониторинг цен и рекомендации</small></span></button>
       <div class="more-caption">Подключения</div>

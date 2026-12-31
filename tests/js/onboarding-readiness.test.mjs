@@ -28,8 +28,8 @@ globalThis.window = {Telegram:{WebApp:{initData:"signed-fixture",ready(){},expan
   localStorage:{getItem(){return null;},setItem(){throw Error("no persistent cache");}},setTimeout,clearTimeout};
 let calls=[];
 globalThis.fetch = async(path,opts)=>{calls.push({path,opts});return {ok:false,status:403,json:async()=>({message:"fixture denied"})};};
-const core = await import("../../bot/miniapp/static/js/core.js?v=145");
-const {renderAccount} = await import("../../bot/miniapp/static/js/screens/account.js?v=155");
+const core = await import("../../bot/miniapp/static/js/core.js?v=191");
+const {renderAccount} = await import("../../bot/miniapp/static/js/screens/account.js?v=191");
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const ready = {version:1,connection_id:1,connection:"recorded",catalog_access:"allowed",first_snapshot:"observed"};
 function dashboard(projection=ready,connections=[{id:1,active:true,status:"active",label:"Store 1"}]) {
@@ -77,7 +77,7 @@ const schedule = {version:1,source:"local_subscription_records",as_of:"2026-12-0
 const withTimeline = data => {const fixture=dashboard();fixture.dashboard.subscription_timeline=data;return fixture;};
 test("account renders exact recorded UTC transitions without a new request or action",async()=>{
   await render(withTimeline(schedule));
-  const section=root.innerHTML.match(/<details class="panel"><summary class="section-title">Периоды подписки[\s\S]*?<\/details>/)?.[0];
+  const section=root.innerHTML.match(/<details class="panel studio-other-actions"><summary class="section-title">Периоды подписки[\s\S]*?<\/details>/)?.[0];
   assert.ok(section);
   assert.match(section,/ULTRA[\s\S]*Действующий период/);
   assert.match(section,/START[\s\S]*Записанный будущий период/);
@@ -99,4 +99,26 @@ test("no subscription, bounded queue and unknown data don't invent validity",asy
   await render(withTimeline({...schedule,current:{...activePeriod,starts_at:"<script>"}}));
   assert.match(root.innerHTML,/Периоды не подтверждены/);
   assert.doesNotMatch(root.innerHTML,/<script>/);
+});
+
+
+test("connection stays first and rare settings do not request data before explicit opening",async()=>{
+  const fixture=dashboard();
+  Object.assign(fixture.dashboard,{active_connection_status:"active",can_manage_connections:true});
+  await render(fixture);
+  assert.ok(root.innerHTML.indexOf("Подключения Playerok") < root.innerHTML.indexOf('class="eyebrow">Профиль Telegram'));
+  assert.match(root.innerHTML,/<details class="panel studio-other-actions" ><summary class="section-title">Подключить магазин или заменить API-ключ/);
+  assert.match(root.innerHTML,/<details class="panel studio-other-actions" id="account-advanced">/);
+  assert.ok(!calls.some(row=>row.path==="/api/team" || row.path==="/api/diagnostics"));
+  const team=nodes.get("account-team-details"), diagnostics=nodes.get("account-diagnostics-details");
+  team.open=true;team.dispatchEvent(new Event("toggle"));
+  diagnostics.open=true;diagnostics.dispatchEvent(new Event("toggle"));
+  await tick();
+  assert.equal(calls.filter(row=>row.path==="/api/team").length,1);
+  assert.equal(calls.filter(row=>row.path==="/api/diagnostics").length,1);
+  assert.ok(calls.every(row=>row.opts.method==="GET"));
+  const disconnected=dashboard(null,[]);
+  Object.assign(disconnected.dashboard,{active_connection_status:"not_connected",can_manage_connections:true});
+  await render(disconnected);
+  assert.match(root.innerHTML,/<details class="panel studio-other-actions" open><summary class="section-title">Подключить магазин или заменить API-ключ/);
 });

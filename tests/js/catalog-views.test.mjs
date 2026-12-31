@@ -37,9 +37,9 @@ globalThis.window = {Telegram:{WebApp:{initData:"signed-fixture",ready(){},expan
   setTimeout, clearTimeout, scrollTo(){}};
 let pending=[], history=[];
 globalThis.fetch = (path, opts) => new Promise(resolve => { const entry={path,opts,resolve};pending.push(entry);history.push(entry);});
-const core = await import("../../bot/miniapp/static/js/core.js?v=145");
-const items = await import("../../bot/miniapp/static/js/screens/items.js?v=149");
-const views = await import("../../bot/miniapp/static/js/catalog-views.js?v=1");
+const core = await import("../../bot/miniapp/static/js/core.js?v=191");
+const items = await import("../../bot/miniapp/static/js/screens/items.js?v=191");
+const views = await import("../../bot/miniapp/static/js/catalog-views.js?v=191");
 const flush = () => new Promise(resolve=>setImmediate(resolve));
 const reply = async (path,data,status=200) => {
   const i=pending.findIndex(r=>r.path===path);assert.notEqual(i,-1,"missing request: "+path);

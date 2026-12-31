@@ -2,15 +2,15 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, esc, money, number, pageHeader, state, view } from "../core.js?v=145";
-import { calculatePremium, checkComplianceText, loadDealDeadlines, loadSalesHeatmap, loadSellerReviews } from "./wallet.js?v=151";
+import { api, beginRead, esc, money, number, pageHeader, state, view } from "../core.js?v=191";
+import { calculatePremium, checkComplianceText, loadDealDeadlines, loadSalesHeatmap, loadSellerReviews } from "./wallet.js?v=191";
 
-import { enhancePeriodSelect } from "../studio.js?v=149";
-import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=4";
-import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=1";
-import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=2";
-import { bindEventCalendar, eventCalendarMarkup } from "../event-calendar.js?v=2";
-import { bindSkuJournal, skuJournalMarkup } from "../sku-review-journal.js?v=1";
+import { enhancePeriodSelect } from "../studio.js?v=191";
+import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=191";
+import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=191";
+import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=191";
+import { bindEventCalendar, eventCalendarMarkup } from "../event-calendar.js?v=191";
+import { bindSkuJournal, skuJournalMarkup } from "../sku-review-journal.js?v=191";
 
 // Exact kopecks, not binary floating point. Blank is unknown, never zero.
 function scenarioMoney(value, negative = false) {
@@ -132,18 +132,22 @@ export function bindPromotionRefundReview() {
 }
 
 export function renderTools() {
-  view.innerHTML = `${pageHeader("Инструменты продавца", "Помощники продавца", "Дополнительные инструменты для ежедневной работы: сроки заказов, расчёты, продажи и проверка текста.")}
-    <section class="panel"><div class="section-head"><div class="section-title">Сроки выполнения заказов</div><button id="deadlines-refresh" class="btn btn-quiet">Обновить</button></div><p class="wallet-intro-copy">Показываем стандартный ориентир для оплаченных заказов. В исторических данных источник времени оплаты не всегда подтверждён. Фактический срок проверяйте в сделке. Время первого локального сохранения не равно времени оплаты.</p><div id="deadlines-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем активные заказы…</div></div>${observedWorklistMarkup()}</section>
+  const worklist = observedWorklistMarkup(true);
+  view.innerHTML = `${pageHeader("Работа с заказами", "Заказы", "Сроки и очередь текущего магазина. Остальные инструменты ниже.")}
+    ${worklist ? `<section class="panel">${worklist}</section>` : ""}
+    <section class="panel"><div class="section-head"><div class="section-title">Сроки выполнения заказов</div><button id="deadlines-refresh" class="btn btn-quiet">Обновить</button></div><p class="wallet-intro-copy">Сроки рассчитаны только по подтверждённому времени оплаты.</p><div id="deadlines-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем активные заказы…</div></div><details class="section-spaced studio-card-details"><summary>Как считаются сроки</summary><p class="wallet-intro-copy">Показываем стандартный ориентир для оплаченных заказов. В исторических данных источник времени оплаты не всегда подтверждён. Фактический срок проверяйте в сделке. Время первого локального сохранения не равно времени оплаты.</p></details></section>
     ${businessRiskMarkup()}
+    <details class="panel studio-other-actions" id="tools-reviews-details"><summary class="section-title">Отзывы покупателей</summary><div class="section-head"><button id="seller-reviews-refresh" class="btn btn-quiet">Обновить</button></div><p class="wallet-intro-copy">Отзывы, полученные на Playerok. В обычном режиме следующие страницы подгружаются автоматически при прокрутке; в экономном — только кнопкой.</p><div id="seller-reviews-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></details>
+    <details class="panel studio-other-actions" id="tools-advanced"><summary class="section-title">Дополнительные инструменты</summary><p class="muted">Расчёты, планирование и разовые проверки.</p>
     <section class="panel"><details><summary class="section-title">Калькулятор Premium и продвижения</summary><p class="muted">Расчёт примерный и ничего не покупает: он помогает оценить комиссию, себестоимость и расходы на продвижение до изменения карточки.</p><div class="bulk-form"><label>Цена товара<input id="premium-price" class="field" type="number" min="1" step="1" value="1000"></label><label>Комиссия<select id="premium-fee" class="field select-field"><option value="10">10%</option><option value="20" selected>20%</option></select></label><label>Себестоимость<input id="premium-cost" class="field" type="number" min="0" step="1" value="0"></label><label>Доп. комиссия вывода, %<input id="premium-withdrawal" class="field" type="number" min="0" max="50" step="0.1" value="0"></label><label>Тариф Premium<select id="premium-enabled" class="field select-field"><option value="false">Без Premium</option><option value="true">С Premium / «Оставить в продаже»</option></select></label><label>Ожидаемые продажи по «Оставить в продаже»<input id="premium-sales" class="field" type="number" min="1" max="100" step="1" value="1"></label><label>Количество поднятий<input id="premium-boosts" class="field" type="number" min="0" max="100" step="1" value="0"></label></div><button id="premium-calculate" class="btn">Рассчитать</button><div id="premium-result" class="operation-result"></div></details></section>
     ${promotionRefundReviewMarkup()}
     ${renderBusinessScenarios()}
-    <section class="panel"><div class="section-head"><div class="section-title">Когда чаще происходят продажи</div><label class="wallet-period-label" for="heatmap-days">Период<select id="heatmap-days" class="field select-field"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option><option value="all">Всё время</option></select></label></div><div id="heatmap-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем статистику продаж…</div></div></section>
-    <section class="panel"><div class="section-title">Проверка текста перед публикацией</div><p class="muted">Проверьте описание товара или сообщение покупателю на спорные формулировки. Результат — подсказка, а не гарантия модерации.</p><label class="wallet-period-label" for="compliance-kind">Что проверяем<select id="compliance-kind" class="field select-field"><option value="listing">Описание товара</option><option value="message">Сообщение покупателю</option></select></label><textarea id="compliance-text" class="field" rows="5" maxlength="12000" placeholder="Вставьте сюда текст для проверки"></textarea><button id="compliance-check" class="btn">Проверить текст</button><div id="compliance-result" class="operation-result"></div></section>
+    <details class="panel studio-other-actions" id="tools-heatmap-details"><summary class="section-title">Когда чаще происходят продажи</summary><div class="section-head"><label class="wallet-period-label" for="heatmap-days">Период<select id="heatmap-days" class="field select-field"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option><option value="all">Всё время</option></select></label></div><div id="heatmap-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем статистику продаж…</div></div></details>
+    <details class="panel studio-other-actions"><summary class="section-title">Проверка текста перед публикацией</summary><p class="muted">Проверьте описание товара или сообщение покупателю на спорные формулировки. Результат — подсказка, а не гарантия модерации.</p><label class="wallet-period-label" for="compliance-kind">Что проверяем<select id="compliance-kind" class="field select-field"><option value="listing">Описание товара</option><option value="message">Сообщение покупателю</option></select></label><textarea id="compliance-text" class="field" rows="5" maxlength="12000" placeholder="Вставьте сюда текст для проверки"></textarea><button id="compliance-check" class="btn">Проверить текст</button><div id="compliance-result" class="operation-result"></div></details>
     ${skuJournalMarkup()}
     ${eventCalendarMarkup()}
     ${reviewQualityMarkup()}
-    <section class="panel"><div class="section-head"><div class="section-title">Отзывы покупателей</div><button id="seller-reviews-refresh" class="btn btn-quiet">Обновить</button></div><p class="wallet-intro-copy">Отзывы, полученные на Playerok. В обычном режиме следующие страницы подгружаются автоматически при прокрутке; в экономном — только кнопкой.</p><div id="seller-reviews-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>`;
+    </details>`;
   state.sellerReviews = []; state.sellerReviewsCursor = null; state.sellerReviewsHasNext = false;
   loadDealDeadlines();
   bindObservedWorklist();
@@ -154,12 +158,26 @@ export function renderTools() {
     (state.bootstrap?.dashboard?.connections || []).find(row => row.active)?.id ?? null});
   bindSkuJournal(view, {api, beginRead, esc, number, getConnectionId: () =>
     (state.bootstrap?.dashboard?.connections || []).find(row => row.active)?.id ?? null});
-  loadSalesHeatmap("30");
-  loadSellerReviews(false);
+  // Secondary views make no requests until the seller actually opens them.
+  const heatmapDetails = document.getElementById("tools-heatmap-details");
+  const reviewsDetails = document.getElementById("tools-reviews-details");
+  const heatmapPeriod = document.getElementById("heatmap-days");
+  let heatmapLoaded = false, reviewsLoaded = false;
+  heatmapDetails?.addEventListener("toggle", () => {
+    if (heatmapDetails.isConnected !== false && heatmapDetails.open && !heatmapLoaded) {
+      heatmapLoaded = true;
+      loadSalesHeatmap(heatmapPeriod.value || "30");
+    }
+  });
+  reviewsDetails?.addEventListener("toggle", () => {
+    if (reviewsDetails.isConnected !== false && reviewsDetails.open && !reviewsLoaded) {
+      reviewsLoaded = true;
+      loadSellerReviews(false);
+    }
+  });
   document.getElementById("seller-reviews-refresh").addEventListener("click", () => loadSellerReviews(false));
   document.getElementById("deadlines-refresh").addEventListener("click", loadDealDeadlines);
-  const heatmapPeriod = document.getElementById("heatmap-days");
-  heatmapPeriod.addEventListener("change", (event) => loadSalesHeatmap(event.target.value));
+  heatmapPeriod.addEventListener("change", (event) => { if (heatmapDetails?.open) loadSalesHeatmap(event.target.value); });
   enhancePeriodSelect(heatmapPeriod, "Период активности продаж");
   document.getElementById("premium-calculate").addEventListener("click", calculatePremium);
   bindBusinessScenarios();

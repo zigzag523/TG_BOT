@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 
 class NodeMock extends EventTarget {
   constructor() {
@@ -8,13 +9,14 @@ class NodeMock extends EventTarget {
     this.style = {};
     this.attrs = new Map();
     this.children = [];
-    this.classList = { add() {}, remove() {}, toggle() {} };
+    this.classList = { add() {}, remove() {}, toggle() {}, contains() { return false; } };
     this.isConnected = true;
     this.hidden = false;
     this.disabled = false;
   }
   setAttribute(key, value) { this.attrs.set(key, value); }
   getAttribute(key) { return this.attrs.get(key); }
+  removeAttribute(key) { this.attrs.delete(key); }
   querySelector(selector) {
     if (selector === '[aria-pressed="true"]') return this.children.find(x => x.getAttribute("aria-pressed") === "true");
     if (selector === "button") return this.children[0];
@@ -48,9 +50,9 @@ globalThis.window = {
   localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key,value) },
   matchMedia: () => ({ matches: true }), setTimeout, clearTimeout,
 };
-const studio = await import("../../bot/miniapp/static/js/studio.js?v=147");
-const home = await import("../../bot/miniapp/static/js/screens/home.js?v=149");
-const core = await import("../../bot/miniapp/static/js/core.js?v=145");
+const studio = await import("../../bot/miniapp/static/js/studio.js?v=191");
+const home = await import("../../bot/miniapp/static/js/screens/home.js?v=191");
+const core = await import("../../bot/miniapp/static/js/core.js?v=191");
 
 test("theme toggles locally and updates Telegram chrome; no secret state", () => {
   studio.applyStudioTheme("light");
@@ -130,6 +132,77 @@ test("hidden statistics never request or show a graph, while navigation survives
   assert.doesNotMatch(html,/data-go="wallet"/);
 });
 
+test("daily shortcuts and attention precede metrics; secondary graph is lazy", async () => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (path, opts) => {
+    calls.push([path, opts.method]);
+    return { ok: true, status: 200, json: async () => ({
+      weekdays: ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"].map((day, index) => ({day, sales:index+1}))
+    }) };
+  };
+  try {
+    const details = byId("home-chart-details");
+    details.open = false;
+    const select = byId("studio-home-period");
+    select.value = "30";
+    core.state.bootstrap = {dashboard:{active_connection_status:"active", plan:"PRO",
+      features:["sales_stats"],stats_visible:true,wallet_history_available:true,sales_sync_state:"done",
+      connections:[{id:1,status:"active",active:true}],sales:{confirmed_count:5,revenue:400,waiting_count:2,waiting_total:100}}};
+    home.renderHome();
+    const html = core.view.innerHTML;
+    const daily = html.slice(html.indexOf('id="daily-shortcuts"'),html.indexOf('id="home-attention"'));
+    assert.match(daily,/data-go="tools"/);
+    assert.match(daily,/data-go="delivery"/);
+    assert.match(daily,/data-go="analytics"/);
+    assert.doesNotMatch(daily,/data-go="plugins"|data-go="competitors"|data-go="account"/);
+    assert.ok(html.indexOf('id="daily-shortcuts"') < html.indexOf('class="panel studio-hero"'));
+    assert.match(html,/Сделки ждут подтверждения[\s\S]*?data-go="tools"/);
+    assert.match(html,/<details class="panel studio-other-actions" id="home-chart-details">/);
+    assert.match(html,/data-go="wallet"/);
+    assert.deepEqual(calls,[]);
+    details.open = true;
+    details.dispatchEvent(new Event("toggle"));
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(calls,[["/api/seller-tools/heatmap?days=30","GET"]]);
+    assert.match(byId("studio-home-chart").innerHTML,/Подтверждений с датой/);
+    details.open = false;
+    details.dispatchEvent(new Event("toggle"));
+    details.open = true;
+    details.dispatchEvent(new Event("toggle"));
+    assert.equal(calls.length,1);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("chosen bottom navigation matches More active state and keeps analytics reachable", () => {
+  const html = readFileSync(new URL("../../bot/miniapp/static/index.html", import.meta.url), "utf8");
+  const mobile = html.match(/<nav class="bottom-nav"[\s\S]*?<\/nav>/)[0];
+  assert.deepEqual([...mobile.matchAll(/data-view="([^"]+)"/g)].map(x=>x[1]),
+    ["home","items","operations","crm"]);
+  assert.match(mobile,/Обзор[\s\S]*Товары[\s\S]*Автоматизации[\s\S]*Чаты[\s\S]*Ещё/);
+  const more = html.match(/<section id="more-menu"[\s\S]*?<\/section>/)[0];
+  assert.match(more,/data-view="analytics"/);
+  assert.match(more,/data-view="tools"/);
+  assert.doesNotMatch(more,/data-view="operations"/);
+  const oldAll = document.querySelectorAll, oldOne = document.querySelector;
+  const mobileNodes = ["home","items","operations","crm"].map(name=>{
+    const button = new NodeMock();
+    button.dataset.view = name;
+    button.classList.contains = name => name === "nav-item";
+    return button;
+  });
+  const moreButton=new NodeMock();
+  document.querySelectorAll=selector=>selector===".bottom-nav [data-view]" || selector==="[data-view]" ? mobileNodes : [];
+  document.querySelector=selector=>selector==="[data-more-toggle]"?moreButton:null;
+  try {
+    core.setActiveNav("operations");
+    assert.equal(mobileNodes[2].getAttribute("aria-current"),"page");
+    assert.equal(moreButton.getAttribute("aria-current"),undefined);
+    core.setActiveNav("analytics");
+    assert.equal(moreButton.getAttribute("aria-current"),"page");
+  } finally { document.querySelectorAll=oldAll;document.querySelector=oldOne; }
+});
+
 test("home tap selects the entire weekday and announces the real count", () => {
   const mon = new NodeMock(), tue = new NodeMock(), caption = new NodeMock();
   mon.dataset = {plotIndex:"0",plotLabel:"Понедельник",plotValue:"0"};
@@ -146,7 +219,7 @@ test("home tap selects the entire weekday and announces the real count", () => {
 });
 
 test("bar charts show actual values by tap without rendering untrusted item names as markup", async () => {
-  const chart = await import("../../bot/miniapp/static/js/chart.js?v=146");
+  const chart = await import("../../bot/miniapp/static/js/chart.js?v=191");
   const rows = [{label:"01",value:12,detail:"<item> · 12 просмотров"},{label:"02",value:0,detail:"0 просмотров"}];
   const html = chart.renderInteractiveBars(rows);
   assert.match(html,/&lt;item&gt;/);
@@ -187,7 +260,7 @@ test("generic choices keep actual select authority, reject removed options and p
 });
 
 test("review pagination deduplicates across pages, filters unpublished reviews and halts cursor loops", async () => {
-  const { reviewPageProgress } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=147");
+  const { reviewPageProgress } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=191");
   const session={items:[],seen:new Set(),total:null};
   reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"hidden",status:"PENDING",rating:1}],has_next:true,end_cursor:"a"},null);
   reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"b",rating:3}],has_next:true,end_cursor:"b"},"a");
@@ -199,7 +272,7 @@ test("review pagination deduplicates across pages, filters unpublished reviews a
 });
 
 test("profit breakdown distinguishes actual commission, net credit and withdrawal estimate",async()=>{
-  const {renderProfitBreakdown}=await import("../../bot/miniapp/static/js/screens/analytics.js?v=147");
+  const {renderProfitBreakdown}=await import("../../bot/miniapp/static/js/screens/analytics.js?v=191");
   const html=renderProfitBreakdown({net_count:2,sales_count:3,actual_fee_count:2,
     revenue_for_net:2000,commission:300,revenue_net:1700,cost_for_net:900,net_profit:800,
     estimated_withdraw_fee:170,withdraw_fee_percent:10,profit_after_withdrawal_estimate:630,missing_cost:1});

@@ -1,6 +1,6 @@
 /** Observed own deal statuses: local display only, no SLA or actions. */
-import { api, beginRead, esc, number, state, timestamp } from "./core.js?v=145";
-import { mountManualChecklist } from "./manual-checklist.js?v=1";
+import { api, beginRead, esc, number, state, timestamp } from "./core.js?v=191";
+import { mountManualChecklist } from "./manual-checklist.js?v=191";
 
 function worklistStore() {
   const dashboard = state.bootstrap?.dashboard;
@@ -11,8 +11,8 @@ function worklistStore() {
     && Number.isSafeInteger(active[0].id) && active[0].id > 0 ? active[0] : null;
 }
 
-export function observedWorklistMarkup() {
-  return worklistStore() ? '<details class="section-spaced"><summary class="section-title">Локальная очередь PAID/SENT · только просмотр</summary><p class="muted">Отдельно показываем сохранённые оплаченные и отмеченные отправленными сделки, в том числе без подтверждённого источника времени оплаты. Сроки здесь не рассчитываются.</p><button id="observed-worklist-load" class="btn btn-quiet" type="button">Показать / обновить очередь</button><div id="observed-worklist-result" aria-live="polite"></div><div id="manual-checklist-result" aria-live="polite"></div><div class="section-spaced"><label class="muted">ID сделки для черновика обращения<input id="deal-evidence-id" class="field" maxlength="128" placeholder="ID сделки"></label><button id="deal-evidence-load" type="button" class="btn btn-quiet">Подготовить сведения по сделке</button><div id="deal-evidence-result" aria-live="polite"></div></div></details>' : "";
+export function observedWorklistMarkup(expanded = false) {
+  return worklistStore() ? `<details class="section-spaced studio-card-details" ${expanded ? "open" : ""}><summary class="section-title">Сохранённые заказы · только просмотр</summary><p class="muted">Оплаченные и отправленные по локальной истории, включая записи без подтверждённого времени оплаты. Сроки здесь не рассчитываются.</p><button id="observed-worklist-load" class="btn btn-quiet" type="button">Показать / обновить очередь</button><div id="observed-worklist-result" aria-live="polite"></div><div id="manual-checklist-result" aria-live="polite"></div><details class="section-spaced studio-card-details"><summary>Подготовить сведения для обращения</summary><label class="muted">ID сделки для черновика обращения<input id="deal-evidence-id" class="field" maxlength="128" placeholder="ID сделки"></label><button id="deal-evidence-load" type="button" class="btn btn-quiet">Подготовить сведения по сделке</button><div id="deal-evidence-result" aria-live="polite"></div></details></details>` : "";
 }
 
 const validReference = value => typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
