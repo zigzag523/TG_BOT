@@ -39,6 +39,7 @@ let activeTrigger = null;
 let activeSelect = null;
 let closing = false;
 const selectControls = new WeakMap();
+const selectDisabled = select => Boolean(select.disabled || select.matches?.(":disabled"));
 
 function closePeriodDialog() {
   const dialog = document.getElementById("studio-period-dialog");
@@ -66,7 +67,7 @@ function closePeriodDialog() {
 function openPeriodDialog(select, trigger, label) {
   const dialog = document.getElementById("studio-period-dialog");
   const options = document.getElementById("studio-period-options");
-  if (!dialog || !options || closing || dialog.open || !select.isConnected || select.disabled) return;
+  if (!dialog || !options || closing || dialog.open || !select.isConnected || selectDisabled(select)) return;
   activeTrigger = trigger;
   activeSelect = select;
   document.getElementById("studio-period-title").textContent = label;
@@ -74,6 +75,15 @@ function openPeriodDialog(select, trigger, label) {
   const choices = Array.from(select.options).filter(option =>
     !option.hidden && !option.disabled && !option.closest?.("optgroup")?.disabled);
   const rendered = [];
+  let status = null;
+  if (choices.length > 10 || choices.length === 0) {
+    status = document.createElement("p");
+    status.className = "muted";
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
+    status.textContent = choices.length ? "" : "Нет доступных вариантов.";
+    status.hidden = choices.length > 0;
+  }
   if (choices.length > 10) {
     const search = document.createElement("input");
     search.type = "search";
@@ -82,41 +92,53 @@ function openPeriodDialog(select, trigger, label) {
     search.setAttribute("aria-label", "Найти вариант");
     search.addEventListener("input", () => {
       const query = search.value.trim().toLocaleLowerCase("ru");
-      for (const [item,button] of rendered) button.hidden = !item.textContent.toLocaleLowerCase("ru").includes(query);
+      let matches = 0;
+      for (const [label,button] of rendered) {
+        button.hidden = !label.toLocaleLowerCase("ru").includes(query);
+        if (!button.hidden) matches++;
+      }
+      status.textContent = matches ? "" : "Ничего не найдено. Измените запрос.";
+      status.hidden = matches > 0;
     });
     options.appendChild(search);
   }
+  if (status) options.appendChild(status);
   for (const option of choices) {
+    // The displayed label and value are a snapshot. Async catalog updates
+    // must not allow a tap on the old label to select a new value.
+    const shownLabel = option.textContent, shownValue = option.value;
     const button = document.createElement("button");
     button.type = "button";
     button.className = "studio-period-option";
-    const selected = option.value === select.value;
+    const selected = shownValue === select.value;
     button.setAttribute("aria-pressed", String(selected));
     const text = document.createElement("span");
-    text.textContent = option.textContent;
+    text.textContent = shownLabel;
     const check = document.createElement("span");
     check.className = "studio-period-check";
     check.setAttribute("aria-hidden", "true");
     check.textContent = selected ? "✓" : "";
     button.append(text, check);
     button.addEventListener("click", () => {
-      if (closing || activeSelect !== select || !select.isConnected || select.disabled ||
-          option.hidden || option.disabled || option.closest?.("optgroup")?.disabled ||
+      if (closing || activeSelect !== select || !select.isConnected || selectDisabled(select) ||
+          button.hidden || option.hidden || option.disabled || option.closest?.("optgroup")?.disabled ||
+          option.value !== shownValue || option.textContent !== shownLabel ||
           !Array.from(select.options).includes(option)) {
         closePeriodDialog(); return;
       }
-      if (select.value !== option.value) {
-        select.value = option.value;
+      if (select.value !== shownValue) {
+        select.value = shownValue;
         select.dispatchEvent(new Event("change", { bubbles: true }));
       }
       closePeriodDialog();
     });
-    rendered.push([option,button]);
+    rendered.push([shownLabel,button]);
     options.appendChild(button);
   }
   trigger.setAttribute("aria-expanded", "true");
   dialog.showModal();
-  (options.querySelector('[aria-pressed="true"]') || options.querySelector("button"))?.focus();
+  (options.querySelector('[aria-pressed="true"]') || options.querySelector("button")
+    || document.getElementById("studio-period-close"))?.focus();
 }
 
 /** Keep the actual select and its existing form/change logic. Native fallback for old WebViews. */
@@ -140,7 +162,7 @@ export function enhancePeriodSelect(select, label = "Выберите перио
       caption.textContent = text;
       trigger.setAttribute("aria-label", `${label}: ${text}`);
     }
-    const disabled = Boolean(select.disabled || select.matches?.(":disabled"));
+    const disabled = selectDisabled(select);
     if (trigger.disabled !== disabled) trigger.disabled = disabled;
   };
   sync();
@@ -186,7 +208,7 @@ export function initStudioSelects(container) {
   if (!container || typeof MutationObserver === "undefined") return;
   const refresh = () => {
     // The supplier/plugin screen is intentionally left as-is.
-    if (activeSelect && (!activeSelect.isConnected || activeSelect.disabled)) closePeriodDialog();
+    if (activeSelect && (!activeSelect.isConnected || selectDisabled(activeSelect))) closePeriodDialog();
     if (state.active === "plugins") return;
     for (const select of container.querySelectorAll("select")) {
       const sync = selectControls.get(select);
