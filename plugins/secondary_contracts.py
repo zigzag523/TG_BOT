@@ -162,6 +162,15 @@ def _reference(value):
     return ""
 
 
+def _gtd_paid_total(data):
+    label = data.get("total_label")
+    match = re.fullmatch(r"([0-9]{1,12}(?:\.[0-9]{1,12})?) USDT", label) if isinstance(label, str) else None
+    _require(match, "invalid_total")
+    paid = _money(match[1])
+    _require("total" not in data or _money(data["total"]) == paid, "invalid_total")
+    return paid
+
+
 def _normalize(order, response, *, reference="", kind="", revealed=False):
     code, reply = response
     creating = not reference
@@ -211,15 +220,8 @@ def _normalize(order, response, *, reference="", kind="", revealed=False):
             # An accepted confirmation is not evidence of delivery or refund.
             state = "pending" if status in ("processing", "completed", "refund_pending") else "unknown"
         else:
-            label = data.get("total_label")
-            match = re.fullmatch(r"([0-9]{1,12}(?:\.[0-9]{1,12})?) USDT", label or "") if isinstance(label, str) else None
-            if not match:
-                return unknown
             try:
-                paid = _money(match[1])
-                if paid > _money(order.unit_cap) or (
-                    "total" in data and _money(data["total"]) != paid
-                ):
+                if _gtd_paid_total(data) > _money(order.unit_cap):
                     return unknown
             except ValueError:
                 return unknown
@@ -282,10 +284,17 @@ def poll(order: Order, transport: httpx.MockTransport, *, reference: str, kind: 
                 and data.get("status") == "completed" and data.get("delivery_status") == "completed"
                 and data.get("can_reveal") is True and result.wallet_debited is True):
             body["reveal"] = True
-            revealed = _normalize(order, _call(transport, "POST", root + "/order-status", body),
-                                  reference=reference, kind=kind, revealed=True)
-            # A changed supplier reference is not the same receipt.
-            return revealed if revealed.supplier_reference == result.supplier_reference else Result("unknown", reference)
+            receipt_response = _call(transport, "POST", root + "/order-status", body)
+            revealed = _normalize(order, receipt_response, reference=reference, kind=kind, revealed=True)
+            # This is one receipt observation, not a new order or a refund.
+            if revealed.state != "delivered" or revealed.supplier_reference != result.supplier_reference:
+                return Result("unknown", reference)
+            try:
+                if _gtd_paid_total(data) != _gtd_paid_total(receipt_response[1]["data"]):
+                    return Result("unknown", reference)
+            except (ValueError, KeyError, TypeError):
+                return Result("unknown", reference)
+            return revealed
         return result
     else:
         response = _call(transport, "GET", root + "/orders/" + reference)

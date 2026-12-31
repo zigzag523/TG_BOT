@@ -212,7 +212,9 @@ class Contracts(unittest.TestCase):
 
     def test_gtd_reveal_must_match_reference_and_price(self):
         self.select("gtd", "giftcards", dict(product="a" * 24, variant="b" * 24), {})
-        for updates in (dict(reference="ord-8"), dict(id=8), dict(total_label="3.0000 USDT")):
+        for updates in (dict(reference="ord-8"), dict(id=8), dict(total_label="3.0000 USDT"),
+                        dict(total_label="2.4000 USDT"),
+                        dict(status="refunded", delivery_status="processing", codes=[])):
             def changed(request):
                 result = self.handle(request)
                 if json.loads(request.content).get("reveal"):
@@ -222,6 +224,18 @@ class Contracts(unittest.TestCase):
                 return result
             self.assertEqual(poll(self.order, httpx.MockTransport(changed), reference="7",
                                   kind="giftcards").state, "unknown")
+
+    def test_gtd_same_decimal_receipt_is_accepted(self):
+        self.select("gtd", "giftcards", dict(product="a" * 24, variant="b" * 24), {})
+        def same_value(request):
+            result = self.handle(request)
+            if json.loads(request.content).get("reveal"):
+                envelope = result.json()
+                envelope["data"]["total_label"] = "2.50 USDT"
+                return httpx.Response(200, json=envelope)
+            return result
+        self.assertEqual(poll(self.order, httpx.MockTransport(same_value), reference="7",
+                              kind="giftcards").state, "delivered")
 
     def test_gtd_duplicate_json_fields_are_ambiguous(self):
         response = httpx.Response(200, content=b'{"success":true,"success":false,"data":{}}')

@@ -33,7 +33,9 @@ Use real-format lowercase 24-hex product and variant IDs in fixtures. A create
 response cannot establish fulfillment; a subsequent status needs the exact
 correlation, bounded USDT total from total_label, and completed delivery status.
 Gift cards and game keys additionally require a nonempty revealed label/value
-receipt and unchanged display reference, not merely a completed order. A refund
+receipt, unchanged display reference and equal decimal total between the two status reads.
+The reveal read must still report completed delivery; a changed price or refund is
+unknown, not a new settlement. A refund
 contradicting a completed delivery remains unknown. Duplicate JSON fields are
 rejected. These are local protocol checks, not a guarantee of supplier-side
 price binding, recipient validation or real refund settlement.
