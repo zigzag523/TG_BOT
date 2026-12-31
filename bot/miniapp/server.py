@@ -2892,6 +2892,9 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_patch("/api/listing-rules/{task_id}", listing_rule_change)
     app.router.add_delete("/api/listing-rules/{task_id}", listing_rule_delete)
     app.router.add_get("/api/jobs/{job_id}", job_status)
+    if config.mock_mode is True:
+        from .procurement_sandbox import register_auto_demo
+        register_auto_demo(app, config, service, identity, check_write_origin, json_body)
     app.router.add_static("/static/", str(STATIC_DIR), show_index=False, follow_symlinks=False)
     return app
 
