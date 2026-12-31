@@ -7,7 +7,7 @@ import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_histor
 import { renderItemPanel } from "./supplier_item.js?v=221";
 import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=221";
 import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=202";
-import { activationLabel, bindPartners, partnerControls, mountPartnerControls } from "./partner_controls.js?v=221";
+import { activationLabel, bindPartners, partnerControls, mountPartnerControls } from "./partner_controls.js?v=222";
 
 export async function loadYuPayCatalog(forceRefresh = false) {
   const box = document.getElementById("yupay-catalog-box"); if (!box) return;
