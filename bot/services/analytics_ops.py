@@ -528,6 +528,124 @@ class AnalyticsOpsMixin:
 
         return await asyncio.to_thread(read)
 
+    async def miniapp_owner_portfolio(self, telegram_id: int, period_days: int) -> dict:
+        """Owner-only exact-store local comparison. Legacy team portfolio remains unchanged."""
+        if type(period_days) is not int or period_days not in (7, 30, 90):
+            raise ValueError("unsupported_period")
+        from modules.statistics import _timezone_for
+        from modules.sku_economics import MAX_SOURCE_ROWS
+        from modules.portfolio_coverage import portfolio_observation, summarize_portfolio
+
+        def actor_binding(feature):
+            ctx = self.perms.authorize(telegram_id, feature, audit=False)
+            if ctx.team_role is not None or ctx.telegram_id != telegram_id or ctx.scope.user_id != ctx.user_id:
+                raise AccessDenied("portfolio_owner_only", "Сравнение магазинов доступно только владельцу.")
+            return ctx
+
+        def fingerprint(ctx):
+            return ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.plan, ctx.enabled_features
+
+        def verified(row):
+            return (row is not None and row.status == "active"
+                    and isinstance(row.credentials_ref, str) and bool(row.credentials_ref.strip())
+                    and isinstance(row.playerok_account_id, str) and bool(row.playerok_account_id.strip())
+                    and row.playerok_account_id == row.playerok_account_id.strip())
+
+        def read():
+            base = actor_binding(Feature.SALES_STATS)
+            owner = fingerprint(base)
+
+            def current_actor():
+                latest = actor_binding(Feature.SALES_STATS)
+                if fingerprint(latest) != owner:
+                    raise AccessDenied("portfolio_scope_changed", "Права изменились. Откройте отчёт заново.")
+                return latest
+
+            def profit_access():
+                try:
+                    allowed = actor_binding(Feature.PROFIT)
+                except AccessDenied:
+                    return False
+                if fingerprint(allowed) != owner:
+                    raise AccessDenied("portfolio_scope_changed", "Права изменились. Откройте отчёт заново.")
+                return True
+
+            include_cost = profit_access()
+            tz, tz_name = _timezone_for(base.scope)
+            end_at = self.repo.clock().astimezone(tz)
+            start, end = iso(end_at - timedelta(days=period_days)), iso(end_at)
+            connections = base.scope.list_connections()
+            # Maximum configured live connections is 20; historical excess
+            # remains explicitly outside this bounded projection.
+            selected = connections[:20]
+            truncated = len(connections) > len(selected)
+            accounts = []
+
+            def bound_store(connection, latest):
+                scoped = latest.for_connection(connection.id).scope
+                if scoped.connection_id != connection.id or scoped.user_id != base.user_id:
+                    return None, "changed"
+                row = scoped.get_connection(connection.id)
+                if (row is None or row.id != connection.id or row.user_id != base.user_id
+                        or row.status != connection.status or row.playerok_account_id != connection.playerok_account_id
+                        or row.credentials_ref != connection.credentials_ref):
+                    return None, "changed"
+                if not verified(row):
+                    return None, "unverified"
+                if scoped.get_settings().get("stats_visible", True) is False:
+                    return None, "hidden"
+                return scoped, "observed"
+
+            for index, connection in enumerate(selected, 1):
+                account = {"connection_id": connection.id, "label": f"Аккаунт {index}",
+                           "status": "unavailable", "observation": None}
+                try:
+                    latest = current_actor()
+                    if profit_access() != include_cost:
+                        raise AccessDenied("portfolio_scope_changed", "Права изменились. Откройте отчёт заново.")
+                    scope, status = bound_store(connection, latest)
+                    account["status"] = status
+                    if scope is not None:
+                        rows = scope.portfolio_period_rows(start, end, MAX_SOURCE_ROWS + 1, include_cost=include_cost)
+                        observed = portfolio_observation(rows, start, end, include_cost=include_cost)
+                        _, status = bound_store(connection, current_actor())
+                        if status == "observed":
+                            account["status"] = "observed" if observed is not None else "period_too_large"
+                            account["observation"] = observed
+                        else:
+                            account["status"] = status
+                except AccessDenied:
+                    raise
+                except Exception as error:  # a store failure is not a zero sale count
+                    log.warning("portfolio store read: %s", type(error).__name__)
+                    account["status"], account["observation"] = "unavailable", None
+                accounts.append(account)
+
+            latest = current_actor()
+            if profit_access() != include_cost:
+                raise AccessDenied("portfolio_scope_changed", "Права изменились. Откройте отчёт заново.")
+            if [row.id for row in latest.scope.list_connections()] != [row.id for row in connections]:
+                truncated = True
+            for connection, account in zip(selected, accounts):
+                if account["observation"] is not None:
+                    try:
+                        _, status = bound_store(connection, latest)
+                    except Exception:  # don't expose a failed final binding
+                        status = "unavailable"
+                    if status != "observed":
+                        account["status"], account["observation"] = status, None
+            # The comparison is local-only; current authorization is rechecked before return.
+            current_actor()
+            if profit_access() != include_cost:
+                raise AccessDenied("portfolio_scope_changed", "Права изменились. Откройте отчёт заново.")
+            return {"version": 1, "source": "local_deals", "coverage": "observed_only",
+                    "currency": "RUB", "currency_basis": "local_model", "period_days": period_days,
+                    "start_at": start, "end_at": end, "timezone": str(tz_name)[:64],
+                    "profit_available": include_cost, "truncated": truncated,
+                    "accounts": accounts, "aggregate": summarize_portfolio(accounts, truncated=truncated)}
+
+        return await asyncio.to_thread(read)
+
     async def miniapp_accounts_analytics(self, telegram_id: int, period_days: int = 30) -> dict:
         """Сводка по собственным подключениям пользователя; только локально сохранённые сделки."""
         if isinstance(period_days, bool) or int(period_days) not in {7, 30, 90}:

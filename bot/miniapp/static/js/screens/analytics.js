@@ -44,13 +44,35 @@ function historyCoverage(allTime) {
   ${dates ? `<div class="muted">${number(dates)} событий без известной даты входят в историю, но не распределяются по периодам.</div>` : ""}`;
 }
 
+function accountsPanelMarkup() {
+  return `<details class="panel" id="accounts-analytics-section"><summary>Сводка всех подключений</summary><label class="wallet-period-label">Период<select id="accounts-analytics-period" class="field select-field"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option></select></label><div id="accounts-analytics-content"></div></details>`;
+}
+
+function bindAccountsPanel() {
+  const period = document.getElementById("accounts-analytics-period");
+  const section = document.getElementById("accounts-analytics-section");
+  period?.addEventListener("change", (event) => loadAccountsAnalytics(Number(event.target.value)));
+  enhancePeriodSelect(period, "Период по подключениям");
+  section?.addEventListener("toggle", () => {
+    if (section.open && !section.dataset.loaded) {
+      section.dataset.loaded = "true";
+      loadAccountsAnalytics(Number(period.value));
+    }
+  });
+}
+
 export function renderAnalytics() {
-  const snapshot = state.bootstrap.dashboard.analytics_snapshot;
+  const dashboard = state.bootstrap.dashboard;
+  const snapshot = dashboard.analytics_snapshot;
+  const ownerPortfolio = dashboard.portfolio_coverage_available === true
+    && Array.isArray(dashboard.connections) && dashboard.connections.length > 1;
   const preview = snapshot ? `<section class="panel"><div class="section-note">Локальный снимок от ${esc(timestamp(snapshot.collected_at))}. Данные могут быть устаревшими.</div>
     <div class="kpi-grid">${metric("Карточек в снимке", number(snapshot.items))}${metric("Просмотры", number(snapshot.views))}${metric("Сделки", number(snapshot.deals))}</div></section>` : "";
   view.innerHTML = `
     ${pageHeader("Показатели и данные", "Аналитика", "Показатели карточек берутся из снимка каталога или ответа Playerok. Финансовые данные берутся только из локальной истории сделок.")}
+    ${ownerPortfolio ? accountsPanelMarkup() : ""}
     <div id="analytics-preview">${preview}</div><div id="analytics-results"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Анализируем магазин</div><div class="muted">Получаем счётчики и сравниваем с предыдущим замером</div></section></div>`;
+  if (ownerPortfolio) bindAccountsPanel();
   loadAnalytics();
 }
 
@@ -103,7 +125,8 @@ export async function loadAnalytics() {
     const top = rankedItems.slice(0,5).map(compactCard).join("");
     const rest = rankedItems.slice(5).map((item,index) => compactCard(item,index+5)).join("");
     const connections = state.bootstrap?.dashboard?.connections;
-    const multipleAccounts = Array.isArray(connections) && connections.length > 1;
+    const multipleAccounts = Array.isArray(connections) && connections.length > 1
+      && state.bootstrap?.dashboard?.portfolio_coverage_available !== true;
     container.innerHTML = `
       <div class="section-head"><div class="section-title">Продажи и возвраты за всё время</div><div class="section-note">${historyNote}</div></div>
       <section class="panel studio-financial-hero">${data.all_time ? `<div class="kpi-grid">${metric("Выручка до возвратов", money(data.all_time.revenue), "kpi-cyan")}${metric("Подтверждено", number(data.all_time.sales_count))}${metric("Сделки с возвратом", `${number(data.all_time.refund_count)} · из истории ${money(data.all_time.refund_amount)}`, "kpi-violet")}${metric("Неудачные сделки", `${number(data.all_time.cancellation_count)} · ${money(data.all_time.cancellation_amount)}`, "kpi-green")}</div>${data.all_time.settlement?.known_count ? `<div class="metric-row"><span class="metric-name">Комиссия Playerok (до возвратов)</span><strong>${money(data.all_time.settlement.fee)}</strong></div><div class="metric-row"><span class="metric-name">Начисления после комиссии (до возвратов)</span><strong>${money(data.all_time.settlement.net)}</strong></div>` : ""}${data.all_time.settlement?.unknown_count ? `<div class="muted">Комиссия и выручка ещё не сверены по ${number(data.all_time.settlement.unknown_count)} сделкам. Суммы могут быть неполными.</div>` : ""}<div class="metric-row"><span class="metric-name">Оплачено, ожидает завершения</span><strong>${number(data.all_time.active_count)} · ${money(data.all_time.active_amount)}</strong></div>
@@ -127,7 +150,7 @@ export async function loadAnalytics() {
       <div class="section-head"><div class="section-title">Финансы за период</div><select id="finance-period" class="field select-field" style="max-width:130px"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option></select></div>
       <section class="panel"><div id="finance-content"><div class="muted">Загружаем финансовую сводку…</div></div></section>
       ${state.bootstrap?.dashboard?.features?.includes("profit") && state.bootstrap.dashboard.connections?.some(row => row.active && row.status === "active") ? '<section class="panel"><details><summary class="section-title">Экономика по товарам</summary><p class="muted">Локальные данные по карточкам за выбранный выше период.</p><button id="sku-economics-load" type="button" class="btn btn-quiet">Показать расчёт</button><button id="sku-economics-compare" type="button" class="btn btn-quiet">Сравнить с предыдущим периодом</button><div id="sku-economics-content" aria-live="polite"></div></details></section>' : ""}
-      ${multipleAccounts ? `<details class="panel" id="accounts-analytics-section"><summary>Сводка всех подключений</summary><label class="wallet-period-label">Период<select id="accounts-analytics-period" class="field select-field"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option></select></label><div id="accounts-analytics-content"></div></details>` : ""}
+      ${multipleAccounts ? accountsPanelMarkup() : ""}
       <div class="muted" style="margin:12px 3px">Данные формируются из локальной истории сделок. Прибыль включает только продажи с учтённой себестоимостью. Выручка не равна прибыли; синхронизированные данные могут быть неполными.</div>
       <div class="button-row" style="display:flex;gap:8px;margin-top:12px"><button id="refresh-analytics" class="btn">↻ Обновить аналитику</button><button id="export-finance" class="btn btn-quiet">↓ Скачать CSV</button></div>`;
     document.getElementById("refresh-analytics").addEventListener("click", loadAnalytics);
@@ -142,28 +165,61 @@ export async function loadAnalytics() {
     document.getElementById("sku-economics-compare")?.addEventListener("click", () => loadSkuEconomics(Number(periodSelect.value), true));
     enhancePeriodSelect(periodSelect, "Период финансов");
     loadFinancials(30);
-    if (multipleAccounts) {
-      const accountPeriod = document.getElementById("accounts-analytics-period");
-      const accountSection = document.getElementById("accounts-analytics-section");
-      accountPeriod?.addEventListener("change", (event) => loadAccountsAnalytics(Number(event.target.value)));
-      enhancePeriodSelect(accountPeriod, "Период по подключениям");
-      accountSection?.addEventListener("toggle", () => {
-        if (accountSection.open && !accountSection.dataset.loaded) {
-          accountSection.dataset.loaded = "true";
-          loadAccountsAnalytics(Number(accountPeriod.value));
-        }
-      });
-    }
+    if (multipleAccounts) bindAccountsPanel();
     loadSellerIntelligence();
   } catch (error) { if (current()) showError(container, error.message); }
+}
+
+export function renderOwnerPortfolio(data) {
+  if (data?.version !== 1 || data.source !== "local_deals" || data.coverage !== "observed_only"
+      || data.currency !== "RUB" || data.currency_basis !== "local_model" || !Array.isArray(data.accounts)
+      || typeof data.start_at !== "string" || typeof data.end_at !== "string") {
+    return '<div class="error-panel">Не удалось подтвердить область отчёта.</div>';
+  }
+  const statuses = { hidden: "Статистика скрыта", unverified: "Подключение не подтверждено",
+    changed: "Подключение изменилось", unavailable: "Данные недоступны",
+    period_too_large: "Слишком много записей; выберите меньший период" };
+  const total = data.aggregate || {};
+  const rows = data.accounts.map(row => {
+    const o = row.observation;
+    if (row.status !== "observed" || !o) return `<div class="metric-row"><strong>${esc(row.label)}</strong><span class="muted">${esc(statuses[row.status] || "Неизвестно")}</span></div>`;
+    const contribution = data.profit_available === true
+      ? `<div class="metric-row"><span class="metric-name">Известный вклад по ${number(o.contribution_known_count)} из ${number(o.observed_sales)} продаж</span><strong>${money(o.known_contribution)}</strong></div>
+         <div class="muted">Себестоимость известна: ${number(o.cost_known_count)} из ${number(o.observed_sales)}. Вклад только для сделок с известными зачислением и себестоимостью.</div>`
+      : '<div class="muted">Учёт прибыли недоступен; себестоимость не читалась.</div>';
+    return `<details class="studio-card-details"><summary>${esc(row.label)} · локально ${number(o.observed_sales)} продаж</summary>
+      <div class="metric-row"><span class="metric-name">Выручка известных продаж до возвратов</span><strong>${money(o.gross)}</strong></div>
+      <div class="muted">Известна цена до комиссии: ${number(o.gross_count)} из ${number(o.observed_sales)} продаж; зачисление: ${number(o.credit_known_count)} из ${number(o.observed_sales)}.</div>
+      ${contribution}
+      <div class="metric-row"><span>Сделки с возвратом: ${number(o.observed_refunds)}</span><strong>${money(o.recorded_refund_value)}</strong></div>
+      <div class="muted">Сумма записей известна: ${number(o.refund_value_count)} из ${number(o.observed_refunds)}; это не подтверждённая сумма фактических возвратов.</div>
+      ${o.observed_sales === 0 ? '<p class="muted">Нет локальных продаж за этот период. Это не означает отсутствие продаж на Playerok.</p>' : ""}
+      </details>`;
+  }).join("");
+  return `<p class="muted">Одинаковый период всех магазинов: ${esc(data.start_at)} — ${esc(data.end_at)} (UTC, конец исключён); часовой пояс периода ${esc(data.timezone || "UTC")}. ₽ — валюта локальной модели, без пересчёта валют.</p>
+    <div class="section-note">Есть локальный снимок: ${number(total.observed_stores)} из ${number(total.listed_stores)} подключений. Отключённые не учитываются.${data.truncated ? " Перечень ограничен или изменился; итоги неизвестны." : ""}</div>
+    <div class="kpi-grid">${metric("Локальных продаж в учтённых магазинах", number(total.observed_sales))}
+      ${metric("Выручка · сумма полных локальных наблюдений", money(total.gross))}
+      ${data.profit_available === true ? metric("Вклад до возвратов · сумма полных наблюдений", money(total.contribution)) : ""}</div>
+    ${rows || '<div class="empty-state">Нет подтверждённых подключений для сравнения. Итоги неизвестны.</div>'}
+    <p class="muted">Полнота истории Playerok не подтверждена. «—» — нет подтверждённой суммы, а не 0. Общие суммы только если все перечисленные магазины учтены и соответствующие данные всех локальных продаж известны; суммы складываются из отображаемых округлённых значений. Вклад до вывода, возвратов и прочих расходов. Список только для просмотра; активный магазин не меняется.</p>`;
 }
 
 export async function loadAccountsAnalytics(days) {
   const box = document.getElementById("accounts-analytics-content"); if (!box) return;
   const current = beginRead(box);
   try {
-    const data = await api(`/api/analytics/accounts?days=${days}`);
+    const owner = state.bootstrap?.dashboard?.portfolio_coverage_available === true;
+    const data = await api(owner ? `/api/analytics/portfolio?days=${days}` : `/api/analytics/accounts?days=${days}`);
     if (!current()) return;
+    if (owner) {
+      if (state.bootstrap?.dashboard?.portfolio_coverage_available !== true || data.period_days !== days) {
+        box.textContent = "Период или права изменились. Откройте отчёт заново.";
+        return;
+      }
+      box.innerHTML = renderOwnerPortfolio(data);
+      return;
+    }
     const total = data.aggregate || {};
     const rows = (data.accounts || []).map((row) => `<div class="metric-row"><div><strong>${esc(row.label)}</strong><div class="muted">${row.visible ? `${number(row.sales_count)} продаж · возвратов ${number(row.refund_count)}` : "Статистика скрыта настройкой аккаунта"}</div></div><div class="metric-value">${row.visible ? money(row.revenue) : "—"}</div></div>`).join("");
     box.innerHTML = `<div class="kpi-grid">${metric("Продаж", number(total.sales_count))}${metric("Выручка до возвратов", money(total.revenue), "kpi-cyan")}${metric("Сделки с возвратом · сумма записей", money(total.refund_amount), "kpi-violet")}${metric("Чистая прибыль", money(total.profit), "kpi-green")}</div>${rows || `<div class="empty-state">Нет подключённых аккаунтов с историей.</div>`}<div class="muted">${esc(data.note)} ${refundNote}</div>`;
