@@ -13,6 +13,7 @@ import re
 from bot.replies import DENIED_OWNER, GENERIC_ERROR, Reply
 from core.deal_safety import QUANTITY_NOTICE, QUANTITY_REVIEW
 from core.permissions import AccessDenied, Feature
+from core.stock_identity import StockImportError
 from database.models import Plan
 from modules.customer_delivery import NAME_PREFIX, CustomerDeliveryError
 
@@ -30,6 +31,8 @@ class DeliveryOpsMixin:
             return {"available": False, "templates": [], "attention": []}
         rows = await self.customer_delivery.list_items(ctx)
         stock_rows = await asyncio.to_thread(ctx.scope.customer_delivery_stock_summary)
+        coverage = getattr(ctx.scope, "customer_delivery_stock_unverified", None)
+        unverified = await asyncio.to_thread(coverage) if callable(coverage) else 0
         stock_by_template = {str(row["item_id"]): row for row in stock_rows}
         stock_ids_by_template = (await asyncio.to_thread(ctx.scope.delivery_stock_preview)
                                  if any(row.get("available") for row in stock_rows) else {})
@@ -82,7 +85,7 @@ class DeliveryOpsMixin:
                 "enabled": bool(row.get("enabled")), "stock_left": row.get("stock_left"),
                 "stock_mode": str(row.get("stock_mode") or "static"),
                 "pool": {key: int(stock_by_template.get(item_id, {}).get(key, 0))
-                         for key in ("available", "reserved", "sent", "unknown", "abandoned")},
+                         for key in ("available", "reserved", "sent", "unknown", "abandoned", "quarantined")},
                 "available_stock": [{"id": int(entry["id"]), "created_at": entry["created_at"]}
                                     for entry in stock_ids_by_template.get(item_id, [])],
                 "updated_at": row.get("updated_at"),
@@ -91,7 +94,7 @@ class DeliveryOpsMixin:
         settings_reader = getattr(ctx.scope, "get_settings", None)
         delivery_settings = await asyncio.to_thread(settings_reader) if callable(settings_reader) else {}
         return {
-            "available": True,
+            "available": True, "connection_id": ctx.scope.connection_id, "stock_unverified": unverified,
             "auto_pause_on_empty": isinstance(delivery_settings, dict) and delivery_settings.get("stock_auto_pause") is True,
             "templates": templates,
             "attention": [{
@@ -144,15 +147,18 @@ class DeliveryOpsMixin:
         changed = await self.customer_delivery.set_limit(ctx, item_id, left)
         return {"changed": bool(changed), "stock_left": left,
                 "message": "Лимит обновлён." if changed else "Шаблон не найден."}
-    async def miniapp_delivery_stock_import(self, telegram_id: int, item_id: str, raw_entries: str) -> dict:
+    async def miniapp_delivery_stock_import(self, telegram_id: int, item_id: str, raw_entries: str,
+                                            connection_id: int) -> dict:
         if not isinstance(item_id, str) or not item_id.strip() or not isinstance(raw_entries, str):
             raise ValueError("invalid_delivery_stock_import")
         entries = [line.strip() for line in raw_entries.replace("\r", "").split("\n") if line.strip()]
         ctx = self.perms.authorize(telegram_id, Feature.AUTO_DELIVERY)
         if self.customer_delivery is None:
             raise ValueError("delivery_unavailable")
-        result = await self.customer_delivery.add_stock(ctx, item_id.strip(), entries)
-        return {"saved": True, **result, "message": f"Добавлено одноразовых позиций: {result['added']}. Каждая выдаётся только один раз."}
+        if ctx.scope.connection_id != connection_id:
+            raise StockImportError("stock_scope_changed")
+        result = await self.customer_delivery.add_stock(ctx, item_id.strip(), entries, require_selected=True)
+        return {"saved": True, **result, "message": f"Добавлено одноразовых позиций: {result['added']}."}
     async def miniapp_delivery_stock_clear(self, telegram_id: int, item_id: str) -> dict:
         if not isinstance(item_id, str) or not item_id.strip():
             raise ValueError("invalid_delivery_stock_template")
