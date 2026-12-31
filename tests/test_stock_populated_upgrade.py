@@ -73,7 +73,7 @@ class TestPopulatedUpgrade(StockFixture):
             self.assertEqual(self.snapshot(self.db), before)
         # Exercise current recovery and stock import only after all additive migrations.
         for source in sorted(MIGRATIONS_DIR.glob("*.sql")):
-            if "061" <= source.name[:3] <= "067":
+            if "061" <= source.name[:3] <= "069":
                 (self.staged / source.name).write_bytes(source.read_bytes())
                 self.assertEqual(self.db.migrate(), [source.stem])
                 self.assertEqual(self.db.migrate(), [])
@@ -81,6 +81,11 @@ class TestPopulatedUpgrade(StockFixture):
                 if source.name.startswith("067"):
                     self.assertEqual(self.rows("SELECT DISTINCT expiry_writer FROM customer_delivery_stock_items"), [(0,)])
                     self.assertEqual(self.rows("SELECT DISTINCT expiry_attempt FROM customer_deliveries"), [(0,)])
+                if source.name.startswith("068"):
+                    self.assertEqual(self.rows("SELECT DISTINCT variant_writer FROM customer_delivery_stock_items"), [(0,)])
+                    self.assertEqual(self.rows("SELECT DISTINCT variant_attempt FROM customer_deliveries"), [(0,)])
+                if source.name.startswith("069"):
+                    self.assertEqual(self.rows("SELECT COUNT(*) FROM customer_stock_consumption_receipts"), [(0,)])
         self.restored = Database(self.db.backup(self.staged / "after.db"))
         self.assertEqual(self.restored.migrate(), [])
         self.assertEqual(self.snapshot(self.restored), before)
@@ -206,7 +211,7 @@ class TestDeliveryBindingUpgrade(StockFixture):
         # Current recovery code uses the later expiry views. Keep the exact
         # 063->064 assertions above, then upgrade before invoking current code.
         for later in sorted(MIGRATIONS_DIR.glob("*.sql")):
-            if "065" <= later.name[:3] <= "067":
+            if "065" <= later.name[:3] <= "069":
                 (self.staged / later.name).write_bytes(later.read_bytes())
                 self.assertEqual(self.db.migrate(), [later.stem])
                 self.assertEqual([row[:len(before[0])] for row in self.rows("SELECT * FROM customer_deliveries ORDER BY id")], before)

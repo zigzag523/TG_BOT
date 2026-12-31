@@ -118,6 +118,7 @@ class DeliveryOpsMixin:
             templates.append({
                 "product_name": cached_names.get(item_id, "") if kind == "item" else "",
                 "item_id": item_id, "label": label, "kind": kind,
+                "revision": row.get("revision") if ctx.team_role is None and kind == "item" else None,
                 "enabled": bool(row.get("enabled")), "stock_left": row.get("stock_left"),
                 "stock_mode": str(row.get("stock_mode") or "static"),
                 "pool": {key: int(stock_by_template.get(item_id, {}).get(key, 0))

@@ -40,9 +40,12 @@ class ScopeCustomerDeliveryMixin:
 
     def list_customer_delivery_items(self) -> list[dict]:
         with self._db.tx(write=False) as c:
-            return [dict(row) for row in c.execute("SELECT item_id,enabled,stock_left,stock_mode,created_at,updated_at "
-                    "FROM customer_delivery_items WHERE user_id=? AND (? IS NULL OR connection_id=?) ORDER BY item_id",
-                    (self.user_id, *self._cxp))]
+            return [dict(row) for row in c.execute("""
+                SELECT t.item_id,t.enabled,t.stock_left,t.stock_mode,t.created_at,t.updated_at,r.revision
+                FROM customer_delivery_items t LEFT JOIN customer_stock_revisions r ON r.user_id=t.user_id
+                  AND r.connection_id=t.connection_id AND r.item_id=t.item_id
+                WHERE t.user_id=? AND (? IS NULL OR t.connection_id=?) ORDER BY t.item_id
+            """, (self.user_id, *self._cxp))]
 
     def _stock_unverified(self, c) -> int:
         # Include disabled predecessors and orphan templates. Unattributed
@@ -112,13 +115,29 @@ class ScopeCustomerDeliveryMixin:
                 "SELECT version FROM customer_stock_expiry_policy WHERE user_id=? AND account_id=? "
                 "AND template_item_id=?", policy_key,
             ).fetchone()
+            mapping = c.execute(
+                "SELECT id,platform,region,denomination_minor,currency FROM customer_stock_variants "
+                "WHERE user_id=? AND account_id=? AND template_item_id=?", policy_key,
+            ).fetchone()
+            spec = batch.lot.item_variant
+            variant_id = None
+            if spec:
+                if not batch.require_selected or not c.execute(
+                    "SELECT 1 FROM customer_stock_revisions WHERE user_id=? AND connection_id=? "
+                    "AND item_id=? AND revision=?", (self.user_id, self.connection_id, item_id, batch.lot.revision),
+                ).fetchone():
+                    raise StockImportError("stock_scope_changed")
+                if mapping and tuple(mapping)[1:] != spec.values():
+                    raise StockImportError("stock_variant_mismatch")
+            elif mapping:
+                raise StockImportError("stock_variant_required")
             kind = batch.lot.expiry_kind
             if kind is not None:
                 now = self._now()
                 if (not batch.require_selected or item_id == "*" or item_id.startswith("name:")
                         or (batch.lot.expires_at is not None and batch.lot.expires_at <= now)):
                     raise StockImportError("invalid_stock_expiry")
-                if policy is None:
+                if policy is None or (spec and not mapping):
                     # Also cover disconnected predecessors and unresolved static attempts.
                     busy = c.execute("""
                         SELECT 1 FROM customer_stock_coverage
@@ -131,15 +150,22 @@ class ScopeCustomerDeliveryMixin:
                     """, policy_key * 2).fetchone()
                     if busy:
                         raise StockImportError("stock_expiry_busy")
+                if policy is None:
                     c.execute("INSERT INTO customer_stock_expiry_policy(user_id,account_id,template_item_id,version,enabled_at) VALUES (?,?,?,1,?)", (*policy_key, now))
             elif policy:
                 raise StockImportError("stock_expiry_required")
+            if spec:
+                variant_id = mapping["id"] if mapping else c.execute(
+                    "INSERT INTO customer_stock_variants(user_id,account_id,template_item_id,version,"
+                    "platform,region,denomination_minor,currency,recorded_at) VALUES (?,?,?,1,?,?,?,?,?)",
+                    (*policy_key, *spec.values(), now),
+                ).lastrowid
             lot_id = c.execute(
                 "INSERT INTO customer_stock_lots(user_id,account_id,imported_connection_id,template_item_id,"
-                "quantity,recorded_at,version,currency,unit_cost_minor,expiry_template_ref,expiry_kind,expires_at) "
-                "VALUES (?,?,?,?,?,?,1,'RUB',?,?,?,?)",
+                "quantity,recorded_at,version,currency,unit_cost_minor,expiry_template_ref,expiry_kind,expires_at,"
+                "variant_id,variant_revision) VALUES (?,?,?,?,?,?,1,'RUB',?,?,?,?,?,?)",
                 (*scope, self.connection_id, item_id, len(batch.refs), now, batch.lot.unit_cost_minor,
-                 batch.template_ref if kind else None, kind or "unknown", batch.lot.expires_at),
+                 batch.template_ref if kind else None, kind or "unknown", batch.lot.expires_at, variant_id, batch.lot.revision),
             ).lastrowid
             for ref, tag in zip(batch.refs, tags, strict=True):
                 inserted = c.execute(
@@ -236,7 +262,22 @@ class ScopeCustomerDeliveryMixin:
                 AND policy_version=1 AND status='available' GROUP BY template_item_id ORDER BY template_item_id
             """, (end,) * 7 + (self.user_id, self.connection_id, account_id))
             return {"expiry": [dict(row) for row in expiry], "pools": [dict(row) for row in rows], "unverified": self._stock_unverified(c),
-                    "stock_costs": self._stock_costs(c, account_id)}
+                    "stock_costs": self._stock_costs(c, account_id),
+                    "stock_consumption": self._stock_consumption(c, account_id, start, end)}
+
+    def _stock_consumption(self, c, account_id: str, start: str, end: str) -> list[dict]:
+        """Durable new local sent receipts for the verified account; not settlement."""
+        rows = c.execute("""
+            SELECT item_id, COUNT(*) AS receipts, COUNT(unit_cost_minor) AS known,
+                   COUNT(*)-COUNT(unit_cost_minor) AS unknown, SUM(unit_cost_minor) AS known_minor
+            FROM customer_stock_consumption_receipts
+            WHERE user_id=? AND account_id=? AND sent_at>=? AND sent_at<=?
+            GROUP BY item_id ORDER BY item_id
+        """, (self.user_id, account_id, start, end))
+        return [{**dict(row), "currency": "RUB",
+                 "known_minor": None if row["known_minor"] is None else str(row["known_minor"])}
+                for row in rows]
+
 
     def _stock_costs(self, c, account_id: str) -> list[dict]:
         """Current positions not marked sent. Unknown may already have been sent; never infer consumption."""

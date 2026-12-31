@@ -28,6 +28,8 @@ AND (
         EXISTS (
             SELECT 1 FROM customer_delivery_stock_items s
             JOIN customer_stock_eligibility v ON v.id=s.id AND v.eligible
+              AND (v.variant_version IS NULL OR (v.variant_version=1 AND s.variant_writer=1
+                AND (d.status<>'sending' OR d.variant_attempt=d.attempts)))
               AND ((v.policy_version IS NULL AND NOT EXISTS (
                 SELECT 1 FROM customer_stock_expiry_policy p JOIN playerok_connections a
                 ON a.user_id=p.user_id AND a.playerok_account_id=p.account_id

@@ -68,7 +68,7 @@ class RepositoryDeliveryMixin:
                     raise DeliveryStockEmpty(delivery_key)
                 expiry_controlled = pool_row["policy_version"] is not None
                 reserved = c.execute(
-                    "UPDATE customer_delivery_stock_items SET status='reserved',expiry_writer=1,deal_id=?,updated_at=? "
+                    "UPDATE customer_delivery_stock_items SET status='reserved',variant_writer=1,expiry_writer=1,deal_id=?,updated_at=? "
                     "WHERE id=? AND user_id=? AND status='available' AND (? IS NULL OR connection_id=?)",
                     (str(deal_id), now, int(pool_row["id"]), user_id, connection_id, connection_id),
                 ).rowcount
@@ -119,7 +119,7 @@ class RepositoryDeliveryMixin:
             if guard is not None and not guard():
                 return None
             if c.execute(
-                "UPDATE customer_deliveries AS d SET status='sending',expiry_attempt=attempts+1,attempts=attempts+1,updated_at=? "
+                "UPDATE customer_deliveries AS d SET status='sending',variant_attempt=attempts+1,expiry_attempt=attempts+1,attempts=attempts+1,updated_at=? "
                 "WHERE d.id=? AND d.user_id=? AND d.connection_id=? AND d.attempts < ? "
                 "AND (? = 0 OR d.status='pending') "
                 "AND (? IS NULL OR EXISTS (SELECT 1 FROM customer_delivery_bindings b "
@@ -188,6 +188,34 @@ class RepositoryDeliveryMixin:
                     "SELECT playerok_deal_id FROM customer_deliveries WHERE id=? AND user_id=? AND connection_id IS ?)",
                     (status, now, user_id, connection_id, delivery_id, user_id, connection_id),
                 )
+            if updated and status == "sent" and type(expected_attempt) is int and expected_attempt > 0:
+                # Freeze cost only for the just-completed exact claimed send.
+                # Existing history without a receipt, unknown outcomes and
+                # ambiguous/missing lot evidence are never reconstructed.
+                c.execute("""
+                    INSERT INTO customer_stock_consumption_receipts(history_id,lot_id,user_id,account_id,
+                        original_connection_id,delivery_id,playerok_deal_id,item_id,template_item_id,
+                        attempt,sent_at,currency,unit_cost_minor)
+                    SELECT h.id,l.id,d.user_id,h.account_id,d.connection_id,d.id,d.playerok_deal_id,d.item_id,
+                           s.template_item_id,d.attempts,d.sent_at,l.currency,l.unit_cost_minor
+                    FROM customer_deliveries d JOIN customer_delivery_bindings b
+                      ON b.delivery_id=d.id AND b.user_id=d.user_id AND b.connection_id=d.connection_id
+                      AND b.playerok_deal_id=d.playerok_deal_id
+                    JOIN customer_delivery_stock_items s ON s.user_id=d.user_id
+                      AND s.connection_id=d.connection_id AND s.deal_id=d.playerok_deal_id AND s.secret_ref=d.secret_ref
+                    JOIN customer_stock_history h ON h.id=s.history_id AND h.user_id=d.user_id
+                      AND h.account_id=b.playerok_account_id AND h.secret_ref=s.secret_ref
+                    JOIN customer_stock_lot_units u ON u.history_id=h.id
+                    JOIN customer_stock_lots l ON l.id=u.lot_id AND l.user_id=h.user_id AND l.account_id=h.account_id
+                      AND l.template_item_id=s.template_item_id AND l.version=1 AND l.currency='RUB'
+                    WHERE d.id=? AND d.user_id=? AND d.connection_id=? AND d.attempts=? AND d.status='sent'
+                      AND d.sent_at=? AND s.status='sent' AND s.updated_at=d.sent_at
+                      AND 1=(SELECT COUNT(*) FROM customer_delivery_stock_items other WHERE other.user_id=d.user_id
+                        AND other.connection_id=d.connection_id AND other.deal_id=d.playerok_deal_id)
+                      AND NOT EXISTS (SELECT 1 FROM customer_stock_consumption_receipts r WHERE r.history_id=h.id
+                        OR (r.user_id=d.user_id AND r.account_id=h.account_id
+                            AND r.playerok_deal_id=d.playerok_deal_id))
+                """, (delivery_id, user_id, connection_id, expected_attempt, now))
             if retry_attempt_id is not None:
                 succeeded = updated and status == "sent"
                 c.execute(
