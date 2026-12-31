@@ -2812,6 +2812,17 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/actions/price", price_set)
     app.router.add_post("/api/actions/relist/preview", relist_preview)
     app.router.add_post("/api/actions/relist/run", relist_start)
+    if config.mock_mode:
+        from modules.procurement_preview import preview
+
+        async def procurement_preview(request: web.Request) -> web.Response:
+            check_write_origin(request)
+            body = await json_body(request, max_bytes=1024)
+            ctx = service.perms.authorize(identity(request).telegram_id, Feature.PLUGINS)
+            return web.json_response(preview(ctx, body, int(service.perms.repo.clock().timestamp())))
+
+        app.router.add_post("/api/procurement/mock/preview", procurement_preview)
+
     app.router.add_post("/api/actions/recreate/preview", recreate_preview)
     app.router.add_post("/api/actions/recreate/confirm", recreate_confirm)
     app.router.add_post("/api/actions/recreate/cancel", recreate_cancel)
