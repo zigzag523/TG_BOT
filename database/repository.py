@@ -39,6 +39,7 @@ from .repositories.scope_profit import ScopeProfitMixin
 from .repositories.scope_provider import ScopeProviderMixin
 from .repositories.scope_recovery import ScopeRecoveryMixin
 from .repositories.scope_reviews import ScopeReviewsMixin
+from .repositories.scope_saved_views import ScopeSavedViewsMixin
 from .repositories.scope_settings import ScopeSettingsMixin
 from .repositories.scope_tasks import ScopeTasksMixin
 from .repositories.system_users import RepositoryUsersMixin
@@ -100,6 +101,7 @@ class UserScope(
     ScopeEventsMixin,
     ScopeProfitMixin,
     ScopeCatalogMixin,
+    ScopeSavedViewsMixin,
     ScopeCustomerDeliveryMixin,
     ScopeTasksMixin,
     ScopeConnectionsMixin,

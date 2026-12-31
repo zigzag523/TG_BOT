@@ -778,6 +778,19 @@ def create_app(config: Config, service) -> web.Application:
         result = await service.miniapp_items(current.telegram_id, status=status, page=page)
         return web.json_response(result)
 
+    async def catalog_saved_views(request: web.Request) -> web.Response:
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_connection_id")
+        current = identity(request)
+        connection_id = int(request.query["connection_id"])
+        if request.method == "POST":
+            check_write_origin(request)
+            payload = await json_body(request, max_bytes=1024)
+            result = await service.miniapp_catalog_saved_view_set(current.telegram_id, connection_id, payload)
+        else:
+            result = await service.miniapp_catalog_saved_views(current.telegram_id, connection_id)
+        return web.json_response(result)
+
     async def item_organization(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(await service.miniapp_item_organization(current.telegram_id))
@@ -2427,6 +2440,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/notifications/test", notifications_test)
     app.router.add_get("/api/export/finance.csv", export_financial_summary)
     app.router.add_get("/api/items", items)
+    app.router.add_get("/api/items/saved-views", catalog_saved_views)
+    app.router.add_post("/api/items/saved-views", catalog_saved_views)
     app.router.add_get("/api/items/organization", item_organization)
     app.router.add_patch("/api/items/{item_id}/organization", item_organization_save)
     for action in ("preview", "confirm"):
