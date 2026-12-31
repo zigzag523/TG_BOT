@@ -45,7 +45,7 @@ function historyCoverage(allTime) {
 }
 
 function accountsPanelMarkup() {
-  return `<details class="panel" id="accounts-analytics-section"><summary>Сводка всех подключений</summary><label class="wallet-period-label">Период<select id="accounts-analytics-period" class="field select-field"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option></select></label><div id="accounts-analytics-content"></div></details>`;
+  return `<details class="panel studio-other-actions" id="accounts-analytics-section"><summary>Сводка всех подключений</summary><label class="wallet-period-label">Период<select id="accounts-analytics-period" class="field select-field"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option></select></label><div id="accounts-analytics-content"></div></details>`;
 }
 
 function bindAccountsPanel() {
@@ -69,11 +69,36 @@ export function renderAnalytics() {
   const preview = snapshot ? `<section class="panel"><div class="section-note">Локальный снимок от ${esc(timestamp(snapshot.collected_at))}. Данные могут быть устаревшими.</div>
     <div class="kpi-grid">${metric("Карточек в снимке", number(snapshot.items))}${metric("Просмотры", number(snapshot.views))}${metric("Сделки", number(snapshot.deals))}</div></section>` : "";
   view.innerHTML = `
-    ${pageHeader("Показатели и данные", "Аналитика", "Показатели карточек берутся из снимка каталога или ответа Playerok. Финансовые данные берутся только из локальной истории сделок.")}
+    ${pageHeader("Показатели и данные", "Аналитика", "Продажи и прибыль за период из локальной истории. Анализ каталога и прогноз — отдельно.")}
+      <div class="section-head"><div class="section-title">Финансы за период</div><select id="finance-period" class="field select-field" style="max-width:130px"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option></select></div>
+      <section class="panel"><div id="finance-content"><div class="muted">Загружаем финансовую сводку…</div></div></section>
+      ${state.bootstrap?.dashboard?.features?.includes("profit") && state.bootstrap.dashboard.connections?.some(row => row.active && row.status === "active") ? '<section class="panel"><details class="studio-card-details"><summary class="section-title">Экономика по товарам</summary><p class="muted">Локальные данные по карточкам за выбранный выше период.</p><button id="sku-economics-load" type="button" class="btn btn-quiet">Показать расчёт</button><button id="sku-economics-compare" type="button" class="btn btn-quiet">Сравнить с предыдущим периодом</button><div id="sku-economics-content" aria-live="polite"></div></details></section>' : ""}
+    <div class="action-row"><button id="export-finance" class="btn btn-quiet">↓ Скачать CSV</button></div>
     ${ownerPortfolio ? accountsPanelMarkup() : ""}
-    <div id="analytics-preview">${preview}</div><div id="analytics-results"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Анализируем магазин</div><div class="muted">Получаем счётчики и сравниваем с предыдущим замером</div></section></div>`;
+    <details class="panel studio-other-actions" id="analytics-advanced"><summary class="section-title">Каталог, прогноз и подробная статистика</summary>
+      <p class="muted">Сводка за всё время и счётчики карточек. Для обновления могут потребоваться запросы к Playerok.</p>
+      <div id="analytics-preview">${preview}</div><div id="analytics-results"><div class="muted">Откройте этот раздел для расчёта.</div></div>
+    </details>`;
   if (ownerPortfolio) bindAccountsPanel();
-  loadAnalytics();
+    document.getElementById("export-finance").addEventListener("click", downloadFinanceCsv);
+    const periodSelect = document.getElementById("finance-period");
+    periodSelect.addEventListener("change", () => {
+      const sku = document.getElementById("sku-economics-content");
+      if (sku) { beginRead(sku); sku.textContent = "Период изменился. Нажмите «Показать расчёт»."; }
+      loadFinancials(Number(periodSelect.value));
+    });
+    document.getElementById("sku-economics-load")?.addEventListener("click", () => loadSkuEconomics(Number(periodSelect.value)));
+    document.getElementById("sku-economics-compare")?.addEventListener("click", () => loadSkuEconomics(Number(periodSelect.value), true));
+    enhancePeriodSelect(periodSelect, "Период финансов");
+    loadFinancials(30);
+  const advanced = document.getElementById("analytics-advanced");
+  let loaded = false;
+  advanced?.addEventListener("toggle", () => {
+    if (advanced.isConnected !== false && advanced.open && !loaded) {
+      loaded = true;
+      loadAnalytics();
+    }
+  });
 }
 
 export async function waitForAnalyticsJob(jobId, container, current = () => container?.isConnected !== false) {
@@ -101,6 +126,7 @@ export async function loadAnalytics() {
   const container = document.getElementById("analytics-results");
   if (!container) return;
   const current = beginRead(container);
+  container.innerHTML = '<div class="loader"></div><div class="muted">Анализируем каталог и сохранённые данные…</div>';
   try {
     const started = await api("/api/analytics/jobs", { method: "POST", body: {}, timeoutMs: 10000 });
     if (!current()) return;
@@ -147,24 +173,10 @@ export async function loadAnalytics() {
       <section class="panel"><div id="seller-intelligence"><div class="loader"></div><div class="muted">Анализируем синхронизированные данные</div></div></section>
       <div class="section-head"><div class="section-title">Карточки по просмотрам</div><div class="section-note">Топ ${Math.min(5, rankedItems.length)}</div></div>
       <section class="panel compact-ranking">${top || `<div class="empty-state">Нет карточек для анализа.</div>`}${rest ? `<details class="studio-card-details"><summary>Показать ещё ${number(rankedItems.length - 5)} карточек</summary>${rest}</details>` : ""}</section>
-      <div class="section-head"><div class="section-title">Финансы за период</div><select id="finance-period" class="field select-field" style="max-width:130px"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option></select></div>
-      <section class="panel"><div id="finance-content"><div class="muted">Загружаем финансовую сводку…</div></div></section>
-      ${state.bootstrap?.dashboard?.features?.includes("profit") && state.bootstrap.dashboard.connections?.some(row => row.active && row.status === "active") ? '<section class="panel"><details><summary class="section-title">Экономика по товарам</summary><p class="muted">Локальные данные по карточкам за выбранный выше период.</p><button id="sku-economics-load" type="button" class="btn btn-quiet">Показать расчёт</button><button id="sku-economics-compare" type="button" class="btn btn-quiet">Сравнить с предыдущим периодом</button><div id="sku-economics-content" aria-live="polite"></div></details></section>' : ""}
       ${multipleAccounts ? accountsPanelMarkup() : ""}
       <div class="muted" style="margin:12px 3px">Данные формируются из локальной истории сделок. Прибыль включает только продажи с учтённой себестоимостью. Выручка не равна прибыли; синхронизированные данные могут быть неполными.</div>
-      <div class="button-row" style="display:flex;gap:8px;margin-top:12px"><button id="refresh-analytics" class="btn">↻ Обновить аналитику</button><button id="export-finance" class="btn btn-quiet">↓ Скачать CSV</button></div>`;
+      <div class="button-row" style="display:flex;gap:8px;margin-top:12px"><button id="refresh-analytics" class="btn">↻ Обновить аналитику каталога</button></div>`;
     document.getElementById("refresh-analytics").addEventListener("click", loadAnalytics);
-    document.getElementById("export-finance").addEventListener("click", downloadFinanceCsv);
-    const periodSelect = document.getElementById("finance-period");
-    periodSelect.addEventListener("change", () => {
-      const sku = document.getElementById("sku-economics-content");
-      if (sku) { beginRead(sku); sku.textContent = "Период изменился. Нажмите «Показать расчёт»."; }
-      loadFinancials(Number(periodSelect.value));
-    });
-    document.getElementById("sku-economics-load")?.addEventListener("click", () => loadSkuEconomics(Number(periodSelect.value)));
-    document.getElementById("sku-economics-compare")?.addEventListener("click", () => loadSkuEconomics(Number(periodSelect.value), true));
-    enhancePeriodSelect(periodSelect, "Период финансов");
-    loadFinancials(30);
     if (multipleAccounts) bindAccountsPanel();
     loadSellerIntelligence();
   } catch (error) { if (current()) showError(container, error.message); }
@@ -343,8 +355,9 @@ export async function loadFinancials(days) {
       ${(data.refunds?.unknown_date_count || data.cancellations?.unknown_date_count) ? `<div class="muted">В истории есть события без даты Playerok: возвратов ${number(data.refunds?.unknown_date_count)} · неудачных сделок ${number(data.cancellations?.unknown_date_count)}. Они включены в общие итоги, но не могут быть отнесены к выбранному периоду.</div>` : ""}
       ${sales.missing_price_count ? `<div class="muted">Продаж без цены: ${number(sales.missing_price_count)}</div>` : ""}
     ` : `<div class="muted">Статистика сделок недоступна.</div>`;
-    const profitHtml = profit ? `<div class="section-title" style="margin-top:18px">Расчёт прибыли</div>${renderProfitBreakdown(profit)}`
+    const profitHeadline = profit ? `<div class="kpi-grid">${metric("Прибыль до вывода", Number(profit.net_count) > 0 ? money(profit.net_profit) : "—")}</div><p class="muted">По ${number(profit.net_count)} продажам с известными зачислением и себестоимостью, до возвратов.</p>` : "";
+    const profitHtml = profit ? `<details class="studio-card-details"><summary>Как рассчитана прибыль</summary>${renderProfitBreakdown(profit)}</details>`
       : '<div class="muted" style="margin-top:12px">Расчёт прибыли доступен с функцией «Учёт прибыли».</div>';
-    container.innerHTML = `${salesHtml}${profitHtml}<div class="muted" style="margin-top:12px">Период: ${date(data.start_at)} — ${date(data.end_at)} · часовой пояс ${esc(data.timezone || "UTC")}<br>${refundNote} Возвраты не вычитаются автоматически. Вывод средств учитывается только как оценка по вашей настройке.</div>`;
+    container.innerHTML = `${profitHeadline}${salesHtml}${profitHtml}<div class="muted" style="margin-top:12px">Период: ${date(data.start_at)} — ${date(data.end_at)} · часовой пояс ${esc(data.timezone || "UTC")}<br>${refundNote} Возвраты не вычитаются автоматически. Вывод средств учитывается только как оценка по вашей настройке.</div>`;
   } catch (error) { if (!current()) return; container.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }

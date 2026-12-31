@@ -128,6 +128,23 @@ test("external account change detected at bootstrap invalidates old selections",
  assert.equal(core.state.bootstrap.dashboard.connections[0].id,2);
 });
 
+test("CRM opens permitted chats first and falls back to buyers when chats are unavailable",async()=>{
+  setup(); core.state.crmTab="chats";
+  core.state.bootstrap.dashboard.features=["new_messages","new_sales"];
+  crm.renderCrm();
+  assert.equal(core.state.crmTab,"chats");
+  assert.equal(pending[0].path,"/api/chats");
+  resolve("/api/chats",{items:[],unread_chats:0});
+  await new Promise(r=>setImmediate(r));
+  assert.match(byId("crm-content").innerHTML,/Входящие чаты/);
+  setup();core.state.crmTab="chats";core.state.bootstrap.dashboard.features=["new_sales"];
+  crm.renderCrm();
+  assert.equal(core.state.crmTab,"buyers");
+  assert.equal(pending[0].path,"/api/buyers?limit=50&offset=0&sort=spent");
+  resolve("/api/buyers?limit=50&offset=0&sort=spent",{items:[],total:0,has_next:false});
+  await new Promise(r=>setImmediate(r));
+  assert.match(byId("crm-content").innerHTML,/База покупателей/);
+});
 test("inbox eliminates duplicate cursors and overlapping chat IDs",async()=>{
  setup();core.state.selectedChat="";core.state.chats=[{id:"chat1",participants:[]}];core.state.chatCursor="cursor";
  const request=crm.loadChatInbox("cursor",true);
@@ -564,7 +581,7 @@ test("owner portfolio stale period is discarded, team route is unchanged",async(
   assert.doesNotMatch(byId("accounts-analytics-content").innerHTML,/Итоги неизвестны/);
 });
 
-test("owner local portfolio is accessible before the existing live analytics job finishes or fails",async()=>{
+test("local finance and portfolio are accessible before opt-in catalog job finishes or fails",async()=>{
   setup();
   const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=191");
   core.state.bootstrap.dashboard.portfolio_coverage_available=true;
@@ -572,14 +589,22 @@ test("owner local portfolio is accessible before the existing live analytics job
   screen.renderAnalytics();
   assert.match(core.view.innerHTML,/id="accounts-analytics-section"/);
   assert.equal(pending.length,1);
-  assert.equal(pending[0].path,"/api/analytics/jobs");
+  assert.equal(pending[0].path,"/api/finance?days=30");
+  assert.ok(core.view.innerHTML.indexOf('id="finance-content"') < core.view.innerHTML.indexOf('id="analytics-advanced"'));
+  resolve("/api/finance?days=30",{...finance(987),profit:{net_count:1,net_profit:155}});
+  await new Promise(r=>setTimeout(r,0));
+  assert.match(byId("finance-content").innerHTML,/155 ₽/);
   const section=byId("accounts-analytics-section");
   byId("accounts-analytics-period").value="30";
   section.open=true;
   section.dispatchEvent(new Event("toggle"));
+  assert.equal(pending.length,1);
+  assert.equal(pending[0].path,"/api/analytics/portfolio?days=30");
+  const advanced=byId("analytics-advanced");
+  advanced.open=true;advanced.dispatchEvent(new Event("toggle"));
   assert.equal(pending.length,2);
-  assert.equal(pending[1].path,"/api/analytics/portfolio?days=30");
-  const live=pending.shift();
+  const live=pending.pop();
+  assert.equal(live.path,"/api/analytics/jobs");
   live.resolve({ok:false,status:403,json:async()=>({message:"Unavailable fixture"})});
   resolve("/api/analytics/portfolio?days=30",{version:1,source:"local_deals",coverage:"observed_only",
     currency:"RUB",currency_basis:"local_model",period_days:30,start_at:"2026-11-01T00:00:00Z",end_at:"2026-12-01T00:00:00Z",

@@ -22,15 +22,17 @@ export function renderDelivery() {
   const features = new Set(state.bootstrap.dashboard.features || []);
   view.innerHTML = `${pageHeader("Выполнение заказов", "Автовыдача", "Зашифрованные шаблоны для цифровых товаров и контроль неуспешных отправок.")}
     ${features.has("auto_delivery") ? `
-      <section class="panel">
-        <div class="section-title">Новый шаблон выдачи</div>
+      <div class="section-head"><div class="section-title">Требуют внимания</div><div class="section-note">ошибка, неизвестный исход, отмена</div></div>
+      <section class="panel"><div id="delivery-attention"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>
+      <div class="section-head"><div class="section-title">Шаблоны</div><button id="delivery-refresh" class="btn btn-quiet">Обновить</button></div>
+      <section class="panel"><div id="delivery-templates"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>
+      <details class="panel studio-card-details">
+        <summary class="section-title">Новый шаблон выдачи</summary>
         <p class="muted">Укажите ID одного товара, * для общего шаблона на все товары или name:часть названия для правила на каждую карточку, в названии которой встречается эта часть. Например, name:аккаунт охватит все объявления со словом «аккаунт» (в том числе новые, если название совпадёт), а не одну карточку. Это широкое правило — проверьте список совпадений перед использованием. Чтобы настроить ровно один товар — используйте его ID. Содержимое хранится в защищённом хранилище секретов в зашифрованном виде и не показывается после сохранения.</p>
         <input id="delivery-item-id" class="field" maxlength="128" placeholder="ID товара, * или name:часть названия" aria-label="ID или правило товара">
         <textarea id="delivery-payload" class="field" rows="4" maxlength="8000" placeholder="Текст, инструкция, ссылка или данные для покупателя" aria-label="Содержимое шаблона" style="margin-top:9px"></textarea>
         <button id="delivery-save" class="btn" style="width:100%;margin-top:9px">Сохранить зашифрованный шаблон</button>
-      </section>
-      <div class="section-head"><div class="section-title">Шаблоны</div><button id="delivery-refresh" class="btn btn-quiet">Обновить</button></div>
-      <section class="panel"><div id="delivery-templates"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>
+      </details>
       <section class="panel section-spaced">
         <div class="section-title">Одноразовый склад ключей</div>
         <p class="muted">Одна позиция на строку. Проверяем точные повторы во всех шаблонах магазина, включая удалённые позиции. Один повтор отклонит весь список. Проверка действует с момента обновления. Старый склад без подтверждённой истории требует ручной сверки. Не загружайте повторно позиции с неизвестным исходом.</p>
@@ -61,14 +63,12 @@ KEY-002
         <button id="delivery-stock-import" class="btn" style="width:100%;margin-top:9px">Зашифровать и добавить позиции</button>
         <div id="delivery-stock-result" class="muted" style="margin-top:8px"></div>
       </section>
-      <section class="panel section-spaced">
-        <div class="section-title">План пополнения склада</div>
+      <details class="panel studio-card-details section-spaced">
+        <summary class="section-title">План пополнения и себестоимость</summary>
         <p class="muted">Только сохранённые подтверждённые позиции и локально подтверждённые выдачи за 30 дней. Это не объём заказов или полный спрос. История может быть неполной; автоматический прогноз недоступен.</p>
         <button id="stock-plan-read" class="btn btn-quiet">План и себестоимость</button>
         <div id="stock-plan-panel" role="status"></div>
-      </section>
-      <div class="section-head"><div class="section-title">Требуют внимания</div><div class="section-note">ошибка, неизвестный исход, отмена</div></div>
-      <section class="panel"><div id="delivery-attention"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>
+      </details>
     ` : `<section class="panel"><div class="empty-state">Автовыдача недоступна для текущей подписки или отключена владельцем.</div></section>`}`;
   if (!features.has("auto_delivery")) return;
   document.getElementById("delivery-save").addEventListener("click", saveDeliveryTemplate);
@@ -176,7 +176,7 @@ export async function loadDelivery() {
     templatesBox.innerHTML = `<label class="metric-row"><span class="metric-name">Автопауза правила автовыдачи при нулевом остатке</span><input id="delivery-auto-pause" type="checkbox" ${data.auto_pause_on_empty ? "checked" : ""}></label><p class="muted">Останавливает только шаблон выдачи в боте. Карточка Playerok остаётся опубликованной.</p>` + (templates.length ? `<div class="delivery-list">${templates.map((item) => `
       <article class="delivery-template">
         <div class="delivery-template-head"><div><div class="delivery-template-title">${esc(item.label)}</div><div class="muted">${esc(item.item_id)}</div></div><span class="tag ${item.enabled ? "good" : "warn"}">${item.enabled ? "Включён" : "Выключен"}</span></div>
-        ${item.stock_mode === "pool" ? `<div class="metric-row"><span class="metric-name">Одноразовый склад</span><span class="metric-value">${number(item.pool?.available || 0)} доступно</span></div><div class="muted">Зарезервировано: ${number(item.pool?.reserved || 0)} · выдано: ${number(item.pool?.sent || 0)} · неизвестный исход: ${number(item.pool?.unknown || 0)} · на сверке: ${number(item.pool?.quarantined || 0)} · заблокировано: ${number(item.pool?.abandoned || 0)}</div>${(item.available_stock || []).length ? `<div class="pool-stock-list">${item.available_stock.map((stock) => `<div class="metric-row"><span class="metric-name">Позиция #${number(stock.id)} · ${date(stock.created_at)}</span><button class="btn btn-quiet" data-stock-remove="${number(stock.id)}">Удалить</button></div>`).join("")}</div>` : `<div class="muted">Нет доступных позиций для удаления.</div>`}<button class="btn btn-danger" data-stock-clear="${esc(item.item_id)}" ${Number(item.pool?.available || 0) === 0 ? "disabled" : ""}>Очистить доступный остаток</button>` : `<div class="delivery-stock-row"><input class="field" type="number" min="0" max="100000" step="1" data-delivery-stock="${esc(item.item_id)}" value="${item.stock_left == null ? "" : Number(item.stock_left)}" placeholder="Без лимита" aria-label="Лимит выдач"><button class="btn btn-quiet" data-stock-save="${esc(item.item_id)}">Лимит</button></div>`}
+        ${item.stock_mode === "pool" ? `<div class="metric-row"><span class="metric-name">Одноразовый склад</span><span class="metric-value">${number(item.pool?.available || 0)} доступно</span></div><div class="muted">Зарезервировано: ${number(item.pool?.reserved || 0)} · выдано: ${number(item.pool?.sent || 0)} · неизвестный исход: ${number(item.pool?.unknown || 0)} · на сверке: ${number(item.pool?.quarantined || 0)} · заблокировано: ${number(item.pool?.abandoned || 0)}</div><details class="studio-card-details"><summary>Управление доступными позициями</summary>${(item.available_stock || []).length ? `<div class="pool-stock-list">${item.available_stock.map((stock) => `<div class="metric-row"><span class="metric-name">Позиция #${number(stock.id)} · ${date(stock.created_at)}</span><button class="btn btn-quiet" data-stock-remove="${number(stock.id)}">Удалить</button></div>`).join("")}</div>` : `<div class="muted">Нет доступных позиций для удаления.</div>`}<button class="btn btn-danger" data-stock-clear="${esc(item.item_id)}" ${Number(item.pool?.available || 0) === 0 ? "disabled" : ""}>Очистить доступный остаток</button></details>` : `<div class="delivery-stock-row"><input class="field" type="number" min="0" max="100000" step="1" data-delivery-stock="${esc(item.item_id)}" value="${item.stock_left == null ? "" : Number(item.stock_left)}" placeholder="Без лимита" aria-label="Лимит выдач"><button class="btn btn-quiet" data-stock-save="${esc(item.item_id)}">Лимит</button></div>`}
         <div class="delivery-template-actions"><button class="btn btn-quiet" data-delivery-toggle="${esc(item.item_id)}" data-enabled="${item.enabled ? "1" : "0"}">${item.enabled ? "Пауза" : "Включить"}</button><button class="btn btn-danger" data-delivery-remove="${esc(item.item_id)}">Удалить</button></div>
       </article>`).join("")}</div>` : `<div class="empty-state">Шаблонов пока нет. Добавьте общий шаблон или настройте выдачу для конкретного товара.</div>`);
     document.getElementById("delivery-auto-pause")?.addEventListener("change", async (event) => {

@@ -66,7 +66,7 @@ function subscriptionTimeline(data) {
       : '<div class="muted">Других записанных будущих периодов нет.</div>';
     if (timeline.has_more) content += '<div class="muted">Показаны первые 20 будущих периодов; список ограничен.</div>';
   }
-  return `<details class="panel"><summary class="section-title">Периоды подписки</summary>
+  return `<details class="panel studio-other-actions"><summary class="section-title">Периоды подписки</summary>
     <p class="muted">Локальные записи на ${esc(asOf)}. Границы указаны в UTC.</p>
     ${content}
     <p class="muted">Будущий период не обещает автоматическое продление или неизменные права. Доступные сейчас функции указаны ниже; права проверяются отдельно при каждом действии. Этот список ничего не меняет и не оплачивает.</p></details>`;
@@ -161,11 +161,12 @@ export async function loadKeyLifecycle(container, connection) {
 }
 
 export function accountConnectionControls(data) {
+  const connected = (data.connections || []).some(row => row.active && row.status === "active");
   return `
     <div class="section-head"><div class="section-title">Подключения Playerok</div><div class="section-note">${(data.connections || []).length} шт.</div></div>
     <section class="panel">${connectionRows(data.connections, data.can_manage_connections === true)}</section>
     ${data.key_lifecycle_available===true ? '<section class="panel"><details><summary class="section-title">Срок API-ключа</summary><p class="muted">Ручная отметка даты существующего ключа, без передачи или повторной авторизации.</p><button id="key-lifecycle-load" type="button" class="btn btn-quiet">Показать отметку</button><div id="key-lifecycle-content" aria-live="polite"></div></details></section>' : ""}
-    ${data.can_manage_connections === true && data.active_connection_status !== "not_available" ? `<section class="panel">
+    ${data.can_manage_connections === true && data.active_connection_status !== "not_available" ? `<details class="panel studio-other-actions" ${connected ? "" : "open"}><summary class="section-title">Подключить магазин или заменить API-ключ</summary>
       <label for="key-target">Подключение Playerok</label>
         <select id="key-target" class="field select-field">
           <option value="">Новый аккаунт</option>
@@ -176,16 +177,24 @@ export function accountConnectionControls(data) {
         <input id="playerok-key" type="password" class="field" placeholder="plk_…" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="1024">
       <p class="muted">При смене способа входа выберите прежний аккаунт, чтобы сохранить настройки и историю.</p>
       <button id="save-key" class="btn">Проверить и сохранить</button>
-    </section>` : ""}
+    </details>` : ""}
     <p class="muted" style="margin:8px 3px">${data.can_manage_connections === true ? "Смена активного аккаунта переключает каталог, сделки, шаблоны выдачи и автоматизации. API-ключ можно заменить выше или отправить боту в личном чате командой /connect." : "Активный магазин и его подключение выбирает владелец."}</p>
 `;
+}
+
+function diagnosticsPanel(expanded) {
+  return `<details class="panel studio-other-actions" id="account-diagnostics-details" ${expanded ? "open" : ""}><summary class="section-title">Диагностика подключения (без торговых изменений)</summary><div id="account-diagnostics"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Проверяем локальное состояние…</div></div></details>`;
 }
 
 export function renderAccount() {
   const data = state.bootstrap.dashboard;
   const user = state.bootstrap.user;
+  const connectionAttention = ["auth_failed", "error"].includes(data.active_connection_status);
   view.innerHTML = `
     ${pageHeader("Профиль и подключения", "Аккаунт и настройки", "Профиль Telegram, тариф, подключение Playerok и набор доступных функций.")}
+    ${accountConnectionControls(data)}
+    ${connectionAttention ? diagnosticsPanel(true) : ""}
+    ${state.bootstrap.dashboard.active_connection_status !== "active" ? onboardingChecklist(data) : ""}
     <section class="panel">
       <div class="eyebrow">Профиль Telegram</div><div class="hero-greeting">${esc([user.first_name, user.last_name].filter(Boolean).join(" ") || "Пользователь")}</div><div class="muted">${user.username ? `@${esc(user.username)}` : "Telegram-профиль подтверждён"}</div>
       <div class="metric-row" style="margin-top:12px"><div class="metric-name">Тариф</div><div class="metric-value">${esc(data.plan || "Нет подписки")}</div></div>
@@ -194,26 +203,24 @@ export function renderAccount() {
       <div class="metric-row"><div class="metric-name">Отчёты</div><div class="metric-value">${data.stats_visible ? "Включены" : "Отключены"}</div></div>
     </section>
     ${subscriptionTimeline(data)}
-    <section class="panel">
-      <div class="section-title">Отображение</div>
-      <label class="muted" style="display:flex;align-items:center;gap:8px;margin:8px 0"><input type="checkbox" id="low-data-toggle"> Экономить трафик</label>
-      <p class="muted">В этой сессии фото товаров и следующие страницы кошелька и отзывов загружаются только по запросу. Не меняет работу магазина и автоматизаций.</p>
-    </section>
-    ${onboardingChecklist(data)}
-    ${accountConnectionControls(data)}
     <div class="section-head"><div class="section-title">Состояние аккаунта Playerok</div><button id="seller-account-refresh" class="btn btn-quiet">Обновить</button></div>
     <section class="panel"><div id="seller-account-state"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем профиль и состояние кошелька…</div></div></section>
+    <div class="section-head"><div class="section-title">Центр уведомлений</div><div class="section-note">Продажи · сообщения · инциденты · дайджест</div></div>
+    <section class="panel"><div id="notification-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем настройки уведомлений…</div></div></section>
+    <details class="panel studio-other-actions" id="account-advanced"><summary class="section-title">Дополнительные настройки</summary>
+    ${state.bootstrap.dashboard.active_connection_status === "active" ? onboardingChecklist(data) : ""}
+    <details class="panel studio-other-actions"><summary class="section-title">Отображение и экономия трафика</summary>
+      <label class="muted" style="display:flex;align-items:center;gap:8px;margin:8px 0"><input type="checkbox" id="low-data-toggle"> Экономить трафик</label>
+      <p class="muted">В этой сессии фото товаров и следующие страницы кошелька и отзывов загружаются только по запросу. Не меняет работу магазина и автоматизаций.</p>
+    </details>
     <div class="section-head"><div class="section-title">Доступные функции</div></div>
     <section class="panel">${(data.features || []).map((feature) => `<span class="tag tag-list">${esc(featureName(feature))}</span>`).join("") || `<div class="muted">Пока нет активных функций.</div>`}</section>
     <div class="muted" style="margin:12px 3px">Сохранённый API-ключ нигде не показывается. ${data.can_manage_connections === true ? "Заменить ключ или подключить новый аккаунт можно выше или в Telegram-боте командой /connect." : "Управлять подключением может только владелец."}</div>
-    <div class="section-head"><div class="section-title">Команда магазина</div><div class="section-note">Сотрудники и права</div></div>
-    <section class="panel"><div id="team-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем команду…</div></div></section>
-    <div class="section-head"><div class="section-title">Центр уведомлений</div><div class="section-note">Продажи · сообщения · инциденты · дайджест</div></div>
-    <section class="panel"><div id="notification-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем настройки уведомлений…</div></div></section>
-    <div class="section-head"><div class="section-title">Диагностика</div><div class="section-note">Без торговых изменений</div></div>
-    <section class="panel"><div id="account-diagnostics"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Проверяем локальное состояние…</div></div></section>
+    <details class="panel studio-other-actions" id="account-team-details"><summary class="section-title">Команда магазина · сотрудники и приглашения</summary><div id="team-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем команду…</div></div></details>
+    ${connectionAttention ? "" : diagnosticsPanel(false)}
     ${costPackageCard(data)}
-    ${data.support_snapshot_available === true ? '<section class="panel"><details><summary class="section-title">Пакет для поддержки</summary><p class="muted">Только владельцу: сохранённые категории состояния без ключей, реквизитов и сырых журналов. Никуда не отправляется автоматически.</p><button id="support-snapshot-load" type="button" class="btn btn-quiet">Подготовить пакет</button><div id="support-snapshot-content"></div></details></section>' : ""}`;
+    ${data.support_snapshot_available === true ? '<section class="panel"><details><summary class="section-title">Пакет для поддержки</summary><p class="muted">Только владельцу: сохранённые категории состояния без ключей, реквизитов и сырых журналов. Никуда не отправляется автоматически.</p><button id="support-snapshot-load" type="button" class="btn btn-quiet">Подготовить пакет</button><div id="support-snapshot-content"></div></details></section>' : ""}
+    </details>`;
   const onboardingOverview = document.getElementById("onboarding-overview");
   onboardingOverview?.addEventListener("click", () => {
     if (onboardingOverview.isConnected && state.bootstrap?.dashboard === data) runAppAction("navigate", "home");
@@ -253,8 +260,21 @@ export function renderAccount() {
   loadSellerAccount();
   document.getElementById("seller-account-refresh")?.addEventListener("click", loadSellerAccount);
   loadNotificationSettings();
-  loadAccountDiagnostics();
-  loadTeam();
+  bindLazyAccountPanel("account-team-details", loadTeam);
+  bindLazyAccountPanel("account-diagnostics-details", loadAccountDiagnostics);
+}
+
+function bindLazyAccountPanel(id, load) {
+  const section = document.getElementById(id);
+  let loaded = false;
+  const open = () => {
+    if (section && section.isConnected !== false && section.open && !loaded) {
+      loaded = true;
+      load();
+    }
+  };
+  section?.addEventListener("toggle", open);
+  open();
 }
 
 export async function loadTeam() {
