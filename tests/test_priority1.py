@@ -199,20 +199,21 @@ class TestPriority1(Base):
             self.assertEqual(c.sent, [("c", "Спасибо за оплату")])
         asyncio.run(go())
 
-    def test_auto_confirm_waits_for_delivery(self):
+    def test_auto_confirm_keeps_sent_for_manual_review_even_after_delivery(self):
         async def go():
             ctx, c = self.perms.authorize(A, Feature.AUTO_CONFIRM), Client()
             c.deals["d1"]["status"] = "SENT"
             ctx.scope.set_customer_delivery_item("i", "ref")
             svc = AutoConfirm()
             await svc.set_enabled(ctx, True)
-            # Внешняя выдача (например KOSell) блокирует подтверждение, пока не будет sent.
+            # Даже сохранённая отправка не разрешает подтвердить получение за покупателя.
             ctx.scope.claim_event("auto_confirm_external_required", "d1")
-            self.assertEqual(await svc.handle(ctx, c, dict(c.deals["d1"])), "delivery_pending")
+            self.assertEqual(await svc.handle(ctx, c, dict(c.deals["d1"])), "needs_review")
             self.repo.begin_customer_delivery(ctx.user_id, "d1", "i", "c", "ref")
-            self.assertEqual(await svc.handle(ctx, c, dict(c.deals["d1"])), "delivery_pending")
+            self.assertEqual(await svc.handle(ctx, c, dict(c.deals["d1"])), "needs_review")
             row = self.repo.get_customer_delivery(ctx.user_id, "d1")
             self.repo.claim_customer_delivery(row["id"], ctx.user_id)
             self.repo.finish_customer_delivery(row["id"], ctx.user_id, "sent")
-            self.assertEqual(await svc.handle(ctx, c, dict(c.deals["d1"])), "confirmed")
+            self.assertEqual(await svc.handle(ctx, c, dict(c.deals["d1"])), "needs_review")
+            self.assertEqual(c.deals["d1"]["status"], "SENT")
         asyncio.run(go())
