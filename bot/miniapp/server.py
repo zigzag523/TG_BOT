@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from config import Config
-from core.listing_safety import QUANTITY_ITEM_NOTICE, QuantityItemError
+from core.listing_safety import PROMOTION_NOTICE, QUANTITY_ITEM_NOTICE, QuantityItemError
 from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited, ConnectionNotFound
 from core.identifiers import is_uuid
 from core.permissions import AccessDenied, Feature
@@ -1145,6 +1145,12 @@ def create_app(config: Config, service) -> web.Application:
             current.telegram_id, request.match_info.get("item_id", ""), status_id
         ))
 
+    def deny_paid_promotion(telegram_id: int, action: str) -> web.Response:
+        # Even starting a job can replay a historical success.
+        if getattr(service, "repo", None) is not None:
+            authorize_job(telegram_id, action, JOB_FEATURES[action])
+        return web.json_response({"error": "promotion_unavailable", "message": PROMOTION_NOTICE,
+                                  "purchase_available": False}, status=409)
     async def item_promotion_purchase(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
@@ -1156,13 +1162,7 @@ def create_app(config: Config, service) -> web.Application:
         if (not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)
                 or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100):
             raise ValueError("invalid_promotion_purchase")
-        return web.json_response(await start_job(request,
-            current.telegram_id, "promotion_purchase",
-            lambda: service.miniapp_promotion_purchase(
-                current.telegram_id, request.match_info.get("item_id", ""), token, request_id
-            ),
-            idempotency_key=request_id
-        ), status=202)
+        return deny_paid_promotion(current.telegram_id, "promotion_purchase")
 
     async def chat_send_image(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -1395,11 +1395,7 @@ def create_app(config: Config, service) -> web.Application:
                 or not isinstance(status_id, str) or not status_id or len(status_id) > 128
                 or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100):
             raise ValueError("invalid_bulk_promotion_confirmation")
-        return web.json_response(await start_job(request,
-            current.telegram_id, "bulk_promotion",
-            lambda: service.miniapp_bulk_promotion_confirm(current.telegram_id, token, status_id, request_id),
-            idempotency_key=request_id,
-        ), status=202)
+        return deny_paid_promotion(current.telegram_id, "bulk_promotion")
 
     async def key_lifecycle_get(request: web.Request) -> web.Response:
         if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:

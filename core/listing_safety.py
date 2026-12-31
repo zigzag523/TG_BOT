@@ -1,6 +1,11 @@
 """A quantity listing's price represents its minimum order, not a unit price."""
 from core.connections import ClientValidationError
 
+# SDK 0.6.1 cannot bind a promotion to an agreed amount and currency.
+PROMOTION_NOTICE = (
+    "Платное продвижение отключено. Нельзя гарантировать сумму и валюту списания. "
+    "По прежним запросам проверьте историю кошелька Playerok вручную."
+)
 QUANTITY_ITEM_NOTICE = (
     "Количественный товар: цена указана за минимальный заказ. "
     "Меняйте цену, копируйте и перевыставляйте такие товары напрямую в Playerok."

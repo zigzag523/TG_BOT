@@ -19,7 +19,7 @@ from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
 from bot.formatting import fmt_money as _fmt_money
 from bot.replies import GENERIC_ERROR, Reply
 from bot.safe_value import safe_metric_int as _safe_metric_int
-from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
+from core.listing_safety import PROMOTION_NOTICE, QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
 from core.connections import (ClientAuthError, ClientError, ClientForbidden, ClientNotSent, ClientRateLimited,
                               ClientTransientError, ClientValidationError)
 from core.permissions import AccessDenied, Feature
@@ -481,7 +481,7 @@ class ItemOpsMixin:
         return {"success": True, "cost_price": amount, "message": message}
 
     async def miniapp_bulk_promotion_preview(self, telegram_id: int, item_ids: list[str]) -> dict:
-        """Build a one-time paid-promotion preview for up to 50 owned active cards."""
+        """Estimate common tariffs for up to 50 active cards without issuing a token."""
         if not isinstance(item_ids, list) or not 1 <= len(item_ids) <= 50:
             raise ValueError("Выберите от 1 до 50 карточек.")
         ids = [str(value).strip() for value in item_ids]
@@ -489,7 +489,7 @@ class ItemOpsMixin:
                 or len(set(ids)) != len(ids)):
             raise ValueError("ID карточек должны быть непустыми и уникальными.")
 
-        ctx, connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
+        _ctx, _connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
         per_item: dict[str, dict[str, dict[str, Any]]] = {}
         item_names: dict[str, str] = {}
         for item_id in ids:
@@ -546,29 +546,13 @@ class ItemOpsMixin:
         if not available.is_finite() or available < 0:
             raise ValueError("Playerok вернул некорректный доступный баланс.")
 
-        now = time.monotonic()
-        for token, old in list(self._miniapp_bulk_promotion_pending.items()):
-            if old.get("expires", 0) <= now or old.get("telegram_id") == int(telegram_id):
-                self._miniapp_bulk_promotion_pending.pop(token, None)
-        token = secrets.token_hex(16)
-        self._miniapp_bulk_promotion_pending[token] = {
-            "telegram_id": int(telegram_id), "user_id": int(ctx.user_id),
-            "connection_id": int(connection_id), "item_ids": ids, "item_names": item_names,
-            "per_item": {item_id: {option_id: format(row["price"], "f")
-                                   for option_id, row in options.items()}
-                         for item_id, options in per_item.items()},
-            "choices": {choice["id"]: choice for choice in choices},
-            "expires": now + 300,
-        }
-        while len(self._miniapp_bulk_promotion_pending) > 100:
-            self._miniapp_bulk_promotion_pending.pop(next(iter(self._miniapp_bulk_promotion_pending)))
-        return {"ready": True, "confirmation_token": token, "count": len(ids),
+        return {"ready": False, "purchase_available": False, "count": len(ids),
                 "available_balance": format(available, "f"), "options": choices,
-                "note": "Это платное разовое продвижение. Ничего не списано до отдельного подтверждения."}
+                "note": PROMOTION_NOTICE}
+
     async def miniapp_bulk_promotion_confirm(
         self, telegram_id: int, token: str, priority_status_id: str, request_id: str,
     ) -> dict:
-        """Revalidate the whole batch and available balance, then charge selected cards once each."""
         token = str(token or "").strip()
         priority_status_id = str(priority_status_id or "").strip()
         request_id = str(request_id or "").strip()
@@ -577,92 +561,9 @@ class ItemOpsMixin:
                 or any(ch.isspace() for ch in priority_status_id)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", request_id)):
             raise ValueError("Некорректное подтверждение массового продвижения.")
-        pending = self._miniapp_bulk_promotion_pending.get(token)
-        if not pending or pending.get("telegram_id") != int(telegram_id):
-            raise ValueError("Предпросмотр истёк или принадлежит другому пользователю. Создайте его заново.")
-        self._miniapp_bulk_promotion_pending.pop(token, None)  # consume before first await; no double-click replay
-        if time.monotonic() > pending.get("expires", 0):
-            raise ValueError("Предпросмотр истёк. Создайте его заново.")
-        choice = pending.get("choices", {}).get(priority_status_id)
-        if not isinstance(choice, dict):
-            raise ValueError("Выбранный тариф отсутствует в предпросмотре. Создайте его заново.")
-        ctx, connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
-        if (int(ctx.user_id) != int(pending.get("user_id", -1))
-                or int(connection_id) != int(pending.get("connection_id", -1))):
-            raise ValueError("Активный аккаунт Playerok изменился после предпросмотра. Создайте его заново.")
+        self.perms.authorize(telegram_id, Feature.EDIT_ITEMS, audit=False)
+        raise ValueError(PROMOTION_NOTICE)
 
-        validated_prices: dict[str, Decimal] = {}
-        for item_id in pending["item_ids"]:
-            item = await client.get_item(item_id)
-            if str(item.get("status") or "").upper() != "APPROVED":
-                raise ValueError(f"Карточка «{pending['item_names'].get(item_id, item_id)}» больше не активна. Ничего не куплено.")
-            page = await client.get_promotion_options(item_id)
-            option = next((row for row in page.get("options", [])
-                           if isinstance(row, dict) and str(row.get("id") or "") == priority_status_id), None)
-            if option is None or option.get("is_free"):
-                raise ValueError("Тариф изменился или больше недоступен. Ничего не куплено; создайте предпросмотр заново.")
-            try:
-                price = Decimal(str(option.get("price") or ""))
-            except (InvalidOperation, TypeError, ValueError):
-                raise ValueError("Playerok вернул некорректную цену. Ничего не куплено.") from None
-            expected = Decimal(str(pending["per_item"][item_id][priority_status_id]))
-            if not price.is_finite() or price <= 0 or price != expected:
-                raise ValueError("Цена продвижения изменилась после предпросмотра. Ничего не куплено; обновите расчёт.")
-            validated_prices[item_id] = price
-            await asyncio.sleep(0.05)
-        total = sum(validated_prices.values(), Decimal("0"))
-        if total != Decimal(str(choice["total_price"])):
-            raise ValueError("Итоговая сумма изменилась. Ничего не куплено; создайте предпросмотр заново.")
-        balance = await client.get_balance()
-        try:
-            available = Decimal(str(balance.get("available") or "0"))
-        except (InvalidOperation, TypeError, ValueError):
-            raise ValueError("Не удалось проверить баланс. Ничего не куплено.") from None
-        if not available.is_finite() or available < total:
-            raise ValueError(f"Недостаточно баланса Playerok. Нужно {total} ₽, доступно {available} ₽. Ничего не куплено.")
-        if not await asyncio.to_thread(ctx.scope.claim_event, "miniapp_bulk_promotion", request_id):
-            return {"status": "duplicate", "message": "Этот пакет уже обрабатывался. Проверьте карточки и историю кошелька перед повтором."}
-
-        succeeded: list[str] = []
-        failed: list[str] = []
-        unknown = False
-        for index, item_id in enumerate(pending["item_ids"]):
-            try:
-                result = await client.purchase_promotion(item_id, priority_status_id)
-            except ClientNotSent as error:
-                failed.append(f"{pending['item_names'].get(item_id, item_id)}: запрос не отправлен ({type(error).__name__})")
-                await asyncio.to_thread(ctx.scope.log, "miniapp_bulk_promotion", "not_sent",
-                                        f"item={item_id};{type(error).__name__}")
-                break
-            except Exception as error:  # noqa: BLE001 — исход списания неизвестен; никогда не продолжаем пакет
-                unknown = True
-                failed.append(f"{pending['item_names'].get(item_id, item_id)}: исход неизвестен ({type(error).__name__})")
-                await asyncio.to_thread(ctx.scope.log, "miniapp_bulk_promotion", "unknown",
-                                        f"item={item_id};{type(error).__name__}")
-                break
-            status = str(result.get("status") or "unknown")
-            if status == "confirmed":
-                succeeded.append(item_id)
-                await asyncio.to_thread(ctx.scope.log, "miniapp_bulk_promotion", "confirmed",
-                                        f"item={item_id};price={validated_prices[item_id]}")
-            else:
-                unknown = True
-                failed.append(f"{pending['item_names'].get(item_id, item_id)}: Playerok не подтвердил списание/продвижение")
-                await asyncio.to_thread(ctx.scope.log, "miniapp_bulk_promotion", "unknown", f"item={item_id}")
-                break
-            if index + 1 < len(pending["item_ids"]):
-                await asyncio.sleep(self.api_pause)
-        remaining = len(pending["item_ids"]) - len(succeeded) - len(failed)
-        status = "confirmed" if len(succeeded) == len(pending["item_ids"]) else "unknown" if unknown else "partial"
-        if status == "confirmed":
-            message = f"Продвижение подтверждено для {len(succeeded)} карточек. Списано {sum(validated_prices[item_id] for item_id in succeeded)} ₽."
-        else:
-            message = (f"Продвижение завершено частично: {len(succeeded)} из {len(pending['item_ids'])}. "
-                       f"Следующие карточки не тронуты: {remaining}. "
-                       + ("По последней операции исход неизвестен — проверьте Playerok и кошелёк до любых повторов." if unknown
-                          else "Пакет остановлен после ошибки; проверьте результат перед новым запуском."))
-        return {"status": status, "message": message, "succeeded": len(succeeded),
-                "failed": failed, "remaining": remaining}
     async def miniapp_bulk_preview(self, telegram_id: int, item_ids: list[str], field: str, value: str) -> dict:
         if not isinstance(item_ids, list) or not 1 <= len(item_ids) <= 50 \
                 or any(not isinstance(item_id, str) for item_id in item_ids):

@@ -22,7 +22,7 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 
-from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, require_standard_item
+from core.listing_safety import PROMOTION_NOTICE, QUANTITY_ITEM_NOTICE, is_quantity_item, require_standard_item
 from core.connections import (ClientAuthError, ClientError, ClientForbidden, ClientNotSent, ClientRateLimited,
                               ClientItemNotFound, ClientItemNotOwned, ClientTransientError, ClientValidationError)
 
@@ -2838,65 +2838,17 @@ class PlayerokClient:
             })
         return {"item_id": item_id, "item_name": item.get("name"), "item_price": str(price),
                 "options": rows,
-                "purchase_available": callable(getattr(getattr(self._account, "items", None), "promote", None)),
-                "note": "Цены получены из Playerok. Покупка доступна после отдельного подтверждения."}
+                "purchase_available": False, "note": PROMOTION_NOTICE}
 
     async def purchase_promotion(self, item_id: str, priority_status_id: str) -> dict[str, Any]:
-        """Покупает один статус продвижения по свежей цене; мутация без автоматического повтора."""
+        """An item status cannot prove the debit or enforce an agreed price."""
         item_id = str(item_id or "").strip()
         priority_status_id = str(priority_status_id or "").strip()
         if (not item_id or len(item_id) > 128 or any(ch.isspace() for ch in item_id)
                 or not priority_status_id or len(priority_status_id) > 128
                 or any(ch.isspace() for ch in priority_status_id)):
             raise ClientValidationError("Некорректная карточка или тариф продвижения.")
-        item = await self.get_item(item_id)
-        if str(item.get("status") or "").upper() != "APPROVED":
-            raise ClientValidationError("Продвигать можно только опубликованную карточку.")
-        options = await self.get_promotion_options(item_id)
-        option = next((row for row in options.get("options", []) if row.get("id") == priority_status_id), None)
-        if option is None:
-            raise ClientValidationError("Выбранный тариф больше недоступен. Обновите список вариантов.")
-        try:
-            amount = Decimal(str(option.get("price") or "0"))
-            if amount <= 0 or option.get("is_free"):
-                raise ClientValidationError("Бесплатный статус не требует покупки из кошелька.")
-            balance_before = await self.get_balance()
-            available_before = Decimal(str(balance_before.get("available") or "0"))
-            if available_before < amount:
-                raise ClientValidationError("Недостаточно доступного баланса для продвижения.")
-        except (InvalidOperation, ValueError) as error:
-            if isinstance(error, ClientValidationError):
-                raise
-            raise ClientTransientError("Не удалось проверить цену или доступный баланс.") from None
-        method = getattr(getattr(self._account, "items", None), "promote", None)
-        if not callable(method):
-            raise ClientValidationError("SDK не поддерживает покупку статуса продвижения.")
-        try:
-            mutation = await self._api_call(method, item_id, priority_statuses=[priority_status_id],
-                                            transaction_provider_id="LOCAL", retry_on_rate_limit=False)
-        except (ClientNotSent, ClientValidationError):
-            raise
-        except Exception as error:  # noqa: BLE001 — списание могло состояться, повторять нельзя
-            return {"status": "unknown", "item_id": item_id, "priority_status_id": priority_status_id,
-                    "price": str(amount), "error_code": type(error).__name__}
-        try:
-            fresh = await self.get_item(item_id)
-            actual_priority = str(fresh.get("priority") or "").upper()
-            expected_priority = str(option.get("type") or "").upper()
-            if expected_priority and actual_priority == expected_priority:
-                return {"status": "confirmed", "item_id": item_id, "item_name": fresh.get("name"),
-                        "priority_status_id": priority_status_id, "priority": actual_priority, "price": str(amount)}
-            mutation_item = _item_dict(mutation) or {}
-            mutation_priority = str(mutation_item.get("priority") or "").upper()
-            if expected_priority and mutation_priority == expected_priority:
-                return {"status": "confirmed", "item_id": item_id, "item_name": fresh.get("name"),
-                        "priority_status_id": priority_status_id, "priority": mutation_priority, "price": str(amount)}
-            return {"status": "unknown", "item_id": item_id, "item_name": fresh.get("name"),
-                    "priority_status_id": priority_status_id, "price": str(amount),
-                    "actual_priority": actual_priority or None}
-        except Exception as error:  # noqa: BLE001 — мутация уже прошла, подтверждение чтением не удалось
-            return {"status": "unknown", "item_id": item_id, "priority_status_id": priority_status_id,
-                    "price": str(amount), "error_code": type(error).__name__}
+        raise ClientValidationError(PROMOTION_NOTICE)
 
     async def send_message_with_image(self, chat_id: str, image_bytes: bytes, text: str | None = None) -> None:
         """Отправляет изображение через chats.send без повторов."""
