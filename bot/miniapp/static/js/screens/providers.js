@@ -3,6 +3,7 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { PROVIDER_DEFAULT_USD_RUB, api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=191";
+import { bindPartners, partnerControls } from "./partner_controls.js?v=201";
 
 export async function loadYuPayCatalog(forceRefresh = false) {
   const box = document.getElementById("yupay-catalog-box"); if (!box) return;
@@ -376,58 +377,6 @@ export async function loadSupplierComparison(silent = false) {
   }
 }
 
-function partnerControls(data) {
-  const hints = { ogpixelpay: "Read-only ключ", shop2topup: "KEY_ID.KEY_SECRET", gamesdrop: "Shop Token",
-    bulkepin: "API Key", gtd: "GTD API Key", steamru: "X-Reseller-Key",
-    topix: "API Key", digiflazz: "Username", reloadly: "Client ID" };
-  const second = { steamru: "API Secret", topix: "Origin · https://example.org",
-    digiflazz: "API Key", reloadly: "Client Secret" };
-  const rows = Object.entries(data.partners || {}).map(([key, name]) => {
-    const connected = data.stats[name]?.connected;
-    const controls = connected
-      ? '<button class="btn" data-action="refresh">Обновить цены</button><button class="btn btn-quiet" data-action="disconnect">Отключить</button>'
-      : `<input class="field" type="password" autocomplete="off" maxlength="512" placeholder="${esc(hints[key])}">${second[key]
-          ? `<input class="field" data-secret type="${key === "topix" ? "url" : "password"}" autocomplete="off" maxlength="512" placeholder="${esc(second[key])}">` : ""}<button class="btn" data-action="connect">Сохранить ключ</button>`;
-    return `<div class="toolbar" data-partner="${esc(key)}"><strong>${esc(name)}</strong>${controls}<span role="status"></span></div>`;
-  });
-  return `<details class="comparison-diagnostics"><summary>Каталоги партнёров · только чтение</summary>
-    <p class="muted">Ключ сохраняется для текущего магазина без проверки. Ручное обновление заменяет снимок выбранной игрой. Интервал для Digiflazz — 15 минут, для остальных — минута. Для Topix нужны зарегистрированный Origin и разрешённый IP сервера. Кроме OGPixelPay, каждый каталог показывает до 10 позиций. GTD, Digiflazz и Reloadly показаны в исходной валюте.</p>
-    ${rows.join("")}</details>`;
-}
-
-function bindPartners(box, data) {
-  box.querySelectorAll("[data-partner]").forEach(row => {
-    row.addEventListener("click", async event => {
-      const action = event.target.dataset.action;
-      if (!action || row.dataset.busy) return;
-      const status = row.querySelector("[role=status]");
-      const input = row.querySelector("input");
-      const body = { action, provider: row.dataset.partner, game: data.game, shop: data.shop };
-      if (input) {
-        body.token = input.value.trim();
-        input.value = "";
-        const secret = row.querySelector("[data-secret]");
-        if (secret) {
-          body.api_secret = secret.value.trim();
-          secret.value = "";
-        }
-      }
-      row.dataset.busy = "1";
-      status.textContent = "Подождите…";
-      try {
-        await api("/api/plugins/comparison/catalog", { method: "POST", body });
-        await loadSupplierComparison(true);
-        const panel = box.querySelector("[data-partner]")?.closest("details");
-        if (panel) panel.open = true;
-      } catch (error) {
-        status.textContent = error.message;
-      } finally {
-        delete row.dataset.busy;
-      }
-    });
-  });
-}
-
 let comparisonExpiryTimer;
 
 export function renderSupplierComparison() {
@@ -677,7 +626,7 @@ export function renderSupplierComparison() {
         ? `В сохранённых каталогах распознаны: ${pubgUnits.map(esc).join(", ")}. UC и WOW Coins разделяются как разные товары.`
         : `В сохранённых каталогах PUBG сейчас распознаны только: ${pubgUnits.map(esc).join(", ")}. UC не найдено. Это не означает, что UC = WOW Coins: проверь обновление категорий/каталогов поставщиков. Несопоставленные и неясные позиции показаны в диагностике.`}</div>` : "";
   box.innerHTML = `${partnerControls(data)}${summary}${conclusion}${pubgCatalogWarning}${currencyBlocked ? `<div class="error-panel">${number(currencyBlocked)} цен исключено: не удалось определить валюту или курс USD → RUB.</div>` : ""}${notEnoughAvailable ? `<div class="muted">${number(notEnoughAvailable)} групп не сравниваются по нижней цене: менее двух поставщиков имеют товар в наличии или с неизвестным остатком.</div>` : ""}<div class="section-head"><div class="section-title">Сопоставленные товары</div><div class="section-note">Показываем по ${pageSize} SKU на странице</div></div>${list}${pager}${unmatchedSections}${diagnostics}<div class="muted comparison-footnote">Курс и расходы применяются локально. Совпадение по названию и номиналу само по себе не считается сравнением: для ценовой пары обязательны одинаковые подтверждённые регион и способ выдачи; если поставщик указывает Auto/Fast, режим тоже должен совпадать. Для неполных данных показываются отдельные цены без победителя и расчёта экономии. Каталоги читаются из пользовательского SQLite-кэша; покупки не выполняются.</div>`;
-  bindPartners(box, data);
+  bindPartners(box, data, loadSupplierComparison);
   clearTimeout(comparisonExpiryTimer);
   if (Number.isFinite(nextExpiry)) {
     comparisonExpiryTimer = setTimeout(() => {
