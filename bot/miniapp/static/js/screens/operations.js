@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, esc, initData, metric, money, number, pageHeader, pollJob, runAppAction, state, timestamp, toast, view } from "../core.js?v=191";
+import { api, beginRead, date, esc, initData, metric, money, number, pageHeader, pollJob, runAppAction, state, timestamp, toast, view } from "../core.js?v=202";
 import { readWorkflowDraft, mountWorkflowPreview } from "../workflow-preview.js?v=191";
 
 export function renderOperations() {

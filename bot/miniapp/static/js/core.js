@@ -10,13 +10,11 @@ export const view = document.getElementById("view");
 
 export const toastEl = document.getElementById("toast");
 
-export const PROVIDER_DEFAULT_USD_RUB = 82.7937;
-
 export function readProviderComparePrefs() {
-  const defaults = { rate: PROVIDER_DEFAULT_USD_RUB, fees: { resell: 0, fox: 0, yupay: 0, g2bulk: 0 }, fixed: { resell: 0, fox: 0, yupay: 0, g2bulk: 0 } };
+  const defaults = { fees: { resell: 0, fox: 0, yupay: 0, g2bulk: 0 }, fixed: { resell: 0, fox: 0, yupay: 0, g2bulk: 0 } };
   try {
     const stored = JSON.parse(window.localStorage.getItem("pa.providerComparePrefs") || "{}");
-    return { rate: Number(stored.rate) > 0 ? Number(stored.rate) : defaults.rate,
+    return {
       g2bulkCurrency: ["USD", "RUB"].includes(String(stored.g2bulkCurrency || "").toUpperCase()) ? String(stored.g2bulkCurrency).toUpperCase() : "",
       fees: { ...defaults.fees, ...(stored.fees || {}) }, fixed: { ...defaults.fixed, ...(stored.fixed || {}) } };
   } catch (_) { return defaults; }

@@ -16,6 +16,7 @@ from decimal import Decimal, InvalidOperation
 from core.connections import ConnectionNotFound
 from core.permissions import Feature, UserContext
 from modules.partner_catalogs import manage_catalog
+from modules.supplier_item import comparison_item, item_scope
 from modules.provider_comparison import compare_cached_provider_catalogs
 
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
@@ -147,8 +148,14 @@ class PluginOpsMixin:
     def miniapp_plugin_provider_comparison(self, telegram_id: int, game: str,
                                            g2bulk_currency: str | None = None) -> dict:
         """Compare cached catalogues using the authenticated user's scope."""
-        return compare_cached_provider_catalogs(self._plugin_ctx(telegram_id), game,
-                                                g2bulk_currency_override=g2bulk_currency)
+        ctx = self._plugin_ctx(telegram_id)
+        result = compare_cached_provider_catalogs(ctx, game, g2bulk_currency_override=g2bulk_currency)
+        result["item_scope"] = item_scope(ctx) if ctx.team_role is None else None
+        return result
+
+    async def miniapp_supplier_item(self, telegram_id: int, body: dict) -> dict:
+        return await comparison_item(self, telegram_id, body)
+
     async def miniapp_plugin_kosell_mappings(self, telegram_id: int) -> dict:
         ctx = self._plugin_ctx(telegram_id)
         self.perms.authorize(telegram_id, Feature.AUTO_DELIVERY)

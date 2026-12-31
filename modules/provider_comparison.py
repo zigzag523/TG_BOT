@@ -5,6 +5,8 @@ It never accesses provider credentials and never creates supplier orders.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
@@ -316,7 +318,8 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
                category_text: str = "", currency_assumed: bool = False,
                sku_kind: Any = None, raw_delivery_value: Any = None,
                delivery_evidence: str = "", stock_override: tuple[bool, bool, str] | None = None,
-               category_slug: str | None = None, cache_loaded_at: Any = None) -> None:
+               category_slug: str | None = None, cache_loaded_at: Any = None,
+               catalog_id=None, catalog_family=None) -> None:
     game = normalize_game(game_value)
     if game is None:
         diagnostic["other_game"] += 1
@@ -369,6 +372,7 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
         "cache_loaded_at": str(cache_loaded_at or "")[:64],
         "updated_at": _first_text(price_row, "updated_at", "updatedAt", "last_updated")[:64],
         "source_id": str(source_id or "")[:120],
+        "catalog_id": catalog_id, "catalog_family": catalog_family,
     })
     diagnostic["candidates"] += 1
 
@@ -690,6 +694,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                            delivery_value=category.get("fulfillment_type"), delivery_context=category_context,
                            variant_text=category.get("variant") or category_context,
                            extra_context=category_context, source_id=offer.get("offer_id"),
+                           catalog_id=category_id, catalog_family=family,
                            category_text=category.get("name") or category.get("category_id"),
                            cache_loaded_at=(offer_entry.get("loaded_at") if isinstance(offer_entry, dict) else None)
                            or cached.get("last_success_at"))
@@ -786,7 +791,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                        region_text=region_context, delivery_value=product.get("deliveryType") or product.get("delivery_type"),
                        delivery_context=context, variant_text=context, extra_context=context,
                        source_id=product.get("id") or product.get("slug"),
-                       category_text=category_path,
+                       category_text=category_path, catalog_id=category_id,
                        cache_loaded_at=product_entry.get("loaded_at") or cached.get("last_success_at"))
     # Compatibility with the legacy flat FoxReload catalogue cached by earlier releases.
     legacy_products = payload.get("products")
@@ -1011,6 +1016,17 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
 
     selected_candidates = [row for row in candidates if row["game"] == selected_game]
     groups, single_source_groups, incompatible_pairs = _build_pairs(selected_candidates)
+    # Stable across price updates. A changed SKU, region, delivery or currency needs fresh consent.
+    for group in groups:
+        for offer in group["offers"]:
+            if (not offer.get("source_id") or not offer.get("region") or not offer.get("delivery")
+                    or offer.get("currency_assumed") or not group["identity_confirmed"]
+                    or (offer["provider"] in ("FoxReload", "ReSellCodes") and not offer.get("catalog_id"))):
+                continue
+            fields = ("provider", "catalog_id", "catalog_family", "category", "category_slug", "source_id",
+                      "game", "product_key", "region", "delivery", "variant", "platform", "currency", "title")
+            identity = json.dumps([offer.get(key) for key in fields], ensure_ascii=False)
+            offer["link_ref"] = "v1-" + hashlib.sha256(identity.encode()).hexdigest()
     paired_sources = {(offer["provider"], offer["source_id"]) for group in groups for offer in group["offers"]}
     unmatched: dict[str, list[dict[str, str]]] = {}
     for provider in provider_cache_keys:

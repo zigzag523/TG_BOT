@@ -1,0 +1,116 @@
+"""Read-only seller item verification and one-catalog refresh for price comparison."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from datetime import datetime, timezone
+
+from core.identifiers import is_uuid
+from core.listing_safety import is_quantity_item
+from core.permissions import AccessDenied, Feature
+from modules.partner_catalogs import PROVIDERS, manage_catalog
+from modules.profit import commission_rate
+from modules.provider_comparison import SUPPORTED_GAMES, compare_cached_provider_catalogs
+
+
+def _digest(*parts):
+    return "v1-" + hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+
+
+def item_scope(ctx):
+    shop = ctx.scope.get_connection(ctx.scope.connection_id) if ctx.scope.connection_id else None
+    if (not shop or ctx.scope.user_id != ctx.user_id or shop.user_id != ctx.user_id or shop.status != "active"
+            or not shop.playerok_account_id or not shop.credentials_ref):
+        return None
+    return _digest(ctx.user_id, ctx.telegram_id, shop.id, shop.playerok_account_id)
+
+
+def _binding(service, actor, expected):
+    ctx = service._plugin_ctx(actor)
+    if not isinstance(expected, str) or not expected or item_scope(ctx) != expected or ctx.team_role is not None:
+        raise AccessDenied("comparison_shop", "Выберите свой проверенный магазин.")
+    for feature in (Feature.ITEMS_LIST, Feature.PROFIT):
+        other = service.perms.authorize(actor, feature, audit=False)
+        if other.team_role is not None or item_scope(other) != expected:
+            raise AccessDenied("comparison_access", "Проверьте доступ к товарам и прибыли.")
+    settings = ctx.scope.get_settings()
+    selected = settings.get("active_connection_id")
+    if ((selected is not None and (type(selected) is not int or selected != ctx.scope.connection_id))
+            or (selected is None and len(ctx.scope.list_connections()) != 1)):
+        raise AccessDenied("comparison_shop", "Выберите активный магазин.")
+    if settings.get("stats_visible", True) is False:
+        raise AccessDenied("comparison_stats", "Статистика скрыта.")
+    return ctx, ctx.scope.get_connection(ctx.scope.connection_id), settings
+
+
+async def _refresh(manager, ctx, game, ref):
+    # Resolve the immutable ID again. Never accept a URL, category or provider from the client.
+    result = compare_cached_provider_catalogs(ctx, game)
+    matches = [offer for group in result["groups"] for offer in group["offers"]
+               if offer.get("link_ref") == ref]
+    if len(matches) != 1:
+        raise ValueError("Предложение изменилось. Обновите сравнение.")
+    offer, = matches
+    name = offer["provider"]
+    stats = result["stats"][name]
+    if not (stats["connected"] or stats["available"]):
+        raise ValueError("Поставщик отключён.")
+    category = offer.get("catalog_id")
+    if name == "ReSellCodes":
+        data = await manager.resellcodes_category_offers(ctx, category, family=offer["catalog_family"],
+                                                        force_refresh=True)
+    elif name == "FoxReload":
+        data = await manager.foxreload_category_products(ctx, category, force_refresh=True)
+    elif name == "YuPay":
+        data = await manager.yupay_catalog(ctx, force_refresh=True)
+    elif name == "G2Bulk":
+        data = await manager.g2bulk_catalog(ctx, force_refresh=True)
+    else:
+        key = next((key for key, title in PROVIDERS.items() if title == name), None)
+        data = await manage_catalog(ctx, manager.secrets, key, game, "refresh")
+    if data.get("stale"):
+        raise ValueError("Поставщик не обновил цену. Проверьте каталог.")
+    return bool(data.get("refresh_limited"))
+
+
+async def comparison_item(service, actor, body):
+    if (not isinstance(body, dict) or set(body) - {"scope", "game", "item_id", "refresh"}
+            or body.get("game") not in SUPPORTED_GAMES or not is_uuid(body.get("item_id"))):
+        raise ValueError("Выберите карточку из своего каталога.")
+    expected, item_id = body.get("scope"), body["item_id"]
+    ctx, shop, _ = _binding(service, actor, expected)
+    api_ctx, connection_id, client = await service._api(actor, Feature.ITEMS_LIST)
+    if connection_id != shop.id or item_scope(api_ctx) != expected:
+        raise ValueError("Магазин изменился.")
+    # get_item verifies ownership against the authenticated Playerok client.
+    item = await client.get_item(item_id)
+    if (client.verified_account_id() != shop.playerok_account_id or item.get("id") != item_id
+            or is_quantity_item(item) or not item.get("name")):
+        raise ValueError("Не удалось подтвердить обычную карточку магазина.")
+    observed = datetime.now(timezone.utc).isoformat()
+    limited = False
+    ctx, current, settings = _binding(service, actor, expected)
+    if current.credentials_ref != shop.credentials_ref:
+        raise ValueError("Подключение изменилось.")
+    if "refresh" in body:
+        ref = body["refresh"]
+        if not isinstance(ref, str) or not ref.startswith("v1-") or len(ref) != 67:
+            raise ValueError("Неизвестная привязка.")
+        limited = await _refresh(service.plugin_manager, ctx, body["game"], ref)
+        _, current, settings = _binding(service, actor, expected)
+        if current.credentials_ref != shop.credentials_ref:
+            raise ValueError("Подключение изменилось.")
+    try:
+        price = None if isinstance(item["price"], bool) else float(item["price"])
+    except (TypeError, ValueError, KeyError, OverflowError):
+        price = None
+    withdrawal = settings.get("withdraw_fee_percent")
+    return {
+        "scope": expected, "item_id": item_id, "title": item["name"][:180], "status": item.get("status"),
+        "version": _digest(expected, item_id, item["name"], item.get("description")),
+        "price": price if price and math.isfinite(price) and price > 0 else None,
+        "commission": commission_rate(settings, item_id),
+        "withdrawal": withdrawal if type(withdrawal) in (int, float) and 0 <= withdrawal < 100 else None,
+        "observed": observed, "limited": limited,
+    }
