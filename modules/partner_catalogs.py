@@ -103,9 +103,25 @@ async def _gamesdrop(client, game):
         if type(identifier) is not int or identifier <= 0 or identifier == 999:
             continue
         quote = await _read(client, base + "/find-one", {"offerId": identifier, "quantity": 1})
-        if (quote.get("offerGroupId") != identifier or quote.get("offerId", identifier) != identifier
-                or quote.get("quantity", 1) != 1 or quote.get("currency") != item.get("currency")):
-            raise ValueError("quote_mismatch")
+        # A group ID alone does not establish the sellable denomination.
+        # Never label a different selected offer with the catalogue variant's name.
+        if (type(quote.get("offerGroupId")) is not int or quote["offerGroupId"] != identifier
+                or type(quote.get("offerId")) is not int or quote["offerId"] != identifier
+                or not isinstance(item.get("offerGroupName"), str)
+                or not item["offerGroupName"].strip()
+                or quote.get("offerName") != item["offerGroupName"]
+                or quote.get("productName") != item.get("productName")
+                or quote.get("currency") != item.get("currency")):
+            continue
+        # The documented response describes quantity and prices of a single offer.
+        # Missing fields or inconsistent amounts cannot establish an exact price.
+        price_fields = [quote.get(field) for field in ("price", "unitPrice", "totalPrice")]
+        exact_amount = (type(quote.get("quantity")) is int and quote["quantity"] == 1
+                        and all(type(value) in (int, Decimal)
+                                and (not isinstance(value, Decimal) or value.is_finite())
+                                and value > 0
+                                for value in price_fields)
+                        and price_fields[0] == price_fields[1] == price_fields[2])
         delivery = None
         if quote.get("isReturnDataForCustomer") is True and quote.get("isRequiredGameUserId") is False:
             delivery = "redeem_code"
@@ -114,6 +130,8 @@ async def _gamesdrop(client, game):
         region = quote.get("regionCode")
         consistent = all(quote.get(field) == item.get(field) for field in
                          ("regionCode", "platformCode", "productName", "isRequiredGameUserId"))
+        # Server-specific top-ups are not interchangeable with server-free ones.
+        server_free = all(row.get("isRequiredGameServerId") is False for row in (item, quote))
         restricted = any(row.get("excludedCountryCodes") or row.get("countryCompatibility") not in (None, "allowed")
                          or row.get("regionalLimitations") not in (None, "", "REGION FREE")
                          for row in (item, quote))
@@ -121,7 +139,8 @@ async def _gamesdrop(client, game):
                          quote.get("currency"), quote.get("canFulfillQuantity"),
                          "GLOBAL" if region == "GLB" else region, quote.get("platformCode"), delivery,
                          observed=quote.get("quoteCheckedAt"), expires=quote.get("quoteExpiresAt"),
-                         preview=not consistent or restricted or item.get("inStock") is not True
+                         preview=not exact_amount or not consistent or not server_free
+                         or restricted or item.get("inStock") is not True
                          or quote.get("isPriceFresh") is not True or not quote.get("quoteExpiresAt")
                          or quote.get("isSettlementCompatible") is not True))
     return rows

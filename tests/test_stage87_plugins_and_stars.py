@@ -316,7 +316,8 @@ class TestPluginManagerStage87(Base):
     def test_unknown_rent_retries_with_same_provider_idempotency_key(self):
         class Fake:
             calls = 0
-            async def rent(self, product_id, hours, currency, operation_key):
+            async def rent(self, product_id, hours, currency, operation_key, *, max_price):
+                assert max_price == "100"
                 self.calls += 1
                 if self.calls == 1:
                     raise PluginError("network_unknown")
@@ -326,9 +327,9 @@ class TestPluginManagerStage87(Base):
         self.plugins._kosell = lambda ctx, **kwargs: fake
         key = "22222222-2222-4222-8222-222222222222"
         with self.assertRaises(PluginError):
-            asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", key))
+            asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", key, max_price="100"))
         with self.assertRaises(PluginError) as unresolved:
-            asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "44444444-4444-4444-8444-444444444444"))
+            asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "44444444-4444-4444-8444-444444444444", max_price="100"))
         self.assertEqual(unresolved.exception.code, "unresolved_same_rent")
         result = asyncio.run(self.plugins.kosell_retry_operation(self.ctx, key))
         self.assertEqual(fake.calls, 2)
