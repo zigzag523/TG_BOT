@@ -128,3 +128,35 @@ class ScopedAutoConfirmSettingsTests(Base):
         reply = asyncio.run(service.auto_confirm_toggle(A, True))
         self.assertTrue(reply.text.startswith("✅"))
         self.assertIs(self.s2.get_settings()["auto_confirm_enabled"], True)
+
+    def test_inactive_connection_with_stale_account_id_cannot_enable_or_read(self):
+        self.s1.update_settings({"auto_confirm_enabled": True})
+        self.s2.update_settings({"auto_confirm_enabled": False})
+        before = self._raw()
+        for status in ("pending", "auth_failed", "error", "disabled"):
+            with self.subTest(status=status):
+                self.assertTrue(self.unbound.set_connection_status(self.one, status))
+                # set_connection_status preserves the previous account ID.
+                self.assertEqual(self.unbound.get_connection(self.one).playerok_account_id, "settings-one")
+                self._assert_off(self.s1)
+                self._assert_off(self.s2)
+                self._assert_off(self.s_other)
+                for value in (True, False, None):
+                    with self.assertRaisesRegex(ValueError, "Выберите подключённый аккаунт"):
+                        self.s1.update_settings({"auto_confirm_enabled": value})
+                self.assertEqual(self._raw(), before)
+                # A verified recovery of the same shop restores only its own
+                # previous opt-in; there is no new enable or shop reassignment.
+                self.assertTrue(self.unbound.set_connection_status(self.one, "active", "settings-one"))
+                self.assertIs(self.s1.get_settings()["auto_confirm_enabled"], True)
+                self.assertIs(self.s2.get_settings()["auto_confirm_enabled"], False)
+                self._assert_off(self.s_other)
+                self.assertEqual(self._raw(), before)
+
+    def test_pending_with_stale_id_cannot_be_newly_opted_in(self):
+        self.assertTrue(self.unbound.set_connection_status(self.two, "pending"))
+        with self.assertRaisesRegex(ValueError, "Выберите подключённый аккаунт"):
+            self.s2.update_settings({"auto_confirm_enabled": True})
+        self.assertTrue(self.unbound.set_connection_status(self.two, "active", "settings-two"))
+        self._assert_off(self.s2)
+        self._assert_off(self.s1)

@@ -36,12 +36,12 @@ class ScopeSettingsMixin:
         return self._repo.claim_trial(self.user_id, account_id, days)
 
     def _has_explicit_store(self, c: sqlite3.Connection) -> bool:
-        """Require an exact owned, verified, non-disabled connection; no fallback."""
+        """Require an exact owned, verified, active connection; no fallback."""
         if self.connection_id is None:
             return False
         return c.execute(
             "SELECT 1 FROM playerok_connections WHERE user_id=? AND id=? "
-            "AND connection_status<>'disabled' AND playerok_account_id IS NOT NULL "
+            "AND connection_status='active' AND playerok_account_id IS NOT NULL "
             "AND playerok_account_id<>''",
             (self.user_id, self.connection_id),
         ).fetchone() is not None
