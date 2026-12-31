@@ -791,6 +791,20 @@ def create_app(config: Config, service) -> web.Application:
             result = await service.miniapp_catalog_saved_views(current.telegram_id, connection_id)
         return web.json_response(result)
 
+    async def cached_items(request: web.Request) -> web.Response:
+        current = identity(request)
+        if set(request.query) != {"q", "connection_id"} or len(request.query) != 2:
+            raise ValueError("invalid_catalog_query")
+        try:
+            connection_id = int(request.query["connection_id"])
+        except ValueError:
+            raise ValueError("invalid_catalog_query") from None
+        query = request.query["q"]
+        if connection_id <= 0 or len(query) > 128 or len(" ".join(query.split())) < 2:
+            raise ValueError("invalid_catalog_query")
+        return web.json_response(await service.miniapp_cached_items(
+            current.telegram_id, query=query, connection_id=connection_id))
+
     async def item_organization(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(await service.miniapp_item_organization(current.telegram_id))
@@ -2442,6 +2456,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/items", items)
     app.router.add_get("/api/items/saved-views", catalog_saved_views)
     app.router.add_post("/api/items/saved-views", catalog_saved_views)
+
+    app.router.add_get("/api/items/cached-search", cached_items)
     app.router.add_get("/api/items/organization", item_organization)
     app.router.add_patch("/api/items/{item_id}/organization", item_organization_save)
     for action in ("preview", "confirm"):
