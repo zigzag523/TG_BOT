@@ -667,7 +667,7 @@ test("GamesDrop KZT and EUR use distinct explicit rates, never USD parity", asyn
 
 
 test("supplier tabs switch panels without re-rendering or refreshing stored credentials", async () => {
-  const { selectSupplierTab } = await import("../../bot/miniapp/static/js/screens/plugins.js?v=223");
+  const { selectSupplierTab } = await import("../../bot/miniapp/static/js/screens/plugins.js?v=224");
   const partnerHost=byId("supplier-partner-controls");
   partnerHost.innerHTML="provider form draft";
   const compare=byId("provider-comparison-panel"), manage=byId("supplier-management");
@@ -679,4 +679,36 @@ test("supplier tabs switch panels without re-rendering or refreshing stored cred
   assert.equal(compare.hidden,true);
   assert.equal(manage.hidden,false);
   assert.equal(partnerHost.innerHTML,"provider form draft");
+});
+
+
+test("supplier background refresh only runs in comparison, leaves cached results and game selector usable", async () => {
+  const { bindPriceRefresh } = await import("../../bot/miniapp/static/js/screens/refresh_prices.js?v=207");
+  const button = byId("provider-refresh-prices"), select=byId("provider-compare-game"), panel=byId("provider-comparison-panel");
+  const resultBox=byId("provider-comparison-result");
+  const previous=core.state.providerComparisonData;
+  const oldFetch=globalThis.fetch;
+  try {
+    button.disabled=false;select.value="Roblox";select.disabled=false;panel.hidden=true;
+    core.state.providerComparisonData={game:"Roblox",shop:"auto-test-shop",item_scope:"verified"};
+    resultBox.innerHTML="cached prices";
+    let requests=[], finish;
+    globalThis.fetch=async (_path, options)=>{requests.push(JSON.parse(options.body));await new Promise(r=>{finish=r;});return {ok:true,json:async()=>({game:"Roblox",shop:"auto-test-shop",results:[{provider:"FoxReload",status:"updated",checked_at:new Date().toISOString()}]})};};
+    let reloads=[];
+    const refresh=bindPriceRefresh(async silent=>{reloads.push(silent);});
+    await refresh();
+    assert.equal(requests.length,0);
+    panel.hidden=false;
+    const active=refresh();
+    await new Promise(r=>setImmediate(r));
+    assert.equal(requests.length,1);
+    assert.equal(select.disabled,false);
+    assert.equal(resultBox.innerHTML,"cached prices");
+    assert.equal(requests[0].game,"Roblox");
+    finish();
+    await active;
+    assert.deepEqual(reloads,[true]);
+    await refresh();
+    assert.equal(requests.length,1);
+  } finally {core.state.providerComparisonData=previous;globalThis.fetch=oldFetch;}
 });

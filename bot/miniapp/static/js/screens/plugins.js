@@ -5,7 +5,7 @@
 import { api, beginRead, esc, makeRequestId, number, pageHeader, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=202";
 import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=223";
 
-import { bindPriceRefresh } from "./refresh_prices.js?v=206";
+import { bindPriceRefresh } from "./refresh_prices.js?v=207";
 import { partnerFees } from "./supplier_cost.js?v=221";
 
 function kosellMaxPrice(value) {
@@ -49,8 +49,9 @@ export async function renderPlugins() {
     <details class="panel section-spaced provider-panel" id="provider-g2bulk"><summary>G2Bulk · публичный каталог</summary><div class="provider-panel-body"><p class="muted">Два независимых каталога: прямые пополнения по играм и ваучеры/коды. У ваучеров API передаёт цену и остаток; у игровых номиналов часть полей (валюта, регион, остаток) в схеме не заявлена. Неизвестные поля не подменяются догадками.</p><div id="g2bulk-workspace"><div class="loader"></div></div></div></details>
     <details id="kosell-panel" class="panel section-spaced"><summary class="section-title">KOSell Rentals и Offline · открыть</summary><div class="muted">Внешний поставщик. Запрашивается только по вашему нажатию; каталоги не загружаются при открытии Mini App.</div><section class="panel section-spaced"><div class="section-title">KOSell Rentals</div><p class="muted">Аренда игровых аккаунтов, продление, получение доступа и Steam Guard. Платные действия выполняются только после отдельного подтверждения.</p><div id="kosell-workspace"><div class="muted">Нажмите заголовок KOSell выше, чтобы загрузить инструменты.</div></div></section><section class="panel section-spaced"><div class="section-title">KOSell Offline</div><p class="muted">Каталог офлайн-аккаунтов, подписка реселлера, библиотека и автоматическая выдача после подтверждённой оплаты Playerok.</p><div id="kosell-offline-workspace"><div class="muted">Загрузка отложена до открытия раздела KOSell.</div></div></section></details></div>`;
   const list = document.getElementById("plugin-list"); const workspace = document.getElementById("kosell-workspace");
+  let autoRefreshComparison = () => {};
   document.getElementById("supplier-tab-connections")?.addEventListener("click", () => selectSupplierTab(false));
-  document.getElementById("supplier-tab-compare")?.addEventListener("click", () => selectSupplierTab(true));
+  document.getElementById("supplier-tab-compare")?.addEventListener("click", () => { selectSupplierTab(true); autoRefreshComparison(); });
   document.getElementById("provider-open-connections")?.addEventListener("click", () => selectSupplierTab(false));
   if (!list || !workspace) return;
   const current = beginRead(list);
@@ -234,7 +235,7 @@ export async function renderPlugins() {
           if (event.currentTarget.open && !state.g2bulkCatalog) loadG2BulkCatalog();
         });
       }
-      bindPriceRefresh(loadSupplierComparison);
+      autoRefreshComparison = bindPriceRefresh(loadSupplierComparison);
       document.getElementById("provider-compare-run")?.addEventListener("click", () => loadSupplierComparison(false));
       const applyComparisonFilter = () => {
         state.providerComparisonSearch = (document.getElementById("provider-comparison-filter")?.value || "").trim().toLocaleLowerCase();
@@ -259,8 +260,12 @@ export async function renderPlugins() {
       compareInputs.forEach((id) => document.getElementById(id)?.addEventListener("input", () => {
         saveProviderComparePrefs(); renderSupplierComparison();
       }));
-      document.getElementById("provider-compare-game")?.addEventListener("change", () => loadSupplierComparison(false));
-      loadSupplierComparison(true);
+      document.getElementById("provider-compare-game")?.addEventListener("change", async () => {
+        await loadSupplierComparison(false);
+        autoRefreshComparison();
+      });
+      await loadSupplierComparison(true);
+      autoRefreshComparison();
     }
   } catch (error) { if (!current()) return; list.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; workspace.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
