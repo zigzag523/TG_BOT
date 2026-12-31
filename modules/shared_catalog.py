@@ -4,6 +4,9 @@ from typing import Protocol
 from core.permissions import Feature, PermissionService
 
 
+NOTICE = "Тестовые цены в условных единицах TEST. Покупка недоступна."
+
+
 class SharedCatalogPort(Protocol):
     def sources(self, *, published_only: bool) -> list[tuple[str, bool, int]]: ...
 
@@ -17,17 +20,17 @@ class SharedCatalog:
 
     def prices(self, telegram_id: int) -> dict:
         self.perms.authorize(telegram_id, Feature.PLUGINS)
-        return {"mock": True, "items": [
+        return {"mock": True, "notice": NOTICE, "items": [
             {"mock": True, "source": source, "product": "demo-60",
-             "price_minor": price, "currency": "RUB"}
+             "price_minor": price, "currency": "TEST"}
             for source, _, price in self.store.sources(published_only=True)
         ]}
 
     def registry(self, telegram_id: int) -> dict:
         self.perms.require_owner(telegram_id)
-        return {"mock": True, "sources": [
+        return {"mock": True, "notice": NOTICE, "sources": [
             {"source": source, "enabled": enabled, "price_minor": price,
-             "product": "demo-60", "currency": "RUB", "mock": True}
+             "product": "demo-60", "currency": "TEST", "mock": True}
             for source, enabled, price in self.store.sources(published_only=False)
         ]}
 

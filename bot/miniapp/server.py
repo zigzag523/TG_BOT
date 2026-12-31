@@ -2734,9 +2734,10 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/finance", finance)
     app.router.add_get("/api/finance/sku", sku_economics)
     app.router.add_get("/api/analytics/accounts", account_analytics)
-    app.router.add_get("/api/shared-catalog/prices", shared_prices)
-    app.router.add_get("/api/shared-catalog/sources", shared_sources)
-    app.router.add_put("/api/shared-catalog/sources/{source}", configure_shared_source)
+    if config.mock_mode:
+        app.router.add_get("/api/shared-catalog/prices", shared_prices)
+        app.router.add_get("/api/shared-catalog/sources", shared_sources)
+        app.router.add_put("/api/shared-catalog/sources/{source}", configure_shared_source)
     app.router.add_get("/api/analytics/portfolio", owner_portfolio)
     app.router.add_get("/api/items/{item_id}/review", card_review)
     app.router.add_get("/api/items/{item_id}/testimonial-stats", item_testimonial_stats)
