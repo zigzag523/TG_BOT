@@ -12,14 +12,12 @@ import heapq
 import itertools
 import re
 import contextlib
-import tempfile
 import time
 import logging
 import math
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import httpx
@@ -1804,74 +1802,14 @@ class PlayerokClient:
             "fields": fields, "photo_urls": photo_urls, "masked": is_masked, "blockers": blockers,
         }
 
+    # Правила продажи: https://playerok.com/terms-of-sale
+    # Новый удалённый черновик также является созданием товара, а не локальным шаблоном.
     async def create_recreated_item(self, snapshot: dict[str, Any]) -> dict[str, Any]:
-        """Создаёт точную копию карточки. Секретные dataFields не сохраняются вне памяти."""
-        require_standard_item(snapshot)
-        if snapshot.get("blockers"):
-            raise ClientNotSent("Карточка не готова к безопасному копированию.")
-        # Encrypted copy drafts can predate quantity support.
-        if snapshot.get("id"):
-            require_standard_item(await self.get_item(str(snapshot["id"])))
-        try:
-            from PlayerokAPI.transport import Upload
-        except ImportError as error:
-            raise ClientNotSent("PlayerokAPI 0.6.1 не содержит документированный тип Upload.") from error
-
-        async def download(client: httpx.AsyncClient, index: int, url: str, folder: Path) -> Path:
-            response = await client.get(url)
-            if response.status_code != 200 or not response.content or len(response.content) > 15 * 1024 * 1024:
-                raise ClientNotSent(f"Не удалось безопасно скачать фото {index}.")
-            content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            extension = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}.get(content_type, ".jpg")
-            path = folder / f"photo{index}{extension}"
-            path.write_bytes(response.content)
-            return path
-
-        def upload(path: Path):
-            try:
-                return Upload.from_path(path)
-            except Exception as error:
-                raise ClientNotSent(
-                    f"Не удалось подготовить фотографию ({type(error).__name__})."
-                ) from None
-
-        try:
-            with tempfile.TemporaryDirectory(prefix="pa_recreate_") as temp_dir:
-                folder = Path(temp_dir)
-                try:   # всё до вызова items.create: при сбое карточка точно не создана
-                    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as http:
-                        paths = await asyncio.gather(
-                            *(download(http, i, url, folder) for i, url in enumerate(snapshot["photo_urls"], 1))
-                        )
-                    uploads = [upload(path) for path in paths]
-                    data_fields = {
-                        str(row["fieldId"]): str(row["value"])
-                        for row in snapshot["fields"]
-                        if isinstance(row, dict) and row.get("fieldId") and row.get("value") is not None
-                    }
-                    item_fields = {"attributes": dict(snapshot["attributes"])}
-                    decimal_price = Decimal(str(snapshot["price"]))
-                    price_value = int(decimal_price) if decimal_price == decimal_price.to_integral_value() else float(decimal_price)
-                except ClientError:
-                    raise
-                except Exception as error:   # noqa: BLE001
-                    raise ClientNotSent(f"Не удалось подготовить карточку к копированию ({type(error).__name__}).") from None
-                created = await self._api_call(
-                    self._account.items.create,
-                    game_category_id=snapshot["category_id"],
-                    obtaining_type_id=snapshot["obtaining_id"],
-                    name=snapshot["name"], description=snapshot["description"], price=price_value,
-                    data_fields=data_fields, fields=item_fields, attachments=uploads,
-                    retry_on_rate_limit=False,
-                )
-        except ClientError:
-            raise
-        except Exception as error:  # noqa: BLE001 — результат создания может быть неоднозначен
-            raise _translate(error) from None
-        result = _item_dict(created)
-        if not result or not result.get("id"):
-            raise ClientTransientError("Playerok не вернул ID новой карточки; проверьте черновики.")
-        return {k: result[k] for k in ("id", "name", "price", "status", "quantity") if k in result}
+        """Запрещённая правилами Playerok запись; не выполняет даже предварительных чтений."""
+        raise ClientValidationError(
+            "Playerok: правила запрещают программное создание новой карточки при копировании. "
+            "Выполните операцию вручную в Playerok."
+        )
 
     async def edit_item(self, item_id: str, changes: dict[str, Any]) -> dict:
         """Изменяет только собственную карточку. Разрешены name, price и description."""
@@ -2405,166 +2343,18 @@ class PlayerokClient:
             raise _translate(error) from None
 
     async def create_item(self, payload: dict[str, Any]) -> dict:
-        """Создаёт черновик через сигнатуру items.create из PlayerokAPI 0.6.1."""
-        required = {"game_category_id", "name", "price", "description"}
-        if not isinstance(payload, dict) or required - payload.keys():
-            raise ClientTransientError("Недостаточно данных для создания товара.")
-
-        require_standard_item(payload)
-
-        def normalize_data_fields(raw_fields: Any) -> dict[str, str]:
-            if raw_fields in (None, []):
-                return {}
-            if isinstance(raw_fields, dict):
-                return {str(key): str(value) for key, value in raw_fields.items() if key and value is not None}
-            if not isinstance(raw_fields, list):
-                raise ClientValidationError("Поля товара должны быть списком или словарём.")
-            result: dict[str, str] = {}
-            for row in raw_fields:
-                if not isinstance(row, dict):
-                    raise ClientValidationError("Некорректное поле товара.")
-                field_type = str(row.get("type") or "ITEM_DATA").strip().upper()
-                if field_type != "ITEM_DATA":
-                    raise ClientValidationError("Нельзя передавать поля покупателя при создании товара.")
-                field_id = str(row.get("id") or row.get("fieldId") or row.get("field_id") or "").strip()
-                value = row.get("value")
-                if not field_id:
-                    raise ClientValidationError("У поля товара отсутствует ID.")
-                if value is not None:
-                    result[field_id] = str(value)
-            return result
-
-        def make_uploads(raw_attachments: Any, upload_type: Any) -> list[Any]:
-            if raw_attachments in (None, ()):
-                return []
-            if not isinstance(raw_attachments, (list, tuple)):
-                raise ClientValidationError("Вложения должны быть списком.")
-            uploads: list[Any] = []
-            for index, attachment in enumerate(raw_attachments, start=1):
-                if isinstance(attachment, upload_type):
-                    uploads.append(attachment)
-                    continue
-                if isinstance(attachment, (str, Path)):
-                    uploads.append(upload_type.from_path(attachment))
-                    continue
-                if isinstance(attachment, (bytes, bytearray, memoryview)):
-                    content = bytes(attachment)
-                    if not content:
-                        raise ClientValidationError("Пустое изображение.")
-                    if content.startswith(b"\x89PNG\r\n\x1a\n"):
-                        filename, content_type = f"photo{index}.png", "image/png"
-                    elif content.startswith(b"RIFF") and content[8:12] == b"WEBP":
-                        filename, content_type = f"photo{index}.webp", "image/webp"
-                    else:
-                        filename, content_type = f"photo{index}.jpg", "image/jpeg"
-                    uploads.append(upload_type(content=content, filename=filename, content_type=content_type))
-                    continue
-                raise ClientValidationError("Неподдерживаемый формат вложения.")
-            return uploads
-
-        try:
-            from PlayerokAPI.transport import Upload
-
-            option_rows = payload.get("options") or []
-            if not isinstance(option_rows, list) or any(not isinstance(row, dict) for row in option_rows):
-                raise ClientValidationError("Опции товара должны быть списком объектов.")
-            data_fields = normalize_data_fields(payload.get("data_fields"))
-            fields = dict(payload.get("fields") or {})
-            if option_rows:
-                attributes = fields.get("attributes")
-                attributes = dict(attributes) if isinstance(attributes, dict) else {}
-                attributes["options"] = option_rows
-                fields["attributes"] = attributes
-            args = {
-                "game_category_id": str(payload["game_category_id"]),
-                "name": str(payload["name"]),
-                "price": int(payload["price"]),
-                "description": str(payload.get("description") or ""),
-                "obtaining_type_id": str(payload.get("obtaining_type_id") or "") or None,
-                "data_fields": data_fields,
-                "keep_in_sale": bool(payload["keep_in_sale"]) if "keep_in_sale" in payload else None,
-                "fields": fields or None,
-                "attachments": make_uploads(payload.get("attachments", []), Upload),
-            }
-            raw = await self._api_call(self._account.items.create, **args, retry_on_rate_limit=False)
-            result = _item_dict(raw)
-            if not result or not result.get("id"):
-                raise ClientTransientError("Playerok не вернул ID созданного товара.")
-            return {k: result[k] for k in ("id", "name", "price", "status", "quantity") if k in result}
-        except ClientError:
-            raise
-        except Exception as error:  # noqa: BLE001
-            raise _translate(error) from None
+        """Запрещённая правилами Playerok запись; не выполняет даже предварительных чтений."""
+        raise ClientValidationError(
+            "Playerok: правила запрещают программное создание новой карточки, включая черновик. "
+            "Выполните операцию вручную в Playerok."
+        )
 
     async def remove_item(self, item_id: str, expected_status: str | None = None) -> bool:
-        """Удаляет свою карточку один раз и подтверждает результат повторными чтениями.
-
-        Мутация никогда не повторяется автоматически: после таймаута проверяем состояние,
-        чтобы не принять задержку Playerok за отказ и не отправить второй delete.
-        """
-        def is_not_found(error: BaseException) -> bool:
-            if isinstance(error, ClientItemNotFound):
-                return True
-            status = getattr(error, "status_code", None) or getattr(
-                getattr(error, "response", None), "status_code", None
-            )
-            detail = str(error).casefold()
-            return (
-                status == 404
-                or "status=404" in detail
-                or "товар не найден" in detail
-                or "itemnotfound" in type(error).__name__.casefold()
-            )
-
-        # Owner-check непосредственно перед необратимой записью. При повторном вызове,
-        # когда оригинал уже исчез, считаем удаление подтверждённым только для guarded-call.
-        try:
-            current = await self.get_item(item_id)
-        except Exception as error:  # noqa: BLE001
-            if expected_status and is_not_found(error):
-                return True
-            raise
-        if expected_status and is_quantity_item(current):
-            return False
-        if expected_status and current.get("status") != str(expected_status).upper():
-            return False
-
-        mutation_error: ClientError | None = None
-        try:
-            await self._api_call(self._account.items.remove, item_id, retry_on_rate_limit=False)
-        except Exception as error:  # noqa: BLE001 — исход мутации может быть неопределённым
-            mutation_error = _translate(error)
-
-        # Явный отказ/ограничение не является неопределённым исходом: не создаём лишнюю
-        # нагрузку чтениями и сразу возвращаем контролируемую ошибку.
-        if isinstance(mutation_error, (ClientAuthError, ClientForbidden, ClientRateLimited,
-                                       ClientNotSent, ClientValidationError)):
-            raise mutation_error
-
-        # Площадка может обновить статус не сразу. Только GET повторяется; DELETE — строго один раз.
-        last_read_error: ClientError | None = None
-        for delay in (0.0, 0.5, 1.0, 1.5):
-            if delay:
-                await asyncio.sleep(delay)
-            try:
-                latest = await self.get_item(item_id)
-            except Exception as error:  # noqa: BLE001
-                if is_not_found(error):
-                    return True
-                last_read_error = error if isinstance(error, ClientError) else _translate(error)
-                if isinstance(last_read_error, (ClientAuthError, ClientRateLimited)):
-                    raise last_read_error
-                continue
-            status = str(latest.get("status") or "").upper()
-            if status in {"DELETED", "REMOVED"}:
-                return True
-
-        if mutation_error is not None:
-            raise mutation_error
-        if last_read_error is not None:
-            raise last_read_error
-        # Удаление не подтверждено — вызывающий код оставляет операцию незавершённой.
-        return False
+        """Запрещённая правилами Playerok запись; не выполняет даже предварительных чтений."""
+        raise ClientValidationError(
+            "Playerok: правила запрещают программное удаление карточки. "
+            "Выполните операцию вручную в Playerok."
+        )
 
     async def mark_deal_sent(self, deal_id: str) -> dict:
         """Фиксирует отправку товара продавцом только для свежей оплаченной исходящей сделки."""
