@@ -214,7 +214,8 @@ class TestStage26Features(Base):
             self.assertEqual(ctx.scope.customer_delivery_stock_available_ids("item-1"), available)
             delivery, _ = self.repo.begin_customer_delivery(ctx.user_id, "deal-1", "item-1", "chat-1",
                                                             "fixture", connection_id=ctx.scope.connection_id)
-            self.repo.finish_customer_delivery(delivery, ctx.user_id, "failed", connection_id=ctx.scope.connection_id)
+            self.repo.finish_customer_delivery(delivery, ctx.user_id, "failed", "interrupted_before_send",
+                                               connection_id=ctx.scope.connection_id)
             before = self.repo.get_customer_delivery(ctx.user_id, "deal-1")
             self.assertEqual(await service.retry_failed(ctx, self.client), 0)
             after = self.repo.get_customer_delivery(ctx.user_id, "deal-1")

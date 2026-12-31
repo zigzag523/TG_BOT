@@ -322,7 +322,8 @@ class CustomerDelivery:
         fresh = await client.get_deal(deal_id)
         if requires_manual_delivery(fresh):
             return "needs_review"
-        if (fresh.get("direction") != "OUT" or fresh.get("status") not in ("PAID", "SENT")
+        if ((fresh.get("id") and str(fresh["id"]) != deal_id)
+                or fresh.get("direction") != "OUT" or fresh.get("status") not in ("PAID", "SENT")
                 or str(fresh.get("item_id") or "") != item_id
                 or (fresh.get("chat_id") and str(fresh["chat_id"]) != chat_id)):
             return "stale"
@@ -358,8 +359,13 @@ class CustomerDelivery:
                     and current.get("status") in ("sent", "sending", "unknown", "abandoned")):
                 return str(current["status"])
             return "already_claimed"
+        if (record["item_id"] != item_id or record["chat_id"] != chat_id
+                or not await asyncio.to_thread(self.repo.customer_delivery_claim_current, record)):
+            return "needs_review"
         try:
             payload = await asyncio.to_thread(self.secrets.get, record["secret_ref"], ctx.user_id)
+            if not await asyncio.to_thread(self.repo.customer_delivery_claim_current, record):
+                return "needs_review"
             await client.send_message(chat_id, payload)
         except asyncio.CancelledError as exc:
             await self._finish_send(ctx, record, "unknown", "cancelled_during_send", cancelled=exc)
@@ -441,33 +447,44 @@ class CustomerDelivery:
             except Exception as error:  # noqa: BLE001 — сообщение ещё не отправлялось
                 delay = self.repo.clock() + timedelta(minutes=5)
                 await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id, "failed",
-                                        type(error).__name__, iso(delay), ctx.scope.connection_id)
+                                        "get_deal_failed", iso(delay), ctx.scope.connection_id,
+                                        expected_attempt=record["attempts"])
                 await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "failed", type(error).__name__)
                 if type(error).__name__ in {"ClientAuthError", "ClientRateLimited"}:
                     break
                 continue
             if requires_manual_delivery(fresh):
                 await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
-                                        "unknown", QUANTITY_REVIEW, None, ctx.scope.connection_id)
+                                        "unknown", QUANTITY_REVIEW, None, ctx.scope.connection_id,
+                                        expected_attempt=record["attempts"])
                 await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "skipped", QUANTITY_REVIEW)
                 continue
             valid = (
-                fresh.get("direction") == "OUT"
+                (not fresh.get("id") or str(fresh["id"]) == record["playerok_deal_id"])
+                and fresh.get("direction") == "OUT"
                 and fresh.get("status") in ("PAID", "SENT")
                 and str(fresh.get("item_id") or "") == str(record.get("item_id") or "")
                 and (not fresh.get("chat_id") or str(fresh.get("chat_id")) == str(record.get("chat_id") or ""))
             )
             if not valid:
                 await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
-                                        "abandoned", "deal_changed_before_retry", None, ctx.scope.connection_id)
+                                        "abandoned", "deal_changed_before_retry", None, ctx.scope.connection_id,
+                                        expected_attempt=record["attempts"])
                 await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "skipped", "deal_changed")
+                continue
+            if not await asyncio.to_thread(self.repo.customer_delivery_claim_current, record):
+                await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "unknown", "claim_changed")
                 continue
             try:
                 payload = await asyncio.to_thread(self.secrets.get, record["secret_ref"], ctx.user_id)
             except SecretStoreError as error:
                 await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id,
-                                        "abandoned", "secret_unavailable", None, ctx.scope.connection_id)
+                                        "abandoned", "secret_unavailable", None, ctx.scope.connection_id,
+                                        expected_attempt=record["attempts"])
                 await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "failed", type(error).__name__)
+                continue
+            if not await asyncio.to_thread(self.repo.customer_delivery_claim_current, record):
+                await asyncio.to_thread(ctx.scope.operation_attempt_finish, attempt_id, "unknown", "claim_changed")
                 continue
             try:
                 await client.send_message(record["chat_id"], payload)
