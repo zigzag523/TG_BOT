@@ -973,3 +973,19 @@ test("buyer page failure preserves prior cards on transient error but clears the
     }
   }
 });
+
+
+test("promotion estimate never renders purchase control even for a stale ready response", async () => {
+  setup(); core.state.selectedItemIds.add("own-card");
+  byId("bulk-promotion-option").value = "premium";
+  const request=items.createBulkPromotionPreview();
+  resolve("/api/items/promotion/bulk/preview", {ready:true, confirmation_token:"old-token",
+    purchase_available:true, note:"Доступен только расчёт.", options:[{id:"premium",name:"Тариф",
+      total_price:"25",items:[{name:"Карточка",price:"25"}]}]});
+  await request;
+  const html=byId("bulk-promotion-box").innerHTML;
+  assert.match(html,/Тариф/);
+  assert.doesNotMatch(html,/bulk-promotion-confirm|old-token|Купить|Подтвердить покупку/);
+  assert.match(byId("bulk-promotion-details").innerHTML,/25/);
+  assert.equal(pending.length,0);
+});

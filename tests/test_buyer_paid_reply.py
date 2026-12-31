@@ -142,6 +142,19 @@ class BuyerPaidReplyTests(ServiceBase, unittest.IsolatedAsyncioTestCase):
         await self.play(self.event({**fresh, "buyer_id": "", "chat_id": "spoofed"}, fresh=fresh))
         self.client.send_message.assert_awaited_once_with("chat-real", "Личный ответ {buyer_name}")
 
+    async def test_custom_paid_reply_requires_explicit_payment_time(self):
+        await self.set_rule()
+        self.now += timedelta(seconds=5)
+        for i, value in enumerate((None, "not-a-time", "2026-12-10T08:00:00", True)):
+            deal_id = f"unknown-payment-{i}"
+            await self.play(self.event(self.paid(deal_id, paid_at=value)))
+            self.client.send_message.assert_not_awaited()
+            self.assertFalse(self.ctx.scope.has_event("paid_reply", deal_id))
+        # No replay or substitute inference: a separate fresh event carrying an
+        # explicit payment timestamp still follows the normal guarded path.
+        await self.play(self.event(self.paid("known-payment")))
+        self.client.send_message.assert_awaited_once_with("chat-known-payment", "Личный ответ {buyer_name}")
+
     async def test_rule_and_payment_same_second_sends_and_retry_does_not_stick(self):
         await self.set_rule()
         # Правило и оплата в одну секунду: раньше это давало stale и держало claim.

@@ -11,6 +11,8 @@ from typing import Any
 import uuid
 
 from database.engine import Database
+from core.connections import ClientValidationError
+from core.listing_safety import PROMOTION_NOTICE
 from core.permissions import UserContext
 from playerok.ports import PlayerokReadPort
 
@@ -562,11 +564,7 @@ class MockPlayerokClient(PlayerokReadPort):
 
     async def purchase_promotion(self, item_id: str, priority_status_id: str) -> dict[str, Any]:
         self._check()
-        item = await self.get_item(item_id)
-        if str(item.get("status") or "").upper() != "APPROVED":
-            raise ValueError("Продвигать можно только опубликованную карточку.")
-        return {"status": "confirmed", "item_id": item_id, "item_name": item.get("name"),
-                "priority_status_id": priority_status_id, "priority": "MOCK", "price": "0", "demo": True}
+        raise ClientValidationError(PROMOTION_NOTICE)
 
     async def send_message_with_image(self, chat_id: str, image_bytes: bytes, text: str | None = None) -> None:
         self._check()

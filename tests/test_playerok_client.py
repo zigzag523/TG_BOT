@@ -1013,8 +1013,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         async def send_message(*args, **kwargs): sent.append((args, kwargs))
         async def get_balance(): return SimpleNamespace(available=900, value=900, frozen=0, withdrawable=900)
         async def buy_priority(item_id, *, priority_statuses, transaction_provider_id):
-            item.priority = "PREMIUM"
-            return item
+            self.fail("No paid SDK call without an atomic price cap")
         account.get_balance, item_api.promote = get_balance, buy_priority
         account.get, account.get_me = get_account, get_me
         account.get_my_reviews, account.get_transactions = get_reviews, get_transactions
@@ -1035,10 +1034,10 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("props", txs["items"][0])
         promotion = await client.get_promotion_options("item-1")
         self.assertEqual(promotion["options"][0]["price"], "25")
-        self.assertTrue(promotion["purchase_available"])
-        purchased = await client.purchase_promotion("item-1", "boost-1")
-        self.assertEqual(purchased["status"], "confirmed")
-        self.assertEqual(purchased["priority"], "PREMIUM")
+        from core.connections import ClientValidationError
+        self.assertFalse(promotion["purchase_available"])
+        with self.assertRaisesRegex(ClientValidationError, "отключено"):
+            await client.purchase_promotion("item-1", "boost-1")
         await client.send_message_with_image("chat-1", b"\x89PNG\r\n\x1a\nimg", "proof")
         self.assertEqual(sent[0][0], ("chat-1",))
         self.assertEqual(sent[0][1]["images"][0].content, b"\x89PNG\r\n\x1a\nimg")
