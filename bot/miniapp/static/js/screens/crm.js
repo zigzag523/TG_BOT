@@ -521,6 +521,19 @@ export async function loadAutoReplies() {
   } catch (error) { if (!current()) return; showError(box, error.message); }
 }
 
+// The platform's explicit dialogue kind takes precedence over CRM labels.
+export function chatDisplayTitle(chat) {
+  if (chat.chat_type === "NOTIFICATIONS") return "Уведомления Playerok";
+  if (chat.chat_type === "SUPPORT") return "Поддержка Playerok";
+  const names = (chat.participants || []).map(person => person.label).filter(Boolean);
+  return names.join(", ") || "Собеседник не определён";
+}
+
+export function chatSenderTitle(message, participantsById) {
+  if (message.system_message === true) return "Системное сообщение Playerok";
+  return participantsById.get(String(message.sender_id || "")) || "Отправитель не определён";
+}
+
 export async function loadChatInbox(cursor = null, append = false) {
   const box = document.getElementById("crm-content");
   if (!box) return;
@@ -535,8 +548,7 @@ export async function loadChatInbox(cursor = null, append = false) {
     state.chatCursor = data.end_cursor || null;
     state.chatHasNext = Boolean(data.has_next && state.chatCursor && state.chatCursor !== cursor);
     const rows = state.chats.map((chat) => {
-      const names = (chat.participants || []).map((person) => person.label).filter(Boolean);
-      const participantText = names.length ? names.join(", ") : "Покупатель не определён";
+      const participantText = chatDisplayTitle(chat);
       const dealCount = (chat.deal_ids || []).length;
       return `<div class="chat-row"><div><div class="crm-id">${esc(participantText)}</div><div class="muted">Диалог · Сделок: ${number(dealCount)}</div></div><div style="display:grid;gap:6px;justify-items:end"><span class="tag ${chat.unread ? "warn" : ""}">Непрочитано: ${number(chat.unread)}</span><button class="btn btn-quiet" data-chat-open="${esc(chat.id)}">Открыть</button></div></div>`;
     }).join("");
@@ -587,11 +599,11 @@ export async function openChat(chatId, {navigate = false} = {}) {
     if (!current()) return;
     const participants = Array.isArray(chat.participants) ? chat.participants : [];
     const participantsById = new Map(participants.map((person) => [String(person.id), person.label]));
-    const participantTitle = participants.map((person) => person.label).filter(Boolean).join(", ") || "Покупатель не определён";
-    const messages = (chat.messages || []).map((message) => `<article class="chat-message"><div class="muted">${esc(participantsById.get(String(message.sender_id || "")) || "Участник")} · ${esc(date(message.created_at))}</div><div>${esc(message.text)}</div></article>`).join("");
+    const participantTitle = chatDisplayTitle(chat);
+    const messages = (chat.messages || []).map((message) => `<article class="chat-message"><div class="muted">${esc(chatSenderTitle(message, participantsById))} · ${esc(date(message.created_at))}</div><div>${esc(message.text)}</div></article>`).join("");
     const dealIds = (chat.deal_ids || []).filter((id) => id && String(id).length <= 128);
     const dealTools = dealIds.length ? `<div class="action-row" style="margin:10px 0">${dealIds.map((id, index) => `<button class="btn btn-quiet" data-deal-problem="${esc(id)}">Обращение по сделке #${index + 1}</button>`).join("")}</div><div id="deal-problem-area"></div>` : "";
-    detail.innerHTML = `<div class="section-title">${esc(participantTitle)}</div><div class="muted">Диалог · Сделок: ${number(dealIds.length)}</div>${dealTools}${chat.messages_available ? `<div class="chat-messages">${messages || `<div class="empty-state">Сообщений в доступной истории нет.</div>`}</div>` : `<div class="empty-state">Текущая версия Playerok SDK не предоставила историю сообщений в ответе get_chat. Для просмотра истории откройте чат в Playerok.</div>`}<div class="chat-compose"><textarea id="chat-message-text" class="field" maxlength="2000" placeholder="Напишите покупателю…"></textarea><label class="muted" style="display:block;margin-top:8px">Изображение (JPEG / PNG / WEBP, до 4 МБ)<input id="chat-image-file" class="field" style="margin-top:5px" type="file" accept="image/jpeg,image/png,image/webp"></label><div class="action-row"><button id="chat-send" class="btn">Отправить текст</button><button id="chat-send-image" class="btn btn-quiet">Отправить изображение</button><button id="chat-mark-read" class="btn btn-quiet">Отметить прочитанным</button></div><div id="chat-send-result" class="muted"></div></div>`;
+    detail.innerHTML = `<div class="section-title">${esc(participantTitle)}</div><div class="muted">Диалог · Сделок: ${number(dealIds.length)}</div>${dealTools}${chat.messages_available ? `<div class="chat-messages">${messages || `<div class="empty-state">Сообщений в доступной истории нет.</div>`}</div>` : `<div class="empty-state">Текущая версия Playerok SDK не предоставила историю сообщений в ответе get_chat. Для просмотра истории откройте чат в Playerok.</div>`}<div class="chat-compose"><textarea id="chat-message-text" class="field" maxlength="2000" placeholder="Напишите сообщение…"></textarea><label class="muted" style="display:block;margin-top:8px">Изображение (JPEG / PNG / WEBP, до 4 МБ)<input id="chat-image-file" class="field" style="margin-top:5px" type="file" accept="image/jpeg,image/png,image/webp"></label><div class="action-row"><button id="chat-send" class="btn">Отправить текст</button><button id="chat-send-image" class="btn btn-quiet">Отправить изображение</button><button id="chat-mark-read" class="btn btn-quiet">Отметить прочитанным</button></div><div id="chat-send-result" class="muted"></div></div>`;
     if (chat.texting_allowed === false) {
       for (const id of ["chat-send", "chat-send-image", "chat-message-text", "chat-image-file"]) {
         document.getElementById(id).disabled = true;

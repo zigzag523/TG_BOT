@@ -331,6 +331,8 @@ class BuyerOpsMixin:
             deal_ids = [str(value)[:128] for value in row.get("deal_ids") or [] if value]
             participants = self._miniapp_chat_participants(user_ids, buyer_labels)
             items.append({"id": chat_id[:128], "user_ids": user_ids[:8], "participants": participants,
+                          **({"chat_type": row["chat_type"]} if row.get("chat_type") in
+                             ("PM", "GROUP", "SUPPORT", "NOTIFICATIONS") else {}),
                           "deal_ids": deal_ids[:8],
                           "unread": None if row.get("unread") is None else max(0, min(int(row["unread"]), 100000))})
         unread = await client.count_unread_chats()
@@ -356,8 +358,11 @@ class BuyerOpsMixin:
             if text:
                 safe_messages.append({"id": str(row.get("id") or "")[:128], "text": text,
                                       "created_at": str(row.get("created_at") or "")[:40],
-                                      "sender_id": str(row.get("sender_id") or "")[:128]})
+                                      "sender_id": str(row.get("sender_id") or "")[:128],
+                                      **({"system_message": True} if row.get("system_message") is True else {})})
         return {"id": chat_id, "user_ids": user_ids, "participants": participants,
+                **({"chat_type": chat["chat_type"]} if chat.get("chat_type") in
+                   ("PM", "GROUP", "SUPPORT", "NOTIFICATIONS") else {}),
                 "deal_ids": [str(value)[:128] for value in chat.get("deal_ids") or []][:8],
                 "messages": safe_messages, "messages_available": chat.get("messages_available", bool(messages)),
                 "texting_allowed": chat.get("texting_allowed")}
