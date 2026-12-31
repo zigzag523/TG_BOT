@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { comparisonFilters, filterComparisonPairs, renderReferenceOffers } from "./supplier_reference.js?v=230";
+import { comparisonFilters, filterComparisonPairs, renderReferenceOffers } from "./supplier_reference.js?v=249";
 import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=221";
 import { renderItemPanel } from "./supplier_item.js?v=230";
 import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=221";
@@ -406,6 +406,7 @@ function offerReason(row, stats, pair) {
   if (row.country_compatibility === "blocked") return "Активация недоступна. Выберите другую страну.";
   if (row.currency_assumed) return "Валюта задана вручную. Уточните цену у поставщика.";
   if (row.activation_country && row.country_compatibility !== "allowed") return "Уточните страну активации.";
+  if (row.preview && typeof row.reason === "string" && row.reason.trim()) return row.reason.trim();
   if (!sourceReady(stats)) return "Проверьте подключение и обновите каталог.";
   if (!row.fresh) return "Цена устарела или срок неизвестен. Обновите цены.";
   if (row.rateIssue) return row.rateIssue + ". Проверьте курс и расходы ниже.";
@@ -548,11 +549,13 @@ export function renderSupplierComparison() {
       const skuKindLabel = ({ fixed: "фиксированная цена", unit: "цена за единицу", amount: "цена за сумму" }[String(offer.sku_kind || "").toLowerCase()] || offer.sku_kind);
       const price = offer.rateIssue ? esc(apiPrice(offer)) : rub(offer.comparablePrice);
       const reason = offerReason(offer, stats[offer.provider], pair);
+      const extraReason = offer.preview && typeof offer.reason === "string" && offer.reason.trim() !== reason ? offer.reason.trim() : "";
       return `<div class="procurement-row ${isBest ? "compare-offer-best" : ""}">
         <div class="compare-offer-top"><strong>${esc(offer.provider)}</strong><div class="compare-offer-price">${price}</div></div>
         <div class="compare-offer-meta">${esc([regionLabel(offer.region), deliveryLabel(offer.delivery), offer.platform === "mobile" ? "Для телефона" : offer.platform,
           offer.variant, stockLabel(offer)].filter(Boolean).join(" · "))}</div>
         ${reason ? `<div class="procurement-note">${esc(reason)}</div>` : ""}
+        ${extraReason ? `<div class="procurement-note">${esc(extraReason)}</div>` : ""}
         <details class="compare-offer-details"><summary>Детали цены</summary><div>${esc(offer.title)}</div><div class="compare-offer-sub">${esc(priceCaption)} · ${offer.rateIssue ? esc(offer.rateIssue) : `API ${esc(apiPrice(offer))} · после пересчёта ${rub(offer.priceRub)} · расходы ${rub(offer.feeRub)}`}</div>${offer.category ? `<div class="compare-offer-sub">Категория: ${esc(offer.category)}</div>` : ""}${offer.category_slug ? `<div class="compare-offer-sub">Раздел API: ${esc(offer.category_slug)}</div>` : ""}${offer.priceChange ? `<div class="compare-offer-sub">${esc(priceChangeLabel(offer.priceChange))}</div>` : ""}${offer.platform ? `<div class="compare-offer-sub">Платформа: ${esc(offer.platform)}</div>` : ""}${activationLabel(offer) ? `<div class="compare-offer-sub">${esc(activationLabel(offer))}</div>` : ""}${offer.raw_delivery ? `<div class="compare-offer-sub">Поле выдачи: ${esc(offer.raw_delivery)}</div>` : ""}${offer.delivery_evidence ? `<div class="compare-offer-sub">${esc(offer.delivery_evidence)}</div>` : ""}${skuKindLabel ? `<div class="compare-offer-sub">Модель цены: ${esc(skuKindLabel)} (не способ выдачи)</div>` : ""}${offer.updated_at ? `<div class="compare-offer-sub">Обновлено: ${esc(offer.updated_at)}</div>` : ""}<div class="compare-offer-sub">${offer.cache_loaded_at ? "Снимок: " + esc(offer.cache_loaded_at) : "Время снимка неизвестно"}</div>${offer.source_id ? `<div class="compare-offer-sub">SKU: ${esc(offer.source_id)}</div>` : ""}</details></div>`;
     });
     const label = pair.priceComparable ? (tied

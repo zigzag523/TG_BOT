@@ -41,11 +41,13 @@ export function renderReferenceOffers(data, filters, labels) {
     .some(value => value && value !== "all"));
   const hasMatches = groups.some(group => group.matches.length);
   const truncated = groups.some(group => group.total > group.loaded);
+  const previewReason = row => row.preview && typeof row.reason === "string" ? row.reason.trim() : "";
   const explain = row => {
     if (!row.region) return "Уточните регион у поставщика.";
     if (!row.delivery) return "Уточните способ выдачи.";
     if (row.country_compatibility === "blocked") return "Выберите другую страну активации.";
     if (!row.stock_known || !row.available) return "Уточните наличие у поставщика.";
+    if (previewReason(row)) return previewReason(row);
     return "Нет проверенной пары. Сверьте условия у поставщика.";
   };
   const html = groups.filter(group => group.matches.length)
@@ -54,7 +56,7 @@ export function renderReferenceOffers(data, filters, labels) {
       const coverage = visible.length < matches.length || loaded < total
         ? `<p class="muted">Показано ${number(visible.length)} из ${number(matches.length)} совпадений в загруженной части. Всего без пары: ${number(total)}. Уточните поиск.</p>` : "";
       return `<details class="comparison-diagnostics" open><summary>${esc(provider)} · справочно (${count})</summary>${coverage}<div class="comparison-reference-list">${visible.map(row =>
-        `<article class="comparison-reference-row"><div><strong>${esc(row.title || row.nominal)}</strong><div class="compare-offer-meta">${esc(labels.regionLabel(row.region))} · ${esc(labels.deliveryLabel(row.delivery))} · ${esc(labels.stockLabel(row))}</div><div class="compare-offer-sub">${esc(explain(row))}</div></div><div class="reference-price">${labels.referenceTotal(provider, row)}<div class="compare-offer-sub">${esc(labels.apiPrice(row))}</div></div><details class="compare-reasons"><summary>Детали цены</summary><div class="compare-offer-sub">${labels.unmatchedPrice(provider, row)} · ${esc(labels.priceBasis(row))} · ${esc(row.reason)}${row.category ? " · " + esc(row.category) : ""}${row.source_id ? " · SKU: " + esc(row.source_id) : ""}${labels.activationLabel(row) ? " · " + esc(labels.activationLabel(row)) : ""}</div></details></article>`).join("")}</div></details>`;
+        `<article class="comparison-reference-row"><div><strong>${esc(row.title || row.nominal)}</strong><div class="compare-offer-meta">${esc(labels.regionLabel(row.region))} · ${esc(labels.deliveryLabel(row.delivery))} · ${esc(labels.stockLabel(row))}</div><div class="compare-offer-sub">${esc(explain(row))}</div>${previewReason(row) && previewReason(row) !== explain(row) ? `<div class="compare-offer-sub">${esc(previewReason(row))}</div>` : ""}</div><div class="reference-price">${labels.referenceTotal(provider, row)}<div class="compare-offer-sub">${esc(labels.apiPrice(row))}</div></div><details class="compare-reasons"><summary>Детали цены</summary><div class="compare-offer-sub">${labels.unmatchedPrice(provider, row)} · ${esc(labels.priceBasis(row))}${!previewReason(row) && row.reason ? " · " + esc(row.reason) : ""}${row.category ? " · " + esc(row.category) : ""}${row.source_id ? " · SKU: " + esc(row.source_id) : ""}${labels.activationLabel(row) ? " · " + esc(labels.activationLabel(row)) : ""}</div></details></article>`).join("")}</div></details>`;
     }).join("");
   return { hasMatches, html: html + (narrowed && truncated
     ? '<p class="muted">Поиск охватывает до 40 сохранённых отдельных предложений каждого поставщика, не весь его каталог.</p>' : "") };
