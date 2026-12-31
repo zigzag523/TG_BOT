@@ -417,7 +417,8 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
     region = normalize_region(region_text)
     if game in BRANDS:
         if not ((provider == "G2Bulk" and catalog_family == "products")
-                or (provider in ("ReSellCodes", "YuPay") and catalog_family == "gift_cards")):
+                or (provider in ("ReSellCodes", "YuPay", PARTNERS["reloadly"])
+                    and catalog_family == "gift_cards")):
             return
         card = identify(game, category_text, title, price_row, region_text, provider)
         if card is None:
@@ -427,7 +428,7 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
         if not identity or not source_id or currency_assumed:
             identity = {"product_type": "gift_card", "product_key": f"opaque:{provider}:{source_id}",
                         "unit": "", "quantity": "", "nominal": title}
-    if provider == PARTNERS["reloadly"]:
+    if provider == PARTNERS["reloadly"] and game not in BRANDS:
         face = price_row["face_currency"].lower()
         quantity = title.split()[0]
         identity = {"product_type": "gift_card", "product_key": f"gift_card:{face}:{quantity}",
@@ -697,7 +698,10 @@ def _partner_offers(candidates, diag, provider, cache, game):
     if payload.get("game") != game:
         return
     for row in payload.get("rows", []):
-        if normalize_game(row["game"]) != game:
+        if game in BRANDS:
+            if provider != PARTNERS["reloadly"] or brand_of(row["game"]) != game:
+                continue
+        elif normalize_game(row["game"]) != game:
             continue
         diag["raw_offers"] += 1
         # Keep unknown delivery unknown, even when category text looks like a code.
@@ -705,6 +709,8 @@ def _partner_offers(candidates, diag, provider, cache, game):
         _candidate(candidates, diag, provider=provider, game_value=game, title=row["title"],
                    price_row=row, default_currency=None, region_text=row["region"],
                    delivery_value=row["delivery"], source_id=row["source_id"],
+                   category_text=row["game"] if game in BRANDS else "",
+                   catalog_family="gift_cards" if game in BRANDS else None,
                    cache_loaded_at=cache.get("last_success_at"))
         if len(candidates) == before:
             continue
@@ -726,8 +732,14 @@ def _partner_offers(candidates, diag, provider, cache, game):
             except (TypeError, ValueError, OverflowError):
                 preview = True
         if provider == PARTNERS["reloadly"]:
-            # ISO country codes are not interchangeable with wider regional groups.
-            offer["region"] = row["region"] or None
+            if game not in BRANDS:
+                # ISO country codes are not interchangeable with wider regional groups.
+                offer["region"] = row["region"] or None
+            elif row["region"] == "GLOBAL" or offer["region"] != row["region"]:
+                # No country-specific identity when the API and product label
+                # do not establish the same country.
+                offer.update(product_key=f"opaque:{provider}:{row['source_id']}",
+                             region=None, quantity="", unit="", nominal=row["title"])
         offer.update(partner=True, supplier_type=row.get("supplier_type"), preview=bool(preview),
                      category=row["game"], basis=row.get("basis"),
                      updated_at=observed or "", expires_at=expires or "")
@@ -1192,8 +1204,11 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
 
     for provider, cache_key in provider_cache_keys.items():
         if provider in PARTNERS.values():
-            connection, cache = snapshot(ctx.scope, cache_key, selected_game)
-            _partner_offers(candidates, diagnostics[provider], provider, cache, selected_game)
+            if selected_game in BRANDS and ctx.team_role is not None:
+                connection, cache = None, {}
+            else:
+                connection, cache = snapshot(ctx.scope, cache_key, selected_game)
+                _partner_offers(candidates, diagnostics[provider], provider, cache, selected_game)
         else:
             cache = ctx.scope.get_provider_catalog_cache(cache_key) or {}
             connection = ctx.scope.get_plugin_connection(cache_key) if cache_key != "g2bulk_public" else None
@@ -1282,7 +1297,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
     }
     return {
         "vouchers": selected_game in BRANDS,
-        "partners": {} if selected_game in BRANDS else PARTNERS, "shop": str(ctx.scope.connection_id or 0),
+        "partners": ({"reloadly": PARTNERS["reloadly"]} if ctx.team_role is None else {})
+        if selected_game in BRANDS else PARTNERS, "shop": str(ctx.scope.connection_id or 0),
         "game": selected_game, "groups": groups, "standalone_offers": standalone,
         "stats": stats, "unmatched": unmatched,
         "candidate_count": len(selected_candidates), "matched_groups": len(groups),

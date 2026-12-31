@@ -103,7 +103,7 @@ async def _source(service, actor, ctx, key, body, report):
         except asyncio.CancelledError:
             ctx.scope.mark_provider_catalog_sync_error(key, "refresh_cancelled")
             raise
-    if game in BRANDS and key not in {"resellcodes_rest", "yupay_reseller"}:
+    if game in BRANDS and key not in {"resellcodes_rest", "yupay_reseller", "reloadly"}:
         return "unsupported"
     if key in PROVIDERS:
         partner_key = scoped_key(ctx.scope, key)

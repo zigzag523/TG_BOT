@@ -344,6 +344,7 @@ async def _digiflazz(client, game, username, key):
 
 
 async def _reloadly(client, game, client_id, secret):
+    from modules.platform_vouchers import BRANDS, EXCLUDED, GIFT_QUERIES, brand_of
     from modules.provider_comparison import normalize_game
 
     base = "https://giftcards.reloadly.com"
@@ -353,19 +354,36 @@ async def _reloadly(client, game, client_id, secret):
     access = auth["access_token"]
     if not isinstance(access, str) or not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", access):
         raise ValueError("invalid_access_token")
-    response = await client.get(base + "/products", params={
-        "productName": game, "includeRange": "false", "includeFixed": "true", "size": MAX_QUOTES, "page": 1,
-    }, headers={"Authorization": "Bearer " + access, "Accept": "application/com.reloadly.giftcards-v1+json"})
-    response.raise_for_status()
-    products = response.json(parse_float=Decimal)
-    if isinstance(products, dict):
-        products = products["content"]
-    if not isinstance(products, list):
-        raise ValueError("invalid_products")
+    products = []
+    # At most three documented name queries and ten returned denominations.
+    # Alias search does not establish brand identity.
+    for query in GIFT_QUERIES.get(game, (game,)):
+        response = await client.get(base + "/products", params={
+            "productName": query, "includeRange": "false", "includeFixed": "true", "size": MAX_QUOTES, "page": 1,
+        }, headers={"Authorization": "Bearer " + access, "Accept": "application/com.reloadly.giftcards-v1+json"})
+        response.raise_for_status()
+        page = response.json(parse_float=Decimal)
+        if isinstance(page, dict):
+            page = page["content"]
+        if not isinstance(page, list):
+            raise ValueError("invalid_products")
+        products.extend(page[:MAX_QUOTES])
     rows = []
-    for item in products[:MAX_QUOTES]:
-        if item.get("denominationType") != "FIXED" or normalize_game(item.get("productName")) != game:
+    seen = set()
+    for item in products:
+        name = item.get("productName")
+        if item.get("denominationType") != "FIXED" or not isinstance(name, str):
             continue
+        if game in BRANDS:
+            if (brand_of(name) != game or EXCLUDED.search(name.upper().replace("-", " "))
+                    or "+" in name):
+                continue
+        elif normalize_game(name) != game:
+            continue
+        identifier = _identifier(item["productId"])
+        if identifier in seen:
+            continue
+        seen.add(identifier)
         recipient = item["recipientCurrencyCode"]
         sender = item["senderCurrencyCode"]
         if not all(re.fullmatch("[A-Z]{3}", code) for code in (recipient, sender)):
@@ -388,7 +406,7 @@ async def _reloadly(client, game, client_id, secret):
                 if face <= 0 or face not in item.get("fixedRecipientDenominations", []):
                     continue
                 title = f"{face.normalize():f} {recipient}"
-                rows.append(_row(f"{_identifier(item['productId'])}:{title}", item["productName"], title,
+                rows.append(_row(f"{identifier}:{title}", name, title,
                                  amount, sender, False if item.get("status") != "ACTIVE" else None,
                                  region, None, "gift_card_code", basis="reloadly", preview=True,
                                  face_currency=recipient))
@@ -412,11 +430,14 @@ _READERS = {"ogpixelpay": _ogpixelpay, "shop2topup": _shop2topup, "gamesdrop": _
 
 
 async def manage_catalog(ctx, secrets, provider, game, action, token="", api_secret=""):
+    from modules.platform_vouchers import BRANDS
     from modules.provider_comparison import MOBILE_GAMES
 
     scope = ctx.scope
     key = scoped_key(scope, provider)
-    if game not in MOBILE_GAMES or action not in ("connect", "refresh", "disconnect"):
+    voucher_allowed = (isinstance(game, str) and game in BRANDS
+                       and provider == "reloadly" and ctx.team_role is None)
+    if (game not in MOBILE_GAMES and not voucher_allowed) or action not in ("connect", "refresh", "disconnect"):
         raise ValueError("Недопустимая операция с каталогом.")
     if action != "refresh":
         if action == "connect":
@@ -459,7 +480,8 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
     cache_key = _cache_key(key, connection)
     game_key = _cache_key(key, connection, game)
     previous_game = cache.get("payload", {}).get("game")
-    if previous_game in MOBILE_GAMES:
+    if previous_game in MOBILE_GAMES or (provider == "reloadly" and isinstance(previous_game, str)
+                                         and previous_game in BRANDS):
         scope.preserve_provider_catalog_cache(cache_key, _cache_key(key, connection, previous_game),
                                               game=previous_game)
     # The shared attempt clock prevents changing games to bypass provider limits.
