@@ -1213,6 +1213,14 @@ def create_app(config: Config, service) -> web.Application:
         return web.json_response(await service.miniapp_observed_deal_worklist(
             current.telegram_id, int(request.query["connection_id"])))
 
+    async def deal_evidence(request: web.Request) -> web.Response:
+        if set(request.query) != {"connection_id", "deal_id"} or any(
+                len(request.query.getall(key)) != 1 for key in request.query):
+            raise ValueError("invalid_deal_evidence")
+        actor = identity(request)
+        return web.json_response(await service.miniapp_deal_evidence(
+            actor.telegram_id, int(request.query["connection_id"]), request.query["deal_id"]))
+
     async def deal_deadlines(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(await service.miniapp_deal_deadlines(current.telegram_id))
@@ -2488,9 +2496,10 @@ def create_app(config: Config, service) -> web.Application:
             ("Ожидают подтверждения", sales.get("waiting_count")),
             ("Сумма в ожидании", sales.get("waiting_total")),
             ("Возвраты, количество", refunds.get("count")),
-            ("Возвраты, сумма", refunds.get("amount")),
-            ("Отмены, количество", cancellations.get("count")),
-            ("Отмены, сумма", cancellations.get("amount")),
+            ("Сделки с возвратом, сохранённая сумма", refunds.get("amount")),
+            ("Фактическая сумма возвратов", None),
+            ("Неудачные сделки, количество", cancellations.get("count")),
+            ("Неудачные сделки, сохранённая сумма", cancellations.get("amount")),
             ("Себестоимость", profit.get("recorded_cost")),
             ("Валовая прибыль", profit.get("gross_profit")),
             ("Комиссия", profit.get("commission")),
@@ -2582,6 +2591,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/premium/estimate", premium_estimate)
     app.router.add_get("/api/seller-tools/deadlines", deal_deadlines)
     app.router.add_get("/api/seller-tools/worklist", observed_deal_worklist)
+    app.router.add_get("/api/seller-tools/deal-evidence", deal_evidence)
     app.router.add_get("/api/seller-tools/heatmap", sales_heatmap)
     app.router.add_post("/api/items/promotion/bulk/preview", bulk_promotion_preview)
     app.router.add_post("/api/items/promotion/bulk/confirm", bulk_promotion_confirm)

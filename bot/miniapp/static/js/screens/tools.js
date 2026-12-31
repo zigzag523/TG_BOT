@@ -6,7 +6,7 @@ import { money, number, pageHeader, state, view } from "../core.js?v=144";
 import { calculatePremium, checkComplianceText, loadDealDeadlines, loadSalesHeatmap, loadSellerReviews } from "./wallet.js?v=148";
 
 import { enhancePeriodSelect } from "../studio.js?v=147";
-import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=1";
+import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=2";
 
 // Exact kopecks, not binary floating point. Blank is unknown, never zero.
 function scenarioMoney(value, negative = false) {

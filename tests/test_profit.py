@@ -51,7 +51,8 @@ class TestProfitAccounting(ServiceBase):
         self.now += timedelta(seconds=1)  # период заканчивается после момента возврата
         report = self.svc.profit_report(A, "day").text
         self.assertIn("Валовая прибыль по учтённым сделкам: 70 ₽", report)
-        self.assertIn("Возвраты за период: 1 на 100 ₽", report)
+        self.assertIn("Сделки с возвратом за период: 1 · сохранённая сумма 100 ₽", report)
+        self.assertIn("Фактическая сумма возврата покупателю и возврат комиссии не подтверждены", report)
         self.assertIn("автоматически не вычитаются", report)
 
     def test_costing_list_contains_only_own_sales_and_ids(self):

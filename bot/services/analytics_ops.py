@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from bot.replies import DENIED_OWNER, Reply
-from bot.safe_value import safe_metric_int as _safe_metric_int
+from bot.safe_value import safe_observed_counter as _safe_metric_int
 from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited
 from core.permissions import AccessDenied, Feature
 from database.repository import iso
@@ -233,7 +233,7 @@ class AnalyticsOpsMixin:
             delta = None
             if old and old.get("views") is not None and views is not None:
                 old_views = _safe_metric_int(old.get("views"))
-                delta = views - old_views if old_views is not None else None
+                delta = views - old_views if old_views is not None and views >= old_views else None
             published_at = item.get("approval_date")
             created_at = item.get("created_at")
             age_source = "published" if published_at else "created" if created_at else None
@@ -789,8 +789,8 @@ class AnalyticsOpsMixin:
             lines = ["📊 АНАЛИТИКА КАРТОЧЕК", f"Карточек в выборке: {len(items)}",
                      f"Просмотры суммарно: {total_views if total_views is not None else 'нет данных (Playerok не вернул счётчики по всем карточкам)'}",
                      f"Сделки суммарно: {total_deals if total_deals is not None else 'нет данных (Playerok не вернул счётчики по всем карточкам)'}",
-                     f"Отношение сделок к просмотрам: {ratio:.2f}% (ориентировочно)" if ratio is not None
-                     else "Отношение сделок к просмотрам: нет данных",
+                     f"Наблюдаемых сделок на 100 просмотров: {ratio:.2f} (соотношение счётчиков)" if ratio is not None
+                     else "Наблюдаемых сделок на 100 просмотров: нет данных",
                      f"Дата создания доступна: {dates_known}/{len(items)} карточек",
                      "\nТОП ПО ПРОСМОТРАМ"]
             ranked = sorted(metric_rows, key=lambda row: row[1] if row[1] is not None else -1, reverse=True)
@@ -798,9 +798,9 @@ class AnalyticsOpsMixin:
                 old = previous.get(str(item.get("id")))
                 trend = ""
                 old_views = _safe_metric_int(old.get("views")) if old else None
-                if views is not None and old_views is not None:
+                if views is not None and old_views is not None and views >= old_views:
                     delta = views - old_views
-                    trend = f" · просмотры {delta:+d} с прошлого замера"
+                    trend = f" · разница показаний {delta:+d}"
                 views_label = str(views) if views is not None else "—"
                 deals_label = str(deals) if deals is not None else "—"
                 lines.append(f"• {str(item.get('name') or 'Без названия')[:46]} — {views_label} просмотров, {deals_label} сделок{trend}")
@@ -808,14 +808,14 @@ class AnalyticsOpsMixin:
                 lines.append("Товаров не найдено.")
             lines.append("\n🧠 РЕКОМЕНДАЦИИ")
             if high_views_no_deals:
-                lines.append(f"• У {len(high_views_no_deals)} карточек 30+ просмотров и пока нет сделок. Проверьте цену, первые строки описания и соответствие предложения спросу.")
+                lines.append(f"• У {len(high_views_no_deals)} карточек 30+ наблюдаемых просмотров при нулевом счётчике сделок. Можно проверить карточки вручную; период и смысл счётчиков не подтверждены.")
             if expired_count:
                 lines.append(f"• Истекло {expired_count} карточек. Перед перевыставлением проверьте актуальность цены и наличие товара.")
             if dates_known < len(items):
                 lines.append(f"• Для {len(items) - dates_known} карточек Playerok не вернул дату создания. Не используйте возраст этих карточек для автоматических решений.")
             if not high_views_no_deals and not expired_count and dates_known == len(items):
                 lines.append("• Явных проблем по доступным счётчикам не найдено. Продолжайте собирать контрольные точки.")
-            lines.append("\nПовторное открытие экрана собирает следующую контрольную точку для сравнения динамики. Рекомендации основаны только на счётчиках и статусах Playerok.")
+            lines.append("\nПовторное открытие экрана собирает следующую контрольную точку для сравнения динамики. Счётчики не доказывают уникальную конверсию или эффект продвижения.")
             return Reply("\n".join(lines)[:3900])
         except Exception as error:
             return await self._api_error(telegram_id, error)
