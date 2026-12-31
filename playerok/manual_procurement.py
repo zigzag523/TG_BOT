@@ -85,6 +85,15 @@ def verified_client(service, ctx):
 
 
 async def manual_request(service, ctx, body, action):
+    if action == "history":
+        limit, cursor = body.get("limit", 20), body.get("cursor")
+        if (set(body) - {"limit", "cursor"} or type(limit) is not int or not 1 <= limit <= 50
+                or (cursor is not None and (not isinstance(cursor, str) or not re.fullmatch("[0-9a-f]{32}", cursor)))):
+            raise ValueError
+        client = verified_client(service, ctx)
+        engine = MockProcurement(service.perms, service.connections, {})
+        return await asyncio.to_thread(engine._run, ctx, client, ManualOrders.history, limit, cursor)
+
     request_id = body.get("request_id")
     if not isinstance(request_id, str) or not re.fullmatch("[0-9a-f]{32}", request_id):
         raise ValueError

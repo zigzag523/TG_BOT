@@ -155,6 +155,28 @@ class ManualOrders:
         self.request_id = request_id
         self.key = "\x01manual:" + request_id
 
+    @staticmethod
+    def history(store: SandboxStore, limit: int, cursor: str | None):
+        # Page by immutable consent, never by mutable attempt/result or a global ID.
+        before = None
+        if cursor is not None:
+            consent = ManualOrders(store, cursor).consent()
+            if not consent:
+                raise ValueError("invalid_cursor")
+            before = consent["consent_at"]
+        rows = store.c.execute(
+            "SELECT m.request_id,m.product,m.consent_at AS timestamp,o.result AS state,o.provider,o.total "
+            "FROM mock_manual_consent m JOIN mock_procurement_orders o ON o.rowid=("
+            " SELECT a.rowid FROM mock_procurement_orders a WHERE a.user_id=m.user_id "
+            " AND a.account_id=m.account_id AND a.connection_id=m.connection_id "
+            " AND a.deal_id=char(1)||'manual:'||m.request_id ORDER BY a.sequence DESC LIMIT 1) "
+            "WHERE m.user_id=? AND m.account_id=? AND m.connection_id=? "
+            "AND (? IS NULL OR (m.consent_at,m.request_id)<(?,?)) "
+            "ORDER BY m.consent_at DESC,m.request_id DESC LIMIT ?",
+            (*store.shop, before, before, cursor, limit + 1)).fetchall()
+        return dict(demo=True, currency="TEST", orders=[dict(row) for row in rows[:limit]],
+                    next_cursor=rows[limit - 1]["request_id"] if len(rows) > limit else None)
+
     def consent(self):
         return self.store.c.execute(
             "SELECT * FROM mock_manual_consent WHERE user_id=? AND account_id=? AND connection_id=? AND request_id=?",
