@@ -2,7 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { renderItemPanel } from "./supplier_item.js?v=207";
+import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=212";
+import { renderItemPanel } from "./supplier_item.js?v=212";
 import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=211";
 import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=202";
 import { bindPartners, partnerControls } from "./partner_controls.js?v=208";
@@ -438,6 +439,7 @@ export function renderSupplierComparison() {
   const problems = new Set();
   const allPairs = [];
   const now = Date.now();
+  const observations = observeSupplierPrices(data, now);
   let nextExpiry = Infinity;
   renderRates(data, renderSupplierComparison, now);
   const calculate = offer => {
@@ -446,7 +448,7 @@ export function renderSupplierComparison() {
     for (const expiry of [result.priceExpiry, result.rateExpiry, Date.parse(offer.expires_at)]) {
       if (expiry > now) nextExpiry = Math.min(nextExpiry, expiry);
     }
-    return result;
+    return { ...result, priceChange: observations.get(offer.link_ref) };
   };
   for (const group of (data.groups || [])) {
     const offers = (group.offers || []).map(calculate);
@@ -563,7 +565,7 @@ export function renderSupplierComparison() {
         && offer.provider === pair.best.provider && offer.comparablePrice === pair.best.comparablePrice;
       const priceCaption = offer.basis ? priceBasis(offer) : isBest || pair.confirmed ? "Расчётная цена с учётом текущих курса и расходов" : "Цена для справки — совместимость пока не подтверждена";
       const skuKindLabel = ({ fixed: "фиксированная цена", unit: "цена за единицу", amount: "цена за сумму" }[String(offer.sku_kind || "").toLowerCase()] || offer.sku_kind);
-      return `<div class="compare-offer ${isBest ? "compare-offer-best" : ""}"><div class="compare-offer-top"><strong>${esc(offer.provider)}</strong>${isBest ? `<span class="tag good">Минимальная цена</span>` : ""}${offer.currency_assumed ? `<span class="tag warn">Валюта задана вручную</span>` : ""}</div><div class="compare-offer-title">${esc(offer.title || pair.nominal)}</div>${offer.category ? `<div class="compare-offer-sub">Категория поставщика: ${esc(offer.category)}</div>` : ""}${offer.category_slug ? `<div class="compare-offer-sub">Раздел каталога API: ${esc(offer.category_slug)}</div>` : ""}<div class="compare-offer-price">${offer.rateIssue ? esc(apiPrice(offer)) : rub(offer.comparablePrice)}</div><div class="compare-offer-sub">${esc(priceCaption)} · ${offer.rateIssue ? esc(offer.rateIssue) : `API ${esc(apiPrice(offer))} · после пересчёта ${rub(offer.priceRub)} · расходы ${rub(offer.feeRub)}`}</div><div class="compare-offer-meta">${offer.platform ? `Платформа: ${esc(offer.platform)} · ` : ""}Регион: ${esc(regionLabel(offer.region))} · выдача: ${esc(deliveryLabel(offer.delivery))} · ${esc(stockLabel(offer))}${offer.variant ? ` · режим ${esc(offer.variant.toUpperCase())}` : ""}</div>${offer.raw_delivery ? `<div class="compare-offer-sub">Поле выдачи поставщика: ${esc(offer.raw_delivery)}</div>` : ""}${offer.delivery_evidence ? `<div class="compare-offer-sub">${esc(offer.delivery_evidence)}</div>` : ""}${skuKindLabel ? `<div class="compare-offer-sub">Модель цены в API: ${esc(skuKindLabel)}${offer.sku_kind ? ` (${esc(offer.sku_kind)})` : ""}; это не способ выдачи.</div>` : ""}${offer.updated_at ? `<div class="compare-offer-sub">Обновлено у поставщика: ${esc(offer.updated_at)}</div>` : ""}${offer.cache_loaded_at ? `<div class="compare-offer-sub">Снимок получен: ${esc(offer.cache_loaded_at)}${offer.cache_age_minutes != null ? ` · ${number(offer.cache_age_minutes)} мин. назад` : ""}</div>` : `<div class="compare-offer-sub">Время загрузки снимка неизвестно</div>`}${offer.source_id ? `<div class="compare-offer-sub">SKU: ${esc(offer.source_id)}</div>` : ""}</div>`;
+      return `<div class="compare-offer ${isBest ? "compare-offer-best" : ""}"><div class="compare-offer-top"><strong>${esc(offer.provider)}</strong>${isBest ? `<span class="tag good">Минимальная цена</span>` : ""}${offer.currency_assumed ? `<span class="tag warn">Валюта задана вручную</span>` : ""}</div><div class="compare-offer-title">${esc(offer.title || pair.nominal)}</div>${offer.category ? `<div class="compare-offer-sub">Категория поставщика: ${esc(offer.category)}</div>` : ""}${offer.category_slug ? `<div class="compare-offer-sub">Раздел каталога API: ${esc(offer.category_slug)}</div>` : ""}<div class="compare-offer-price">${offer.rateIssue ? esc(apiPrice(offer)) : rub(offer.comparablePrice)}</div><div class="compare-offer-sub">${esc(priceCaption)} · ${offer.rateIssue ? esc(offer.rateIssue) : `API ${esc(apiPrice(offer))} · после пересчёта ${rub(offer.priceRub)} · расходы ${rub(offer.feeRub)}`}</div>${offer.priceChange ? `<div class="compare-offer-sub">${esc(priceChangeLabel(offer.priceChange))}</div>` : ""}<div class="compare-offer-meta">${offer.platform ? `Платформа: ${esc(offer.platform)} · ` : ""}Регион: ${esc(regionLabel(offer.region))} · выдача: ${esc(deliveryLabel(offer.delivery))} · ${esc(stockLabel(offer))}${offer.variant ? ` · режим ${esc(offer.variant.toUpperCase())}` : ""}</div>${offer.raw_delivery ? `<div class="compare-offer-sub">Поле выдачи поставщика: ${esc(offer.raw_delivery)}</div>` : ""}${offer.delivery_evidence ? `<div class="compare-offer-sub">${esc(offer.delivery_evidence)}</div>` : ""}${skuKindLabel ? `<div class="compare-offer-sub">Модель цены в API: ${esc(skuKindLabel)}${offer.sku_kind ? ` (${esc(offer.sku_kind)})` : ""}; это не способ выдачи.</div>` : ""}${offer.updated_at ? `<div class="compare-offer-sub">Обновлено у поставщика: ${esc(offer.updated_at)}</div>` : ""}${offer.cache_loaded_at ? `<div class="compare-offer-sub">Снимок получен: ${esc(offer.cache_loaded_at)}${offer.cache_age_minutes != null ? ` · ${number(offer.cache_age_minutes)} мин. назад` : ""}</div>` : `<div class="compare-offer-sub">Время загрузки снимка неизвестно</div>`}${offer.source_id ? `<div class="compare-offer-sub">SKU: ${esc(offer.source_id)}</div>` : ""}</div>`;
     }).join("");
     const stateTag = pair.confirmed ? `<span class="tag good">Совпадение и наличие подтверждены</span>`
       : pair.identityConfirmed ? `<span class="tag warn">Товар совпадает · наличие/цена требуют проверки</span>`
