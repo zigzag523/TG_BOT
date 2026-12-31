@@ -510,7 +510,7 @@ class ItemOpsMixin:
         completed = reply.text.startswith("🧰 Массовая операция завершена:")
         return {"success": completed, "message": reply.text[:3000]}
     def cost_item_apply(self, telegram_id: int, arg: str) -> Reply:
-        """Запоминает себестоимость для товара: проставляется в продажи без своей записи и в будущие продажи."""
+        """Запоминает себестоимость товара и явно применяет её к имеющимся продажам."""
         try:
             ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
             pk, _, raw = (arg or "").partition("_")
@@ -532,7 +532,7 @@ class ItemOpsMixin:
             return Reply("Не удалось сохранить. Откройте «🧾 Продажи и себестоимость» заново.")
         name = " ".join(str(ref["item_name"] or "").split())[:50]
         return Reply(f"✅ Для «{name}» запомнила себестоимость {_fmt_money(float(amount))}.\n"
-                     f"Проставлено в продажах без себестоимости: {done}. Новые продажи этого товара посчитаются сами.")
+                     f"Проставлено в продажах без себестоимости: {done}. В новых продажах без записанной себестоимости укажите её отдельно.")
     async def items_list(self, telegram_id: int, status: str = "ALL", page: str | int = 1) -> Reply:
         status = (status or "ALL").strip().upper()
         if status != "ALL" and not ITEM_STATUS_RE.fullmatch(status):
