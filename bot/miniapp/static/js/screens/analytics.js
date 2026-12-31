@@ -4,7 +4,7 @@
  */
 import { api, beginRead, date, esc, metric, money, number, pageHeader, showError, state, statusName, timestamp, view } from "../core.js?v=145";
 import { enhancePeriodSelect } from "../studio.js?v=149";
-import { downloadFinanceCsv } from "./operations.js?v=150";
+import { downloadFinanceCsv } from "./operations.js?v=151";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 const failedNote = "Неудачные сделки (FAILED) учитываются отдельно от возвратов. Их стоимость не входит в выручку. Если даты завершения нет, для истории используется дата обновления сделки.";

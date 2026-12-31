@@ -131,11 +131,11 @@ function renderQuickActions(data, primary = true) {
   const daily = [
     { view: "tools", icon: "clock", title: "Заказы", note: "Сроки и очередь" },
     { view: "delivery", icon: "zap", title: "Автовыдача", note: "Шаблоны и склад" },
-    { view: "operations", icon: "settings", title: "Автоматизации", note: "Состояние и правила" },
+    { view: "analytics", icon: "chart", title: "Аналитика", note: "Продажи и прибыль" },
   ];
   // Wallet remains permission/capability-gated; no new access is granted.
   const other = [
-    { view: "analytics", icon: "chart", title: "Аналитика", note: "Продажи и прибыль" },
+    { view: "operations", icon: "settings", title: "Автоматизации", note: "Состояние и правила" },
     ...(data.wallet_history_available ? [{ view: "wallet", icon: "wallet", title: "Кошелёк", note: "Движение средств" }] : []),
     { view: "competitors", icon: "target", title: "Конкуренты", note: "Мониторинг цен" },
     { view: "plugins", icon: "layers", title: "Поставщики и плагины", note: "Интеграции" },

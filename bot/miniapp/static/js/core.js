@@ -304,7 +304,8 @@ export function closeMoreMenu() {
 
 export function setActiveNav(name) {
   state.active = name;
-  const primary = ["home", "items", "crm", "analytics"];
+  // Keep active More state in sync with the actual mobile navigation.
+  const primary = Array.from(document.querySelectorAll(".bottom-nav [data-view]"), button => button.dataset.view);
   document.querySelectorAll("[data-view]").forEach((button) => {
     const active = button.dataset.view === name;
     button.classList.toggle("active", active);
@@ -348,7 +349,7 @@ export function pageHeader(kicker, title, description) {
 export function updateWorkspaceChrome() {
   const labels = {
     home: "Обзор", items: "Мои товары", operations: "Автоматизации", analytics: "Аналитика",
-    crm: "Клиенты и чаты", delivery: "Автовыдача", tools: "Помощники продавца", wallet: "Кошелёк",
+    crm: "Клиенты и чаты", delivery: "Автовыдача", tools: "Заказы и инструменты", wallet: "Кошелёк",
     competitors: "Конкуренты", plugins: "Поставщики и плагины", account: "Аккаунт и настройки"
   };
   const current = document.getElementById("topbar-current-view");

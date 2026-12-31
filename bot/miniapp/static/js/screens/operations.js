@@ -17,14 +17,16 @@ export function renderOperations() {
     <details class="panel section-spaced"><summary id="control-summary">Диагностика операций</summary>
       <button id="control-refresh" class="btn btn-quiet">Обновить</button>
       <div id="control-center-state" class="operation-result"></div></details>
-    ${canRelist ? `<section class="panel section-spaced"><div class="section-title">Массовое автоподнятие просроченных карточек</div><p class="muted">Автоподнятие здесь означает повторную публикацию только товаров со статусом «истёк», а не покупку платного продвижения. Можно выбрать до 20 карточек за запуск (для первого пробного запуска — 1); перед каждой операцией проверяется статус и доступность бесплатного тарифа. Для регулярного запуска создайте автоматизацию ниже.</p><label class="field-label">Лимит за запуск (1–20, сохранится при проверке)<input id="relist-limit" class="field" type="number" min="1" max="20" step="1" required value="${esc(state.bootstrap.dashboard.relist_limit ?? 20)}"></label><button id="relist-preview" class="btn">Проверить истёкшие</button><div id="relist-box" class="operation-result"></div></section>` : ""}
-    ${canRecreate ? `<section class="panel section-spaced"><div class="section-title">Замена старой карточки</div><p class="muted">Автоматическая замена запрещена правилами Playerok. Подготовьте данные в Excel и проверьте карточки вручную на playerok.com.</p><div class="action-row"><button id="recreate-preview" class="btn">Условия замены</button><button id="recreate-manual" class="btn btn-quiet">Шаблон Excel</button></div><div id="recreate-box" class="operation-result"></div></section>` : ""}
-    ${canAutomation ? `<section class="panel section-spaced"><div class="section-title">Автоматизации</div><div class="muted">Управление задачами, которые уже поддерживаются планировщиком.</div><div id="automation-list" class="operation-result"><div class="loader"></div></div>
-      <div id="automation-create-area" class="automation-create"></div><div class="section-head"><div class="section-title">История сценариев</div><button id="workflow-history-refresh" class="btn btn-quiet">Обновить</button></div><div id="workflow-history" class="operation-result"><div class="loader"></div></div></section>` : `<section class="panel section-spaced"><div class="muted">Повторные автоматизации недоступны на текущем тарифе или выключены владельцем.</div></section>`}
-    ${canListingRules ? `<details class="panel section-spaced"><summary class="section-title">Шаблоны и прежние правила</summary><p class="muted">Правила Playerok запрещают автоматическое создание карточек, включая черновики. Прежние расписания не выполняются. Проверьте карточки вручную на playerok.com.</p>
+    ${canAutomation ? `<section class="panel section-spaced"><div class="section-title">Автоматизации</div><div class="muted">Включайте, приостанавливайте и проверяйте существующие правила.</div><div id="automation-list" class="operation-result"><div class="loader"></div></div>
+      <details class="section-spaced"><summary class="section-title">Создать новое правило</summary><div id="automation-create-area" class="automation-create"></div></details><details class="section-spaced" id="workflow-history-details"><summary class="section-title">История сценариев</summary><div class="section-head"><button id="workflow-history-refresh" class="btn btn-quiet">Обновить</button></div><div id="workflow-history" class="operation-result"><div class="loader"></div></div></details></section>` : `<section class="panel section-spaced"><div class="muted">Повторные автоматизации недоступны на текущем тарифе или выключены владельцем.</div></section>`}
+    ${canEdit ? `<section class="panel section-spaced"><div class="section-title">Смены цен · защита от конфликтов</div><p class="muted">Это список запросов на изменение цены, а не дополнительная комиссия. Бот выполняет их по очереди, перед записью заново читает цену на Playerok и отменяет устаревшее изменение, если цена уже была изменена вручную. Здесь видны ожидание, результат и ошибки.</p><div id="price-queue" class="operation-result"><div class="loader"></div></div></section>` : ""}
+    ${canRelist || canRecreate || canListingRules ? `<details class="panel studio-other-actions" id="operations-advanced"><summary class="section-title">Разовые действия и прежние правила</summary>
+    ${canRelist ? `<details class="panel section-spaced"><summary class="section-title">Разовое автоподнятие истёкших карточек</summary><p class="muted">Автоподнятие здесь означает повторную публикацию только товаров со статусом «истёк», а не покупку платного продвижения. Можно выбрать до 20 карточек за запуск (для первого пробного запуска — 1); перед каждой операцией проверяется статус и доступность бесплатного тарифа. Для регулярного запуска используйте раздел «Создать новое правило».</p><label class="field-label">Лимит за запуск (1–20, сохранится при проверке)<input id="relist-limit" class="field" type="number" min="1" max="20" step="1" required value="${esc(state.bootstrap.dashboard.relist_limit ?? 20)}"></label><button id="relist-preview" class="btn">Проверить истёкшие</button><div id="relist-box" class="operation-result"></div></details>` : ""}
+    ${canRecreate ? `<details class="panel section-spaced"><summary class="section-title">Замена старой карточки вручную</summary><p class="muted">Автоматическая замена запрещена правилами Playerok. Подготовьте данные в Excel и проверьте карточки вручную на playerok.com.</p><div class="action-row"><button id="recreate-preview" class="btn">Условия замены</button><button id="recreate-manual" class="btn btn-quiet">Шаблон Excel</button></div><div id="recreate-box" class="operation-result"></div></details>` : ""}
+    ${canListingRules ? `<details class="panel section-spaced" id="listing-rules-details"><summary class="section-title">Шаблоны и прежние правила</summary><p class="muted">Правила Playerok запрещают автоматическое создание карточек, включая черновики. Прежние расписания не выполняются. Проверьте карточки вручную на playerok.com.</p>
       <div id="listing-rule-list" class="operation-result"><div class="loader"></div></div>
       <div id="listing-rule-builder" class="automation-create"></div></details>` : ""}
-    ${canEdit ? `<section class="panel section-spaced"><div class="section-title">Смены цен · защита от конфликтов</div><p class="muted">Это список запросов на изменение цены, а не дополнительная комиссия. Бот выполняет их по очереди, перед записью заново читает цену на Playerok и отменяет устаревшее изменение, если цена уже была изменена вручную. Здесь видны ожидание, результат и ошибки.</p><div id="price-queue" class="operation-result"><div class="loader"></div></div></section>` : ""}`;
+    </details>` : ""}`;
 
   const controlRefresh = document.getElementById("control-refresh");
   if (controlRefresh) controlRefresh.addEventListener("click", loadControlCenter);
@@ -41,10 +43,27 @@ export function renderOperations() {
     document.getElementById("recreate-manual")?.addEventListener("click", openManualRecreate);
   }
   if (canAutomation) {
-    loadAutomations(features); loadAutomationHistory();
+    loadAutomations(features);
+    const history = document.getElementById("workflow-history-details");
+    let loaded = false;
+    history?.addEventListener("toggle", () => {
+      if (history.isConnected !== false && history.open && !loaded) {
+        loaded = true;
+        loadAutomationHistory();
+      }
+    });
     document.getElementById("workflow-history-refresh")?.addEventListener("click", loadAutomationHistory);
   }
-  if (canListingRules) loadListingRules();
+  if (canListingRules) {
+    const legacy = document.getElementById("listing-rules-details");
+    let loaded = false;
+    legacy?.addEventListener("toggle", () => {
+      if (legacy.isConnected !== false && legacy.open && !loaded) {
+        loaded = true;
+        loadListingRules();
+      }
+    });
+  }
   if (canEdit) loadPriceQueue();
 }
 

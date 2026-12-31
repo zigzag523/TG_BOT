@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 
 class NodeMock extends EventTarget {
   constructor() {
@@ -8,13 +9,14 @@ class NodeMock extends EventTarget {
     this.style = {};
     this.attrs = new Map();
     this.children = [];
-    this.classList = { add() {}, remove() {}, toggle() {} };
+    this.classList = { add() {}, remove() {}, toggle() {}, contains() { return false; } };
     this.isConnected = true;
     this.hidden = false;
     this.disabled = false;
   }
   setAttribute(key, value) { this.attrs.set(key, value); }
   getAttribute(key) { return this.attrs.get(key); }
+  removeAttribute(key) { this.attrs.delete(key); }
   querySelector(selector) {
     if (selector === '[aria-pressed="true"]') return this.children.find(x => x.getAttribute("aria-pressed") === "true");
     if (selector === "button") return this.children[0];
@@ -152,7 +154,7 @@ test("daily shortcuts and attention precede metrics; secondary graph is lazy", a
     const daily = html.slice(html.indexOf('id="daily-shortcuts"'),html.indexOf('id="home-attention"'));
     assert.match(daily,/data-go="tools"/);
     assert.match(daily,/data-go="delivery"/);
-    assert.match(daily,/data-go="operations"/);
+    assert.match(daily,/data-go="analytics"/);
     assert.doesNotMatch(daily,/data-go="plugins"|data-go="competitors"|data-go="account"/);
     assert.ok(html.indexOf('id="daily-shortcuts"') < html.indexOf('class="panel studio-hero"'));
     assert.match(html,/Сделки ждут подтверждения[\s\S]*?data-go="tools"/);
@@ -170,6 +172,35 @@ test("daily shortcuts and attention precede metrics; secondary graph is lazy", a
     details.dispatchEvent(new Event("toggle"));
     assert.equal(calls.length,1);
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test("chosen bottom navigation matches More active state and keeps analytics reachable", () => {
+  const html = readFileSync(new URL("../../bot/miniapp/static/index.html", import.meta.url), "utf8");
+  const mobile = html.match(/<nav class="bottom-nav"[\s\S]*?<\/nav>/)[0];
+  assert.deepEqual([...mobile.matchAll(/data-view="([^"]+)"/g)].map(x=>x[1]),
+    ["home","items","operations","crm"]);
+  assert.match(mobile,/Обзор[\s\S]*Товары[\s\S]*Автоматизации[\s\S]*Чаты[\s\S]*Ещё/);
+  const more = html.match(/<section id="more-menu"[\s\S]*?<\/section>/)[0];
+  assert.match(more,/data-view="analytics"/);
+  assert.match(more,/data-view="tools"/);
+  assert.doesNotMatch(more,/data-view="operations"/);
+  const oldAll = document.querySelectorAll, oldOne = document.querySelector;
+  const mobileNodes = ["home","items","operations","crm"].map(name=>{
+    const button = new NodeMock();
+    button.dataset.view = name;
+    button.classList.contains = name => name === "nav-item";
+    return button;
+  });
+  const moreButton=new NodeMock();
+  document.querySelectorAll=selector=>selector===".bottom-nav [data-view]" || selector==="[data-view]" ? mobileNodes : [];
+  document.querySelector=selector=>selector==="[data-more-toggle]"?moreButton:null;
+  try {
+    core.setActiveNav("operations");
+    assert.equal(mobileNodes[2].getAttribute("aria-current"),"page");
+    assert.equal(moreButton.getAttribute("aria-current"),undefined);
+    core.setActiveNav("analytics");
+    assert.equal(moreButton.getAttribute("aria-current"),"page");
+  } finally { document.querySelectorAll=oldAll;document.querySelector=oldOne; }
 });
 
 test("home tap selects the entire weekday and announces the real count", () => {

@@ -269,6 +269,29 @@ test("cached search is read-only, local-only and escapes cached names",async()=>
  assert.deepEqual([...core.state.selectedItemIds],["live"]);
 });
 
+const operationsScreen=await import("../../bot/miniapp/static/js/screens/operations.js?v=151");
+test("automation tab exposes existing rules first; history and legacy rules load only on demand",async()=>{
+  setup();core.state.bootstrap={dashboard:{features:["automation_repeat","edit_items","relist_expired","recreate_items","excel_import_listing"],connections:[{id:1,active:true,status:"active"}]}};
+  operationsScreen.renderOperations();
+  const html=core.view.innerHTML;
+  assert.ok(html.indexOf('id="automation-list"')<html.indexOf('id="operations-advanced"'));
+  assert.ok(html.indexOf('id="price-queue"')<html.indexOf('id="operations-advanced"'));
+  assert.match(html,/<details class="section-spaced"><summary class="section-title">Создать новое правило/);
+  assert.match(html,/<details class="panel studio-other-actions" id="operations-advanced">/);
+  assert.match(html,/Автоматическая замена запрещена правилами Playerok/);
+  assert.deepEqual(pending.map(x=>[x.path,x.opts.method]),[["/api/operations","GET"],["/api/automations","GET"],["/api/price-queue","GET"]]);
+  const hist=byId("workflow-history-details"), legacy=byId("listing-rules-details");
+  hist.open=true;hist.dispatchEvent(new Event("toggle"));
+  legacy.open=true;legacy.dispatchEvent(new Event("toggle"));
+  assert.deepEqual(pending.slice(3).map(x=>[x.path,x.opts.method]),[["/api/automations/history","GET"],["/api/listing-rules","GET"]]);
+  hist.open=false;hist.dispatchEvent(new Event("toggle"));
+  hist.open=true;hist.dispatchEvent(new Event("toggle"));
+  assert.equal(pending.filter(x=>x.path==="/api/automations/history").length,1);
+  // Do not build real rules in the mock; settle all read requests explicitly.
+  while(pending.length)pending.shift().resolve({ok:false,status:403,json:async()=>({message:"fixture denied"})});
+  await new Promise(r=>setImmediate(r));
+});
+
 const toolsScreen=await import("../../bot/miniapp/static/js/screens/tools.js?v=150");
 const worklist=await import("../../bot/miniapp/static/js/deal-worklist.js?v=1");
 const worklistDashboard=cid=>({dashboard:{features:["sales_stats"],deal_worklist_available:true,connections:[{id:cid,active:true,status:"active"}]}});
