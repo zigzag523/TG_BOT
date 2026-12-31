@@ -6,6 +6,7 @@ import logging
 import re
 import shutil
 from asyncio.subprocess import Process
+from collections.abc import Awaitable, Callable
 
 import httpx
 
@@ -33,7 +34,7 @@ async def wait_for_tunnel_ready(
 
     Cloudflare publishes the random hostname before its DNS record becomes resolvable;
     opening the Mini App from Telegram during that window shows ``ERR_NAME_NOT_RESOLVED``.
-    The probe retries until the public URL responds (any status below 500) or time runs out.
+    The probe retries until the actual Mini App health endpoint responds or time runs out.
     """
     deadline = asyncio.get_running_loop().time() + max(0.05, float(timeout))
     started = asyncio.get_running_loop().time()
@@ -43,21 +44,30 @@ async def wait_for_tunnel_ready(
     try:
         while True:
             try:
-                response = await http.get(url.rstrip("/") + "/", headers={"Cache-Control": "no-cache"})
-                if response.status_code < 500:
-                    return True
-            except httpx.HTTPError:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    return False
+                response = await asyncio.wait_for(
+                    http.get(url.rstrip("/") + "/healthz", headers={"Cache-Control": "no-cache"}),
+                    timeout=remaining,
+                )
+                if response.status_code == 200:
+                    body = response.json()
+                    if (isinstance(body, dict) and body.get("status") == "ok"
+                            and body.get("service") == "playerok-assistant-miniapp"):
+                        return True
+            except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
                 pass
             now = asyncio.get_running_loop().time()
             if now >= deadline:
                 return False
             if now >= next_log:
                 log.info(
-                    "Cloudflare Quick Tunnel: DNS is still not ready for %s (%.0fs of %.0fs)",
+                    "Cloudflare Quick Tunnel: public health check not ready for %s (%.0fs of %.0fs)",
                     url.removeprefix("https://"), now - started, float(timeout),
                 )
                 next_log = now + 30.0
-            await asyncio.sleep(max(0.01, float(interval)))
+            await asyncio.sleep(min(max(0.01, float(interval)), deadline - now))
     finally:
         if owns_client:
             await http.aclose()
@@ -109,7 +119,7 @@ class CloudflareQuickTunnel:
         except asyncio.TimeoutError as error:
             await self.stop()
             raise RuntimeError("Cloudflare не выдал HTTPS URL за отведённое время") from error
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await self.stop()
             raise
 
@@ -140,7 +150,7 @@ class CloudflareQuickTunnel:
             log.info("Cloudflare Quick Tunnel is reachable: %s", url.removeprefix("https://"))
         else:
             log.warning(
-                "Cloudflare Quick Tunnel host is not resolvable yet: %s; Mini App may show ERR_NAME_NOT_RESOLVED until DNS propagates",
+                "Cloudflare Quick Tunnel public health check timed out: %s",
                 url.removeprefix("https://"),
             )
         return bool(ready)
@@ -169,20 +179,91 @@ class CloudflareQuickTunnel:
                 code = await process.wait()
                 future.set_exception(RuntimeError(f"cloudflared завершился до создания туннеля (код {code})"))
 
+    async def wait_for_exit(self) -> int:
+        process = self.process
+        if process is None:
+            raise RuntimeError("Cloudflare Quick Tunnel is not running")
+        return await process.wait()
+
     async def stop(self) -> None:
-        process, self.process = self.process, None
-        reader, self._reader_task = self._reader_task, None
+        # Keep ownership until the child is reaped and the output task is done.
+        # The supervisor can be cancelled while already stopping a failed
+        # attempt; main's fallback stop must still be able to finish cleanup.
+        process = self.process
+        reader = self._reader_task
+        future = self._url_future
+        self.url = ""
         if process is not None and process.returncode is None:
-            process.terminate()
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
             try:
                 await asyncio.wait_for(process.wait(), timeout=5.0)
             except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                # Even a stuck child must not hold shutdown forever. If
+                # reaping fails, keep its handle for the caller's fallback.
+                await asyncio.wait_for(process.wait(), timeout=5.0)
+        if future is not None and not future.done():
+            future.cancel()
         if reader is not None and reader is not asyncio.current_task():
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)
-        future, self._url_future = self._url_future, None
-        if future is not None and not future.done():
-            future.cancel()
-        self.url = ""
+        if future is not None and not future.cancelled() and future.done():
+            future.exception()
+        if self.process is process:
+            self.process = None
+        if self._reader_task is reader:
+            self._reader_task = None
+        if self._url_future is future:
+            self._url_future = None
+
+
+async def supervise_quick_tunnel(
+    tunnel: CloudflareQuickTunnel,
+    local_url: str,
+    publish_url: Callable[[str], None],
+    announce_ready: Callable[[str], Awaitable[None]],
+    *,
+    retry_min: float = 2.0,
+    retry_max: float = 30.0,
+) -> None:
+    """Retry tunnel startup independently of Telegram; publish only a verified URL."""
+    delay = retry_min
+    while True:
+        ready_task = exit_task = notification_task = None
+        stage = "requesting public URL"
+        try:
+            url = await tunnel.start(local_url)
+            stage = "waiting for public health check"
+            ready_task = asyncio.create_task(tunnel.wait_until_ready())
+            exit_task = asyncio.create_task(tunnel.wait_for_exit())
+            done, _ = await asyncio.wait({ready_task, exit_task}, return_when=asyncio.FIRST_COMPLETED)
+            if exit_task in done:
+                raise RuntimeError("cloudflared exited before readiness")
+            if not ready_task.result():
+                raise RuntimeError("public Mini App health check timed out")
+
+            stage = "monitoring child process"
+            publish_url(url)
+            delay = retry_min
+            notification_task = asyncio.create_task(announce_ready(url))
+            # Do not let a slow Telegram notification delay recovery.
+            await exit_task
+            raise RuntimeError("cloudflared exited")
+        except Exception as error:
+            log.warning("Cloudflare Quick Tunnel failed while %s (%s); retry in %.1fs",
+                        stage, type(error).__name__, delay)
+        finally:
+            publish_url("")
+            tasks = [task for task in (ready_task, exit_task, notification_task) if task is not None]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await tunnel.stop()
+        await asyncio.sleep(delay)
+        delay = min(retry_max, delay * 2)

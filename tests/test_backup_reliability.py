@@ -73,7 +73,10 @@ class EngineAndLockTests(unittest.TestCase):
         self.assertIn("os.chdir(PROJECT_ROOT)", source)
         self.assertIn("except OSError as error:", source)
         self.assertIn("miniapp_runner = None", source)
-        self.assertIn("watch_cloudflare_tunnel", source)
+        self.assertIn('name="miniapp-tunnel-supervisor"', source)
+        self.assertIn("supervise_quick_tunnel(", source)
+        self.assertIn("miniapp_ready_task.cancel()", source)
+        self.assertIn('service.mini_app_url = ""', source)
 
 
 if __name__ == "__main__":
