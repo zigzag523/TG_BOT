@@ -207,35 +207,53 @@ test("daily shortcuts and attention precede metrics; secondary graph is lazy", a
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test("chosen bottom navigation matches More active state and keeps analytics reachable", () => {
+test("mobile navigation promotes plugins and keeps the header menu accessible", () => {
   const html = readFileSync(new URL("../../bot/miniapp/static/index.html", import.meta.url), "utf8");
   const mobile = html.match(/<nav class="bottom-nav"[\s\S]*?<\/nav>/)[0];
-  assert.deepEqual([...mobile.matchAll(/data-view="([^"]+)"/g)].map(x=>x[1]),
-    ["home","items","delivery","crm"]);
-  assert.match(mobile,/Обзор[\s\S]*Товары[\s\S]*Автовыдача[\s\S]*Чаты<br>Автоответы[\s\S]*Ещё/);
-  assert.match(mobile,/data-view="crm" aria-label="Чаты и автоответы"/);
-  const more = html.match(/<section id="more-menu"[\s\S]*?<\/section>/)[0];
-  assert.match(more,/data-view="analytics"/);
-  assert.match(more,/data-view="tools"/);
-  assert.match(more,/data-view="operations"/);
-  assert.doesNotMatch(more,/data-view="delivery"/);
+  const views = [...mobile.matchAll(/data-view="([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(views, ["home", "items", "delivery", "crm", "plugins"]);
+  assert.match(mobile, /Обзор[\s\S]*Товары[\s\S]*Автовыдача[\s\S]*Чаты<br>Автоответы[\s\S]*Плагины/);
+  assert.match(mobile, /data-view="crm" aria-label="Чаты и автоответы"/);
+  assert.doesNotMatch(mobile, /data-more-toggle/);
+
+  const header = html.match(/<header class="topbar"[\s\S]*?<\/header>/)[0];
+  assert.match(header, /<button[^>]*data-more-toggle[^>]*aria-expanded="false"[^>]*aria-haspopup="dialog"[^>]*aria-controls="more-menu"[^>]*>[\s\S]*?<span>Ещё<\/span>/);
+  const menu = html.match(/<section id="more-menu"[\s\S]*?<\/section>/)[0];
+  assert.match(menu, /role="dialog" aria-modal="true" aria-label="Все разделы" aria-hidden="true"/);
+  assert.match(menu, /data-more-close aria-label="Закрыть меню"/);
+  assert.deepEqual([...menu.matchAll(/data-view="([^"]+)"/g)].map(match => match[1]),
+    ["tools", "operations", "analytics", "wallet", "competitors", "account"]);
+  assert.match(menu, /data-view="wallet" data-wallet-link hidden/);
+
   const oldAll = document.querySelectorAll, oldOne = document.querySelector;
-  const mobileNodes = ["home","items","delivery","crm"].map(name=>{
+  const mobileNodes = views.map(view => {
     const button = new NodeMock();
-    button.dataset.view = name;
+    button.dataset.view = view;
     button.classList.contains = name => name === "nav-item";
     return button;
   });
-  const moreButton=new NodeMock();
-  document.querySelectorAll=selector=>selector===".bottom-nav [data-view]" || selector==="[data-view]" ? mobileNodes : [];
-  document.querySelector=selector=>selector==="[data-more-toggle]"?moreButton:null;
+  const moreButton = new NodeMock();
+  document.querySelectorAll = selector =>
+    selector === ".bottom-nav [data-view]" || selector === "[data-view]" ? mobileNodes : [];
+  document.querySelector = selector => selector === "[data-more-toggle]" ? moreButton : null;
   try {
-    core.setActiveNav("delivery");
-    assert.equal(mobileNodes[2].getAttribute("aria-current"),"page");
-    assert.equal(moreButton.getAttribute("aria-current"),undefined);
     core.setActiveNav("analytics");
-    assert.equal(moreButton.getAttribute("aria-current"),"page");
-  } finally { document.querySelectorAll=oldAll;document.querySelector=oldOne; }
+    assert.equal(moreButton.getAttribute("aria-current"), "page");
+
+    core.toggleMoreMenu();
+    assert.equal(moreButton.getAttribute("aria-expanded"), "true");
+    assert.equal(byId("more-menu").getAttribute("aria-hidden"), "false");
+
+    core.setActiveNav("plugins");
+    assert.equal(mobileNodes[4].getAttribute("aria-current"), "page");
+    assert.equal(moreButton.getAttribute("aria-current"), undefined);
+    assert.equal(moreButton.getAttribute("aria-expanded"), "false");
+    assert.equal(byId("more-menu").getAttribute("aria-hidden"), "true");
+    assert.equal(moreButton.focused, true);
+  } finally {
+    document.querySelectorAll = oldAll;
+    document.querySelector = oldOne;
+  }
 });
 
 test("home tap selects the entire weekday and announces the real count", () => {

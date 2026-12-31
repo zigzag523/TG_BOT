@@ -9,7 +9,7 @@
   <title>Playerok Assistant · Рабочее пространство продавца</title>
   <link rel="preconnect" href="https://telegram.org">
   <script src="/static/js/theme-init.js?v=191"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=153">
+  <link rel="stylesheet" href="/static/styles.css?v=154">
   <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
   <script type="module" src="/static/app.js?v=199"></script>
 </head>
@@ -32,6 +32,7 @@
           <span id="topbar-connection-label">Проверяем подключение</span>
         </span>
         <button type="button" id="theme-toggle" class="studio-icon-button" aria-label="Включить светлую тему" title="Переключить тему"><svg viewBox="0 0 24 24" aria-hidden="true"><use id="studio-theme-icon" href="#studio-sun"></use></svg></button>
+        <button class="studio-icon-button topbar-more" type="button" data-more-toggle aria-expanded="false" aria-haspopup="dialog" aria-controls="more-menu"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-more"></use></svg><span>Ещё</span></button>
       </div>
     </header>
 
@@ -81,7 +82,7 @@
       <button class="nav-item" type="button" data-view="items"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-box"></use></svg></span><span>Товары</span></button>
       <button class="nav-item" type="button" data-view="delivery"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-zap"></use></svg></span><span>Автовыдача</span></button>
       <button class="nav-item" type="button" data-view="crm" aria-label="Чаты и автоответы"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-users"></use></svg></span><span>Чаты<br>Автоответы</span></button>
-      <button class="nav-item nav-more" type="button" data-more-toggle aria-expanded="false" aria-haspopup="dialog" aria-controls="more-menu"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-more"></use></svg></span><span>Ещё</span></button>
+      <button class="nav-item" type="button" data-view="plugins"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-layers"></use></svg></span><span>Плагины</span></button>
     </nav>
 
     <div id="more-backdrop" class="more-backdrop" aria-hidden="true"></div>
@@ -99,7 +100,6 @@
       <button class="more-link" type="button" data-view="wallet" data-wallet-link hidden><span class="more-link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-wallet"></use></svg></span><span><strong>Кошелёк</strong><small>Пополнения, списания и комиссии</small></span></button>
       <button class="more-link" type="button" data-view="competitors"><span class="more-link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-target"></use></svg></span><span><strong>Конкуренты</strong><small>Мониторинг цен и рекомендации</small></span></button>
       <div class="more-caption">Подключения</div>
-      <button class="more-link" type="button" data-view="plugins"><span class="more-link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-layers"></use></svg></span><span><strong>Поставщики и плагины</strong><small>Внешние каталоги и интеграции</small></span></button>
       <button class="more-link" type="button" data-view="account"><span class="more-link-icon" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#studio-settings"></use></svg></span><span><strong>Аккаунт и настройки</strong><small>Подключения, тариф и уведомления</small></span></button>
     </section>
   </div>

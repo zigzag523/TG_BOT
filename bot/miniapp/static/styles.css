@@ -410,7 +410,6 @@ input:focus-visible, select:focus-visible, textarea:focus-visible {
   font-weight: var(--weight-bold);
 }
 .nav-icon { font-size: 19px; line-height: 1.15; }
-.nav-more .nav-icon { letter-spacing: 1px; font-weight: var(--weight-bold); }
 
 .more-backdrop {
   display: block;
@@ -1788,7 +1787,7 @@ body {
 .sidebar-footer strong, .sidebar-footer small { font-size: 12px; }
 .sidebar-footer small { color: var(--muted); }
 
-/* Нижняя навигация: 4 основных раздела + «Ещё» = 5 слотов */
+/* Нижняя навигация: 5 основных разделов */
 .bottom-nav {
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 2px;
@@ -2102,6 +2101,10 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
 .studio-icon-button:hover { background:var(--surface-hover); }
 .studio-icon-button:active { transform:scale(.95); }
 .studio-icon-button:disabled { opacity:.55;cursor:wait; }
+.topbar-more { display:none; }
+.topbar-more.active { color:var(--accent-strong);background:var(--accent-soft); }
+.topbar-more svg { width:18px;height:18px; }
+.topbar-more span { font-size:10px;font-weight:700; }
 .topbar { background:var(--studio-chrome);border-bottom-color:var(--stroke-faint);margin-bottom:14px; }
 .brand-mark { color:white;background:var(--studio-primary);border:0;border-radius:12px;box-shadow:0 3px 13px #3478ff40; }
 .brand-name { font-size:15px;letter-spacing:-.025em;font-weight:700; }
@@ -2278,6 +2281,7 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
   .brand-name { display:block;font-size:13px;line-height:1.2;white-space:normal;max-width:112px; }
   .brand-sub { display:none; }
   .topbar-right { max-width:none;flex:1;justify-content:flex-end;gap:6px; }
+  .topbar-more { display:flex;flex-direction:column;justify-content:center;gap:2px;padding:0; }
   .connection-indicator { max-width:170px;font-size:11px; }
   .workspace-layout { padding-top:7px; }
   .bottom-nav {
@@ -2313,6 +2317,8 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
   .app-shell { padding-left:12px;padding-right:12px; }
   .topbar { margin-left:-12px;margin-right:-12px;padding-left:12px;padding-right:12px; }
   .brand-name { font-size:12px;max-width:86px; }
+  .topbar-right { gap:4px; }
+  #topbar-connection-label { display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2; }
   .studio-summary-metric strong { font-size:18px; }
   .studio-hero { padding:13px; }
   .studio-shortcut small { font-size:10.5px; }
@@ -2438,7 +2444,7 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
   .wallet-summary-grid .wallet-fees-kpi .kpi-label { text-align:left; }
 }
 
-/* The two-line chat label stays inside its slot on narrow phones. */
+/* Keep long navigation labels inside their slots on narrow phones. */
 @media (max-width:350px) {
-  .bottom-nav .nav-item[data-view="crm"] span:last-child { font-size:10px;letter-spacing:-.035em; }
+  .bottom-nav .nav-item:is([data-view="crm"], [data-view="delivery"]) span:last-child { font-size:10px;letter-spacing:-.035em; }
 }
