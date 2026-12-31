@@ -4,7 +4,7 @@ globalThis.document = { getElementById: () => ({}) };
 globalThis.window = { Telegram: { WebApp: { initData: "mock" } },
   localStorage: { getItem: () => null, setItem() {} }, setTimeout, clearTimeout };
 const { state } = await import("../../bot/miniapp/static/js/core.js?v=202");
-const { partnerControls, partnerSetupStatus, bindPartners } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=222");
+const { partnerControls, partnerSetupStatus, bindPartners, mountPartnerControls } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=223");
 test("supplier setup distinguishes stored credentials, unverified catalog, stale snapshot and success", async () => {
   const now = Date.now();
   const game = "PUBG Mobile";
@@ -43,7 +43,7 @@ test("supplier setup distinguishes stored credentials, unverified catalog, stale
 });
 
 test("GamesDrop country is optional, owner-only and passed to refresh", async () => {
-  const { activationLabel } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=222");
+  const { activationLabel } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=223");
   const data = { shop: "17", game: "PUBG Mobile", partners: { gamesdrop: "GamesDrop" },
     gamesdrop_country_supported: true, stats: { GamesDrop: { connected: true, activation_country: "DE" } } };
   assert.match(partnerControls(data), /data-country[^>]+value="DE"/);
@@ -89,7 +89,7 @@ test("failed save retains the unsaved credential, explicit disconnect requires c
 });
 
 test("Topix origin normalizes DNS host and trailing slash but rejects paths or webhook secrets",async()=>{
-  const {normalizeTopixOrigin}=await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=222");
+  const {normalizeTopixOrigin}=await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=223");
   assert.equal(normalizeTopixOrigin("https://playnex821.dpdns.org/"),"https://playnex821.dpdns.org");
   assert.equal(normalizeTopixOrigin("playnex821.dpdns.org"),"https://playnex821.dpdns.org");
   for(const bad of ["https://example.org/app","http://example.org","webhook-secret-123","https://example.org?x=1"]) assert.equal(normalizeTopixOrigin(bad),"");
@@ -97,4 +97,40 @@ test("Topix origin normalizes DNS host and trailing slash but rejects paths or w
   window.location={origin:"https://playnex821.dpdns.org"};
   assert.match(partnerControls(data),/value="https:\/\/playnex821\.dpdns\.org"/);
   delete window.location;
+});
+
+test("same-shop remount during pending save never restores or resends the saved key", async () => {
+  const data={shop:"17",game:"Roblox",partners:{ogpixelpay:"OGPixelPay"},stats:{OGPixelPay:{connected:false}}};
+  state.providerComparisonData=data;
+  const requests=[];
+  let resolveSave, reloaded=0, row;
+  function makeRow(){
+    const input={value:""}, status={};
+    return {input,status,open:false,isConnected:true,dataset:{partner:"ogpixelpay"},
+      querySelector(sel){return sel==="input"||sel.startsWith('input[type="password"]')?input:sel==="[role=status]"?status:null;},
+      addEventListener(_, cb){this.click=cb;}};
+  }
+  const box={set innerHTML(_html){if(row)row.isConnected=false;row=makeRow();},
+    querySelectorAll(){return row?[row]:[];}};
+  globalThis.fetch=async(_url,opts)=>{
+    const body=JSON.parse(opts.body);requests.push(body);
+    if(body.action==="connect")return new Promise(done=>{resolveSave=()=>done({ok:true,json:async()=>({connected:true})});});
+    return {ok:true,json:async()=>({})};
+  };
+  const reload=async()=>{reloaded++;};
+  mountPartnerControls(box,data,reload);
+  row.input.value="synthetic-key-only";
+  const click=()=>row.click({target:{dataset:{action:"connect"}}});
+  const save=click();
+  const newer={...data};
+  state.providerComparisonData=newer;
+  mountPartnerControls(box,newer,reload);
+  assert.equal(row.dataset.busy,"1");
+  await click();
+  resolveSave();
+  await save;
+  assert.equal(row.input.value,"");
+  assert.deepEqual(requests.map(x=>x.action),["connect","refresh"]);
+  assert.equal(reloaded,1);
+  assert.equal(row.dataset.busy,undefined);
 });

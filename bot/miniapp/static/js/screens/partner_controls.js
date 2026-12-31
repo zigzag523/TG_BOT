@@ -73,6 +73,24 @@ export function partnerControls(data) {
 }
 
 const mountedPartnerData = new WeakMap();
+const pendingPartnerActions = new WeakMap();
+function actionsFor(box) {
+  let actions = pendingPartnerActions.get(box);
+  if (!actions) pendingPartnerActions.set(box, actions = new Map());
+  return actions;
+}
+function actionKey(data, provider) { return JSON.stringify([data.shop, provider]); }
+function markBusy(row, busy) {
+  if (busy) row.dataset.busy = "1";
+  else delete row.dataset.busy;
+  for (const control of row.querySelectorAll?.("input, button") || []) control.disabled = busy;
+}
+function clearCredentials(row) {
+  const token = row.querySelector('input[type="password"]:not([data-secret])');
+  const secret = row.querySelector("[data-secret]");
+  if (token) token.value = "";
+  if (secret) secret.value = "";
+}
 export function mountPartnerControls(box, data, reloadComparison) {
   const previous = mountedPartnerData.get(box);
   if (previous === data) return;
@@ -88,12 +106,15 @@ export function mountPartnerControls(box, data, reloadComparison) {
   box.innerHTML = partnerControls(data);
   for (const row of box.querySelectorAll("[data-partner]")) {
     const draft = drafts.get(row.dataset.partner);
+    const pending = actionsFor(box).get(actionKey(data, row.dataset.partner));
+    if (pending) markBusy(row, true);
     if (!draft) continue;
     row.open = Boolean(draft.open);
     const token = row.querySelector('input[type="password"]:not([data-secret])');
     const secret = row.querySelector("[data-secret]");
     if (token) token.value = draft.token;
     if (secret) secret.value = draft.secret;
+    if (pending?.saved) clearCredentials(row);
   }
   mountedPartnerData.set(box, data);
   bindPartners(box, data, reloadComparison);
@@ -103,7 +124,9 @@ export function bindPartners(box, data, reloadComparison) {
   box.querySelectorAll("[data-partner]").forEach(row => {
     row.addEventListener("click", async event => {
       const action = event.target.dataset.action;
-      if (!action || row.dataset.busy) return;
+      const actions = actionsFor(box);
+      const key = actionKey(data, row.dataset.partner);
+      if (!action || row.dataset.busy || actions.has(key)) return;
       const status = row.querySelector("[role=status]");
       if (action === "disconnect" && !window.confirm("Отключить поставщика и удалить сохранённый ключ? Для нового подключения потребуется ввести его заново.")) return;
       const input = row.querySelector("input");
@@ -137,37 +160,55 @@ export function bindPartners(box, data, reloadComparison) {
           body.api_secret = origin;
         }
       }
-      row.dataset.busy = "1";
+      const pending = { saved: false };
+      actions.set(key, pending);
+      markBusy(row, true);
+      const currentRow = () => {
+        if (mountedPartnerData.get(box)?.shop !== data.shop) return null;
+        return [...box.querySelectorAll("[data-partner]")].find(candidate => candidate.dataset.partner === body.provider);
+      };
+      const sameShop = () => state.providerComparisonData?.shop === data.shop;
       status.textContent = "Подождите…";
       let saved = false;
       try {
         await api("/api/plugins/comparison/catalog", { method: "POST", body });
         if (action === "connect") {
           saved = true;
+          pending.saved = true;
           input.value = "";
           if (secret) secret.value = "";
-          // The user explicitly requested save and check. Do not pass credentials
-          // twice or start a second request if the selected shop/game has changed.
-          if (!row.isConnected || state.providerComparisonData?.shop !== data.shop
-              || state.providerComparisonData?.game !== data.game) return;
-          status.textContent = "Ключ сохранён. Читаем каталог…";
-          await api("/api/plugins/comparison/catalog", { method: "POST",
-            body: { action: "refresh", provider: body.provider, game: body.game, shop: body.shop,
-              ...(countryCode !== null ? { country_code: countryCode } : {}) } });
+          // A same-shop comparison response may have replaced the form while
+          // Save was pending. Clear the active draft, not just the detached row.
+          const active = currentRow();
+          if (active) clearCredentials(active);
+          if (!sameShop()) return;
+          if (state.providerComparisonData?.game === data.game) {
+            status.textContent = "Ключ сохранён. Читаем каталог…";
+            if (active) active.querySelector("[role=status]").textContent = status.textContent;
+            await api("/api/plugins/comparison/catalog", { method: "POST",
+              body: { action: "refresh", provider: body.provider, game: body.game, shop: body.shop,
+                ...(countryCode !== null ? { country_code: countryCode } : {}) } });
+          }
         }
+        if (!sameShop()) return;
         await reloadComparison(true);
+        if (!sameShop()) return;
         const panel = [...box.querySelectorAll("[data-partner]")].find(candidate => candidate.dataset.partner === body.provider);
         if (panel) panel.open = true;
       } catch (error) {
         status.textContent = saved ? "Ключ сохранён. Не удалось проверить каталог." : error.message;
-        if (saved && row.isConnected && state.providerComparisonData?.shop === data.shop
-            && state.providerComparisonData?.game === data.game) {
+        const active = currentRow();
+        if (active) active.querySelector("[role=status]").textContent = status.textContent;
+        if (saved && sameShop()) {
           await reloadComparison(true);
-          const panel = [...box.querySelectorAll("[data-partner]")].find(candidate => candidate.dataset.partner === body.provider);
+          const panel = sameShop() && [...box.querySelectorAll("[data-partner]")].find(candidate => candidate.dataset.partner === body.provider);
           if (panel) panel.open = true;
         }
       } finally {
-        delete row.dataset.busy;
+        actions.delete(key);
+        markBusy(row, false);
+        const active = currentRow();
+        if (active && active !== row) markBusy(active, false);
       }
     });
   });
