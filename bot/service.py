@@ -480,6 +480,14 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             ),
             "onboarding_readiness": self._miniapp_onboarding_readiness(telegram_id, ctx),
             "subscription_timeline": self._miniapp_subscription_timeline(telegram_id, ctx, subscription, now),
+            "key_lifecycle_available": bool(
+                getattr(ctx, "team_role", None) is None and active
+                and getattr(ctx.scope, "connection_id", None) == active.id
+                and getattr(active, "status", None) in ("active", "auth_failed", "error")
+                and getattr(active, "credentials_ref", None)
+                and str(getattr(active, "playerok_account_id", None) or "").strip()
+                and self.perms.allows(ctx, Feature.ITEMS_LIST)
+            ),
             "support_snapshot_available": bool(
                 getattr(ctx, "team_role", None) is None and active
                 and getattr(ctx.scope, "connection_id", None) == active.id
