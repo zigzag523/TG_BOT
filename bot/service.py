@@ -1720,14 +1720,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             return Reply(GENERIC_ERROR)
         return Reply(report, menu)
 
-    @staticmethod
-    def _apply_costs(ctx) -> int:
-        """Apply configured costs only during an explicit user-approved cost edit."""
-        s = ctx.scope.get_settings()
-        return ctx.scope.apply_item_costs(s.get("cost_by_item") or {}, s.get("cost_default"))
-
     def set_default_cost(self, telegram_id: int, raw: str) -> Reply:
-        """Общая себестоимость: для продаж без своей. «off» — убрать. Себестоимость товара/сделки важнее общей."""
+        """Current pricing preference; historical costs can change only by explicit correction."""
         try:
             ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
         except AccessDenied as error:
@@ -1735,9 +1729,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         text = str(raw).strip().lower()
         if text in ("off", "нет", "-", "убрать"):
             ctx.scope.update_settings({"cost_default": None})
-            removed = ctx.scope.clear_default_costs()
             ctx.scope.log("cost_default_set", "ok", "off")
-            return Reply(f"✅ Общая себестоимость убрана. Снято с продаж: {removed}.")
+            return Reply("✅ Общая себестоимость убрана из настроек защитной цены. "
+                         "Записанная себестоимость продаж сохранена.")
         try:
             value = Decimal(text.replace(",", ".").replace(" ", ""))
             if not value.is_finite() or value < 0 or value > Decimal("1000000000"):
@@ -1745,11 +1739,10 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         except (InvalidOperation, ValueError):
             return Reply("Общая себестоимость — неотрицательное число, например 150. Чтобы убрать: off.")
         ctx.scope.update_settings({"cost_default": float(value)})
-        done = self._apply_costs(ctx)
-        ctx.scope.log("cost_default_set", "ok", f"applied={done}")
-        return Reply(f"✅ Общая себестоимость {_fmt_money(float(value))} сохранена.\n"
-                     f"Проставлено в продажах: {done}. В новых продажах без записанной себестоимости укажите её отдельно. "
-                     "Себестоимость, заданная для товара или сделки, важнее общей.")
+        ctx.scope.log("cost_default_set", "ok", "preference_only")
+        return Reply(f"✅ Общая себестоимость {_fmt_money(float(value))} сохранена для расчёта защитной цены.\n"
+                     "История продаж не изменена. Пока автоматическая фиксация себестоимости на дату продажи "
+                     "не доступна, укажите её отдельно для сделки или выбранного товара.")
 
     def profit_sales(self, telegram_id: int) -> Reply:
         """Показывает только собственные подтверждённые сделки, чтобы пользователь мог указать себестоимость."""
@@ -3394,7 +3387,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                    "cdlimit": "🔢 Лимит выдач\nПришлите ID товара (или * для общего шаблона).",
                    "autotask": "⏱ Новое расписание перевыставления EXPIRED\nКак часто проверять товары? Интервал от 15 до 1440 минут.",
                    "bulk": "🧰 Массовое изменение до 50 своих карточек\nПришлите ID через запятую, пробел или с новой строки. Сначала будет предпросмотр; изменения — только после отдельного подтверждения.",
-                   "costdef": "💵 Общая себестоимость — для всех продаж, где своя не указана.\nПришлите число (например 150) или off, чтобы убрать. Себестоимость товара или сделки важнее общей.",
+                   "costdef": "💵 Общая себестоимость — настройка защитной цены, не пересчёт истории продаж.\nПришлите число (например 150) или off, чтобы убрать. Для истории укажите себестоимость сделки или выбранного товара.",
                    "wdfee": "🏦 Комиссия вывода зависит от карты и страны. Пришлите процент (например 3 или 1.5); 0 — без комиссии.",
                    "recreate_ack": "⚠️ Снятие блокировки неизвестной операции\nПришлите ID СТАРОЙ карточки. Продолжить можно только после проверки на Playerok: копии (черновика) не должно быть."}
         if kind in prompts:

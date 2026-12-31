@@ -639,19 +639,27 @@ class ScopeDealsMixin:
     def get_deal_ref(self, pk: int) -> dict | None:
         with self._db.tx(write=False) as c:
             r = c.execute("SELECT id, playerok_deal_id, item_id, item_name, price FROM deals "
-                          "WHERE user_id = ? AND id = ? AND success_at IS NOT NULL", (self.user_id, int(pk))).fetchone()
+                          "WHERE user_id = ? AND id = ? AND (? IS NULL OR connection_id = ?) AND success_at IS NOT NULL",
+                (self.user_id, int(pk), *self._cxp)).fetchone()
             return dict(r) if r else None
 
-    def apply_item_costs(self, costs: dict, default: float | None = None) -> int:
-        """Себестоимость в подтверждённые продажи с известной ценой.
+    def apply_item_costs(self, costs: dict, default: float | None = None, *,
+                         selected_only: bool = False) -> int:
+        """Explicit historical correction, never an automatic ingest/report operation.
 
-        Порядок приоритета: ручная запись по сделке > себестоимость товара > общая (default).
-        Записи, подставленные общей настройкой (is_default=1), перекрываются себестоимостью товара и
-        пересчитываются при смене общей; ручные записи не трогаются."""
+        Existing manual costs are immutable here; a selected item correction may
+        replace its prior automatic default. A generic default can only fill
+        uncosted rows in an explicit legacy correction, never revalue a record.
+        Interactive item edits pass selected_only and must never apply unrelated
+        catalog or generic preferences to historical sales.
+        """
+        if selected_only and self.connection_id is None:
+            raise ValueError("Выберите аккаунт Playerok для изменения себестоимости товара.")
         valid = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e12
-        default = float(default) if valid(default) else None
+        default = float(default) if not selected_only and valid(default) else None
         effective_costs = dict(costs or {})
-        effective_costs.update(self.catalog_item_cost_defaults())
+        if not selected_only:
+            effective_costs.update(self.catalog_item_cost_defaults())
         if not effective_costs and default is None:
             return 0
         done = 0
@@ -666,7 +674,7 @@ class ScopeDealsMixin:
                 item_cost = effective_costs.get(str(r["item_id"])) if r["item_id"] is not None else None
                 if valid(item_cost):
                     cost, is_def = float(item_cost), 0
-                elif default is not None:
+                elif default is not None and r["rec"] is None:
                     cost, is_def = default, 1
                 else:
                     continue
@@ -681,10 +689,5 @@ class ScopeDealsMixin:
         return done
 
     def clear_default_costs(self) -> int:
-        """Убирает только автоматические себестоимости текущего подключения."""
-        with self._db.tx() as c:
-            return c.execute(
-                "DELETE FROM profit_records WHERE user_id=? AND is_default=1 AND (? IS NULL OR deal_id IN "
-                "(SELECT id FROM deals WHERE user_id=? AND connection_id=?))",
-                (self.user_id, self.connection_id, self.user_id, self.connection_id),
-            ).rowcount
+        """Legacy compatibility: clearing a preference never deletes historical costs."""
+        return 0

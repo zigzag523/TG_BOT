@@ -283,7 +283,7 @@ export function paintItems() {
         <button class="btn btn-quiet" data-org-save="${esc(item.id)}">Сохранить организацию</button>
       </details>
       ${item.quantity_listing ? '<div class="muted">Цена за минимальный заказ. Измените её напрямую в Playerok.</div>' : canEditPrice && item.price != null ? `<div class="price-editor"><input class="field price-input" id="price-${esc(item.id)}" type="number" min="1" max="1000000000" step="1" value="${esc(item.price)}" aria-label="Новая цена"><button class="btn" data-price-save="${esc(item.id)}">Поставить цену</button></div>` : ""}
-      ${state.bootstrap.dashboard.features.includes("profit") ? `<div class="price-editor"><input class="field" data-item-cost="${esc(item.id)}" type="number" min="0" max="1000000000000" step="0.01" value="${item.cost_price == null ? "" : esc(item.cost_price)}" placeholder="Себестоимость закупки, ₽"><button class="btn btn-quiet" data-cost-save="${esc(item.id)}">Сохранить себестоимость</button></div><div class="muted">Здесь укажите, сколько вам обошёлся именно этот товар (закупка/создание), а не цену продажи. Значение сохраняется отдельно для карточки и используется для расчёта прибыли. Пустое поле и сохранение удалят себестоимость.</div>` : ""}
+      ${state.bootstrap.dashboard.features.includes("profit") ? `<div class="price-editor"><input class="field" data-item-cost="${esc(item.id)}" type="number" min="0" max="1000000000000" step="0.01" value="${item.cost_price == null ? "" : esc(item.cost_price)}" placeholder="Себестоимость закупки, ₽"><button class="btn btn-quiet" data-cost-save="${esc(item.id)}">Сохранить себестоимость</button></div><div class="muted">Здесь укажите, сколько вам обошёлся именно этот товар (закупка/создание), а не цену продажи. Сохранение применяет сумму к продажам этой карточки без ручной себестоимости. Пустое поле удаляет только настройку, а не историю.</div>` : ""}
       <div class="action-row"><button class="btn btn-quiet" data-item-stats="${esc(item.id)}">Отзывы и рейтинг товара</button><button class="btn btn-quiet" data-card-review="${esc(item.id)}">Анализ текста карточки</button>${item.status === "APPROVED" ? `<button class="btn btn-quiet" data-promotion-options="${esc(item.id)}">Тарифы продвижения</button>` : ""}</div><div class="operation-result" data-item-stats-box="${esc(item.id)}"></div><div class="operation-result" data-card-review-box="${esc(item.id)}"></div><div class="operation-result" data-promotion-box="${esc(item.id)}"></div></details>
     </article>`).join("");
   container.innerHTML = `
@@ -590,7 +590,7 @@ export async function previewCosts(fromFile) {
     const data = await api("/api/items/costs/preview", { method: "POST", body: { items }, timeoutMs: 60000 });
     box.innerHTML = data.items.map(row => `<p>${esc(row.name)} · ID ${esc(row.id)}<br>
       ${row.old_cost == null ? "Не задана" : money(row.old_cost)} → ${money(row.cost_price)}</p>`).join("") +
-      `<button id="cost-apply" class="btn">Сохранить себестоимость · ${number(data.items.length)}</button>`;
+      `<p class="muted">Суммы будут применены только к продажам выбранных карточек без ручной себестоимости. Ручные записи сохранятся.</p><button id="cost-apply" class="btn">Сохранить себестоимость · ${number(data.items.length)}</button>`;
     document.getElementById("cost-apply").addEventListener("click", async () => {
       box.textContent = "Сохраняем…";
       try {
