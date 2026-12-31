@@ -227,7 +227,8 @@ class PartnerCatalogTests(Base):
 
     def test_gamesdrop_exact_group_and_expiry(self):
         common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
-                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False)
+                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False,
+                      regionalLimitations="REGION FREE", excludedCountryCodes=[])
         calls, group, offer = self.exercise("gamesdrop", "GamesDrop", [
             {"rows": [dict(common, offerGroupName="60 UC", productOfferId=987, price=1.2, inStock=True)]},
             dict(common, offerId=101, offerName="60 UC", quantity=1, price=0.92, unitPrice=0.92,
@@ -243,7 +244,8 @@ class PartnerCatalogTests(Base):
 
     def test_gamesdrop_wrong_variant_does_not_hide_other_offers(self):
         common = dict(productName=self.game, regionCode="GLB", platformCode="mobile",
-                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False)
+                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False,
+                      regionalLimitations="REGION FREE", excludedCountryCodes=[])
         quote = dict(common, quantity=1, unitPrice=0.92, totalPrice=0.92, price=0.92,
                      isReturnDataForCustomer=False, canFulfillQuantity=True,
                      isPriceFresh=True, isSettlementCompatible=True, quoteCheckedAt=self.now.isoformat(),
@@ -259,7 +261,8 @@ class PartnerCatalogTests(Base):
 
     def test_gamesdrop_incomplete_quote_reference_only(self):
         common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
-                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False)
+                      currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False,
+                      regionalLimitations="REGION FREE", excludedCountryCodes=[])
         quote = dict(common, offerId=101, offerName="60 UC", quantity=1, price=0.92,
                      unitPrice=0.92, totalPrice=0.92, isReturnDataForCustomer=False,
                      canFulfillQuantity=True, isPriceFresh=True, isSettlementCompatible=True,
@@ -267,7 +270,8 @@ class PartnerCatalogTests(Base):
                      quoteExpiresAt=(self.now + timedelta(seconds=45)).isoformat())
         for index, change in enumerate(({"quantity": None}, {"quantity": True}, {"quantity": 2},
                                         {"unitPrice": None}, {"totalPrice": 1.84},
-                                        {"isRequiredGameServerId": True})):
+                                        {"isRequiredGameServerId": True}, {"excludedCountryCodes": None},
+                                        {"regionalLimitations": None})):
             with self.subTest(change=change):
                 self.service.plugin_manager.secrets.put.return_value = f"{index:032x}"
                 _, group, _ = self.exercise("gamesdrop", "GamesDrop", [
@@ -343,7 +347,8 @@ class PartnerCatalogTests(Base):
 
     def test_gamesdrop_quotes_relevant_group_after_unrelated_catalogue_rows(self):
         common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
-                      currency="KZT", isRequiredGameUserId=True, isRequiredGameServerId=False)
+                      currency="KZT", isRequiredGameUserId=True, isRequiredGameServerId=False,
+                      regionalLimitations="REGION FREE", excludedCountryCodes=[])
         item = dict(common, offerGroupName="60 UC", price=470, inStock=True)
         wrong = [dict(item, offerGroupId=200 + index, productName="Free Fire") for index in range(15)]
         quote = dict(common, offerId=101, offerName="60 UC", quantity=1, price=450, unitPrice=450,

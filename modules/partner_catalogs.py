@@ -154,8 +154,11 @@ async def _gamesdrop(client, game, country_code=""):
                          ("regionCode", "platformCode", "productName", "isRequiredGameUserId"))
         # Server-specific top-ups are not interchangeable with server-free ones.
         server_free = all(row.get("isRequiredGameServerId") is False for row in (item, quote))
-        restricted = any(row.get("excludedCountryCodes") or row.get("countryCompatibility") not in (None, "allowed")
-                         or row.get("regionalLimitations") not in (None, "", "REGION FREE")
+        # A broad region label alone is not proof of unrestricted activation.
+        # Missing exclusions or limitations must not be interpreted as empty.
+        restricted = any(row.get("excludedCountryCodes") != []
+                         or row.get("regionalLimitations") != "REGION FREE"
+                         or row.get("countryCompatibility") not in (None, "allowed")
                          for row in (item, quote))
         compatibility = None
         if country_code:
