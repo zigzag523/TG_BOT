@@ -27,17 +27,26 @@ def scoped_key(scope, provider):
     return f"{provider}_{scope.connection_id or 0}"
 
 
-def _cache_key(key, connection):
-    revision = (key + ":" + connection["secret_ref"]).encode()
-    return "partner_" + hashlib.sha256(revision).hexdigest()[:32]
+def _cache_key(key, connection, game=None):
+    identity = key + ":" + connection["secret_ref"]
+    if game is not None:
+        identity += ":" + game
+    return "partner_" + hashlib.sha256(identity.encode()).hexdigest()[:32]
 
 
-def snapshot(scope, key):
+def snapshot(scope, key, game=None):
     connection = scope.get_plugin_connection(key)
     if not connection or connection["status"] != "active":
         return None, {}
-    cache = scope.get_provider_catalog_cache(_cache_key(key, connection)) or {}
-    return connection, cache
+    latest = scope.get_provider_catalog_cache(_cache_key(key, connection)) or {}
+    if game is None:
+        return connection, latest  # Shared provider-wide rate limit.
+    selected = scope.get_provider_catalog_cache(_cache_key(key, connection, game))
+    if selected is None:
+        # Legacy single-game snapshots keep their original timestamp, never
+        # promote another game's data or copy it through a save (which retimes it).
+        selected = latest if latest.get("payload", {}).get("game") == game else {}
+    return connection, selected
 
 
 async def _read(client, url, body=None):
@@ -448,8 +457,15 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
             raise ValueError("Обновление доступно раз в минуту.")
     revision = connection["secret_ref"]
     cache_key = _cache_key(key, connection)
-    # Record the attempt before yielding to other requests, including on upstream errors.
+    game_key = _cache_key(key, connection, game)
+    previous_game = cache.get("payload", {}).get("game")
+    if previous_game in MOBILE_GAMES:
+        scope.preserve_provider_catalog_cache(cache_key, _cache_key(key, connection, previous_game),
+                                              game=previous_game)
+    # The shared attempt clock prevents changing games to bypass provider limits.
+    # Only this game's snapshot becomes stale on a failed or cancelled read.
     scope.mark_provider_catalog_sync_error(cache_key, "refresh_pending")
+    scope.mark_provider_catalog_sync_error(game_key, "refresh_pending")
     try:
         token = secrets.get(revision, ctx.user_id)
         args = ()
@@ -470,10 +486,18 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
         protected = parts[1:] if provider == "digiflazz" and len(parts[0]) < 8 else parts
         if any(json.dumps(part, ensure_ascii=False)[1:-1] in encoded for part in protected):
             raise ValueError("unexpected_response")
+    except asyncio.CancelledError:
+        scope.mark_provider_catalog_sync_error(cache_key, "refresh_cancelled")
+        scope.mark_provider_catalog_sync_error(game_key, "refresh_cancelled")
+        raise
     except (SecretStoreError, httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
         scope.mark_provider_catalog_sync_error(cache_key, "catalog_unavailable")
+        scope.mark_provider_catalog_sync_error(game_key, "catalog_unavailable")
         raise ValueError("Каталог недоступен. Проверьте права ключа и лимиты API.") from None
     if scope.get_plugin_connection(key) != connection:
         raise ValueError("Подключение изменилось.")
-    scope.save_provider_catalog_cache(cache_key, {"game": game, "rows": rows})
+    payload = {"game": game, "rows": rows}
+    scope.save_provider_catalog_cache(game_key, payload)
+    # Preserve the previous reader's latest-game record for compatibility.
+    scope.save_provider_catalog_cache(cache_key, payload)
     return {"count": len(rows)}

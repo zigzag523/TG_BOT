@@ -1192,7 +1192,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
 
     for provider, cache_key in provider_cache_keys.items():
         if provider in PARTNERS.values():
-            connection, cache = snapshot(ctx.scope, cache_key)
+            connection, cache = snapshot(ctx.scope, cache_key, selected_game)
             _partner_offers(candidates, diagnostics[provider], provider, cache, selected_game)
         else:
             cache = ctx.scope.get_provider_catalog_cache(cache_key) or {}

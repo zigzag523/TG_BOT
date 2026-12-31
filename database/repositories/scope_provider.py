@@ -57,6 +57,31 @@ class ScopeProviderMixin:
             "last_error_code": row["last_error_code"],
         }
 
+    def preserve_provider_catalog_cache(self, source_key: str, destination_key: str, *, game: str) -> None:
+        """Copy a legacy game snapshot once without changing its timestamps."""
+        if (not re.fullmatch(r"[a-z0-9_]{2,40}", source_key)
+                or not re.fullmatch(r"[a-z0-9_]{2,40}", destination_key)):
+            raise ValueError("Некорректный ключ поставщика.")
+        with self._db.tx() as c:
+            row = c.execute(
+                "SELECT payload_json FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
+                (self.user_id, source_key),
+            ).fetchone()
+            try:
+                payload = json.loads(row["payload_json"]) if row else {}
+            except (TypeError, ValueError):
+                return
+            if not isinstance(payload, dict) or payload.get("game") != game:
+                return
+            c.execute(
+                "INSERT INTO provider_catalog_cache(user_id,provider_key,payload_json,sync_status,last_attempt_at,"
+                "last_success_at,last_error_code,updated_at) "
+                "SELECT user_id,?,payload_json,sync_status,last_attempt_at,last_success_at,last_error_code,updated_at "
+                "FROM provider_catalog_cache WHERE user_id=? AND provider_key=? "
+                "ON CONFLICT(user_id,provider_key) DO NOTHING",
+                (destination_key, self.user_id, source_key),
+            )
+
     def save_provider_catalog_cache(self, provider_key: str, payload: dict, *, expected_ref=None) -> dict:
         provider_key = str(provider_key).strip().lower()
         if not re.fullmatch(r"[a-z0-9_]{2,40}", provider_key) or not isinstance(payload, dict):
