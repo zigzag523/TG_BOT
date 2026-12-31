@@ -15,15 +15,15 @@ class TestProfitAccounting(ServiceBase):
         self.sb = self.scope(B)
         self.sa.record_deal(
             "PLAYEROK-SALE-1", "CONFIRMED", "Товар A", 100,
-            success_at="2026-12-01T10:00:00Z",
+            amount_basis="gross", success_at="2026-12-01T10:00:00Z",
         )
         self.sa.record_deal(
             "PLAYEROK-SALE-2", "CONFIRMED", "Товар без себестоимости", 50,
-            success_at="2026-12-01T11:00:00Z",
+            amount_basis="gross", success_at="2026-12-01T11:00:00Z",
         )
         self.sb.record_deal(
             "PLAYEROK-SALE-1", "CONFIRMED", "Товар B", 999,
-            success_at="2026-12-01T10:00:00Z",
+            amount_basis="gross", success_at="2026-12-01T10:00:00Z",
         )
 
     def test_cost_is_saved_and_updated_by_playerok_deal_id(self):

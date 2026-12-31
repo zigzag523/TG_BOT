@@ -12,9 +12,11 @@ class CommissionTests(Base):
                 {"item_id": "i3", "price": 1000.0, "cost_price": 500.0},    # ставка не задана
                 {"item_id": "i1", "price": 1000.0, "cost_price": None}]     # нет себестоимости — пропуск
         settings = {"commission_by_item": {"i1": 20, "i2": 10}}
-        r = net_summary(rows, settings)
+        rows = [dict(row, amount_basis="gross") for row in rows]
+        self.assertIsNone(net_summary(rows, settings)["net_profit"])  # No historical estimate.
+        r = net_summary(rows, settings, estimate_fees=True)
         self.assertEqual((r["net_profit"], r["commission"], r["net_count"], r["no_commission"]), (700.0, 300.0, 2, 1))
-        self.assertEqual(net_summary(rows, {**settings, "commission_default": 20})["no_commission"], 0)
+        self.assertEqual(net_summary(rows, {**settings, "commission_default": 20}, estimate_fees=True)["no_commission"], 0)
 
     def test_withdrawal_estimate_uses_post_sale_commission_credit_and_costed_scope(self):
         from modules.profit import profit_net_breakdown
@@ -64,11 +66,12 @@ class CommissionReportTests(Base):
             ts = "2026-12-01T10:00:00Z"
             with self.db.tx() as c:
                 c.execute("INSERT INTO deals(user_id, playerok_deal_id, item_id, item_name, status, category, price, "
-                          "success_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                          (ctx.user_id, f"d{i}", item, "T", "CONFIRMED", "success", price, ts, ts, ts))
+                          "success_at, created_at, updated_at, transaction_fee) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                          (ctx.user_id, f"d{i}", item, "T", "CONFIRMED", "success", price, ts, ts, ts,
+                           200 if i == 0 else None))
             deal = ctx.scope.get_deal_by_playerok_id(f"d{i}")
             ctx.scope.set_profit(deal.id, 500.0)
-        ctx.scope.update_settings({"commission_by_item": {"i1": 20}})
+        ctx.scope.update_settings({"commission_default": 10})
         text = build_profit_report(ctx.scope, "month", self.now)
         self.assertIn("Чистая прибыль: 300", text)          # 1000 - 200 - 500
-        self.assertIn("Без комиссии: 1", text)               # i2 без ставки
+        self.assertIn("Без подтверждённого зачисления: 1", text)

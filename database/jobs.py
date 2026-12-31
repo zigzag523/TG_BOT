@@ -2,9 +2,9 @@
 
 Задания не являются пользовательскими бизнес-данными (нет заметок, секретов, сумм),
 но их состояние нужно переживать рестарт процесса. Каждая операция фильтруется по
-`telegram_id` проверенной Telegram-подписи: чужое задание нельзя ни прочитать, ни
-перезаписать. Идентификатор пользователя в БД (`user_id`) заполняется, если запись
-пользователя уже существует, и используется только для каскадного удаления.
+`telegram_id` проверенной Telegram-подписи. Новая авторизованная запись также
+содержит идентификатор продавца-владельца, подключение, отпечаток запроса и права.
+HTTP-слой перепроверяет их при чтении и повторном запуске.
 """
 from __future__ import annotations
 
@@ -70,7 +70,9 @@ class MiniAppJobStore:
 
     # --- запись -----------------------------------------------------------
     def create(self, job_id: str, telegram_id: int, action: str, *,
-               idempotency_key: str = "", connection_id: int | None = None) -> bool:
+               idempotency_key: str = "", connection_id: int | None = None,
+               user_id: int | None = None, request_hash: str | None = None,
+               required_features: str | None = None) -> bool:
         """Создаёт запись задания. False — такое задание уже есть (idempotency)."""
         now = self._clock()
         stamp = _iso(now)
@@ -78,14 +80,23 @@ class MiniAppJobStore:
             user_row = conn.execute(
                 "SELECT id FROM users WHERE telegram_id = ?", (int(telegram_id),)
             ).fetchone()
+            # Old keyed jobs may have executed against an unspecified store. Do not
+            # replay them under a guessed scope after migration.
+            if request_hash is not None and idempotency_key and conn.execute(
+                "SELECT 1 FROM miniapp_jobs WHERE telegram_id=? AND action=? AND idempotency_key=? "
+                "AND request_hash IS NULL",
+                (int(telegram_id), str(action), str(idempotency_key)),
+            ).fetchone():
+                return False
             try:
                 conn.execute(
                     "INSERT INTO miniapp_jobs(job_id, telegram_id, user_id, connection_id, action, status,"
-                    " progress, result_json, error_code, idempotency_key, lease_until, created_at, updated_at)"
-                    " VALUES (?,?,?,?,?, 'running', 0, NULL, NULL, ?, ?, ?, ?)",
-                    (str(job_id), int(telegram_id), user_row["id"] if user_row else None,
+                    " progress, result_json, error_code, idempotency_key, lease_until, created_at, updated_at,"
+                    " request_hash, required_features)"
+                    " VALUES (?,?,?,?,?, 'running', 0, NULL, NULL, ?, ?, ?, ?, ?, ?)",
+                    (str(job_id), int(telegram_id), user_id if user_id is not None else (user_row["id"] if user_row else None),
                      int(connection_id) if connection_id is not None else None, str(action),
-                     str(idempotency_key or ""), self._lease_until(now), stamp, stamp),
+                     str(idempotency_key or ""), self._lease_until(now), stamp, stamp, request_hash, required_features),
                 )
             except sqlite3.IntegrityError:
                 # Повтор с тем же idempotency key: задание уже создано, вернуть его.
@@ -163,23 +174,38 @@ class MiniAppJobStore:
             ).fetchone()
         return self._row(row) if row else None
 
-    def find_by_idempotency(self, telegram_id: int, action: str, key: str) -> dict[str, Any] | None:
+    def find_by_idempotency(self, telegram_id: int, action: str, key: str, *,
+                            connection_id: int | None = None) -> dict[str, Any] | None:
         if not key:
             return None
         with self.db.tx(write=False) as conn:
             row = conn.execute(
-                "SELECT * FROM miniapp_jobs WHERE telegram_id = ? AND action = ? AND idempotency_key = ?",
-                (int(telegram_id), str(action), str(key)),
+                "SELECT * FROM miniapp_jobs WHERE telegram_id = ? AND action = ? AND idempotency_key = ? "
+                "AND connection_id IS ?",
+                (int(telegram_id), str(action), str(key), connection_id),
             ).fetchone()
         return self._row(row) if row else None
 
-    def find_running(self, telegram_id: int, action: str) -> dict[str, Any] | None:
+    def has_unverified_key(self, telegram_id: int, action: str, key: str) -> bool:
+        if not key:
+            return False
+        with self.db.tx(write=False) as conn:
+            return conn.execute(
+                "SELECT 1 FROM miniapp_jobs WHERE telegram_id=? AND action=? AND idempotency_key=? "
+                "AND request_hash IS NULL",
+                (int(telegram_id), str(action), str(key)),
+            ).fetchone() is not None
+
+    def find_running(self, telegram_id: int, action: str, *, connection_id: int | None = None,
+                     request_hash: str | None = None, user_id: int | None = None) -> dict[str, Any] | None:
         now = self._now()
         with self.db.tx(write=False) as conn:
             row = conn.execute(
                 "SELECT * FROM miniapp_jobs WHERE telegram_id = ? AND action = ? AND status = 'running'"
-                " AND lease_until IS NOT NULL AND lease_until > ? ORDER BY created_at DESC LIMIT 1",
-                (int(telegram_id), str(action), now),
+                " AND connection_id IS ? AND request_hash IS ? "
+                " AND (? IS NULL OR user_id = ?) AND lease_until IS NOT NULL AND lease_until > ? "
+                " ORDER BY created_at DESC LIMIT 1",
+                (int(telegram_id), str(action), connection_id, request_hash, user_id, user_id, now),
             ).fetchone()
         return self._row(row) if row else None
 
@@ -205,16 +231,19 @@ class MiniAppJobStore:
             ).fetchone()
         return int(row["total"] or 0), int(row["own"] or 0)
 
-    def recent(self, telegram_id: int, limit: int = 10) -> list[dict[str, Any]]:
+    def recent(self, telegram_id: int, limit: int = 10, *, include_context: bool = False) -> list[dict[str, Any]]:
         bounded = min(20, max(1, int(limit)))
         with self.db.tx(write=False) as conn:
             rows = conn.execute(
-                "SELECT job_id, action, status, created_at FROM miniapp_jobs"
+                "SELECT job_id, action, status, created_at, user_id, connection_id, request_hash, required_features "
+                "FROM miniapp_jobs"
                 " WHERE telegram_id = ? ORDER BY created_at DESC LIMIT ?",
                 (int(telegram_id), bounded),
             ).fetchall()
-        return [{"job_id": row["job_id"], "action": str(row["action"])[:32],
-                 "status": str(row["status"])[:16], "created_at": row["created_at"]} for row in rows]
+        return [{"job_id": row["job_id"], "action": str(row["action"]) if include_context else str(row["action"])[:32],
+                 "status": str(row["status"])[:16], "created_at": row["created_at"],
+                 **({key: row[key] for key in ("user_id", "connection_id", "request_hash", "required_features")}
+                    if include_context else {})} for row in rows]
 
     def held_lease(self, job_id: str, telegram_id: int) -> bool:
         """True — задание всё ещё активно: running и lease не истёк."""

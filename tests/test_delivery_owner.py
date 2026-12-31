@@ -267,7 +267,9 @@ class TestDelivery(DeliveryBase):
         self.assertEqual(DeliveryClient.sent, [])                            # у обычного пользователя выдачи нет
         await lm.start(self.ctx, cid_o)
         self.assertTrue(await until(lambda: len(DeliveryClient.sent) == 1))
-        self.assertTrue(await until(lambda: factory.clients["tokO"].deals["w1"]["status"] == "CONFIRMED"))
+        self.assertTrue(await until(lambda: self.repo.get_delivery("w1")["status"] == "sent"))
+        await asyncio.sleep(0.05)
+        self.assertEqual(factory.clients["tokO"].deals["w1"]["status"], "PAID")
         self.assertEqual(self.repo.get_delivery("w1")["status"], "sent")
         await lm.stop_all()
 

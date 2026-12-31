@@ -43,8 +43,12 @@ class BuyerPaidReplyTests(ServiceBase, unittest.IsolatedAsyncioTestCase):
 
     def listener(self, *events, ctx=None):
         ctx = ctx or self.ctx
-        manager = ListenerManager(self.repo, SimpleNamespace(get_client=AsyncMock(return_value=self.client)),
-                                  self.perms, auto_replies=AutoReplies(), sync_page_pause=0)
+        connections = SimpleNamespace(
+            get_client=AsyncMock(return_value=self.client),
+            is_current_client=lambda bound, client: bound.scope.connection_id == ctx.scope.connection_id
+            and client is self.client,
+        )
+        manager = ListenerManager(self.repo, connections, self.perms, auto_replies=AutoReplies(), sync_page_pause=0)
 
         async def play_events(_ctx, client, on_deal, _connection_id):
             for event, fresh, chat in events:

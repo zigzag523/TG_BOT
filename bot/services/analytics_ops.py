@@ -248,10 +248,9 @@ class AnalyticsOpsMixin:
         profit = None
         profit_ctx = self._optional_feature_context(telegram_id, Feature.PROFIT)
         if profit_ctx is not None:
-            await asyncio.to_thread(self._apply_costs, profit_ctx)
             summary = await asyncio.to_thread(profit_ctx.scope.period_profit_summary, start_iso, end_iso)
             profit = {
-                "gross_profit": round(float(summary["gross_profit"]), 2),
+                "gross_profit": round(summary["gross_profit"], 2) if summary["gross_profit"] is not None else None,
                 "missing_cost": int(summary["missing_cost"]),
                 "costed_count": int(summary["costed_count"]),
             }
@@ -265,7 +264,7 @@ class AnalyticsOpsMixin:
                 net = net_summary(all_rows, all_settings)
                 breakdown = profit_net_breakdown(net, all_settings)
                 all_time.update({
-                    "gross_profit": round(float(all_summary["gross_profit"]), 2),
+                    "gross_profit": round(all_summary["gross_profit"], 2) if all_summary["gross_profit"] is not None else None,
                     **breakdown,
                     "missing_cost": int(all_summary["missing_cost"]),
                     "costed_count": int(all_summary["costed_count"]),
@@ -381,7 +380,6 @@ class AnalyticsOpsMixin:
         )
         profit = None
         if profit_ctx is not None:
-            await asyncio.to_thread(self._apply_costs, profit_ctx)
             summary = await asyncio.to_thread(
                 profit_ctx.scope.period_profit_summary, start_iso, end_iso
             )
@@ -391,11 +389,13 @@ class AnalyticsOpsMixin:
             )
             profit_settings = await asyncio.to_thread(profit_ctx.scope.get_settings)
             net = net_summary(profit_rows, profit_settings)
+            if sales is not None and summary["revenue"] is None:
+                sales["revenue"] = None
             profit = {
                 "sales_count": int(summary["sales_count"]),
-                "revenue": round(float(summary["revenue"]), 2),
+                "revenue": round(summary["revenue"], 2) if summary["revenue"] is not None else None,
                 "recorded_cost": round(float(summary["recorded_cost"]), 2),
-                "gross_profit": round(float(summary["gross_profit"]), 2),
+                "gross_profit": round(summary["gross_profit"], 2) if summary["gross_profit"] is not None else None,
                 "costed_count": int(summary["costed_count"]),
                 "missing_cost": int(summary["missing_cost"]),
                 "missing_price": int(summary["missing_price"]),
@@ -436,12 +436,13 @@ class AnalyticsOpsMixin:
                 scoped.scope.period_summary, "refund_at", start, end)
             profit = None
             if Feature.PROFIT in base.enabled_features:
-                await asyncio.to_thread(self._apply_costs, scoped)
                 summary = await asyncio.to_thread(scoped.scope.period_profit_summary, start, end)
                 profit_rows = await asyncio.to_thread(scoped.scope.period_profit_rows, start, end)
                 from modules.profit import net_summary
                 net = net_summary(profit_rows, settings)
-                profit = round(float(net["net_profit"]), 2) if net["net_count"] else None
+                # The portfolio shows total profit, not a partial costed subset.
+                if net["net_count"] and net["net_count"] == summary["sales_count"]:
+                    profit = round(float(net["net_profit"]), 2)
             rows.append({"connection_id": connection.id, "label": f"Аккаунт {index}", "visible": True,
                          "sales_count": int(sales_count), "revenue": round(float(revenue), 2),
                          "missing_price": int(missing), "refund_count": int(refund_count),
@@ -457,7 +458,9 @@ class AnalyticsOpsMixin:
         }
         return {"period_days": days, "start_at": start, "end_at": end, "accounts": rows,
                 "aggregate": aggregate,
-                "note": "Данные только из локальной истории сделок подключений. Отсутствующие и не синхронизированные сделки не учитываются."}
+                "note": ("Данные только из локальной истории сделок подключений. Отсутствующие и не синхронизированные сделки "
+                         "не учитываются. Итоговая прибыль доступна только при расчёте по всем продажам видимых аккаунтов; "
+                         "себестоимость при просмотре не проставляется.")}
     async def miniapp_seller_account(self, telegram_id: int) -> dict:
         """Свежий профиль собственного аккаунта и доступный баланс."""
         self._ctx(telegram_id)
