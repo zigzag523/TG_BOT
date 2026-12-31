@@ -17,8 +17,9 @@ from bot.version import BOT_VERSION
 from core.connections import (ClientAuthError, ClientForbidden, ClientValidationError, ClientRateLimited, ClientTransientError,
                               ConnectionNotFound)
 from core.permissions import AccessDenied, Feature
+from database.models import Plan
 from database.repository import (ConnectionConflictError, ConnectionLimitError, account_label,
-                                 iso)
+                                 iso, parse_iso)
 
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
 
@@ -93,6 +94,63 @@ class AccountOpsMixin:
             return None
         except Exception as error:  # optional checklist cannot break the existing dashboard
             log.warning("onboarding readiness: %s", type(error).__name__)
+            return None
+
+    def _miniapp_subscription_timeline(self, telegram_id: int, ctx, subscription, now) -> dict | None:
+        """Seller-owner only: persisted intervals, not a promise of renewal or future rights."""
+        def personal(candidate):
+            return (getattr(candidate, "team_role", None) is None
+                    and getattr(candidate, "telegram_id", None) == telegram_id
+                    and getattr(candidate, "user_id", None) == getattr(ctx, "user_id", None)
+                    and getattr(candidate.scope, "user_id", None) == getattr(ctx, "user_id", None))
+
+        if not personal(ctx):
+            return None
+        as_of = iso(now)
+        empty = {"version": 1, "source": "local_subscription_records", "as_of": as_of,
+                 "state": "unknown", "current": None, "queued": [], "has_more": False}
+
+        def period(row):
+            plan = Plan(row["plan"])
+            start, end = parse_iso(row["starts_at"]), parse_iso(row["expires_at"])
+            if (start >= end or iso(start) != row["starts_at"] or iso(end) != row["expires_at"]):
+                raise ValueError("invalid_subscription_interval")
+            return {"plan": plan.value, "starts_at": iso(start), "expires_at": iso(end)}
+
+        try:
+            if ctx.is_owner:
+                result = {**empty, "state": "owner"}
+            else:
+                snapshot = ctx.scope.subscription_schedule(as_of)
+                try:
+                    current = [period(row) for row in snapshot["current"]]
+                    queued = [period(row) for row in snapshot["queued"]]
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    result = empty
+                else:
+                    recorded = ({"plan": subscription.plan.value, "starts_at": subscription.starts_at,
+                                 "expires_at": subscription.expires_at} if subscription else None)
+                    # Never assign contradictory records to a timeline or infer a continuous period.
+                    intervals = current + queued
+                    if (len(current) > 1 or (current[0] if current else None) != recorded
+                            or ctx.plan != (subscription.plan if subscription else None)
+                            or any(left["expires_at"] > right["starts_at"]
+                                   for left, right in zip(intervals, intervals[1:]))):
+                        result = empty
+                    else:
+                        result = {**empty, "state": "active" if current else "none",
+                                  "current": current[0] if current else None,
+                                  "queued": queued, "has_more": snapshot["has_more"]}
+            latest = self.perms.authorize_basic(telegram_id)
+            if (not personal(latest) or latest.is_owner != ctx.is_owner or latest.plan != ctx.plan
+                    or latest.enabled_features != ctx.enabled_features
+                    or (not ctx.is_owner and latest.scope.current_subscription() != subscription)):
+                return None
+            return result
+        except AccessDenied:
+            return None
+        except Exception as error:  # optional projection: fail closed on invalid local state
+            log.warning("subscription timeline: %s", type(error).__name__)
             return None
 
     def accounts(self, telegram_id: int) -> Reply:
