@@ -50,6 +50,7 @@ from .repositories.support import (  # noqa: F401  публичный API databa
     ConnectionConflictError,
     ConnectionLimitError,
     DealNotFound,
+    DealCostScopeChanged,
     DeliveryStockEmpty,
     DeliveryTemplateChanged,
     LicenseAlreadyUsed,
