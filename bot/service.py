@@ -28,6 +28,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from config import Config
 from core.event_calendar import calendar_brief
+from core.notification_targets import NotificationTargets
 from core.listing_safety import LISTING_POLICY_NOTICE, PROMOTION_NOTICE, QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
 from core.connections import (ClientAuthError, ClientForbidden, ClientItemNotFound, ClientItemNotOwned,
                               ClientNotSent, ClientRateLimited, ClientTransientError, ClientValidationError,
@@ -195,6 +196,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self.licenses, self.connections, self.config = licenses, connections, config
         # Runtime public URL may be filled by a Cloudflare Quick Tunnel at startup.
         self.mini_app_url = config.mini_app_url
+        self.notification_targets = NotificationTargets()
         self.mock = mock   # MockPlayerokService | None
         self.listeners = listeners   # ListenerManager | None
         self.delivery = delivery     # AutoDelivery | None — выдача лицензий сервиса

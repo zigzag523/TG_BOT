@@ -163,9 +163,16 @@ async def main() -> None:
         await bot.send_message(telegram_id, text, entities=entities or None, disable_notification=silent)
 
     async def notify_actions(telegram_id: int, text: str, actions, silent: bool = False) -> None:
+        from bot.notification_buttons import notification_deal_button
         rows = []
         for label, action, ref in actions:
             raw_ref = str(ref)
+            if action == "open_deal":
+                button = notification_deal_button(label, service.mini_app_url, raw_ref,
+                                                  config.mini_app_notification_links)
+                if button:
+                    rows.append([button])
+                continue
             if len(f"b:{action}:{raw_ref}".encode("utf-8")) > 64:
                 continue
             callback = BuyerActionCb(action=action, ref=raw_ref).pack()
@@ -203,7 +210,9 @@ async def main() -> None:
     listing_schedule = ListingScheduleService(repo, secret_store, notify=notify)
     digest = DigestService(repo, notify=notify)
     listeners = ListenerManager(repo, manager, perms, notify=notify, delivery=delivery,
-                                notifier=EventNotifier(notify, send_actions=notify_actions), auto_replies=auto_replies,
+                                notifier=EventNotifier(notify, send_actions=notify_actions,
+                                                       issue_deal_ref=lambda ctx, deal_id: service.issue_notification_deal_ref(ctx, deal_id)),
+                                auto_replies=auto_replies,
                                 customer_delivery=customer_delivery, auto_confirm=auto_confirm,
                                 item_sync=ItemSync(), plugin_manager=plugin_manager,
                                 event_workflows=event_workflows)

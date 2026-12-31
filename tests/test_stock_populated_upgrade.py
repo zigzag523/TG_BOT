@@ -71,11 +71,13 @@ class TestPopulatedUpgrade(StockFixture):
             self.assertEqual(self.db.migrate(), [name])
             self.assertEqual(self.db.migrate(), [])
             self.assertEqual(self.snapshot(self.db), before)
-        # Exercise current recovery code only after the later additive migrations.
+        # Exercise current recovery and stock import only after all additive migrations.
         for source in sorted(MIGRATIONS_DIR.glob("*.sql")):
-            if "061" <= source.name[:3] <= "064":
+            if "061" <= source.name[:3] <= "066":
                 (self.staged / source.name).write_bytes(source.read_bytes())
-        self.db.migrate()
+                self.assertEqual(self.db.migrate(), [source.stem])
+                self.assertEqual(self.db.migrate(), [])
+                self.assertEqual(self.snapshot(self.db), before)
         self.restored = Database(self.db.backup(self.staged / "after.db"))
         self.assertEqual(self.restored.migrate(), [])
         self.assertEqual(self.snapshot(self.restored), before)

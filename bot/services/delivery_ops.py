@@ -14,7 +14,7 @@ from datetime import timedelta
 from bot.replies import DENIED_OWNER, GENERIC_ERROR, Reply
 from core.deal_safety import QUANTITY_NOTICE, QUANTITY_REVIEW
 from core.permissions import AccessDenied, Feature
-from core.stock_identity import StockImportError
+from core.stock_identity import StockImportError, StockLot
 from database.models import Plan
 from database.repository import iso
 from modules.customer_delivery import NAME_PREFIX, CustomerDeliveryError
@@ -184,16 +184,18 @@ class DeliveryOpsMixin:
         return {"changed": bool(changed), "stock_left": left,
                 "message": "Лимит обновлён." if changed else "Шаблон не найден."}
     async def miniapp_delivery_stock_import(self, telegram_id: int, item_id: str, raw_entries: str,
-                                            connection_id: int) -> dict:
+                                            connection_id: int, *, lot: StockLot = StockLot()) -> dict:
         if not isinstance(item_id, str) or not item_id.strip() or not isinstance(raw_entries, str):
             raise ValueError("invalid_delivery_stock_import")
         entries = [line.strip() for line in raw_entries.replace("\r", "").split("\n") if line.strip()]
-        ctx = self.perms.authorize(telegram_id, Feature.AUTO_DELIVERY)
+        ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.AUTO_DELIVERY)
+        if ctx.team_role is not None or ctx.telegram_id != telegram_id:
+            raise PermissionError()
         if self.customer_delivery is None:
             raise ValueError("delivery_unavailable")
-        if ctx.scope.connection_id != connection_id:
+        if type(connection_id) is not int or connection_id <= 0 or ctx.scope.connection_id != connection_id:
             raise StockImportError("stock_scope_changed")
-        result = await self.customer_delivery.add_stock(ctx, item_id.strip(), entries, require_selected=True)
+        result = await self.customer_delivery.add_stock(ctx, item_id.strip(), entries, require_selected=True, lot=lot)
         return {"saved": True, **result, "message": f"Добавлено одноразовых позиций: {result['added']}."}
     async def miniapp_delivery_stock_clear(self, telegram_id: int, item_id: str) -> dict:
         if not isinstance(item_id, str) or not item_id.strip():

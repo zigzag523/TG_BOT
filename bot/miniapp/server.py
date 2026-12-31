@@ -21,6 +21,7 @@ from core.listing_safety import LISTING_POLICY_NOTICE, ListingPolicyError, PROMO
 from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited, ConnectionNotFound
 from core.identifiers import is_uuid
 from core.permissions import AccessDenied, Feature
+from core.stock_identity import StockLot
 from modules.plugin_manager import PluginError
 from core.ratelimit import RateLimiter
 
@@ -526,6 +527,7 @@ def create_app(config: Config, service) -> web.Application:
             )
         except (ValueError, TypeError, QuantityItemError) as error:
             messages = {
+                "invalid_stock_cost": "Укажите себестоимость от 0 до 99 999 999,99 ₽ с точностью до копейки или оставьте поле пустым.",
                 "stock_scope_changed": "Проверьте активный магазин и обновите список шаблонов перед импортом.",
                 "stock_duplicate": "В магазине уже была такая позиция. Весь список отклонён. Удалите повторы из файла.",
                 "stock_history_incomplete": "Импорт остановлен. Старая история склада требует ручной сверки администратором.",
@@ -1035,6 +1037,13 @@ def create_app(config: Config, service) -> web.Application:
             raise ValueError("invalid_buyer_sort")
         return web.json_response(await service.miniapp_buyers(
             current.telegram_id, limit=limit, offset=offset, sort=sort))
+
+    async def notification_target(request: web.Request) -> web.Response:
+        current = identity(request)
+        values = request.query.getall("ref", [])
+        result = (await service.miniapp_notification_target(current.telegram_id, values[0])
+                  if set(request.query) == {"ref"} and len(values) == 1 else {"available": False})
+        return web.json_response(result, headers={"Cache-Control": "no-store, private"})
 
     async def buyer_cohorts(request: web.Request) -> web.Response:
         current = identity(request)
@@ -1804,12 +1813,13 @@ def create_app(config: Config, service) -> web.Application:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request, max_bytes=2_050_000)
-        if set(body) != {"item_id", "entries", "connection_id"} or type(body.get("connection_id")) is not int \
+        if set(body) - {"lot"} != {"item_id", "entries", "connection_id"} or type(body.get("connection_id")) is not int \
                 or body["connection_id"] <= 0 or not isinstance(body.get("item_id"), str) \
                 or not isinstance(body.get("entries"), str) or len(body["entries"]) > 2_000_000:
             raise ValueError("invalid_delivery_stock_import")
+        options = {"lot": StockLot.parse(body["lot"])} if "lot" in body else {}
         result = await service.miniapp_delivery_stock_import(current.telegram_id, body["item_id"], body["entries"],
-                                                             body["connection_id"])
+                                                             body["connection_id"], **options)
         return web.json_response(result, status=201)
 
     async def delivery_stock_clear(request: web.Request) -> web.Response:
@@ -2704,6 +2714,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_delete("/api/auto-replies/{index}", auto_reply_rule_remove)
     app.router.add_get("/api/buyers", buyers)
     app.router.add_get("/api/buyers/cohorts", buyer_cohorts)
+    app.router.add_get("/api/notification-target", notification_target)
     app.router.add_get("/api/buyers/{buyer_id}/conversation", buyer_conversation)
     app.router.add_get("/api/buyers/{buyer_id}/paid-reply", buyer_paid_reply)
     app.router.add_patch("/api/buyers/{buyer_id}/paid-reply", buyer_paid_reply)

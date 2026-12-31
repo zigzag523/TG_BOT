@@ -7,7 +7,7 @@ import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=155"
 import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?v=150";
 import { api, applyBootstrap, closeMoreMenu, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, toggleMoreMenu, updateWorkspaceChrome, view } from "./js/core.js?v=145";
 import { renderCrm } from "./js/screens/crm.js?v=153";
-import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=147";
+import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=149";
 import { renderHome } from "./js/screens/home.js?v=152";
 import { loadItems, renderItems } from "./js/screens/items.js?v=153";
 import { renderOperations } from "./js/screens/operations.js?v=150";
@@ -15,12 +15,16 @@ import { renderPlugins } from "./js/screens/plugins.js?v=145";
 import { renderTools } from "./js/screens/tools.js?v=162";
 import { renderWallet } from "./js/screens/wallet.js?v=151";
 
+import { takeNotificationRef, loadNotificationTarget } from "./js/notification-target.js?v=1";
 import { initStudioSelects, initStudioTheme } from "./js/studio.js?v=149";
 
+let navigationRevision = 0;
+let notificationRef = takeNotificationRef(window);
 function navigate(name) {
   if (!state.bootstrap) return;
   const allowedViews = new Set(["home", "items", "operations", "delivery", "analytics", "tools", "wallet", "crm", "competitors", "plugins", "account"]);
   const target = allowedViews.has(name) ? name : "home";
+  navigationRevision++;
   setActiveNav(target);
   view.setAttribute("aria-busy", "false");
   if (target === "home") renderHome();
@@ -52,6 +56,14 @@ async function bootstrap() {
     applyBootstrap(data);
     updateWorkspaceChrome();
     navigate(state.active);
+    if (notificationRef) {
+      const ref = notificationRef;
+      notificationRef = null;
+      const revision = navigationRevision;
+      await loadNotificationTarget(ref, api,
+        () => request === bootstrapRequest && revision === navigationRevision,
+        html => view.insertAdjacentHTML("afterbegin", html));
+    }
   } catch (error) { if (request === bootstrapRequest) showError(view, error.message); }
 }
 document.querySelectorAll("[data-view]").forEach((button) => button.addEventListener("click", () => navigate(button.dataset.view)));

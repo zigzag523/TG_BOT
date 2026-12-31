@@ -27,13 +27,15 @@ class EventNotifier:
         self,
         send: Callable[[int, str], Awaitable[None]],
         send_actions: Callable[[int, str, list[Action]], Awaitable[None]] | None = None,
+        issue_deal_ref: Callable[[UserContext, str], Awaitable[str | None]] | None = None,
     ):
         self.send = send
         self.send_actions = send_actions
+        self.issue_deal_ref = issue_deal_ref
 
     async def _once(
         self, ctx: UserContext, event_type: str, key: str, text: str, actions: list[Action] | None = None,
-        silent: bool = False,
+        silent: bool = False, deal_ref_id: str | None = None,
     ) -> str:
         if not await asyncio.to_thread(ctx.scope.claim_event, event_type, key):
             return "duplicate"
@@ -41,6 +43,13 @@ class EventNotifier:
             tag = await asyncio.to_thread(ctx.scope.account_tag)     # при нескольких аккаунтах — какой именно
             if tag:
                 text = f"[{tag}]\n{text}"
+            if deal_ref_id and self.issue_deal_ref and self.send_actions:
+                try:
+                    reference = await self.issue_deal_ref(ctx, deal_ref_id)
+                    if reference:
+                        actions = [*(actions or []), ("Открыть сделку", "open_deal", reference)]
+                except Exception as error:  # missing local link must not suppress the existing notification
+                    log.debug("notification link unavailable: %s", type(error).__name__)
             extra = {"silent": True} if silent else {}     # старые отправщики без параметра продолжают работать
             if actions and self.send_actions:
                 await self.send_actions(ctx.telegram_id, text, actions, **extra)
@@ -69,7 +78,7 @@ class EventNotifier:
                     f"Сумма: {shown}\nСтатус: {ATTENTION_LIKE[status]}\nСделка: {deal_id}\n"
                     "Проверьте подробности и дальнейшие действия в Playerok.")
             return await self._once(ctx, "deal_attention_notify", f"{deal_id}:{status}", text,
-                                    silent=prefs.get("notify_refunds_silent") is True)
+                                    silent=prefs.get("notify_refunds_silent") is True, deal_ref_id=deal_id)
         if status not in PAID_LIKE:
             return "skipped"                                   # неоплаченные события не уведомляются
         if prefs.get("notify_sales", True) is False:
@@ -85,7 +94,7 @@ class EventNotifier:
         # Кнопка доступна в уведомлении о PAID/SENT; сервис ещё раз сверит актуальный статус.
         actions.append(("✅ Подтвердить получение", "confirm", deal_id))
         actions.append(("↩️ Оформить возврат", "refund", deal_id))
-        return await self._once(ctx, "sale_notify", deal_id, text, actions, silent=prefs.get("notify_sales_silent") is True)
+        return await self._once(ctx, "sale_notify", deal_id, text, actions, silent=prefs.get("notify_sales_silent") is True, deal_ref_id=deal_id)
 
     async def on_message(self, ctx: UserContext, message: dict) -> str:
         chat_id = str(message.get("chat_id") or "")
