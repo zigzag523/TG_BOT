@@ -28,6 +28,27 @@ test("slow old finance response cannot overwrite newer selected period",async()=
  assert.match(byId("finance-content").innerHTML,/999 ₽/);assert.doesNotMatch(byId("finance-content").innerHTML,/111 ₽/);
 });
 
+test("finance compares gross and known profit in one summary while keeping unknown amounts honest",async()=>{
+  setup();const first=analytics.loadFinancials(30);
+  resolve("/api/finance?days=30",{...finance(250),profit:{net_count:1,net_profit:0},refunds:{count:null,amount:null},cancellations:{count:0,amount:0}});
+  await first;
+  const html=byId("finance-content").innerHTML;
+  const headline=html.match(/<div class="kpi-grid finance-headline">[\s\S]*?<\/div>\s*<p class="muted finance-coverage">/)[0];
+  assert.match(headline,/Выручка до возвратов/);
+  assert.match(headline,/250 ₽/);
+  assert.match(headline,/Прибыль до вывода/);
+  assert.match(headline,/0 ₽/);
+  assert.match(html,/Сделки с возвратом · записи[\s\S]*?Нет данных/);
+  assert.match(html,/Источники и ограничения расчёта/);
+  assert.match(html,/Возвраты не вычитаются автоматически/);
+  const second=analytics.loadFinancials(7);
+  resolve("/api/finance?days=7",{...finance(10),profit:{net_count:0,net_profit:0},refunds:{count:3,amount:null}});
+  await second;
+  const unknown=byId("finance-content").innerHTML;
+  assert.match(unknown,/Прибыль пока не рассчитана/);
+  assert.match(unknown,/3 · сумма неизвестна/);
+});
+
 test("old item page cannot overwrite new filter results",async()=>{
  setup();core.state.itemStatus="APPROVED";let older=items.loadItems();core.state.itemStatus="EXPIRED";let newer=items.loadItems();
  const newerOrg=pending.filter(x=>x.path==="/api/items/organization").at(-1);
