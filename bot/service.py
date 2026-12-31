@@ -39,6 +39,8 @@ from core.subscriptions import ActivationLocked, LicenseService
 from core.users import UserService
 from database.models import Plan
 from database.repository import account_label
+from database.repositories.shared_catalog import SQLiteSharedCatalog
+from modules.shared_catalog import SharedCatalog
 from modules.statistics import build_report
 from modules.review_quality import observed_quality
 from modules.profit import COMMISSION_RATES, build_costing_sales_list, build_profit_report
@@ -196,6 +198,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self.licenses, self.connections, self.config = licenses, connections, config
         # Runtime public URL may be filled by a Cloudflare Quick Tunnel at startup.
         self.mini_app_url = config.mini_app_url
+        self.shared_catalog = SharedCatalog(perms, SQLiteSharedCatalog(repo.db))
         self.notification_targets = NotificationTargets()
         self.mock = mock   # MockPlayerokService | None
         self.listeners = listeners   # ListenerManager | None
