@@ -369,12 +369,20 @@ globalThis.fetch = async (path, opts) => {
     throw Error("offline");
   }
   return {ok:true, json:async () => ({chat_id:"selected", texting_allowed:true,
-    messages:[{buyer:true, text:"<hi>"}], history:[]})};
+    messages:[{buyer:true, text:"<hi>"}], history:[{item_name:"Steam 500 RUB", status:"SENT", occurred_at:"2026-12-01T00:00:00Z"}]})};
 };
 core.state.selectedChat = "previous";
 await crm.openBuyerConversation(box, "buyer", 1);
 if (!box.innerHTML.includes("&lt;hi&gt;")) throw Error("history");
 const field = controls["textarea"];
+box.querySelector("[data-draft-kind]").value = "receipt";
+box.querySelector("[data-draft-order]").value = "0";
+field.value = "";
+controls["[data-insert-draft]"].click();
+if (!field.value.includes("Steam 500 RUB") || !controls["[data-confirm]"].hidden || sent.length) throw Error("draft insert sent or missing context");
+field.value = "Не заменять";
+controls["[data-insert-draft]"].click();
+if (field.value !== "Не заменять" || sent.length) throw Error("existing draft overwritten");
 field.value = "Первый";
 controls["[data-preview]"].click();
 field.value = "Второй";

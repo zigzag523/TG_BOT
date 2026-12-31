@@ -892,6 +892,18 @@ def create_app(config: Config, service) -> web.Application:
             raise ValueError("invalid_period")
         return web.json_response(await service.miniapp_financials(current.telegram_id, days))
 
+    async def sku_economics(request: web.Request) -> web.Response:
+        actor = identity(request)
+        if set(request.query) - {"days", "connection_id"} or any(
+                len(request.query.getall(key, [])) != 1 for key in request.query):
+            raise ValueError("invalid_sku_query")
+        try:
+            days = int(request.query.get("days", "30"))
+            connection_id = int(request.query.get("connection_id", "0"))
+        except (TypeError, ValueError):
+            raise ValueError("invalid_sku_query") from None
+        return web.json_response(await service.miniapp_sku_economics(actor.telegram_id, days, connection_id))
+
     async def account_analytics(request: web.Request) -> web.Response:
         current = identity(request)
         try:
@@ -2499,6 +2511,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/analytics", analytics)
     app.router.add_post("/api/analytics/jobs", analytics_start)
     app.router.add_get("/api/finance", finance)
+    app.router.add_get("/api/finance/sku", sku_economics)
     app.router.add_get("/api/analytics/accounts", account_analytics)
     app.router.add_get("/api/items/{item_id}/review", card_review)
     app.router.add_get("/api/items/{item_id}/testimonial-stats", item_testimonial_stats)

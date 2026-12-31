@@ -473,6 +473,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 and self.perms.allows(ctx, Feature.ITEMS_LIST)
             ),
             "sales": sales,
+            "data_coverage": self._dashboard_data_coverage(telegram_id, ctx, active, settings, now),
             "sales_sync_state": sales_sync_state,
             "stats_visible": settings.get("stats_visible", True) is not False,
             "stats_timezone": str(settings.get("stats_timezone") or DEFAULT_STATS_TZ_NAME)[:64],
