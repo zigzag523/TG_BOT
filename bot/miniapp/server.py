@@ -511,6 +511,11 @@ def create_app(config: Config, service) -> web.Application:
             )
         except (ValueError, TypeError, QuantityItemError) as error:
             messages = {
+                "stock_scope_changed": "Проверьте активный магазин и обновите список шаблонов перед импортом.",
+                "stock_duplicate": "В магазине уже была такая позиция. Весь список отклонён. Удалите повторы из файла.",
+                "stock_history_incomplete": "Импорт остановлен. Старая история склада требует ручной сверки администратором.",
+                "stock_key_unavailable": "Импорт остановлен. Администратору нужно восстановить исходный ключ проверки склада.",
+                "invalid_delivery_stock_import": "Обновите страницу, проверьте магазин и список позиций.",
                 "invalid_buyer_paid_reply": "Введите текст автоответа длиной до 1500 символов.",
                 "buyer_paid_reply_text_required": "Введите текст, чтобы включить автоответ.",
                 "buyer_paid_reply_policy": "Уберите внешние контакты, ссылки и предложения оплаты вне Playerok.",
@@ -1629,10 +1634,12 @@ def create_app(config: Config, service) -> web.Application:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request, max_bytes=2_050_000)
-        if set(body) != {"item_id", "entries"} or not isinstance(body.get("item_id"), str) \
+        if set(body) != {"item_id", "entries", "connection_id"} or type(body.get("connection_id")) is not int \
+                or body["connection_id"] <= 0 or not isinstance(body.get("item_id"), str) \
                 or not isinstance(body.get("entries"), str) or len(body["entries"]) > 2_000_000:
             raise ValueError("invalid_delivery_stock_import")
-        result = await service.miniapp_delivery_stock_import(current.telegram_id, body["item_id"], body["entries"])
+        result = await service.miniapp_delivery_stock_import(current.telegram_id, body["item_id"], body["entries"],
+                                                             body["connection_id"])
         return web.json_response(result, status=201)
 
     async def delivery_stock_clear(request: web.Request) -> web.Response:

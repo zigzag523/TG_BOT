@@ -141,6 +141,7 @@ class TestDefaultTemplate(ServiceBase):
         self.secrets = EncryptedFileSecretStore(Path(self.tmp.name) / "s47", Fernet.generate_key().decode())
 
     def test_default_fallback_own_priority_and_stock(self):
+        self.connect_test_account(A)
         cd, ctx = CustomerDelivery(self.secrets, self.repo), self.perms.authorize(A, Feature.AUTO_DELIVERY)
 
         class C:

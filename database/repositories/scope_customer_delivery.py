@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+from core.stock_identity import StockBatch, StockImportError
+
 
 class ScopeCustomerDeliveryMixin:
     """Автовыдача цифровых товаров пользователя."""
@@ -42,47 +44,100 @@ class ScopeCustomerDeliveryMixin:
                     "FROM customer_delivery_items WHERE user_id=? AND (? IS NULL OR connection_id=?) ORDER BY item_id",
                     (self.user_id, *self._cxp))]
 
-    def customer_delivery_stock_add(self, item_id: str, secret_refs: list[str]) -> int:
-        """Adds encrypted one-time entries and switches a template to pool mode atomically."""
-        refs = [str(ref) for ref in secret_refs if ref]
-        if not refs:
-            return 0
+    def _stock_unverified(self, c) -> int:
+        # Include disabled predecessors and orphan templates. Unattributed
+        # history cannot safely be assigned to any one of this seller's stores.
+        return c.execute(
+            "SELECT COUNT(*) FROM customer_stock_coverage WHERE user_id=? AND NOT verified "
+            "AND (account_id=(SELECT playerok_account_id FROM playerok_connections WHERE user_id=? AND id=?) "
+            "OR NULLIF(trim(account_id),'') IS NULL OR account_id<>trim(account_id))",
+            (self.user_id, self.user_id, self.connection_id),
+        ).fetchone()[0]
+
+    def customer_delivery_stock_unverified(self) -> int:
+        with self._db.tx(write=False) as c:
+            return self._stock_unverified(c)
+
+    def customer_delivery_stock_add(self, item_id: str, batch: StockBatch) -> int:
+        """Publish the entire encrypted batch and its permanent history together."""
+        if (not isinstance(batch, StockBatch) or self.connection_id is None or batch.user_id != self.user_id
+                or not batch.refs or len(batch.refs) != len(batch.values)):
+            raise StockImportError("stock_scope_changed")
         now = self._now()
+        scope = (self.user_id, batch.account_id)
         with self._db.tx() as c:
             template = c.execute(
-                "SELECT stock_left,stock_mode FROM customer_delivery_items WHERE user_id=? AND item_id=? "
-                "AND (? IS NULL OR connection_id=?)",
-                (self.user_id, str(item_id), *self._cxp),
+                "SELECT t.stock_left FROM customer_delivery_items t JOIN playerok_connections p "
+                "ON p.user_id=t.user_id AND p.id=t.connection_id "
+                "WHERE t.user_id=? AND t.connection_id=? AND t.item_id=? AND t.secret_ref=? "
+                "AND p.connection_status='active' AND p.playerok_account_id=?",
+                (self.user_id, self.connection_id, item_id, batch.template_ref, batch.account_id),
             ).fetchone()
             if template is None:
-                raise ValueError("Шаблон автовыдачи не найден.")
+                raise StockImportError("stock_scope_changed")
+            if batch.require_selected:
+                chosen = c.execute(
+                    "SELECT COALESCE((SELECT json_extract(settings_json,'$.active_connection_id') "
+                    "FROM user_settings WHERE user_id=?), (SELECT MIN(id) FROM playerok_connections "
+                    "WHERE user_id=? AND connection_status<>'disabled'))",
+                    (self.user_id, self.user_id),
+                ).fetchone()[0]
+                if chosen != self.connection_id:
+                    raise StockImportError("stock_scope_changed")
             if template["stock_left"] is not None:
                 raise ValueError("Сначала снимите старый лимит выдач, затем используйте одноразовый склад.")
+            if self._stock_unverified(c):
+                raise StockImportError("stock_history_incomplete")
+            existing = c.execute(
+                "SELECT version,key_ref,verifier FROM customer_stock_keys WHERE user_id=? AND account_id=?",
+                scope,
+            ).fetchone()
+            if existing is None and c.execute(
+                "SELECT 1 FROM customer_stock_history WHERE user_id=? AND account_id=? LIMIT 1", scope,
+            ).fetchone():
+                raise StockImportError("stock_key_unavailable")
+            verifier, tags = batch.sign(existing)
+            if existing is None:
+                c.execute(
+                    "INSERT INTO customer_stock_keys(user_id,account_id,version,key_ref,verifier) VALUES (?,?,1,?,?)",
+                    (*scope, batch.new_key_ref, verifier),
+                )
+            for ref, tag in zip(batch.refs, tags, strict=True):
+                inserted = c.execute(
+                    "INSERT INTO customer_stock_history(user_id,account_id,fingerprint,secret_ref) VALUES (?,?,?,?) "
+                    "ON CONFLICT(user_id,account_id,fingerprint) DO NOTHING", (*scope, tag, ref),
+                )
+                if not inserted.rowcount:
+                    raise StockImportError("stock_duplicate")
+                c.execute(
+                    "INSERT INTO customer_delivery_stock_items(user_id,connection_id,template_item_id,secret_ref,"
+                    "history_id,status,created_at,updated_at) VALUES (?,?,?,?,?,'available',?,?)",
+                    (self.user_id, self.connection_id, item_id, ref, inserted.lastrowid, now, now),
+                )
             c.execute(
-                "UPDATE customer_delivery_items SET stock_mode='pool',updated_at=? WHERE user_id=? AND item_id=? "
-                "AND (? IS NULL OR connection_id=?)",
-                (now, self.user_id, str(item_id), *self._cxp),
+                "UPDATE customer_delivery_items SET stock_mode='pool',updated_at=? "
+                "WHERE user_id=? AND item_id=? AND connection_id=?",
+                (now, self.user_id, item_id, self.connection_id),
             )
-            c.executemany(
-                "INSERT INTO customer_delivery_stock_items(user_id,connection_id,template_item_id,secret_ref,status,created_at,updated_at) "
-                "VALUES (?,?,?,?,'available',?,?)",
-                [(self.user_id, self.connection_id, str(item_id), ref, now, now) for ref in refs],
-            )
-        return len(refs)
+            # A failure after this point can mean an ambiguous commit. Prefer
+            # orphaned encrypted files over removing a possibly published ref.
+            batch.committing = True
+        return len(batch.refs)
 
     def customer_delivery_stock_summary(self) -> list[dict]:
         """Only counts and states; never returns SecretStore references or payloads."""
         with self._db.tx(write=False) as c:
             rows = c.execute(
-                "SELECT template_item_id, status, COUNT(*) AS amount FROM customer_delivery_stock_items "
-                "WHERE user_id=? AND (? IS NULL OR connection_id=?) GROUP BY template_item_id,status",
+                "SELECT template_item_id, CASE WHEN status='available' AND NOT verified THEN 'quarantined' "
+                "ELSE status END AS state, COUNT(*) AS amount FROM customer_stock_coverage "
+                "WHERE user_id=? AND (? IS NULL OR connection_id=?) GROUP BY template_item_id,state",
                 (self.user_id, *self._cxp),
             ).fetchall()
         grouped: dict[str, dict[str, int]] = {}
         for row in rows:
-            grouped.setdefault(str(row["template_item_id"]), {})[str(row["status"])] = int(row["amount"])
+            grouped.setdefault(str(row["template_item_id"]), {})[str(row["state"])] = int(row["amount"])
         return [{"item_id": key, **{name: values.get(name, 0) for name in
-                ("available", "reserved", "sent", "unknown", "abandoned")}}
+                ("available", "reserved", "sent", "unknown", "abandoned", "quarantined")}}
                 for key, values in sorted(grouped.items())]
 
     def delivery_stock_preview(self) -> dict[str, list[dict]]:
@@ -97,8 +152,8 @@ class ScopeCustomerDeliveryMixin:
                 "SELECT t.item_id,s.id,s.created_at FROM customer_delivery_items t "
                 "CROSS JOIN customer_delivery_stock_items s "
                 "WHERE t.user_id=? AND t.connection_id=? AND s.id IN ("
-                "SELECT id FROM customer_delivery_stock_items "
-                "WHERE user_id=t.user_id AND connection_id=t.connection_id "
+                "SELECT id FROM customer_stock_coverage WHERE verified AND "
+                "user_id=t.user_id AND connection_id=t.connection_id "
                 "AND template_item_id=t.item_id AND status='available' ORDER BY id DESC LIMIT 50) "
                 "ORDER BY s.id DESC", (self.user_id, self.connection_id),
             ):
@@ -110,9 +165,9 @@ class ScopeCustomerDeliveryMixin:
         bounded = max(1, min(int(limit), 200))
         with self._db.tx(write=False) as c:
             return [dict(row) for row in c.execute(
-                "SELECT id,status,created_at,updated_at FROM customer_delivery_stock_items "
+                "SELECT id,status,created_at,updated_at FROM customer_stock_coverage "
                 "WHERE user_id=? AND template_item_id=? AND (? IS NULL OR connection_id=?) "
-                "AND status='available' ORDER BY id DESC LIMIT ?",
+                "AND verified AND status='available' ORDER BY id DESC LIMIT ?",
                 (self.user_id, str(item_id), *self._cxp, bounded),
             )]
 
@@ -121,15 +176,17 @@ class ScopeCustomerDeliveryMixin:
         with self._db.tx() as c:
             row = c.execute(
                 "SELECT secret_ref FROM customer_delivery_stock_items WHERE id=? AND user_id=? "
-                "AND (? IS NULL OR connection_id=?) AND status='available'",
-                (int(stock_id), self.user_id, *self._cxp),
+                "AND connection_id=? AND status='available' "
+                "AND EXISTS (SELECT 1 FROM customer_stock_coverage v WHERE v.id=customer_delivery_stock_items.id AND v.verified)",
+                (int(stock_id), self.user_id, self.connection_id),
             ).fetchone()
             if row is None:
                 return None
             c.execute(
                 "DELETE FROM customer_delivery_stock_items WHERE id=? AND user_id=? "
-                "AND (? IS NULL OR connection_id=?) AND status='available'",
-                (int(stock_id), self.user_id, *self._cxp),
+                "AND connection_id=? AND status='available' "
+                "AND EXISTS (SELECT 1 FROM customer_stock_coverage v WHERE v.id=customer_delivery_stock_items.id AND v.verified)",
+                (int(stock_id), self.user_id, self.connection_id),
             )
             return str(row["secret_ref"])
 
@@ -138,14 +195,16 @@ class ScopeCustomerDeliveryMixin:
         with self._db.tx() as c:
             rows = c.execute(
                 "SELECT id,secret_ref FROM customer_delivery_stock_items WHERE user_id=? AND template_item_id=? "
-                "AND (? IS NULL OR connection_id=?) AND status='available'",
-                (self.user_id, str(item_id), *self._cxp),
+                "AND connection_id=? AND status='available' "
+                "AND EXISTS (SELECT 1 FROM customer_stock_coverage v WHERE v.id=customer_delivery_stock_items.id AND v.verified)",
+                (self.user_id, str(item_id), self.connection_id),
             ).fetchall()
             if rows:
                 c.execute(
                     "DELETE FROM customer_delivery_stock_items WHERE user_id=? AND template_item_id=? "
-                    "AND (? IS NULL OR connection_id=?) AND status='available'",
-                    (self.user_id, str(item_id), *self._cxp),
+                    "AND connection_id=? AND status='available' "
+                    "AND EXISTS (SELECT 1 FROM customer_stock_coverage v WHERE v.id=customer_delivery_stock_items.id AND v.verified)",
+                    (self.user_id, str(item_id), self.connection_id),
                 )
             return [str(row["secret_ref"]) for row in rows]
 
@@ -175,6 +234,19 @@ class ScopeCustomerDeliveryMixin:
             c.execute("DELETE FROM customer_delivery_items WHERE user_id=? AND item_id=? AND (? IS NULL OR connection_id=?)",
                       (self.user_id, str(item_id), *self._cxp))
             return str(row["secret_ref"])
+
+    def pause_exhausted_static_template(self, item_id: str, secret_ref: str) -> bool:
+        """A prior concurrent reservation may still need the enabled template."""
+        with self._db.tx() as c:
+            return c.execute(
+                "UPDATE customer_delivery_items SET enabled=0,updated_at=? "
+                "WHERE user_id=? AND connection_id=? AND item_id=? AND secret_ref=? "
+                "AND enabled=1 AND stock_mode='static' AND stock_left=0 "
+                "AND NOT EXISTS (SELECT 1 FROM customer_deliveries d WHERE d.user_id=? "
+                "AND d.connection_id=? AND d.secret_ref=? AND d.status IN ('pending','sending','failed'))",
+                (self._now(), self.user_id, self.connection_id, item_id, secret_ref,
+                 self.user_id, self.connection_id, secret_ref),
+            ).rowcount == 1
 
     def toggle_customer_delivery_item(self, item_id: str, enabled: bool) -> bool:
         with self._db.tx() as c:

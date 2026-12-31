@@ -10,8 +10,24 @@ import json
 
 from .support import (
     iso,
+    parse_iso,
     utcnow,
 )
+
+# Existing analytics catalog snapshot reuse window. Here this is solely an
+# observation-age comparison, never proof of current catalog completeness.
+CATALOG_OBSERVATION_WINDOW_SECONDS = 1800
+
+
+def _valid_catalog_observation(value: object, as_of: datetime) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = parse_iso(value)
+        return parsed if iso(parsed) == value and parsed <= as_of else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
 
 class ScopeCatalogMixin:
     """Кеш публичного каталога, items_cache и разметка карточек."""
@@ -103,7 +119,8 @@ class ScopeCatalogMixin:
                     break
         return matches
 
-    def items_cache_search_snapshot(self, query: str, *, limit: int = 50) -> dict:
+    def items_cache_search_snapshot(self, query: str, *, limit: int = 50,
+                                    include_observations: bool = True) -> dict:
         """Bounded, read-only search of the exact store's synchronized cache."""
         if self.connection_id is None:
             raise ValueError("connection_required")
@@ -111,9 +128,38 @@ class ScopeCatalogMixin:
         if not 2 <= len(needle) <= 128 or type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("invalid_catalog_query")
         statuses = ("APPROVED", "EXPIRED", "DRAFT", "SOLD")
+        # One bounded aggregate over the same exact store/status rows already
+        # counted by #76; one timestamp validation per row, constant memory.
+        as_of = parse_iso(self._now())
+
+        class ObservationSummary:
+            def __init__(self):
+                self.recent = self.older = self.unknown = 0
+                self.oldest = self.newest = None
+
+            def step(self, value):
+                observed = _valid_catalog_observation(value, as_of)
+                if observed is None:
+                    self.unknown += 1
+                    return
+                if (as_of - observed).total_seconds() <= CATALOG_OBSERVATION_WINDOW_SECONDS:
+                    self.recent += 1
+                else:
+                    self.older += 1
+                self.oldest = min(self.oldest, observed) if self.oldest else observed
+                self.newest = max(self.newest, observed) if self.newest else observed
+
+            def finalize(self):
+                return json.dumps({
+                    "recent_count": self.recent, "older_count": self.older, "unknown_count": self.unknown,
+                    "oldest_at": iso(self.oldest) if self.oldest else None,
+                    "newest_at": iso(self.newest) if self.newest else None,
+                })
+
         with self._db.tx(write=False) as c:
             # SQLite NOCASE does not fold Cyrillic; keep the existing Unicode behavior.
             c.create_function("catalog_casefold", 1, lambda v: str(v or "").casefold(), deterministic=True)
+            c.create_aggregate("catalog_observation_summary", 1, ObservationSummary)
             rows = c.execute(
                 "SELECT item_id AS id,name,status,price,synced_at FROM items_cache "
                 "WHERE user_id=? AND connection_id=? AND status IN (?,?,?,?) "
@@ -122,13 +168,34 @@ class ScopeCatalogMixin:
                 (self.user_id, self.connection_id, *statuses, needle, needle, needle, limit + 1),
             ).fetchall()
             counts = c.execute(
-                "SELECT COUNT(*) AS count,MAX(synced_at) AS newest FROM items_cache "
+                "SELECT COUNT(*) AS count,catalog_observation_summary(synced_at) AS observation_summary FROM items_cache "
                 "WHERE user_id=? AND connection_id=? AND status IN (?,?,?,?)",
                 (self.user_id, self.connection_id, *statuses),
             ).fetchone()
-        return {"items": [dict(row) for row in rows[:limit]], "truncated": len(rows) > limit,
-                "cached_count": counts["count"], "newest_row_at": counts["newest"],
-                "statuses": list(statuses), "limit": limit}
+            # This recorded marker is historical, not a current completeness
+            # certificate. Read only the exact account bucket in this snapshot.
+            marker = c.execute(
+                "SELECT CASE WHEN json_valid(settings_json) THEN json_extract(settings_json,?) END AS marker "
+                "FROM user_settings WHERE user_id=?",
+                (f'$.accounts."{self.connection_id}".own_items_catalog_synced_at', self.user_id),
+            ).fetchone()
+        observed = json.loads(counts["observation_summary"]) if counts["observation_summary"] else {
+            "recent_count": 0, "older_count": 0, "unknown_count": 0, "oldest_at": None, "newest_at": None,
+        }
+        items = [dict(row) for row in rows[:limit]]
+        for item in items:
+            if _valid_catalog_observation(item["synced_at"], as_of) is None:
+                item["synced_at"] = None
+        last_full = _valid_catalog_observation(marker["marker"], as_of) if marker else None
+        result = {"items": items, "truncated": len(rows) > limit, "cached_count": counts["count"],
+                  "newest_row_at": observed["newest_at"], "statuses": list(statuses), "limit": limit,
+                  "last_full_sync_at": iso(last_full) if last_full else None}
+        if include_observations:
+            result["catalog_observations"] = {
+                **observed, "as_of": iso(as_of), "age_window_seconds": CATALOG_OBSERVATION_WINDOW_SECONDS,
+                "current_coverage": "unknown", "last_attempt": "unknown",
+            }
+        return result
 
     def items_cache_upsert(self, rows: list[dict]) -> None:
         if not rows:

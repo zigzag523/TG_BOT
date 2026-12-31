@@ -253,13 +253,29 @@ test("cached search is read-only, local-only and escapes cached names",async()=>
  byId("cached-search-query").value="abc";
  const search=items.loadCachedItems();
  assert.deepEqual(pending.map(x=>x.path),["/api/items/cached-search?connection_id=1&q=abc"]);
- resolve(pending[0].path,{connection_id:1,items:[{id:"abc",name:"<script>bad</script>",status:"APPROVED",price:1}],cached_count:51,truncated:true});
+ resolve(pending[0].path,{connection_id:1,items:[{id:"abc",name:"<script>bad</script>",status:"APPROVED",price:1}],cached_count:51,truncated:true,
+   catalog_observations:{as_of:"2026-12-01T12:00:00Z",age_window_seconds:1800,recent_count:2,older_count:48,unknown_count:1,
+     oldest_at:"2026-11-01T12:00:00Z",newest_at:"2026-12-01T12:00:00Z",current_coverage:"unknown",last_attempt:"unknown"}});
  await search;
  const markup=byId("cached-search-results").innerHTML;
  assert.match(markup,/&lt;script&gt;/);
  assert.match(markup,/неполным/);
  assert.match(markup,/Первые 50/);
+ assert.match(markup,/до 30 мин — 2, старше — 48, время неизвестно — 1/);
+ assert.match(markup,/Последняя попытка синхронизации и текущее покрытие неизвестны/);
+ assert.equal(pending.length,0);
  assert.doesNotMatch(markup,/data-item-select|<button/);
  assert.deepEqual(core.state.items.map(x=>x.id),["live"]);
  assert.deepEqual([...core.state.selectedItemIds],["live"]);
+});
+
+test("cache observation age is not completeness and empty or malformed scope stays unknown",()=>{
+  const data={items:[],cached_count:0,truncated:false,catalog_observations:{as_of:"2026-12-01T12:00:00Z",age_window_seconds:1800,
+    recent_count:0,older_count:0,unknown_count:0,oldest_at:null,newest_at:null,current_coverage:"unknown",last_attempt:"unknown"}};
+  const empty=items.renderCachedSearch(data);
+  assert.match(empty,/Нет записей с подтверждённым временем наблюдения/);
+  assert.match(empty,/Отсутствие результата не означает отсутствие товара/);
+  assert.match(empty,/текущее покрытие неизвестны/);
+  data.catalog_observations.recent_count=1;
+  assert.doesNotMatch(items.renderCachedSearch(data),/Возраст записей кэша/);
 });

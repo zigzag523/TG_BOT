@@ -163,7 +163,9 @@ class RecoveryFlowTests(Base):
 
     def test_interrupted_customer_delivery_becomes_unknown_and_is_not_resent(self):
         self.give(A, Plan.ULTRA)
+        self.connect_test_account(A)
         ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
+        ctx.scope.set_customer_delivery_item("item-1", "secret-ref")
         delivery_id, created = self.repo.begin_customer_delivery(
             ctx.user_id, "deal-1", "item-1", "chat-1", "secret-ref", connection_id=ctx.scope.connection_id
         )
