@@ -459,7 +459,7 @@ test("all local Mini App module imports agree on their cache version", async () 
 });
 
 test("new supplier expenses survive returning to the comparison screen", async () => {
-  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=208");
+  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=211");
   byId("provider-usd-rub-rate").value = "80";
   byId("provider-ogpixelpay-fee").value = "6.5";
   byId("provider-shop2topup-fixed").value = "12";
@@ -473,7 +473,7 @@ test("new supplier expenses survive returning to the comparison screen", async (
 });
 
 test("supplier comparison shows expired USDT quotes without ranking or USD conversion", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=208");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=211");
   const game = "PUBG Mobile";
   const data = core.state.providerComparisonData;
   const offer = { title: "60 UC", currency: "USDT", price: "0.96", provider: "Game TopUp Distribution",
@@ -494,7 +494,7 @@ test("supplier comparison shows expired USDT quotes without ranking or USD conve
 });
 
 test("supplier comparison preserves opaque Topix units, IDR and gift-card face currency", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=208");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=211");
   const previous = core.state.providerComparisonData;
   const partners = { topix: "Topix", digiflazz: "Digiflazz", reloadly: "Reloadly" };
   const offers = [
@@ -521,8 +521,8 @@ test("supplier comparison preserves opaque Topix units, IDR and gift-card face c
 });
 
 test("supplier rates change the confirmed minimum and expire independently of fees and quotes", async () => {
-  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=208");
-  const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=207");
+  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=211");
+  const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=211");
   const old = core.state.providerComparisonData;
   const now = Date.now();
   const quote = { title: "60 UC", price: "1", stock_known: true, available: true,
@@ -568,5 +568,20 @@ test("supplier rates change the confirmed minimum and expire independently of fe
     core.state.providerComparisonData = { groups: [], stats: {} };
     render();
     core.state.providerComparisonData = old;
+  }
+});
+
+
+test("supplier comparison comes first, expenses and secondary actions remain available", () => {
+  const source = readFileSync(new URL("../../bot/miniapp/static/js/screens/plugins.js", import.meta.url), "utf8");
+  const screen = source.slice(source.indexOf('view.innerHTML ='), source.indexOf('const list = document.getElementById("plugin-list")'));
+  assert.ok(screen.indexOf('id="provider-comparison-panel"') < screen.indexOf('id="provider-connections"'));
+  assert.ok(screen.indexOf('id="provider-comparison-result"') < screen.indexOf('id="kosell-panel"'));
+  assert.ok(screen.indexOf('id="provider-comparison-filter"') < screen.indexOf('id="provider-extra-costs"'));
+  assert.match(screen, /<details[^>]*id="provider-extra-costs"[^>]*><summary>Комиссии/);
+  assert.match(screen, /<details[^>]*id="provider-advanced-filters"[^>]*><summary>Дополнительные фильтры/);
+  for (const id of ["provider-refresh-prices", "provider-compare-run", "provider-open-connections", "provider-comparison-filter-apply",
+    "provider-resellcodes-fee", "provider-g2bulk-currency", "supplier-item-panel", "provider-resellcodes"]) {
+    assert.ok(screen.includes(`id="${id}"`), id);
   }
 });

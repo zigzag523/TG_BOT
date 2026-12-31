@@ -68,21 +68,45 @@ def _first_text(row: dict[str, Any], *keys: str) -> str:
     return ""
 
 
-def _numbers(text: str) -> list[Decimal]:
-    pattern = re.compile(r"(?<![A-Za-z0-9])\d{1,3}(?:[\s,]\d{3})+(?:[.,]\d+)?|(?<![A-Za-z0-9])\d+(?:[.,]\d+)?")
-    found: list[Decimal] = []
-    for match in pattern.finditer(text):
-        raw = match.group(0).replace(" ", "").replace(",", ".")
+_NUMBER_PATTERN = re.compile(
+    r"(?<!\d)\d{1,3}(?:[\s,]\d{3})+(?:[.,]\d+)?|(?<!\d)\d+(?:[.,]\d+)?"
+)
+_AMBIGUOUS_NOMINAL = re.compile(
+    r"%|(?<!\w)-\d|(?<![A-Za-z])[x×*]\s*\d|\d\s*[x×*](?![A-Za-z])|\b(?:lv|lvl|level|days?|hours?|weeks?|months?|"
+    r"duration|first[- ]time|first[- ](?:top[ -]?up|purchase|recharge)|new account|double|"
+    r"уровень|уровня|дней|дня|часов|недель|месяцев|первое пополнение|двойной)\b",
+    re.I,
+)
+
+
+def _numbers(text: str) -> list[tuple[Decimal, int, int]] | None:
+    found = []
+    for match in _NUMBER_PATTERN.finditer(text):
+        raw = re.sub(r"\s+", "", match.group(0)).replace(",", ".")
         # Comma between groups of three is a thousands separator, not decimal.
         if re.fullmatch(r"\d{1,3}(?:,\d{3})+", match.group(0)):
             raw = match.group(0).replace(",", "")
         try:
             value = Decimal(raw)
         except InvalidOperation:
-            continue
-        if value.is_finite() and value > 0:
-            found.append(value)
+            return None
+        if not value.is_finite() or value <= 0:
+            return None
+        found.append((value, match.start(), match.end()))
     return found
+
+
+def _explicit_addition(text: str, left_end: int, right_start: int, unit: str) -> bool:
+    if text.count("+") != 1:
+        return False
+    middle = text[left_end:right_start].casefold()
+    if "+" not in middle:
+        return False
+    for alias, canonical in sorted(_UNIT_ALIASES, key=lambda row: -len(row[0])):
+        if canonical == unit:
+            middle = re.sub(rf"(?<![a-z]){re.escape(alias)}(?![a-z])", "", middle)
+    middle = re.sub(r"\b(?:bonus|бонус)\b", "", middle)
+    return not re.sub(r"[\s()+]", "", middle)
 
 
 def _units_in_text(text: str) -> set[str]:
@@ -113,7 +137,7 @@ def parse_denomination(game: str, title: Any, context: str = "", *, delivery: st
     title (e.g. `60`) and never overrides a unit or product type in the title.
     """
     title_text = str(title or "").strip()
-    if not title_text or _is_named_pass(title_text):
+    if not title_text or _is_named_pass(title_text) or _AMBIGUOUS_NOMINAL.search(title_text):
         return None
     title_unit = _unit_in_text(title_text)
     if title_unit:
@@ -128,14 +152,20 @@ def parse_denomination(game: str, title: Any, context: str = "", *, delivery: st
             return None
         unit = _unit_in_text(context)
     nums = _numbers(title_text)
-    if not nums:
+    if not nums or not unit or len(nums) > 2:
         return None
-    if not unit:
-        return None
-    total = nums[0]
-    if len(nums) > 1 and ("+" in title_text or "bonus" in f"{title_text} {context}".casefold()
-                         or "бонус" in f"{title_text} {context}".casefold()):
-        total = sum(nums)
+    if len(nums) == 1:
+        # A bonus with no explicit size, a trailing + or a multiplier is not
+        # evidence of the final face amount.
+        if "+" in title_text or re.search(r"\b(?:bonus|бонус)\b", title_text, re.I):
+            return None
+        total = nums[0][0]
+    else:
+        # A second number is never implicitly added or ignored. Accept the
+        # documented/simple two-number arithmetic notation only.
+        if not _explicit_addition(title_text, nums[0][2], nums[1][1], unit):
+            return None
+        total = nums[0][0] + nums[1][0]
     return format(total.normalize(), "f"), unit
 
 
@@ -179,16 +209,69 @@ def _product_identity(game: str, title: Any, context: str = "", *, delivery: str
 
 
 def normalize_region(value: Any) -> str | None:
-    text = f" {str(value or '').casefold()} "
+    """Country, store region and wider server region are not interchangeable."""
+    raw = str(value or "").strip().casefold()
+    # Short codes such as ID/IN/MY/NA can occur in ordinary product text.
+    # Only treat these as country/region evidence when the whole field is the code.
+    exact_codes = {
+        "ae": "UAE", "sg": "SINGAPORE", "id": "INDONESIA", "in": "INDIA",
+        "my": "MALAYSIA", "ph": "PHILIPPINES", "th": "THAILAND", "vn": "VIETNAM",
+        "jp": "JAPAN", "kr": "SOUTH_KOREA", "tw": "TAIWAN", "hk": "HONG_KONG",
+        "br": "BRAZIL", "mx": "MEXICO", "gb": "UK", "ca": "CANADA", "au": "AUSTRALIA",
+        "na": "NORTH_AMERICA",
+    }
+    if raw in exact_codes:
+        return exact_codes[raw]
+    text = f" {raw} "
+    # Match whole regional phrases first so that e.g. Southeast Asia does not
+    # also match the broader word Asia, nor MENA the Middle East alone.
+    phrases = (
+        (r"\b(?:south[ -]?east asia|southeast asia)\b|юго[ -]восточная азия", " sea_region "),
+        (r"\bmiddle east\s*(?:and|&)\s*north africa\b|ближний восток и северная африка", " mena_region "),
+        (r"\beuropean union\b|европейский союз", " eu_region "),
+        (r"\b(?:north|northern) america\b|северная америка", " north_america_region "),
+        (r"\bsouth america\b|южная америка", " south_america_region "),
+        (r"\blatin america\b|латинская америка", " latam_region "),
+        (r"\bsouth korea\b|южная корея", " south_korea_region "),
+        (r"\bnorth korea\b|северная корея", " north_korea_region "),
+    )
+    for pattern, replacement in phrases:
+        text = re.sub(pattern, replacement, text)
     groups = {
-        "GLOBAL": (r"\bglobal\b", r"\bworldwide\b", "глобал", "глобальн", "весь мир"),
-        "EUROPE": (r"\beurope\b", r"\beu\b", "европ"),
+        "GLOBAL": (r"\bglobal\b", r"\bworldwide\b", "глобал", "весь мир"),
+        "EUROPE": (r"\beurope\b", r"\beuropean\b", "европ"),
+        "EU": (r"\beu\b", r"\beu_region\b", r"\bес\b"),
         "TURKEY": (r"\bturkey\b", r"\bturkiye\b", r"\btr\b", "турц"),
-        "USA": (r"\busa\b", r"\bunited states\b", r"\bus\b", "сша", "америк"),
+        "USA": (r"\busa\b", r"\bunited states\b", r"\bus\b", "сша"),
         "RUSSIA": (r"\brussia\b", r"\brussian\b", r"\bru\b", "росси", "рф"),
         "CIS": (r"\bcis\b", r"\bsng\b", "снг"),
-        "ASIA": (r"\basia\b", r"\bsea\b", r"southeast asia", "ази"),
-        "MENA": (r"\bmena\b", r"middle east", r"\buae\b", "ближн.*восток", "оаэ"),
+        "ASIA": (r"\basia\b", "ази"),
+        "SEA": (r"\bsea\b", r"\bsea_region\b", r"\bюва\b"),
+        "MENA": (r"\bmena\b", r"\bmena_region\b"),
+        "MIDDLE_EAST": (r"\bmiddle east\b", "ближн.*восток"),
+        "UAE": (r"\buae\b", r"\bunited arab emirates\b", "оаэ"),
+        "LATAM": (r"\blatam\b", r"\blatam_region\b"),
+        "NORTH_AMERICA": (r"\bnorth_america_region\b",),
+        "SOUTH_AMERICA": (r"\bsouth_america_region\b",),
+        "UK": (r"\buk\b", r"\bunited kingdom\b", "великобрит"),
+        "BRAZIL": (r"\bbrazil\b", "бразил"),
+        "MEXICO": (r"\bmexico\b", "мексик"),
+        "INDONESIA": (r"\bindonesia\b", "индонез"),
+        "INDIA": (r"\bindia\b", "индия"),
+        "SINGAPORE": (r"\bsingapore\b", "сингапур"),
+        "MALAYSIA": (r"\bmalaysia\b", "малайз"),
+        "PHILIPPINES": (r"\bphilippines\b", "филиппин"),
+        "THAILAND": (r"\bthailand\b", "таиланд"),
+        "VIETNAM": (r"\bvietnam\b", "вьетнам"),
+        "JAPAN": (r"\bjapan\b", "япони"),
+        "KOREA": (r"\bkorea\b", "корея"),
+        "SOUTH_KOREA": (r"\bsouth_korea_region\b",),
+        "NORTH_KOREA": (r"\bnorth_korea_region\b",),
+        "TAIWAN": (r"\btaiwan\b", "тайван"),
+        "HONG_KONG": (r"\bhong kong\b", "гонконг"),
+        "CANADA": (r"\bcanada\b", "канад"),
+        "AUSTRALIA": (r"\baustralia\b", "австрал"),
+        "SAUDI_ARABIA": (r"\bsaudi arabia\b", "саудовская аравия"),
     }
     matches = [name for name, patterns in groups.items()
                if any(re.search(pattern, text) is not None for pattern in patterns)]

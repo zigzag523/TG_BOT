@@ -3,7 +3,7 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { renderItemPanel } from "./supplier_item.js?v=207";
-import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=207";
+import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=211";
 import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=202";
 import { bindPartners, partnerControls } from "./partner_controls.js?v=208";
 
@@ -423,7 +423,9 @@ export function renderSupplierComparison() {
     redeem_code: "Код активации", gift_card_code: "Подарочная карта", esim: "eSIM-код",
     banking_card: "Банковская карта", banking_card_topup: "Пополнение банковской карты" }[value] || value || "Не указан");
   const regionLabel = value => ({ GLOBAL: "Глобальный", EUROPE: "Европа", TURKEY: "Турция", USA: "США",
-    RUSSIA: "Россия", CIS: "СНГ", ASIA: "Азия", MENA: "Ближний Восток" }[value] || value || "Не подтверждён");
+    RUSSIA: "Россия", CIS: "СНГ", ASIA: "Азия", SEA: "Юго-Восточная Азия", MENA: "Ближний Восток и Северная Африка",
+    MIDDLE_EAST: "Ближний Восток", UAE: "ОАЭ", EU: "Евросоюз", LATAM: "Латинская Америка",
+    NORTH_AMERICA: "Северная Америка", SOUTH_AMERICA: "Южная Америка" }[value] || value || "Не подтверждён");
   const stockLabel = offer => {
     if (offer.stock_mode === "on_demand") return "Пополнение формируется поставщиком по запросу";
     if (!offer.stock_known) return "Остаток неизвестен";
@@ -505,11 +507,13 @@ export function renderSupplierComparison() {
     if (!selector.dataset.original) selector.dataset.original = selector.innerHTML;
     const retained = selector.dataset.game === game ? state.providerComparisonRegion : null;
     selector.dataset.game = game;
-    const regions = [...new Set([...allPairs.map(pair => pair.region), retained]
+    const regions = [...new Set([...allPairs.flatMap(pair => pair.offers.map(offer => offer.region)), retained]
       .filter(code => code && code !== "all"))].sort();
     selector.innerHTML = data.vouchers
       ? '<option value="all">Все страны</option>' + regions.map(code => `<option>${esc(code)}</option>`).join("")
-      : selector.dataset.original;
+      : selector.dataset.original + regions
+        .filter(code => !selector.dataset.original.includes(`value="${esc(code)}"`))
+        .map(code => `<option value="${esc(code)}">${esc(regionLabel(code))}</option>`).join("");
     selector.value = state.providerComparisonRegion || "all";
     if (!selector.value) selector.value = state.providerComparisonRegion = "all";
   }

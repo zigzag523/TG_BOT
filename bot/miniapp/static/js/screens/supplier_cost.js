@@ -49,13 +49,14 @@ export function renderRates(data, refresh, now) {
   const codes = currencies.filter(code => used.has(code));
   if (panel.dataset.codes !== codes.join(",")) {
     panel.dataset.codes = codes.join(",");
-    panel.innerHTML = codes.length ? `<div class="section-title">Фактические курсы пополнения</div>
+    panel.innerHTML = codes.length ? `<details class="comparison-diagnostics" ${codes.some(code => getRate(code, rates, now).issue) ? "open" : ""}>
+      <summary>Фактические курсы пополнения</summary>
       <p class="muted">Введите, сколько рублей обошлась одна единица валюты. Курс действует 24 часа. Сборы, уже включённые в курс, повторно не добавляйте.</p>
       <div class="bulk-form">${codes.map(code => `<div><label class="field-label">₽ за 1 ${code}
         <input id="provider-${code.toLowerCase()}-rub-rate" class="field" type="number" step="any" min="0"
           value="${esc(rates[code]?.value ?? "")}" placeholder="Введите курс"></label>
         <button class="btn btn-quiet" data-rate="${code}">Подтвердить курс</button>
-        <div class="muted" data-status="${code}" role="status"></div></div>`).join("")}</div>` : "";
+        <div class="muted" data-status="${code}" role="status"></div></div>`).join("")}</div></details>` : "";
     for (const code of codes) {
       const field = document.getElementById(`provider-${code.toLowerCase()}-rub-rate`);
       field.addEventListener("input", () => {
@@ -67,6 +68,11 @@ export function renderRates(data, refresh, now) {
         refresh();
       });
     }
+  }
+  if (codes.length) {
+    const summary = panel.querySelector("summary");
+    if (summary) summary.textContent = codes.some(code => getRate(code, rates, now).issue)
+      ? "Курс валют · требуется ввод или подтверждение" : "Курс валют · подтверждён";
   }
   for (const code of codes) {
     const { issue } = getRate(code, rates, now);
