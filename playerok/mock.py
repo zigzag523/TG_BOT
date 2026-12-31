@@ -287,6 +287,9 @@ class MockPlayerokClient(PlayerokReadPort):
         self._check()
         return f"mock-account-{self.user_id}"
 
+    def verified_account_id(self) -> str | None:
+        return None if self.closed else f"mock-account-{self.user_id}"
+
     async def list_items(self) -> list[dict[str, Any]]:
         self._check()
         return self.store.list_items(self.user_id)

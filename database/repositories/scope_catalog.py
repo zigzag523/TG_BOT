@@ -176,6 +176,20 @@ class ScopeCatalogMixin:
             ).fetchall()
         return {str(row["item_id"]): self._organization_row(row) for row in rows}
 
+    def catalog_page_favorites(self, item_ids: list[str]) -> set[str]:
+        """Exact-store projection; do not load notes, names, tags or legacy rows."""
+        if self.connection_id is None or self.connection_id <= 0:
+            raise PermissionError("Требуется проверенный магазин.")
+        ids = list(dict.fromkeys(item_ids))[:24]
+        if not ids:
+            return set()
+        with self._db.tx(write=False) as c:
+            return {str(row["item_id"]) for row in c.execute(
+                "SELECT item_id FROM item_organization WHERE user_id=? AND connection_id=? "
+                "AND favorite=1 AND item_id IN (SELECT CAST(value AS TEXT) FROM json_each(?))",
+                (self.user_id, self.connection_id, json.dumps(ids, ensure_ascii=False)),
+            )}
+
     def item_organization_get(self, item_id: str) -> dict | None:
         with self._db.tx(write=False) as c:
             row = c.execute(

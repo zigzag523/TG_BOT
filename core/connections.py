@@ -64,6 +64,9 @@ class ConnectionManager:
         self._perms = PermissionService(repo, config)
         self._clients: dict[int, tuple[int, Any]] = {}   # connection_id -> (user_id, client)
         self._locks: dict[int, asyncio.Lock] = {}
+        # Provenance of clients whose credential was verified at installation.
+        # Only the new strict read path uses it; legacy callers are unchanged.
+        self._verified_clients: dict[int, tuple[int, str, str, Any]] = {}
 
     def _lock(self, connection_id: int) -> asyncio.Lock:
         return self._locks.setdefault(connection_id, asyncio.Lock())
@@ -83,8 +86,38 @@ class ConnectionManager:
 
     async def _drop(self, connection_id: int) -> None:
         entry = self._clients.pop(connection_id, None)
+        getattr(self, "_verified_clients", {}).pop(connection_id, None)
         if entry:
             await self._safe_close(entry[1])
+
+    def _install_verified_client(self, ctx: UserContext, connection_id: int,
+                                 reference: str, account_id: str, client: Any) -> None:
+        self._clients[connection_id] = (ctx.user_id, client)
+        self._verified_clients[connection_id] = (ctx.user_id, reference, str(account_id), client)
+
+    def verified_cached_client(self, ctx: UserContext, connection) -> PlayerokClient:
+        """Pure lookup for a previously authorized exact store; never connect/recover.
+
+        Callers must freshly authorize and read the connection before each lookup.
+        Both the recorded reference and the current adapter identity must match;
+        an old client or an adapter without a verified identity fails closed.
+        """
+        cid = ctx.scope.connection_id
+        if (cid is None or cid != connection.id or connection.user_id != ctx.user_id
+                or connection.status != "active" or not connection.credentials_ref
+                or not connection.playerok_account_id):
+            raise ConnectionNotFound("Проверенное подключение недоступно.")
+        live = self._clients.get(cid)
+        verified = self._verified_clients.get(cid)
+        if (not live or not verified or live[0] != ctx.user_id
+                or verified[:3] != (ctx.user_id, connection.credentials_ref, connection.playerok_account_id)
+                or verified[3] is not live[1]):
+            raise ConnectionNotFound("Проверенное подключение недоступно.")
+        client = live[1]
+        account = getattr(client, "verified_account_id", None)
+        if not callable(account) or account() != connection.playerok_account_id:
+            raise ConnectionNotFound("Проверенное подключение недоступно.")
+        return client
 
     def add_connection(self, ctx: UserContext, credentials: str) -> int:
         """Sync-обёртка для CLI и синхронных фикстур; в async-коде используйте add_connection_async()."""
@@ -99,6 +132,9 @@ class ConnectionManager:
 
         Вызывающий код обязан стереть открытый секрет после вызова и не выводить его в чат/логи.
         """
+        return (await self._add_connection_record(ctx, credentials)).id
+
+    async def _add_connection_record(self, ctx: UserContext, credentials: str):
         if not isinstance(credentials, str) or not credentials.strip():
             raise ValueError("Учётные данные не должны быть пустыми.")
         ref = await asyncio.to_thread(self.secrets.put, ctx.user_id, credentials)
@@ -111,7 +147,7 @@ class ConnectionManager:
                 pass
             raise
         ctx.scope.log("add_connection", "ok")
-        return connection.id
+        return connection
 
     async def verify_and_save(self, ctx: UserContext, credentials: str, target: int | None) -> int:
         """Probe before writing. A replacement must match the original account and reference."""
@@ -134,7 +170,8 @@ class ConnectionManager:
             if original is None:
                 if any(row.playerok_account_id == str(account_id) for row in ctx.scope.list_connections()):
                     raise ConnectionConflictError("Аккаунт уже подключён.")
-                connection_id = await self.add_connection_async(ctx, credentials)
+                created = await self._add_connection_record(ctx, credentials)
+                connection_id = created.id
                 # A newly inserted row is still private to this event-loop turn.
                 # connect() rechecks access. Trials still use its claim path.
                 if self._perms.has_access(ctx.user_id):
@@ -145,7 +182,7 @@ class ConnectionManager:
                     except Exception:
                         await self.disconnect(ctx, connection_id)
                         raise
-                    self._clients[connection_id] = (ctx.user_id, candidate)
+                    self._install_verified_client(ctx, connection_id, created.credentials_ref, str(account_id), candidate)
                     installed = True
                 return connection_id
             if not self._perms.has_access(ctx.user_id):
@@ -166,7 +203,7 @@ class ConnectionManager:
                     await asyncio.to_thread(self.secrets.delete, ref, ctx.user_id)
                     raise
                 old = self._clients.get(original.id)
-                self._clients[original.id] = (ctx.user_id, candidate)
+                self._install_verified_client(ctx, original.id, ref, str(account_id), candidate)
                 installed = True
                 if old:
                     await self._safe_close(old[1])
@@ -269,7 +306,7 @@ class ConnectionManager:
                         ctx.scope.set_connection_status(connection_id, "disabled")
                         ctx.scope.log("connect", "denied", "trial_used")
                         raise AccessDenied("no_access", "Нет действующей подписки или доступ заблокирован.")
-                self._clients[connection_id] = (ctx.user_id, client)
+                self._install_verified_client(ctx, connection_id, conn.credentials_ref, str(account_id), client)
                 ctx.scope.log("connect", "ok")
                 return client
             ctx.scope.set_connection_status(connection_id, "error")
