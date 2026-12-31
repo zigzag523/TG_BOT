@@ -38,8 +38,8 @@ def _gamesdrop_quote_current(cache):
     return False
 
 
-def _selection(payload, game, fox, chosen):
-    """A tree by itself isn't a selection. Reuse only price pages already opened."""
+def _selection(payload, game, fox, chosen, *, discover=False):
+    """Respect manual picks; otherwise discover bounded pages from the current game tree."""
     pages = payload.get("products_by_category" if fox else "offers_by_category", {})
     found = {}
     for tree in payload.get("categories_by_game", {}).values():
@@ -51,7 +51,11 @@ def _selection(payload, game, fox, chosen):
             key = identifier if fox else f"{family}:{identifier}"
             if not identifier or (game in BRANDS and family != "gift_cards"):
                 continue
-            if key in pages or key == chosen:
+            if key in pages or key == chosen or (discover and chosen is None):
+                # FoxReload root prices include descendants; avoid repeatedly
+                # fetching every nested page when a root can cover that subtree.
+                if discover and fox and chosen is None and row.get("depth", 0) != 0 and key not in pages:
+                    continue
                 found[key] = (identifier, family)
     # Prioritize the explicit selection, then rotate the oldest pages into the bounded batch.
     ordered = sorted(found, key=lambda k: (k != chosen, pages.get(k, {}).get("loaded_at") or ""))
@@ -140,7 +144,19 @@ async def _source(service, actor, ctx, key, body, report):
 
 async def _categories(manager, ctx, key, game, cache, body, report):
     fox = key == "foxreload_rest"
-    pages, skipped = _selection(cache.get("payload", {}), game, fox, body.get("fox" if fox else "rsc"))
+    chosen = body.get("fox" if fox else "rsc")
+    if chosen is None:
+        # A seller need not manually open each supplier before comparing prices.
+        # These methods serve cached trees when fresh, and discover only this game.
+        if fox:
+            catalog = await manager.foxreload_catalog(ctx, game=game)
+        else:
+            family = "gift_cards" if game in BRANDS or game == "Roblox" else "topups"
+            catalog = await manager.resellcodes_catalog(ctx, game=game, family=family)
+        if _state(catalog) == "error":
+            return "error"
+        cache = ctx.scope.get_provider_catalog_cache(key) or {}
+    pages, skipped = _selection(cache.get("payload", {}), game, fox, chosen, discover=chosen is None)
     if not pages:
         return "choose"
     report.update(skipped=skipped, total=len(pages), done=0)
