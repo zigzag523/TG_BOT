@@ -2027,6 +2027,11 @@ def create_app(config: Config, service) -> web.Application:
         current = identity(request)
         return web.json_response(await service.miniapp_supplier_item(current.telegram_id, await json_body(request)))
 
+    async def plugin_refresh_prices(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        return web.json_response(await service.miniapp_refresh_prices(current.telegram_id, await json_body(request)))
+
     async def plugin_comparison_catalog(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
@@ -2823,6 +2828,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/plugins/resellcodes/catalog/{category_id}/offers", plugin_resellcodes_category_offers)
     app.router.add_get("/api/plugins/g2bulk/catalog", plugin_g2bulk_catalog)
     app.router.add_post("/api/plugins/comparison/item", plugin_supplier_item)
+    app.router.add_post("/api/plugins/comparison/refresh", plugin_refresh_prices)
     app.router.add_post("/api/plugins/comparison/catalog", plugin_comparison_catalog)
     app.router.add_get("/api/plugins/comparison", plugin_provider_comparison)
     app.router.add_post("/api/plugins/kosell/disconnect", plugin_kosell_disconnect)

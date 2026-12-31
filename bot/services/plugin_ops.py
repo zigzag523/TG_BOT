@@ -15,6 +15,7 @@ from decimal import Decimal, InvalidOperation
 
 from core.connections import ConnectionNotFound
 from core.permissions import Feature, UserContext
+from modules.comparison_refresh import refresh_prices
 from modules.partner_catalogs import manage_catalog
 from modules.supplier_item import comparison_item, item_scope
 from modules.provider_comparison import compare_cached_provider_catalogs
@@ -144,6 +145,9 @@ class PluginOpsMixin:
         return await manage_catalog(ctx, self.plugin_manager.secrets, body.get("provider"),
                                     body.get("game"), body.get("action"), body.get("token", ""),
                                     body.get("api_secret", ""))
+
+    async def miniapp_refresh_prices(self, telegram_id: int, body: dict) -> dict:
+        return await refresh_prices(self, telegram_id, body)
 
     def miniapp_plugin_provider_comparison(self, telegram_id: int, game: str,
                                            g2bulk_currency: str | None = None) -> dict:
