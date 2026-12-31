@@ -111,7 +111,7 @@ function renderFunnel(snapshot) {
   const dealsValue = deals == null ? "Нет данных" : number(deals);
   const dealsWidth = deals == null ? 0 : Math.max(0, Math.min(100, deals / max * 100));
   const conversion = deals != null && views > 0 ? conversionFormat.format(deals / views * 100) : null;
-  const conversionText = conversion == null ? "Конверсия пока не рассчитана" : `Конверсия ${conversion}%`;
+  const conversionText = conversion == null ? "Отношение счётчиков пока неизвестно" : `Сделок/100 просмотров: ${conversion}`;
   const collected = snapshot.collected_at ? ` · снимок от ${timestamp(snapshot.collected_at)}` : "";
   const aria = `Воронка каталога: просмотры ${number(views)}, сделки ${deals == null ? "нет данных" : number(deals)}`;
   return `<div class="funnel" role="img" aria-label="${esc(aria)}">
@@ -124,7 +124,7 @@ function renderFunnel(snapshot) {
       <div class="funnel-track"><div class="funnel-fill funnel-fill-deals" style="width:${dealsWidth}%"></div></div>
     </div>
   </div>
-  <div class="funnel-note">${esc(conversionText)}${esc(collected)}</div>`;
+  <div class="funnel-note">${esc(conversionText)}${esc(collected)} · наблюдаемые счётчики, не уникальная конверсия</div>`;
 }
 
 function renderQuickActions(data, primary = true) {

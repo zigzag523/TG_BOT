@@ -88,16 +88,16 @@ def build_seller_insights(*, analytics: dict[str, Any], forecast: dict[str, Any]
     no_deals = int(raw_no_deals) if isinstance(raw_no_deals, (int, float)) else None
     if no_deals:
         insights.append({
-            "kind": "conversion", "severity": "warning",
-            "title": "Проверьте карточки с просмотрами без сделок",
-            "message": f"{no_deals} карточек получили не менее 30 просмотров и пока не имеют сделок. Проверьте цену, описание и комплектность.",
-            "evidence": f"Просмотров по каталогу: {views if views is not None else 'нет данных'}; общая конверсия: {conversion if conversion is not None else 'нет данных'}%.",
+            "kind": "conversion", "severity": "info",
+            "title": "Проверьте наблюдаемые счётчики карточек",
+            "message": f"{no_deals} карточек имеют счётчик просмотров от 30 и нулевой счётчик сделок. Период и смысл счётчиков не доказаны; проверьте данные вручную.",
+            "evidence": f"Просмотров по каталогу: {views if views is not None else 'нет данных'}; наблюдаемых сделок на 100 просмотров: {conversion if conversion is not None else 'нет данных'}.",
         })
     if raw_views is None and analytics.get("items_count"):
         insights.append({
             "kind": "views_unavailable", "severity": "info",
             "title": "Playerok не вернул счётчики просмотров",
-            "message": "Нельзя считать отсутствие счётчика нулём. Просмотры и конверсия появятся, когда API Playerok вернёт эти поля.",
+            "message": "Нельзя считать отсутствие счётчика нулём. Счётчики просмотров и сделок появятся, когда API Playerok вернёт эти поля.",
             "evidence": f"Карточек в каталоге: {analytics.get('items_count')}; просмотренных счётчиков: {analytics.get('views_known_count', 0)}.",
         })
     if expired_count:
@@ -134,7 +134,7 @@ def build_seller_insights(*, analytics: dict[str, Any], forecast: dict[str, Any]
     if not insights:
         insights.append({
             "kind": "healthy", "severity": "success", "title": "Критичных рекомендаций нет",
-            "message": "На доступных данных не найдено выраженных проблем. Продолжайте следить за конверсией, остатками и прибылью.",
+            "message": "На доступных данных не найдено выраженных проблем. Продолжайте следить за счётчиками, остатками и прибылью.",
             "evidence": "Анализ основан на синхронизированных карточках и подтверждённых сделках.",
         })
     return insights[:8]

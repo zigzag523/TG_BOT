@@ -517,7 +517,7 @@ for (const [screen, fn, id, words] of [
   ["wallet", "loadSellerReviews", "seller-reviews-content", ["Отлично"]],
   ["crm", "loadBuyerCRM", "crm-content", ["buyer-42"]],
   ["delivery", "loadDelivery", "delivery-templates", ["Товар old"]],
-  ["analytics", "loadAnalytics", "analytics-results", ["Конверсия 0,25%", "по 1 из 2", "FAILED"]],
+  ["analytics", "loadAnalytics", "analytics-results", ["Сделок/100 просмотров 0,25", "по 1 из 2", "FAILED"]],
 ]) {
   await (await import(`${base}/js/screens/${screen}.js?v=144`))[fn]();
   const html = document.getElementById(id).innerHTML;

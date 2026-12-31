@@ -67,7 +67,8 @@ class TestStatistics(ServiceBase):
         text = build_report(self.sa, "day", at + timedelta(seconds=1))
         self.assertIn("Продано: 1 на 100", text)
         self.assertIn("Оплачено, ждёт подтверждения (сейчас): 1 на 30", text)
-        self.assertIn("Возвраты (отдельно): 1 на 50", text)
+        self.assertIn("Сделки с возвратом: 1 · сохранённая сумма 50", text)
+        self.assertIn("Фактическая сумма возврата покупателю не подтверждена", text)
         self.assertIn("FAILED (отдельно): 1 на 70", text)
         self.assertNotIn("Неоплачен", text)
         self.assertIn("не прибыль", text)
@@ -79,7 +80,7 @@ class TestStatistics(ServiceBase):
         self.assertIn("Продано: 1 на 80", self.sold(self.sa, "day", local(2026, 11, 30, 20)))
         d2 = build_report(self.sa, "day", local(2026, 12, 1, 20))
         self.assertIn("Продано: 0 на 0", d2)
-        self.assertIn("Возвраты (отдельно): 1 на 80", d2)
+        self.assertIn("Сделки с возвратом: 1 · сохранённая сумма 80", d2)
 
     def test_empty_no_price_and_limit(self):
         for kind in ("day", "week", "month"):

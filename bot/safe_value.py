@@ -25,6 +25,17 @@ def safe_metric_int(value) -> int | None:
         return None
 
 
+def safe_observed_counter(value) -> int | None:
+    """A negative observed counter is invalid/unknown, not a real zero."""
+    normalized = safe_metric_int(value)
+    if normalized is None:
+        return None
+    try:
+        return normalized if Decimal(str(value).strip()) >= 0 else None
+    except (InvalidOperation, TypeError, ValueError, OverflowError):
+        return None
+
+
 def exact_positive_price(value) -> int:
     """Цена Playerok должна быть положительным целым числом; дроби не обрезаем молча."""
     try:

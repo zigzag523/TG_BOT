@@ -1065,7 +1065,8 @@ class TestExcelService(Base, unittest.IsolatedAsyncioTestCase):
         item["views_counter"] = 16
         self.client.pages = [{"items": [item], "has_next": False, "end_cursor": None, "total": 1}]
         second = await self.svc.items_analytics(A)
-        self.assertIn("просмотры +6 с прошлого замера", second.text)
+        self.assertIn("разница показаний +6", second.text)
+        self.assertIn("Счётчики не доказывают уникальную конверсию", second.text)
 
     async def test_card_analytics_does_not_sum_missing_counters_as_zero(self):
         from database.models import Plan
