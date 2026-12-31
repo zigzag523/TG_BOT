@@ -276,6 +276,12 @@ class ConnectionManager:
             ctx.scope.log("connect", "fail", "transient")
             raise ClientTransientError("Не удалось подключиться после нескольких попыток.") from last_error
 
+    def is_current_client(self, ctx: UserContext, client: Any) -> bool:
+        """Check a listener's session without opening a new connection or changing the active shop."""
+        connection_id = ctx.scope.connection_id
+        entry = self._clients.get(connection_id) if connection_id is not None else None
+        return entry is not None and entry[0] == ctx.user_id and entry[1] is client
+
     async def get_client(self, ctx: UserContext, connection_id: int | None = None) -> Any:
         if connection_id is None:
             active = [c for c in ctx.scope.list_connections() if c.status in ("pending", "active", "error")]
