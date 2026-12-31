@@ -1,0 +1,46 @@
+# Offline order contracts
+
+Run from the repository root with `python -B -m unittest discover -s tests -p test_order_contracts.py -v`.
+The only entry points are `plugins.order_contracts.create(item, order, transport)` and
+`poll(order, transport, reference=...)`. Both dispatch directly to a synchronous
+`httpx.MockTransport` at mock.invalid. Use synthetic data only. No plugin registration,
+UI, checkout, wallet, provider credentials or persistence is involved.
+
+Item is an exact trusted catalog selection. Supply required field names from the
+provider schema, never infer them from buyer input. Order carries the independently
+selected provider, source_id, currency, decimal string unit ceiling and a stable
+operation_id. The caller owns uniqueness and persistence of this ID and must keep
+the original order immutable across polls. Invalid inputs and unusable quotes
+raise ValueError before the mock create call. After an uncertain create, poll with
+the same ID. Never automatically retry a purchase or release fulfillment on unknown.
+Accepted and pending are nonfinal. Delivered and refunded describe provider status
+only. No codes or raw responses are returned.
+
+* [YuPay v2](https://reseller.yupay.uz/en/docs/reference) uses yupay_reseller,
+  canonical SKU UUID, explicit yupay_kind (topups or vouchers), one unit, USD,
+  max_price and order_id. The mock assumes order_id and sku_id echoes. A delayed
+  or failing fulfillment remains pending. Only fulfillment_failed_refunded confirms
+  a refund. YuPay has no sandbox.
+* [SHOP2TOPUP](https://www.shop2topup.com/en/reseller-api/docs/orders) uses
+  shop2topup and the numeric subcategory as a canonical decimal ID. The mock uses
+  the documented string type for expected_unit_price (the curl sample uses a number).
+  Create wraps the order twice. Partial yields unknown with partial=True for manual
+  per-unit reconciliation. No inference of full delivery or refund.
+* [OGPixelPay](https://ogpixelpay.com/en/partners/wholesale/docs) uses ogpixelpay,
+  slug:pkgId, RUB and Idempotency-Key. The local fixture models sandbox player
+  validation, including zoneId on validate and zone on orders. No sandbox key or
+  real endpoint is used. The exact order envelope is unspecified in the reference.
+  Fixtures assume a flat id/status object. Pass the returned reference to poll.
+  A lost ID or cancelled order needs manual reconciliation. The documented
+  idempotency window is seven days.
+* [GamesDrop](https://gamesdrop.io/en/docs/partner-api) uses gamesdrop, numeric
+  group ID as a decimal string, exact product and variant names, and a country.
+  This subset requires an allowed country and text format. The fresh find-one
+  reply must include a seller offer, consistent prices, expiry and requirement flags.
+  Send its unit price and productOfferId, then poll by transactionId. Server list,
+  live player checks, login flows, image keys and region-risk overrides are outside
+  this mock. A failed or cancelled order does not prove a refund.
+
+These fixtures do not establish live schema compatibility, availability, settlement,
+player ownership or actual delivery. The catalog and order workflow are deliberately
+disconnected. No network or sandbox verification has been performed.
