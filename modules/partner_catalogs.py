@@ -117,28 +117,61 @@ async def _ogpixelpay(client, game):
             for item in data["items"] if item.get("pkgId") and item.get("slug")]
 
 
+def _shop2topup_payload(response, legacy_field, expected_type):
+    # The official localized v1 references document both envelope names.
+    # If both are present they must agree; never guess between conflicting data.
+    fields = [response[name] for name in ("data", legacy_field) if name in response]
+    if (response.get("success") is not True or not fields
+            or any(not isinstance(value, expected_type) for value in fields)
+            or any(value != fields[0] for value in fields[1:])):
+        raise ValueError("invalid_shop2topup_payload")
+    return fields[0]
+
+
 async def _shop2topup(client, game):
     from modules.provider_comparison import normalize_game
 
     base = "https://shop2topup.com/api/endpoints/v1/catalog"
-    products = (await _read(client, base + "/subcategories"))["data"]
-    rows = []
+    products = _shop2topup_payload(await _read(client, base + "/subcategories"), "subcategories", list)
+    rows, requested = [], set()
+    inconsistent = False
     for item in products:
-        if normalize_game(item.get("category_name")) != game:
+        if not isinstance(item, dict) or normalize_game(item.get("category_name")) != game:
             continue
-        identifier = item["item_id"]
-        if type(identifier) is not int or identifier <= 0:
+        identifier = item.get("item_id")
+        name = item.get("name")
+        if (type(identifier) is not int or identifier <= 0
+                or not isinstance(name, str) or not name.strip()
+                or ("id" in item and (type(item["id"]) is not int or item["id"] != identifier))):
+            inconsistent = True
             continue
-        quote = (await _read(client, f"{base}/subcategory/{identifier}/price"))["data"]
-        if quote.get("item_id") != identifier or quote.get("item_name") != item["name"]:
-            raise ValueError("quote_mismatch")
-        delivery = {"topup": "direct_topup", "voucher": "redeem_code"}.get(item.get("product_type"))
-        rows.append(_row(identifier, item["category_name"], item["name"], quote["unit_price"],
-                         quote.get("currency"), quote.get("in_stock"), item.get("region"),
-                         item.get("platform"), delivery, observed=quote.get("timestamp"),
-                         preview=quote.get("currency") != "USD" or bool(item.get("conditions"))))
-        if len(rows) >= MAX_QUOTES:
+        if identifier in requested:
+            continue
+        if len(requested) >= MAX_QUOTES:
             break
+        requested.add(identifier)
+        response = await _read(client, f"{base}/subcategory/{identifier}/price")
+        try:
+            quote = _shop2topup_payload(response, "price", dict)
+        except ValueError:
+            inconsistent = True
+            continue
+        price = str(quote.get("unit_price"))
+        if (type(quote.get("item_id")) is not int or quote["item_id"] != identifier
+                or quote.get("item_name") != name or quote.get("currency") != "USD"
+                or not re.fullmatch(r"[0-9]{1,13}(?:\.[0-9]{1,12})?", price)
+                or Decimal(price) <= 0):
+            inconsistent = True
+            continue
+        delivery = {"topup": "direct_topup", "voucher": "redeem_code"}.get(item.get("product_type"))
+        rows.append(_row(identifier, item["category_name"], name, quote["unit_price"],
+                         quote["currency"], quote.get("in_stock"), item.get("region"),
+                         item.get("platform"), delivery, observed=quote.get("timestamp"),
+                         # Category-level region_note has not been read; a valid
+                         # price alone does not prove the customer's eligibility.
+                         preview=True))
+    if inconsistent and not rows:
+        raise ValueError("quote_mismatch")
     return rows
 
 
