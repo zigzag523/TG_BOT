@@ -1008,3 +1008,35 @@ class ItemOpsMixin:
                 continue
             except Exception as error:
                 log.warning("item_metrics_snapshot: %s", type(error).__name__)
+
+
+    def _catalog_saved_view_context(self, telegram_id: int, connection_id: int):
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST)
+        # Store-specific team grants are not yet available (#29/#44).
+        if ctx.team_role is not None:
+            raise AccessDenied("team_store_grant_required", "Личные виды сотрудников пока недоступны.")
+        return ctx.for_connection(connection_id)
+
+    async def miniapp_catalog_saved_views(self, telegram_id: int, connection_id: int) -> dict:
+        ctx = await asyncio.to_thread(self._catalog_saved_view_context, telegram_id, connection_id)
+        slots = await asyncio.to_thread(ctx.scope.catalog_saved_views, ctx.telegram_id)
+        return {"version": 1, "connection_id": connection_id, "slots": slots}
+
+    async def miniapp_catalog_saved_view_set(self, telegram_id: int, connection_id: int,
+                                             payload: dict) -> dict:
+        if set(payload) != {"version", "slot", "revision", "status", "favorites_only"}:
+            raise ValueError("invalid_saved_view")
+        version, slot, revision = (payload[key] for key in ("version", "slot", "revision"))
+        status, favorites = payload["status"], payload["favorites_only"]
+        if (type(version) is not int or version != 1 or type(slot) is not int or not 1 <= slot <= 5
+                or type(revision) is not int or not 0 <= revision < 2**63 - 1
+                or not ((status is None and favorites is None) or
+                        (isinstance(status, str) and status in {"ALL", *ITEM_STATUSES}
+                         and type(favorites) is bool))):
+            raise ValueError("invalid_saved_view")
+        ctx = await asyncio.to_thread(self._catalog_saved_view_context, telegram_id, connection_id)
+        saved = await asyncio.to_thread(
+            ctx.scope.catalog_saved_view_set, ctx.telegram_id, slot, revision, status, favorites)
+        return {"version": 1, "connection_id": connection_id, "saved": saved}
