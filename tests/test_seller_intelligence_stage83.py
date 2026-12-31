@@ -61,6 +61,9 @@ class TestSellerIntelligenceStage83(unittest.TestCase):
         self.assertGreaterEqual(len(insights), 4)
         self.assertTrue(all(row["evidence"] for row in insights))
         self.assertIn("sales_trend", {row["kind"] for row in insights})
+        observed = next(row for row in insights if row["kind"] == "conversion")
+        self.assertEqual(observed["severity"], "info")
+        self.assertIn("не доказаны", observed["message"])
 
 
 if __name__ == "__main__":

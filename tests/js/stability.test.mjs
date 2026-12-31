@@ -453,3 +453,27 @@ test("SKU previous-period comparison is explicit and does not invent unmatched z
   assert.match(byId("sku-economics-content").innerHTML,/не сопоставлено: 1/);
   assert.match(byId("sku-economics-content").innerHTML,/Нет сопоставимых/);
 });
+
+test("deal evidence is explicit, exact-store and copies only after owner click", async () => {
+  setup();
+  core.state.bootstrap=worklistDashboard(1);
+  const mod=await import("../../bot/miniapp/static/js/deal-worklist.js?v=2");
+  const box=byId("deal-evidence-result"), controls=new Map();
+  box.querySelector=key=>{if(!controls.has(key))controls.set(key,new Element());return controls.get(key);};
+  const copied=[];
+  window.navigator={clipboard:{writeText:async text=>copied.push(text)}};
+  const old=mod.loadDealEvidence("d1"), current=mod.loadDealEvidence("d2");
+  resolve("/api/seller-tools/deal-evidence?connection_id=1&deal_id=d2",
+          {version:1,connection_id:1,deal_id:"d2",read_only:true,text:"local observed d2"});
+  await current;
+  resolve("/api/seller-tools/deal-evidence?connection_id=1&deal_id=d1",
+          {version:1,connection_id:1,deal_id:"d1",read_only:true,text:"old"});
+  await old;
+  assert.equal(controls.get("[data-evidence-preview]").value,"local observed d2");
+  assert.deepEqual(copied,[]);
+  controls.get("[data-evidence-copy]").dispatchEvent(new Event("click"));
+  await Promise.resolve();
+  assert.deepEqual(copied,["local observed d2"]);
+  await mod.loadDealEvidence("bad&ref");
+  assert.equal(pending.length,0);
+});

@@ -209,7 +209,11 @@ class SalesStats:
             ("↩️", "Возвраты (отдельно)", "refunds", "refund_total"),
             ("🚫", "Неудачные/отменённые — FAILED (отдельно)", "cancelled", "cancel_total"),
         ):
-            lines.append(f"{icon} {label}: {len(data[key])} на {_money(data[tkey][0])}")
+            if key == "refunds":
+                lines.append(f"↩️ Сделки с возвратом: {len(data[key])} · сохранённая сумма {_money(data[tkey][0])}")
+                lines.append("  Фактическая сумма возврата покупателю не подтверждена.")
+            else:
+                lines.append(f"{icon} {label}: {len(data[key])} на {_money(data[tkey][0])}")
         missing = sum(data[t][1] for t in ("sold_total", "waiting_total", "refund_total", "cancel_total"))
         if missing:
             lines.append(f"⚠️ Сделок без цены в данных: {missing} (в суммы не вошли)")

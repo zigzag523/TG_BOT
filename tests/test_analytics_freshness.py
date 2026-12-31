@@ -206,3 +206,20 @@ class SellerIntelligenceFreshnessTests(BaseAnalytics):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ObservedCounterSemanticsTests(BaseAnalytics):
+    async def test_negative_counter_is_unknown_and_reset_not_view_delta(self):
+        self.seed_catalog(synced_ago=timedelta(hours=2),metrics_ago=timedelta(hours=2),
+                          item_id="reset",views=90)
+        self.client.items = [
+            {"id":"reset","name":"Reset","status":"APPROVED","price":100,"views_counter":10,"deals_counter":2},
+            {"id":"negative","name":"Negative","status":"APPROVED","price":100,"views_counter":-3,"deals_counter":0},
+        ]
+        r=await self.svc.miniapp_analytics(A)
+        rows={row["id"]:row for row in r["top_items"]}
+        self.assertIsNone(rows["reset"]["views_delta"])
+        self.assertIsNone(rows["negative"]["views"])
+        self.assertIsNone(rows["negative"]["conversion_percent"])
+        self.assertEqual(r["views_known_count"],1)
+        self.assertIsNone(r["conversion_percent"])
+        self.assertEqual(r["conversion_sample"]["percent"],20)
