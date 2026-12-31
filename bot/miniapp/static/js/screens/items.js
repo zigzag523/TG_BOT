@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, downloadListingTemplate, esc, makeRequestId, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, toast, uploadListingWorkbook, view } from "../core.js?v=144";
+import { api, beginRead, date, downloadListingTemplate, esc, makeRequestId, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, timestamp, toast, uploadListingWorkbook, view } from "../core.js?v=144";
 
 import { isLowData } from "../display-prefs.js?v=1";
 import { catalogViewStore, renderCatalogViews } from "../catalog-views.js?v=1";
@@ -26,12 +26,29 @@ export function productMark(item) {
   return `<span class="studio-product-mark" aria-hidden="true" style="position:relative;overflow:hidden">${initials}${url && !isLowData() ? productPhoto(url) : ""}</span>`;
 }
 
+function renderCatalogObservationAge(data) {
+  const observed = data.catalog_observations;
+  const counts = [observed?.recent_count, observed?.older_count, observed?.unknown_count];
+  if (observed?.age_window_seconds !== 1800 || observed.current_coverage !== "unknown"
+      || !counts.every(value => Number.isSafeInteger(value) && value >= 0)
+      || counts.reduce((sum, value) => sum + value, 0) !== data.cached_count
+      || typeof observed.as_of !== "string") return "";
+  const dates = counts[0] + counts[1] > 0
+    ? `Самая ранняя: ${esc(timestamp(observed.oldest_at))} · последняя: ${esc(timestamp(observed.newest_at))}.`
+    : "Нет записей с подтверждённым временем наблюдения.";
+  return `<p class="muted"><strong>Возраст записей кэша</strong> (на ${esc(timestamp(observed.as_of))}):
+    до 30 мин — ${number(counts[0])}, старше — ${number(counts[1])}, время неизвестно — ${number(counts[2])}.
+    ${dates} Порог 30 мин используется для повторного использования снимка в аналитике, а не как гарантия актуальности.
+    Последняя попытка синхронизации и текущее покрытие неизвестны.</p>`;
+}
+
 export function renderCachedSearch(data) {
   const rows = Array.isArray(data.items) ? data.items : [];
-  return `<p class="muted">В кэше: ${number(data.cached_count)} · Последняя полная синхронизация: ${data.last_full_sync_at ? esc(date(data.last_full_sync_at)) : "неизвестно"}.
+  return `<p class="muted">В кэше: ${number(data.cached_count)} · Последняя отмеченная полная синхронизация: ${data.last_full_sync_at ? esc(timestamp(data.last_full_sync_at)) : "неизвестно"}.
     Кэш может быть неполным или устаревшим даже после полной синхронизации. Учитываются активные, истёкшие, черновики и проданные; другие статусы не входят в поиск. Отсутствие результата не означает отсутствие товара на Playerok.</p>
+    ${renderCatalogObservationAge(data)}
     ${data.truncated ? '<p class="muted">Первые 50 результатов. Уточните запрос.</p>' : ""}
-    ${rows.length ? rows.map(item => `<article class="crm-card"><strong>${esc(item.name)}</strong><div class="muted">${esc(item.id)} · ${esc(statusName(item.status))} · ${item.price == null ? "Цена неизвестна" : esc(money(item.price))}</div><div class="muted">Сохранено: ${esc(date(item.synced_at))}</div></article>`).join("") : '<p class="muted">Нет совпадений в сохранённых данных.</p>'}`;
+    ${rows.length ? rows.map(item => `<article class="crm-card"><strong>${esc(item.name)}</strong><div class="muted">${esc(item.id)} · ${esc(statusName(item.status))} · ${item.price == null ? "Цена неизвестна" : esc(money(item.price))}</div><div class="muted">Сохранено: ${esc(timestamp(item.synced_at))}</div></article>`).join("") : '<p class="muted">Нет совпадений в сохранённых данных.</p>'}`;
 }
 
 export async function loadCachedItems() {
