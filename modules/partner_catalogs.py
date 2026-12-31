@@ -384,11 +384,11 @@ _READERS = {"ogpixelpay": _ogpixelpay, "shop2topup": _shop2topup, "gamesdrop": _
 
 
 async def manage_catalog(ctx, secrets, provider, game, action, token="", api_secret=""):
-    from modules.provider_comparison import SUPPORTED_GAMES
+    from modules.provider_comparison import MOBILE_GAMES
 
     scope = ctx.scope
     key = scoped_key(scope, provider)
-    if game not in SUPPORTED_GAMES or action not in ("connect", "refresh", "disconnect"):
+    if game not in MOBILE_GAMES or action not in ("connect", "refresh", "disconnect"):
         raise ValueError("Недопустимая операция с каталогом.")
     if action != "refresh":
         if action == "connect":

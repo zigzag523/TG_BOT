@@ -406,7 +406,7 @@ export function renderSupplierComparison() {
     fixedRub[name] = Math.max(0, Number(document.getElementById(`provider-${key}-fixed`)?.value || 0));
   }
   const rub = value => `${Number(value || 0).toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₽`;
-  const apiPrice = offer => `${Number(offer.price).toLocaleString("ru-RU", { maximumFractionDigits: 10 })} ${offer.currency}`;
+  const apiPrice = offer => offer.currency === "?" ? `${offer.price} · валюта неизвестна` : `${Number(offer.price).toLocaleString("ru-RU", { maximumFractionDigits: 10 })} ${offer.currency}`;
   const priceBasis = offer => {
     const label = { offers: "Цена предложения", fixed: "Цена фиксированного пакета",
       topix: "Прайс Topix · обновляется трижды в сутки",
@@ -495,6 +495,16 @@ export function renderSupplierComparison() {
   const statusFilter = state.providerComparisonStatus || "all";
   const typeFilter = state.providerComparisonType || "all";
   const deliveryFilter = state.providerComparisonDelivery || "all";
+  const selector = document.getElementById("provider-comparison-region");
+  if (selector?.options) {
+    if (!selector.dataset.original) selector.dataset.original = selector.innerHTML;
+    const regions = [...new Set(allPairs.map(pair => pair.region).filter(Boolean))].sort();
+    selector.innerHTML = data.vouchers
+      ? '<option value="all">Все страны</option>' + regions.map(code => `<option>${esc(code)}</option>`).join("")
+      : selector.dataset.original;
+    selector.value = state.providerComparisonRegion || "all";
+    if (!selector.value) selector.value = state.providerComparisonRegion = "all";
+  }
   const regionFilter = state.providerComparisonRegion || "all";
   const visiblePairs = allPairs.filter(pair => {
     if (statusFilter === "confirmed" && !pair.confirmed) return false;
@@ -572,6 +582,7 @@ export function renderSupplierComparison() {
   const summary = `<div class="kpi-grid comparison-kpis"><div class="metric"><span>Групп одинакового SKU</span><strong>${number(allPairs.length)}</strong></div><div class="metric"><span>Условия подтверждены</span><strong>${number(confirmedPairs.length)}</strong></div><div class="metric"><span>Нужна проверка региона/выдачи</span><strong>${number(metadataIncompletePairs.length)}</strong></div><div class="metric"><span>Сравнимая корзина</span><strong>${rankedPairs.length ? rub(estimatedBasket) : "—"}</strong></div></div>`;
   const diagnostics = `<details class="comparison-diagnostics"><summary>Диагностика поставщиков</summary><div class="comparison-diagnostics-grid">${providerCard("ReSellCodes")}${providerCard("FoxReload")}${providerCard("YuPay")}${providerCard("G2Bulk")}${Object.values(data.partners || {}).map(providerCard).join("")}${providerCard("KOSell Rentals")}</div></details>`;
   const unmatchedPrice = (provider, row) => {
+    if (data.vouchers) return `Справочно · ${esc(row.category)}`;
     const cost = calculate({ ...row, provider });
     return cost.rateIssue ? esc(cost.rateIssue) : `${rub(cost.comparablePrice)} с расходами ${rub(cost.feeRub)}`;
   };
@@ -606,7 +617,10 @@ export function renderSupplierComparison() {
     ? `<div class="${pubgUnits.includes("UC") ? "muted" : "error-panel"}">${pubgUnits.includes("UC")
         ? `В сохранённых каталогах распознаны: ${pubgUnits.map(esc).join(", ")}. UC и WOW Coins разделяются как разные товары.`
         : `В сохранённых каталогах PUBG сейчас распознаны только: ${pubgUnits.map(esc).join(", ")}. UC не найдено. Это не означает, что UC = WOW Coins: проверь обновление категорий/каталогов поставщиков. Несопоставленные и неясные позиции показаны в диагностике.`}</div>` : "";
-  box.innerHTML = `${partnerControls(data)}${summary}${conclusion}${pubgCatalogWarning}${problems.size ? `<div class="error-panel">${[...problems].map(esc).join(" · ")}</div>` : ""}<div class="section-head"><div class="section-title">Сопоставленные товары</div><div class="section-note">Показываем по ${pageSize} SKU на странице</div></div>${list}${pager}${unmatchedSections}${diagnostics}<div class="muted comparison-footnote">Курс и расходы применяются локально. Совпадение по названию и номиналу само по себе не считается сравнением: для ценовой пары обязательны одинаковые подтверждённые регион и способ выдачи; если поставщик указывает Auto/Fast, режим тоже должен совпадать. Для неполных данных показываются отдельные цены без победителя и расчёта экономии. Каталоги читаются из пользовательского SQLite-кэша; покупки не выполняются.</div>`;
+  const sources = data.vouchers
+    ? '<p class="muted">Обновите каталог G2Bulk и выберите страну в ReSellCodes → Подарочные карты. Сравниваются только коды одной страны, валюты и номинала. Валюта закупки указана отдельно.</p>'
+    : partnerControls(data);
+  box.innerHTML = `${sources}${summary}${conclusion}${pubgCatalogWarning}${problems.size ? `<div class="error-panel">${[...problems].map(esc).join(" · ")}</div>` : ""}<div class="section-head"><div class="section-title">Сопоставленные товары</div><div class="section-note">Показываем по ${pageSize} SKU на странице</div></div>${list}${pager}${unmatchedSections}${diagnostics}<div class="muted comparison-footnote">Курс и расходы применяются локально. Совпадение по названию и номиналу само по себе не считается сравнением: для ценовой пары обязательны одинаковые подтверждённые регион и способ выдачи; если поставщик указывает Auto/Fast, режим тоже должен совпадать. Для неполных данных показываются отдельные цены без победителя и расчёта экономии. Каталоги читаются из пользовательского SQLite-кэша; покупки не выполняются.</div>`;
   bindPartners(box, data, loadSupplierComparison);
   clearTimeout(comparisonExpiryTimer);
   if (Number.isFinite(nextExpiry)) {
