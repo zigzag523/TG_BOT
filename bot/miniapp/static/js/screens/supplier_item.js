@@ -144,9 +144,9 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
     ${options.length && expiry > now ? `<select class="field"><option value="">Выберите точный SKU</option>
       ${options.map(({ pair, offer }, i) => `<option value="${i}">${esc([offer.provider, offer.source_id,
         pair.game, pair.nominal, offer.title, offer.region, offer.platform || "платформу проверить",
-        offer.delivery, offer.variant, offer.price + " " + offer.currency].filter(Boolean).join(" · "))}</option>`).join("")}
+        offer.delivery, offer.variant, offer.price + " " + offer.currency, pair.standalone ? "Нет сравнимого аналога" : ""].filter(Boolean).join(" · "))}</option>`).join("")}
       </select><button class="btn" data-link>Подтверждаю совпадение и привязываю</button>`
-      : !links.length ? '<div class="muted">Нужны свежая карточка, подтверждённая пара с ID и действующие курсы.</div>' : ""}
+      : !links.length ? '<div class="muted">Нужны свежая карточка, подтверждённый SKU с ID и действующие курсы.</div>' : ""}
     ${selected.map((entry, i) => {
       const offer = entry?.offer;
       const estimate = compatible && entry?.pair.confirmed && active(offer)
@@ -154,7 +154,8 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
       return `<div class="workflow-step"><strong>${offer ? esc([offer.provider, offer.source_id, offer.title,
         offer.region, offer.delivery, offer.platform, offer.variant].filter(Boolean).join(" · ")) : "SKU исчез или изменился"}</strong>
         ${offer ? `<div>${esc(offer.price)} ${esc(offer.currency)} · ${date(offer.cache_loaded_at)}
-          · ${!offer.stock_known ? "остаток неизвестен" : offer.available ? "в наличии" : "нет в наличии"}</div>` : ""}
+          · ${!offer.stock_known ? "остаток неизвестен" : offer.available ? "в наличии" : "нет в наличии"}</div>
+          ${entry.pair.standalone ? '<p class="muted">Нет сравнимого аналога. Это оценка одного предложения, а не лучший поставщик.</p>' : ""}` : ""}
         ${estimate.issue ? `<p class="muted">Нужно проверить · ${esc(offer?.rateIssue || estimate.issue)}</p>`
           : `<div>Закупка с расходами ${rub(offer.comparablePrice)} · Полная себестоимость ${rub(estimate.full)}</div>
             <strong>Оценочная маржа ${rub(estimate.margin)} (${estimate.percent.toFixed(2)}%)</strong>

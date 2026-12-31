@@ -47,8 +47,9 @@ def _binding(service, actor, expected):
 async def _refresh(manager, ctx, game, ref):
     # Resolve the immutable ID again. Never accept a URL, category or provider from the client.
     result = compare_cached_provider_catalogs(ctx, game)
-    matches = [offer for group in result["groups"] for offer in group["offers"]
-               if offer.get("link_ref") == ref]
+    offers = [offer for group in result["groups"] for offer in group["offers"]]
+    offers.extend(result.get("standalone_offers", []))
+    matches = [offer for offer in offers if offer.get("link_ref") == ref]
     if len(matches) != 1:
         raise ValueError("Предложение изменилось. Обновите сравнение.")
     offer, = matches

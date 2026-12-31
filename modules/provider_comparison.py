@@ -5,6 +5,7 @@ It never accesses provider credentials and never creates supplier orders.
 """
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import re
@@ -1049,17 +1050,43 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
 
     selected_candidates = [row for row in candidates if row["game"] == selected_game]
     groups, single_source_groups, incompatible_pairs = _build_pairs(selected_candidates)
-    # Stable across price updates. A changed SKU, region, delivery or currency needs fresh consent.
+    # The same opaque ID identifies a SKU with or without a comparison peer.
+    # No price, client-supplied URL, or guessed currency is part of the identity.
+    def link_ref(offer):
+        if (not offer.get("source_id") or not offer.get("region") or not offer.get("delivery")
+                or offer.get("currency_assumed")
+                or (offer["provider"] in ("FoxReload", "ReSellCodes") and not offer.get("catalog_id"))):
+            return None
+        fields = ("provider", "catalog_id", "catalog_family", "category", "category_slug", "source_id",
+                  "game", "product_key", "region", "delivery", "variant", "platform", "currency", "title")
+        identity = json.dumps([offer.get(key) for key in fields], ensure_ascii=False)
+        return "v1-" + hashlib.sha256(identity.encode()).hexdigest()
+
+    refs = Counter(ref for row in selected_candidates if (ref := link_ref(row)))
+    paired_identities = set()
     for group in groups:
+        if not group["identity_confirmed"]:
+            continue
         for offer in group["offers"]:
-            if (not offer.get("source_id") or not offer.get("region") or not offer.get("delivery")
-                    or offer.get("currency_assumed") or not group["identity_confirmed"]
-                    or (offer["provider"] in ("FoxReload", "ReSellCodes") and not offer.get("catalog_id"))):
-                continue
-            fields = ("provider", "catalog_id", "catalog_family", "category", "category_slug", "source_id",
-                      "game", "product_key", "region", "delivery", "variant", "platform", "currency", "title")
-            identity = json.dumps([offer.get(key) for key in fields], ensure_ascii=False)
-            offer["link_ref"] = "v1-" + hashlib.sha256(identity.encode()).hexdigest()
+            ref = link_ref(offer)
+            if ref and refs[ref] == 1:
+                offer["link_ref"] = ref
+                paired_identities.add(ref)
+
+    # Keep standalone estimates separate from groups and the cheapest-provider
+    # ranking. The owner still explicitly confirms compatibility with their item.
+    # Stock and freshness are evaluated at render time; an existing reference can
+    # be refreshed after its price expires, but it cannot estimate stale data.
+    standalone = []
+    for offer in selected_candidates:
+        ref = link_ref(offer)
+        provider = stats[offer["provider"]]
+        if (not ref or refs[ref] != 1 or ref in paired_identities or offer.get("preview")
+                or offer.get("product_key", "").startswith("opaque:") or not offer.get("quantity")
+                or not offer.get("unit") or (not offer.get("platform") and offer["game"] not in BRANDS)
+                or not (provider["connected"] or provider["available"])):
+            continue
+        standalone.append({**offer, "link_ref": ref})
     paired_sources = {(offer["provider"], offer["source_id"]) for group in groups for offer in group["offers"]}
     unmatched: dict[str, list[dict[str, str]]] = {}
     for provider in provider_cache_keys:
@@ -1094,7 +1121,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
     return {
         "vouchers": selected_game in BRANDS,
         "partners": {} if selected_game in BRANDS else PARTNERS, "shop": str(ctx.scope.connection_id or 0),
-        "game": selected_game, "groups": groups, "stats": stats, "unmatched": unmatched,
+        "game": selected_game, "groups": groups, "standalone_offers": standalone,
+        "stats": stats, "unmatched": unmatched,
         "candidate_count": len(selected_candidates), "matched_groups": len(groups),
         "unique_skus_with_pairs": len({row["product_key"] for row in groups}),
         "recognized_units": sorted({_UNIT_LABELS.get(row.get("unit", ""), row.get("unit", ""))

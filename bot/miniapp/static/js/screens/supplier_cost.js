@@ -44,6 +44,7 @@ export function renderRates(data, refresh, now) {
   if (!panel) return;
   const used = new Set();
   for (const group of data.groups || []) for (const row of group.offers || []) used.add(row.currency);
+  for (const row of data.standalone_offers || []) used.add(row.currency);
   for (const rows of Object.values(data.unmatched || {})) for (const row of rows) used.add(row.currency);
   const codes = currencies.filter(code => used.has(code));
   if (panel.dataset.codes !== codes.join(",")) {
