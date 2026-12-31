@@ -44,6 +44,10 @@ export function normalizeTopixOrigin(value) {
   return match ? `https://${match[1].toLowerCase()}` : "";
 }
 
+function countryField(value) {
+  return `<label class="field-label">Страна активации (необязательно)<input class="field" data-country maxlength="2" autocomplete="off" placeholder="US, DE, KG…" value="${esc(value)}"><small class="muted">Введите код страны и обновите цены. Общая кнопка обновления повторяет сохранённый выбор.</small></label>`;
+}
+
 export function partnerControls(data) {
   const hints = { ogpixelpay: "Read-only ключ", shop2topup: "KEY_ID.KEY_SECRET", gamesdrop: "Shop Token",
     bulkepin: "API Key", gtd: "GTD API Key", steamru: "X-Reseller-Key",
@@ -54,8 +58,9 @@ export function partnerControls(data) {
   const rows = Object.entries(data.partners || {}).sort((a,b) => Number(Boolean(data.stats?.[b[1]]?.connected))-Number(Boolean(data.stats?.[a[1]]?.connected))).map(([key, name]) => {
     const stats = data.stats?.[name];
     const connected = stats?.connected;
+    const game = stats?.action_game || data.game;
     const country = key === "gamesdrop" && data.gamesdrop_country_supported
-      ? `<label class="field-label">Страна активации (необязательно)<input class="field" data-country maxlength="2" autocomplete="off" placeholder="US, DE, KG…" value="${esc(stats?.activation_country || "")}"><small class="muted">Введите код страны и обновите цены. Общая кнопка обновления повторяет сохранённый выбор.</small></label>` : "";
+      ? countryField(stats?.activation_country || "") : "";
     const controls = connected
       ? `${country}<div class="supplier-partner-actions"><button class="btn" data-action="refresh">Обновить цены</button><button class="btn btn-quiet" data-action="disconnect">Отключить</button></div>`
       : `<input class="field" type="password" autocomplete="off" maxlength="512" placeholder="${esc(hints[key])}">${second[key]
@@ -63,11 +68,12 @@ export function partnerControls(data) {
           ? `<label class="field-label">Origin (разрешённый домен Topix)<input class="field" data-secret type="url" autocomplete="off" maxlength="512" placeholder="https://example.org" value="${esc(suggestedOrigin)}"><small class="muted">Добавьте этот же домен в Topix → Config → Allowed origins. Не используйте /app, webhook или адрес api.topix.one.</small></label>`
           : `<input class="field" data-secret type="password" autocomplete="off" maxlength="512" placeholder="${esc(second[key])}">` : ""}${country}<button class="btn" data-action="connect">Сохранить и проверить каталог</button>`;
     return `<details class="supplier-partner-card" data-partner="${esc(key)}"><summary><span><strong>${esc(name)}</strong>
-      <small>${esc(partnerSetupStatus(stats, data.game))}</small></span><span class="tag ${connected && stats?.sync_status === "ok" && stats?.snapshot_game === data.game && stats?.loaded ? "good" : ""}">${connected ? "Ключ сохранён" : "Подключить"}</span></summary><div class="supplier-partner-body">
+      <small>${esc(partnerSetupStatus(stats, game))}</small></span><span class="tag ${connected && stats?.sync_status === "ok" && stats?.snapshot_game === game && stats?.loaded ? "good" : ""}">${connected ? "Ключ сохранён" : "Подключить"}</span></summary><div class="supplier-partner-body">
       ${documentation[key] ? `<a class="muted" href="${esc(documentation[key])}" target="_blank" rel="noopener noreferrer">Где взять API-ключ</a>` : ""}
+      <small>Проверка каталога · ${esc(game)}</small>
       ${controls}<span role="status"></span></div></details>`;
   });
-  return `<p class="muted">Каталог выбранной игры: ${esc(data.game || "")}. Проверка не покупает товары.</p>
+  return `<p class="muted">Ключи действуют в текущем магазине. Проверка читает каталог без покупок.</p>
     <div class="supplier-partner-list">${rows.join("") || '<div class="empty-state">Нет доступных партнёров.</div>'}</div>
     <details class="comparison-diagnostics"><summary>Условия подключения</summary><p class="muted">Ключ сохраняется для текущего магазина. Снимки цен каждой игры сохраняются отдельно. Интервал для Digiflazz — 15 минут, для остальных — минута. Для Topix нужны зарегистрированный Origin и разрешённый IP сервера. Кроме OGPixelPay, каждый каталог показывает до 10 позиций. Справочные цены можно пересчитать в рубли без участия в рейтинге. Ключи с правом записи ограничивайте в кабинете поставщика.</p></details>`;
 }
@@ -99,6 +105,7 @@ export function mountPartnerControls(box, data, reloadComparison) {
     for (const row of box.querySelectorAll("[data-partner]")) {
       drafts.set(row.dataset.partner, {
         open: row.open, token: row.querySelector('input[type="password"]:not([data-secret])')?.value || "",
+        country: row.querySelector("[data-country]")?.value,
         secret: row.querySelector("[data-secret]")?.value || ""
       });
     }
@@ -112,6 +119,8 @@ export function mountPartnerControls(box, data, reloadComparison) {
     row.open = Boolean(draft.open);
     const token = row.querySelector('input[type="password"]:not([data-secret])');
     const secret = row.querySelector("[data-secret]");
+    const country = row.querySelector("[data-country]");
+    if (country && draft.country != null) country.value = draft.country;
     if (token) token.value = draft.token;
     if (secret) secret.value = draft.secret;
     if (pending?.saved) clearCredentials(row);
@@ -131,7 +140,9 @@ export function bindPartners(box, data, reloadComparison) {
       if (action === "disconnect" && !window.confirm("Отключить поставщика и удалить сохранённый ключ? Для нового подключения потребуется ввести его заново.")) return;
       const input = row.querySelector("input");
       const secret = row.querySelector("[data-secret]");
-      const body = { action, provider: row.dataset.partner, game: data.game, shop: data.shop };
+      const provider = row.dataset.partner;
+      const game = data.stats?.[data.partners?.[provider]]?.action_game || data.game;
+      const body = { action, provider, game, shop: data.shop };
       const countryInput = body.provider === "gamesdrop" && data.gamesdrop_country_supported
         ? row.querySelector("[data-country]") : null;
       const countryCode = countryInput && action !== "disconnect" ? countryInput.value.trim().toUpperCase() : null;
@@ -167,7 +178,9 @@ export function bindPartners(box, data, reloadComparison) {
         if (mountedPartnerData.get(box)?.shop !== data.shop) return null;
         return [...box.querySelectorAll("[data-partner]")].find(candidate => candidate.dataset.partner === body.provider);
       };
-      const sameShop = () => state.providerComparisonData?.shop === data.shop;
+      const sameShop = () => data.management
+        ? box.isConnected && mountedPartnerData.get(box)?.shop === data.shop
+        : state.providerComparisonData?.shop === data.shop;
       status.textContent = "Подождите…";
       let saved = false;
       try {
@@ -182,7 +195,7 @@ export function bindPartners(box, data, reloadComparison) {
           const active = currentRow();
           if (active) clearCredentials(active);
           if (!sameShop()) return;
-          if (state.providerComparisonData?.game === data.game) {
+          if (data.management || state.providerComparisonData?.game === data.game) {
             status.textContent = "Ключ сохранён. Читаем каталог…";
             if (active) active.querySelector("[role=status]").textContent = status.textContent;
             await api("/api/plugins/comparison/catalog", { method: "POST",
@@ -214,3 +227,70 @@ export function bindPartners(box, data, reloadComparison) {
   });
 }
 
+// #217 supplies the shop roster independently of the comparison's game.
+export async function initRoster(box, payload, reloadComparison) {
+  let revision = 0;
+  const load = async (response) => {
+    const current = ++revision;
+    try {
+      const { partner_management: roster } = response || await api("/api/plugins");
+      let data;
+      if (roster) {
+        const partners = {}, stats = {};
+        for (const row of roster.rows) {
+          if (!Object.prototype.hasOwnProperty.call(documentation, row.key) || !row.action_game) continue;
+          partners[row.key] = row.title;
+          stats[row.title] = { ...row, candidates: row.snapshot_count };
+        }
+        data = { shop: roster.shop, partners, stats, management: true };
+      } else {
+        // Pre-#217 servers expose the full BYOK list only in the mobile catalogue.
+        const mobile = await api("/api/plugins/comparison?game=PUBG+Mobile");
+        data = { ...mobile, management: true };
+        if (mobile.partners?.reloadly) {
+          const name = mobile.partners.reloadly;
+          data.stats[name] = { ...data.stats[name], action_game: "Steam" };
+        }
+      }
+      if (!box.isConnected || current !== revision) return;
+      const previous = mountedPartnerData.get(box);
+      if (previous && previous.shop !== data.shop) {
+        box.textContent = "Магазин изменился. Откройте раздел заново.";
+        return;
+      }
+      const countryDraft = box.querySelector('[data-partner="gamesdrop"] [data-country]')?.value;
+      mountPartnerControls(box, data, async () => {
+        await Promise.all([load(), reloadComparison(true)]);
+      });
+      // Activation country belongs to one shop and game. Load it only when
+      // opening GamesDrop, without waiting on it to display the full roster.
+      const gamesdrop = box.querySelector('[data-partner="gamesdrop"]');
+      if (roster && gamesdrop) {
+        const enrich = async () => {
+          if (!gamesdrop.open) return;
+          gamesdrop.removeEventListener("toggle", enrich);
+          const name = data.partners.gamesdrop;
+          const game = data.stats[name].action_game;
+          let source = state.providerComparisonData;
+          if (source?.shop !== data.shop || source.game !== game) {
+            source = await api("/api/plugins/comparison?game=" + encodeURIComponent(game)).catch(() => null);
+          }
+          if (current !== revision || !gamesdrop.isConnected || source?.shop !== data.shop
+              || source?.game !== game || source.gamesdrop_country_supported !== true) return;
+          data.gamesdrop_country_supported = true;
+          const country = countryDraft ?? source.stats?.[name]?.activation_country ?? "";
+          gamesdrop.querySelector(".supplier-partner-actions, [data-action=connect]").insertAdjacentHTML("beforebegin", countryField(country));
+          if (gamesdrop.dataset.busy) markBusy(gamesdrop, true);
+        };
+        gamesdrop.addEventListener("toggle", enrich);
+      }
+    } catch {
+      if (!box.isConnected || current !== revision) return;
+      if (!mountedPartnerData.has(box)) box.textContent = "";
+      box.querySelector("[data-roster-retry]")?.remove();
+      box.insertAdjacentHTML("afterbegin", '<button class="btn btn-quiet" data-roster-retry>Статус неизвестен · повторить проверку</button>');
+      box.querySelector("[data-roster-retry]").onclick = () => load();
+    }
+  };
+  await load(payload);
+}

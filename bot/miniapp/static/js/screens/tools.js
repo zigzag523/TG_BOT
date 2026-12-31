@@ -3,7 +3,7 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { api, beginRead, esc, number, pageHeader, state, view } from "../core.js?v=202";
-import { loadDealDeadlines, loadSellerReviews } from "./wallet.js?v=203";
+import { loadDealDeadlines, loadSellerReviews } from "./wallet.js?v=236";
 import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=203";
 import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=191";
 import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=203";

@@ -154,10 +154,13 @@ async def main() -> None:
     # владельца заранее; существующий status=blocked намеренно не разблокируем.
     owner_user = users.register(config.owner_telegram_id)
     mock = MockPlayerokService(db, config.mock_mode, repo.now_iso)
+    procurement_sandbox = None
     if smoke_root is not None:
+        from playerok.mock_auto import AutoDemo
         from playerok.mock_ui import IsolatedMockManager
         manager = IsolatedMockManager(repo, secret_store, mock, config, owner_user.id)
         await manager.seed(perms.authorize_basic(config.owner_telegram_id))
+        procurement_sandbox = AutoDemo(perms, manager)
         log.info("Изолированный Mini App: только синтетический магазин, ключи Playerok заблокированы.")
     else:
         manager = ConnectionManager(
@@ -230,7 +233,7 @@ async def main() -> None:
                                 auto_replies=auto_replies,
                                 customer_delivery=customer_delivery, auto_confirm=auto_confirm,
                                 item_sync=ItemSync(), plugin_manager=plugin_manager,
-                                event_workflows=event_workflows)
+                                event_workflows=event_workflows, procurement_sandbox=procurement_sandbox)
     service = BotService(repo, perms, users, licenses, manager, config, mock=mock,
                          listeners=listeners, delivery=delivery, relist=relist,
                          auto_replies=auto_replies, customer_delivery=customer_delivery,

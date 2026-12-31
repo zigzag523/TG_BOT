@@ -39,9 +39,12 @@ from core.subscriptions import ActivationLocked, LicenseService
 from core.users import UserService
 from database.models import Plan
 from database.repository import account_label
+from database.shared_catalog import SQLiteSharedCatalog
+from modules.shared_catalog import SharedCatalog
 from modules.statistics import build_report
 from modules.review_quality import observed_quality
 from modules.profit import COMMISSION_RATES, build_costing_sales_list, build_profit_report
+from modules.partner_catalogs import partner_management
 from modules.provider_comparison import compare_cached_provider_catalogs
 from modules.excel import (ExcelInputError, MAX_ROWS as EXCEL_MAX_ROWS, build_import_template_workbook,
                            parse_creation_workbook, parse_recreation_workbook, parse_items_workbook,
@@ -196,6 +199,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self.licenses, self.connections, self.config = licenses, connections, config
         # Runtime public URL may be filled by a Cloudflare Quick Tunnel at startup.
         self.mini_app_url = config.mini_app_url
+        self.shared_catalog = SharedCatalog(perms, SQLiteSharedCatalog(repo.db))
         self.notification_targets = NotificationTargets()
         self.mock = mock   # MockPlayerokService | None
         self.listeners = listeners   # ListenerManager | None
@@ -260,7 +264,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
 
     def miniapp_plugins(self, telegram_id: int) -> dict:
         ctx = self._plugin_ctx(telegram_id)
-        return {"plugins": self.plugin_manager.list_for_user(ctx)}
+        return {"plugins": self.plugin_manager.list_for_user(ctx),
+                "partner_management": partner_management(ctx)}
 
 
     def _optional_feature_context(self, telegram_id: int, feature: Feature) -> UserContext | None:

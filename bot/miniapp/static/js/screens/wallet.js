@@ -156,6 +156,9 @@ export function renderWalletTransactions() {
       </div>
     </div>
     ${transactionRows || `<div class="empty-state wallet-filter-empty">Среди загруженных операций нет подходящих под фильтры.</div>`}`;
+  // Preserve only the focused control, including during background pagination.
+  const active = document.activeElement;
+  const focus = active && box.contains(active) ? active.dataset : null;
   box.innerHTML = `${controls}${warningHtml}${errorHtml}${coverage}${summaryHtml}${listHtml}
     ${summary.invalid ? `<div class="muted wallet-note">Не распознаны сумма, направление или комиссия. Пропущено значений: ${number(summary.invalid)}. Такие значения не включены в итоги.</div>` : ""}
     ${state.sellerTransactionsHasNext ? `<div class="wallet-more-row"><button type="button" id="seller-transactions-more" class="btn" ${state.sellerTransactionsLoading || state.walletAutoLoading ? "disabled" : ""}>${state.sellerTransactionsLoading || state.walletAutoLoading ? "Загружаем…" : "Продолжить загрузку истории"}</button></div>` : ""}
@@ -168,6 +171,11 @@ export function renderWalletTransactions() {
     state.sellerTransactionsFilter = button.dataset.walletFilter || "all";
     renderWalletTransactions();
   }));
+  if (focus?.walletDays || focus?.walletFilter) {
+    const key = focus.walletDays ? "walletDays" : "walletFilter";
+    const buttons = box.querySelectorAll("[data-wallet-days], [data-wallet-filter]");
+    Array.from(buttons).find(button => button.dataset[key] === focus[key])?.focus({ preventScroll: true });
+  }
   document.getElementById("seller-transactions-more")?.addEventListener("click", () => loadWalletHistory(true));
   document.getElementById("seller-transactions-retry")?.addEventListener("click", () => {
     const append = state.sellerTransactionsFailedAppend;

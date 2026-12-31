@@ -7,24 +7,9 @@ import { api, beginRead, date, downloadListingTemplate, esc, metric, money, numb
 import { isLowData } from "../display-prefs.js?v=191";
 import { catalogViewStore, renderCatalogViews } from "../catalog-views.js?v=203";
 
-function productPhotoUrl(item) {
-  const url = item.photo_url;
-  const safe = typeof url === "string" && url.length <= 2048 &&
-    /^https:\/\/(?:[a-z0-9-]+\.)*playerok\.com\/[^\s\\<>"'\x00-\x1f\x7f]+$/i.test(url);
-  return safe ? url : null;
-}
-function productPhoto(url) {
-  return `<img data-item-photo loading="lazy" decoding="async" alt="" referrerpolicy="no-referrer" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:var(--surface)" src="${esc(url)}">`;
-}
-function watchPhoto(image) {
-  image.addEventListener("error", () => image.remove(), { once: true });
-  if (image.complete && !image.naturalWidth) image.remove();
-}
-export function productMark(item) {
-  const initials = esc(String(item.name || "Т").trim().slice(0, 2).toLocaleUpperCase("ru-RU"));
-  const url = productPhotoUrl(item);
-  return `<span class="studio-product-mark" aria-hidden="true" style="position:relative;overflow:hidden">${initials}${url && !isLowData() ? productPhoto(url) : ""}</span>`;
-}
+import { productPhotoUrl, productPhoto, watchPhoto, productMark as photoMark } from "./item-photo.js?v=237";
+
+export function productMark(item) { return photoMark(item); }
 
 function renderCatalogObservationAge(data) {
   const observed = data.catalog_observations;
@@ -370,16 +355,16 @@ export function paintItems() {
     </article>`).join("");
   container.innerHTML = `
     <div class="section-head" style="margin-top:0"><div class="section-title">Каталог <span class="section-note">${state.items.length} загружено${totalText}</span></div><button id="refresh-items" class="btn btn-quiet">Обновить</button></div>
-    ${canSelect ? `<details class="panel studio-bulk-menu" ${bulkOpen ? "open" : ""}><summary>Массовые действия <span class="studio-count">${number(state.selectedItemIds.size)}</span></summary>` : ""}
-    ${canCost ? `<details class="panel bulk-toolbar studio-bulk-details"><summary class="section-title">Себестоимость нескольких товаров · ${number(state.selectedItemIds.size)}</summary>
-      <p>Выбрано: ${number(state.selectedItemIds.size)}. До 20 карточек за раз. Укажите общую сумму за единицу или загрузите отдельные суммы по ID.</p>
+    ${canSelect ? `<details class="panel studio-bulk-menu" ${bulkOpen ? "open" : ""}><summary>Массовые действия <span class="studio-count" data-selection-count>${number(state.selectedItemIds.size)}</span></summary>` : ""}
+    ${canCost ? `<details class="panel bulk-toolbar studio-bulk-details"><summary class="section-title">Себестоимость нескольких товаров · <span data-selection-count>${number(state.selectedItemIds.size)}</span></summary>
+      <p>Выбрано: <span data-selection-count>${number(state.selectedItemIds.size)}</span>. До 20 карточек за раз. Укажите общую сумму за единицу или загрузите отдельные суммы по ID.</p>
       <input class="field" id="cost-common" inputmode="decimal" placeholder="Себестоимость каждого выбранного товара, ₽">
       <button class="btn btn-quiet" id="cost-selection">Проверить выбранные</button>
       <p class="muted">Файл UTF-8 без заголовка. Каждая строка — ID товара и сумма через точку с запятой или табуляцию. Файл используется вместо выбора.</p>
       <input type="file" id="cost-file" accept=".csv,.tsv,.txt"><button class="btn btn-quiet" id="cost-import">Проверить файл</button>
       <div id="cost-result"></div></details>` : ""}
-    ${canBulk ? `<details class="panel bulk-toolbar studio-bulk-details"><summary class="section-title">Массовое управление · ${number(state.selectedItemIds.size)}</summary><div class="muted">Можно выбрать до 50 своих карточек за один пакет. Переключайте страницы — выбранные товары остаются отмеченными. Сначала бот покажет, что именно изменится; запись начнётся только после подтверждения, каждый товар перепроверяется.</div><div class="muted" style="margin-top:7px">Выбрано: <strong>${state.selectedItemIds.size} / 50</strong></div><div class="bulk-form"><select id="bulk-field" class="field select-field"><option value="price">Цена</option><option value="name">Название</option><option value="description">Описание</option></select><input id="bulk-value" class="field" type="text" maxlength="10000" placeholder="Новое значение"><button id="bulk-preview" class="btn" ${state.selectedItemIds.size === 0 ? "disabled" : ""}>Предпросмотр изменений</button></div><div id="bulk-preview-box" class="operation-result"></div></details>` : ""}
-    ${canPromote ? `<details class="panel bulk-toolbar studio-bulk-details"><summary class="section-title">Массовое продвижение карточек · ${number(state.selectedItemIds.size)}</summary><p class="muted">Выберите до 50 активных карточек выше. Бот найдёт общий тариф, покажет стоимость по каждой карточке и общую сумму. Доступен только расчёт. Покупка отключена.</p><div class="muted">Выбрано: <strong>${state.selectedItemIds.size} / 50</strong></div><button id="bulk-promotion-preview" class="btn" ${state.selectedItemIds.size === 0 ? "disabled" : ""}>Проверить тарифы и сумму</button><div id="bulk-promotion-box" class="operation-result"></div></details>` : ""}
+    ${canBulk ? `<details class="panel bulk-toolbar studio-bulk-details"><summary class="section-title">Массовое управление · <span data-selection-count>${number(state.selectedItemIds.size)}</span></summary><div class="muted">Можно выбрать до 50 своих карточек за один пакет. Переключайте страницы — выбранные товары остаются отмеченными. Сначала бот покажет, что именно изменится; запись начнётся только после подтверждения, каждый товар перепроверяется.</div><div class="muted" style="margin-top:7px">Выбрано: <strong><span data-selection-count>${number(state.selectedItemIds.size)}</span> / 50</strong></div><div class="bulk-form"><select id="bulk-field" class="field select-field"><option value="price">Цена</option><option value="name">Название</option><option value="description">Описание</option></select><input id="bulk-value" class="field" type="text" maxlength="10000" placeholder="Новое значение"><button id="bulk-preview" class="btn" ${state.selectedItemIds.size === 0 ? "disabled" : ""}>Предпросмотр изменений</button></div><div id="bulk-preview-box" class="operation-result"></div></details>` : ""}
+    ${canPromote ? `<details class="panel bulk-toolbar studio-bulk-details"><summary class="section-title">Массовое продвижение карточек · <span data-selection-count>${number(state.selectedItemIds.size)}</span></summary><p class="muted">Выберите до 50 активных карточек выше. Бот найдёт общий тариф, покажет стоимость по каждой карточке и общую сумму. Доступен только расчёт. Покупка отключена.</p><div class="muted">Выбрано: <strong><span data-selection-count>${number(state.selectedItemIds.size)}</span> / 50</strong></div><button id="bulk-promotion-preview" class="btn" ${state.selectedItemIds.size === 0 ? "disabled" : ""}>Проверить тарифы и сумму</button><div id="bulk-promotion-box" class="operation-result"></div></details>` : ""}
     ${canSelect ? "</details>" : ""}
     <datalist id="item-folder-suggestions">${state.itemFolders.map((folder) => `<option value="${esc(folder)}"></option>`).join("")}</datalist>
     ${cards ? `<div class="product-list">${cards}</div>` : `<div class="empty-state"><div class="empty-icon">▦</div>${needle ? "На текущей странице совпадений нет. Переключите страницу или очистите поиск." : "На этой странице карточек нет."}</div>`}
@@ -404,7 +389,20 @@ export function paintItems() {
       if (state.selectedItemIds.size >= 50) { checkbox.checked = false; toast("Можно выбрать не более 50 товаров."); return; }
       state.selectedItemIds.add(checkbox.dataset.selectItem);
     } else state.selectedItemIds.delete(checkbox.dataset.selectItem);
-    paintItems();
+    const count = state.selectedItemIds.size;
+    container.querySelectorAll("[data-selection-count]").forEach(label => { label.textContent = number(count); });
+    container.querySelectorAll("[data-select-item]").forEach(input => {
+      input.disabled = !input.checked && count >= 50;
+    });
+    for (const id of ["bulk-preview", "bulk-promotion-preview"]) {
+      const button = document.getElementById(id);
+      if (button) button.disabled = count === 0;
+    }
+    // Disconnect results tied to the old selection so late previews stay hidden.
+    for (const id of ["bulk-preview-box", "bulk-promotion-box", "cost-result"]) {
+      const result = document.getElementById(id);
+      if (result) result.replaceWith(result.cloneNode(false));
+    }
   }));
   container.querySelectorAll("[data-org-save]").forEach((button) => button.addEventListener("click", async () => {
     const card = button.closest(".product-card");

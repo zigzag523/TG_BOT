@@ -2,10 +2,12 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, esc, makeRequestId, number, pageHeader, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=202";
-import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=226";
+import { api, beginRead, esc, makeRequestId, number, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=202";
+import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=231";
 
+import { mountProcurementTest } from "./procurement_test.js?v=235";
 import { bindPriceRefresh } from "./refresh_prices.js?v=207";
+import { initRoster } from "./partner_controls.js?v=231";
 import { partnerFees } from "./supplier_cost.js?v=221";
 
 function kosellMaxPrice(value) {
@@ -26,28 +28,65 @@ function partnerFeeFields() {
 }
 
 export function selectSupplierTab(compare) {
-    const management = document.getElementById("supplier-management");
-    const comparison = document.getElementById("provider-comparison-panel");
-    if (management) management.hidden = compare;
-    if (comparison) comparison.hidden = !compare;
-    for (const [id, active] of [["supplier-tab-connections", !compare], ["supplier-tab-compare", compare]]) {
-      const button = document.getElementById(id);
-      button?.setAttribute("aria-pressed", String(active));
-      button?.classList.toggle("btn-quiet", !active);
-    }
+  const selected = compare === true ? "compare" : compare === false ? "connections" : compare;
+  for (const [key, id] of Object.entries({
+    compare: "provider-comparison-panel", orders: "supplier-orders", connections: "supplier-management"
+  })) {
+    const panel = document.getElementById(id);
+    if (panel) panel.hidden = key !== selected;
+    const button = document.getElementById("supplier-tab-" + key);
+    button?.setAttribute("aria-pressed", String(key === selected));
+    button?.classList.toggle("btn-quiet", key !== selected);
+  }
 }
 
 export async function renderPlugins() {
-  view.innerHTML = `${pageHeader("Поставщики и подключения", "Поставщики и плагины", "Внешние сервисы с отдельным подключением, защищёнными секретами и контролем платных операций.")}
-    <section class="panel supplier-nav"><div class="supplier-nav-tabs" role="group" aria-label="Раздел поставщиков"><button id="supplier-tab-connections" class="btn" aria-pressed="true">Поставщики</button><button id="supplier-tab-compare" class="btn btn-quiet" aria-pressed="false">Сравнение цен</button></div><label class="field-label">Игра или платформа<select id="provider-compare-game" class="field select-field"><option>PUBG Mobile</option><option>Mobile Legends</option><option>Free Fire</option><option>Roblox</option><option>Genshin Impact</option><option>Steam</option><option>PSN</option><option>Xbox</option><option>Nintendo eShop</option><option>Apple iTunes</option><option>Google Play</option></select></label><div class="supplier-nav-actions"><button id="provider-refresh-prices" class="btn">Обновить цены</button><button id="provider-compare-run" class="btn btn-quiet">Из сохранённых цен</button></div><div id="provider-refresh-report" role="status" aria-live="polite"></div></section>
-    <section class="panel section-spaced" id="provider-comparison-panel" hidden><div class="section-head"><div class="section-title">Сравнение цен</div><button id="provider-open-connections" class="btn btn-quiet">Поставщики</button></div><div id="supplier-rate-controls"></div><div class="comparison-filterbar"><label class="field-label">Поиск по номиналу / региону / поставщику<input id="provider-comparison-filter" class="field" maxlength="100" placeholder="Например: 60 UC, GLOBAL, FoxReload"></label><button id="provider-comparison-filter-apply" class="btn btn-quiet">Найти</button></div><div class="comparison-filterbar comparison-quick-filters"><label class="field-label">Количество / номинал<select id="provider-comparison-quantity" class="field"><option value="all">Все номиналы</option></select></label><label class="field-label">Регион<select id="provider-comparison-region" class="field"><option value="all">Все регионы</option><option value="GLOBAL">Глобальный</option><option value="EUROPE">Европа</option><option value="TURKEY">Турция</option><option value="USA">США</option><option value="RUSSIA">Россия</option><option value="CIS">СНГ</option><option value="ASIA">Азия</option><option value="MENA">Ближний Восток</option><option value="unknown">Не указан</option></select></label></div><details class="comparison-diagnostics" id="provider-advanced-filters"><summary>Дополнительные фильтры</summary><div class="comparison-filterbar"><label class="field-label">Поставщик<select id="provider-comparison-provider" class="field"><option value="all">Все поставщики</option></select></label><label class="field-label">Наличие<select id="provider-comparison-stock" class="field"><option value="all">Любое наличие</option><option value="available">В наличии</option><option value="on_demand">По запросу</option><option value="out">Нет в наличии</option><option value="unknown">Неизвестно</option></select></label><label class="field-label">Тип результата<select id="provider-comparison-status" class="field"><option value="all">Все совпадения</option><option value="confirmed">Только подтверждённые</option><option value="preview">Только предварительные</option></select></label><label class="field-label">Тип товара<select id="provider-comparison-type" class="field"><option value="all">Все типы</option><option value="currency">Игровая валюта</option><option value="gift_card">Подарочные карты</option><option value="pass">Пропуски и подписки</option></select></label><label class="field-label">Способ выдачи<select id="provider-comparison-delivery" class="field"><option value="all">Все способы</option><option value="direct_topup">Прямое пополнение</option><option value="login_topup">По логину</option><option value="redeem_code">Код активации</option><option value="gift_card_code">Подарочная карта</option><option value="esim">eSIM-код</option><option value="banking_card">Банковская карта</option><option value="banking_card_topup">Пополнение банковской карты</option><option value="unknown">Не указан</option></select></label><label class="field-label">Разделять результаты<select id="provider-comparison-group" class="field"><option value="none">Без группировки</option><option value="type_region_delivery">Тип + регион + выдача</option><option value="region_delivery">Регион + выдача</option><option value="region">Регион</option><option value="delivery">Способ выдачи</option><option value="variant">Режим Auto/Fast</option></select></label></div><button id="provider-comparison-reset" class="btn btn-quiet">Сбросить фильтры</button></details><details class="comparison-diagnostics" id="provider-extra-costs"><summary>Комиссии и расходы поставщиков</summary><div class="muted">Укажите только расходы сверх цены API и курса. Процент начисляется на цену после пересчёта, фиксированная сумма добавляется один раз за товар.</div><div class="workflow-grid provider-fee-grid"><div class="workflow-step"><strong>ReSellCodes · USD</strong><label class="field-label">Доп. расходы, %<input id="provider-resellcodes-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.resell)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-resellcodes-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.resell)}"></label></div><div class="workflow-step"><strong>FoxReload · RUB</strong><label class="field-label">Доп. расходы, %<input id="provider-foxreload-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.fox)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-foxreload-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.fox)}"></label></div><div class="workflow-step"><strong>YuPay · USD</strong><label class="field-label">Доп. расходы, %<input id="provider-yupay-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.yupay)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-yupay-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.yupay)}"></label></div><div class="workflow-step"><strong>G2Bulk · публичная цена</strong><label class="field-label">Валюта цены, если API её не вернул<select id="provider-g2bulk-currency" class="field"><option value="" ${providerComparePrefs.g2bulkCurrency ? "" : "selected"}>Не задана</option><option value="USD" ${providerComparePrefs.g2bulkCurrency === "USD" ? "selected" : ""}>USD</option><option value="RUB" ${providerComparePrefs.g2bulkCurrency === "RUB" ? "selected" : ""}>RUB</option></select></label><div class="muted">Ручное допущение. Такие цены всегда помечаются как предварительные.</div><label class="field-label">Доп. расходы, %<input id="provider-g2bulk-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.g2bulk)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-g2bulk-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.g2bulk)}"></label></div></div><details><summary>Дополнительные расходы партнёров</summary><div class="bulk-form">${partnerFeeFields()}</div></details></details><div id="supplier-item-panel" class="operation-result"></div><div id="provider-comparison-result" class="operation-result"><div class="muted">Сравнение загружается из сохранённых каталогов.</div></div></section>
-    <div id="supplier-management"><section class="panel section-spaced" id="provider-connections"><div class="section-title">Состояние подключений</div><p class="muted">Сохранённый ключ не означает, что каталог уже доступен. Обновление цен не удаляет ключи.</p><div id="plugin-list" class="operation-result"><div class="loader"></div></div></section>
-    <section class="panel section-spaced" id="supplier-partners"><div class="section-title">Партнёры</div><div id="supplier-partner-controls" role="region" aria-label="Подключения партнёров"><div class="muted">Загружаем сохранённые подключения…</div></div></section>
+  const inManagement = document.getElementById("supplier-management")?.hidden === false;
+  state.providerComparisonData = null;
+  state.providerComparisonRequest++;
+  view.innerHTML = `<section class="panel supplier-nav">
+    <div class="muted procurement-status">Баланс TG_BOT и оплата не подключены</div>
+    <div class="supplier-nav-tabs" role="group" aria-label="Раздел поставщиков">
+      <button id="supplier-tab-compare" class="btn" aria-pressed="true">Закупки</button>
+      <button id="supplier-tab-orders" class="btn btn-quiet" aria-pressed="false">Заказы</button>
+      <button id="supplier-tab-connections" class="btn btn-quiet" aria-pressed="false">Подключения</button>
+    </div>
+    <div id="supplier-orders" hidden><h3>Заказы поставщикам</h3>
+      <p id="supplier-orders-note">Оформление и история закупок пока недоступны. В каталоге можно сравнить цены.</p>
+      <details id="manual-test-orders" class="comparison-diagnostics" hidden></details>
+      <details id="auto-test-orders" class="comparison-diagnostics" hidden></details>
+      <button id="supplier-show-tools" class="btn btn-quiet">Открыть KOSell Rentals и Offline</button>
+    </div>
+    <div id="provider-comparison-panel">
+    <details id="procurement-test" class="comparison-diagnostics" hidden></details>
+    <div class="procurement-game"><label class="field-label">Игра или платформа<select id="provider-compare-game" class="field select-field"><option>PUBG Mobile</option><option>Mobile Legends</option><option>Free Fire</option><option>Roblox</option><option>Genshin Impact</option><option>Steam</option><option>PSN</option><option>Xbox</option><option>Nintendo eShop</option><option>Apple iTunes</option><option>Google Play</option></select></label><button id="provider-refresh-prices" class="btn btn-quiet">Обновить цены</button></div>
+    <div class="comparison-filterbar procurement-search"><label class="field-label"><span class="sr-only">Поиск в каталоге</span><input type="search" id="provider-comparison-filter" enterkeyhint="search" class="field" maxlength="100" placeholder="Поиск по каталогу"></label><button id="provider-comparison-filter-apply" class="btn btn-quiet">Найти</button></div><div class="comparison-filterbar comparison-quick-filters"><label class="field-label">Номинал<select id="provider-comparison-quantity" class="field"><option value="all">Все номиналы</option></select></label><label class="field-label">Регион<select id="provider-comparison-region" class="field"><option value="all">Все регионы</option><option value="GLOBAL">Глобальный</option><option value="EUROPE">Европа</option><option value="TURKEY">Турция</option><option value="USA">США</option><option value="RUSSIA">Россия</option><option value="CIS">СНГ</option><option value="ASIA">Азия</option><option value="MENA">Ближний Восток</option><option value="unknown">Не указан</option></select></label></div><details class="comparison-diagnostics" id="provider-advanced-filters"><summary>Дополнительные фильтры</summary><div class="comparison-filterbar"><label class="field-label">Поставщик<select id="provider-comparison-provider" class="field"><option value="all">Все поставщики</option></select></label><label class="field-label">Наличие<select id="provider-comparison-stock" class="field"><option value="all">Любое наличие</option><option value="available">В наличии</option><option value="on_demand">По запросу</option><option value="out">Нет в наличии</option><option value="unknown">Неизвестно</option></select></label><label class="field-label">Тип результата<select id="provider-comparison-status" class="field"><option value="all">Все совпадения</option><option value="confirmed">Только подтверждённые</option><option value="preview">Только предварительные</option></select></label><label class="field-label">Тип товара<select id="provider-comparison-type" class="field"><option value="all">Все типы</option><option value="currency">Игровая валюта</option><option value="gift_card">Подарочные карты</option><option value="pass">Пропуски и подписки</option></select></label><label class="field-label">Способ выдачи<select id="provider-comparison-delivery" class="field"><option value="all">Все способы</option><option value="direct_topup">Прямое пополнение</option><option value="login_topup">По логину</option><option value="redeem_code">Код активации</option><option value="gift_card_code">Подарочная карта</option><option value="esim">eSIM-код</option><option value="banking_card">Банковская карта</option><option value="banking_card_topup">Пополнение банковской карты</option><option value="unknown">Не указан</option></select></label><label class="field-label">Разделять результаты<select id="provider-comparison-group" class="field"><option value="none">Без группировки</option><option value="type_region_delivery">Тип + регион + выдача</option><option value="region_delivery">Регион + выдача</option><option value="region">Регион</option><option value="delivery">Способ выдачи</option><option value="variant">Режим Auto/Fast</option></select></label></div><button id="provider-comparison-reset" class="btn btn-quiet">Сбросить фильтры</button></details>
+    <div id="provider-comparison-result" class="operation-result"><div class="muted">Загружаем сохранённые цены…</div></div>
+    <div id="provider-refresh-report" role="status" aria-live="polite"></div>
+    <div class="supplier-nav-actions"><button id="provider-compare-run" class="btn btn-quiet">Из сохранённых цен</button><button id="provider-open-connections" class="btn btn-quiet">Подключения</button></div>
+    <div id="supplier-rate-controls"></div>
+    <details class="comparison-diagnostics" id="provider-extra-costs"><summary>Комиссии и расходы поставщиков</summary><div class="muted">Укажите только расходы сверх цены API и курса. Процент начисляется на цену после пересчёта, фиксированная сумма добавляется один раз за товар.</div><div class="workflow-grid provider-fee-grid"><div class="workflow-step"><strong>ReSellCodes · USD</strong><label class="field-label">Доп. расходы, %<input id="provider-resellcodes-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.resell)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-resellcodes-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.resell)}"></label></div><div class="workflow-step"><strong>FoxReload · RUB</strong><label class="field-label">Доп. расходы, %<input id="provider-foxreload-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.fox)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-foxreload-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.fox)}"></label></div><div class="workflow-step"><strong>YuPay · USD</strong><label class="field-label">Доп. расходы, %<input id="provider-yupay-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.yupay)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-yupay-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.yupay)}"></label></div><div class="workflow-step"><strong>G2Bulk · публичная цена</strong><label class="field-label">Валюта цены, если API её не вернул<select id="provider-g2bulk-currency" class="field"><option value="" ${providerComparePrefs.g2bulkCurrency ? "" : "selected"}>Не задана</option><option value="USD" ${providerComparePrefs.g2bulkCurrency === "USD" ? "selected" : ""}>USD</option><option value="RUB" ${providerComparePrefs.g2bulkCurrency === "RUB" ? "selected" : ""}>RUB</option></select></label><div class="muted">Ручное допущение. Такие цены всегда помечаются как предварительные.</div><label class="field-label">Доп. расходы, %<input id="provider-g2bulk-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.g2bulk)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-g2bulk-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.g2bulk)}"></label></div></div><details><summary>Дополнительные расходы партнёров</summary><div class="bulk-form">${partnerFeeFields()}</div></details></details>
+    <div id="supplier-item-panel" class="operation-result"></div></div></section>
+    <div id="supplier-management" hidden>
+    <section class="panel section-spaced"><div class="section-title">Общие поставщики TG_BOT</div>
+      <p class="muted">Доступ к общим закупкам пока не подтверждён. Личные ключи остаются в вашем магазине.</p></section>
+    <details id="kosell-panel" class="panel section-spaced"><summary class="section-title">KOSell Rentals и Offline · открыть</summary><div class="muted">Внешний поставщик. Запрашивается только по вашему нажатию; каталоги не загружаются при открытии Mini App.</div><section class="panel section-spaced"><div class="section-title">KOSell Rentals</div><p class="muted">Аренда игровых аккаунтов, продление, получение доступа и Steam Guard. Платные действия выполняются только после отдельного подтверждения.</p><div id="kosell-workspace"><div class="muted">Нажмите заголовок KOSell выше, чтобы загрузить инструменты.</div></div></section><section class="panel section-spaced"><div class="section-title">KOSell Offline</div><p class="muted">Каталог офлайн-аккаунтов, подписка реселлера, библиотека и автоматическая выдача после подтверждённой оплаты Playerok.</p><div id="kosell-offline-workspace"><div class="muted">Загрузка отложена до открытия раздела KOSell.</div></div></section></details>
+    <section class="panel section-spaced" id="supplier-partners"><div class="section-title">Мои поставщики</div><div id="supplier-partner-controls" role="region" aria-label="Подключения партнёров"><div class="muted">Загружаем сохранённые подключения…</div></div></section>
     <details class="panel section-spaced provider-panel" id="provider-yupay"><summary>YuPay Reseller · каталог</summary><div class="provider-panel-body"><p class="muted">Профиль и каталог оптовых цен. Только чтение, заказы отключены.</p><div id="yupay-workspace"><div class="loader"></div></div></div></details>
     <details class="panel section-spaced provider-panel" id="provider-foxreload"><summary>FoxReload REST · каталог</summary><div class="provider-panel-body"><p class="muted">Игровые категории, цены и остатки. Только чтение, заказы отключены.</p><div id="foxreload-workspace"><div class="loader"></div></div></div></details>
     <details class="panel section-spaced provider-panel" id="provider-resellcodes"><summary>ReSellCodes REST · каталог</summary><div class="provider-panel-body"><p class="muted">Сначала выбери игру, затем регион/режим выдачи и конкретный номинал. Загружаются только выбранные подкатегории, а не весь каталог сразу. Только GET-запросы.</p><div id="resellcodes-workspace"><div class="loader"></div></div></div></details>
     <details class="panel section-spaced provider-panel" id="provider-g2bulk"><summary>G2Bulk · публичный каталог</summary><div class="provider-panel-body"><p class="muted">Два независимых каталога: прямые пополнения по играм и ваучеры/коды. У ваучеров API передаёт цену и остаток; у игровых номиналов часть полей (валюта, регион, остаток) в схеме не заявлена. Неизвестные поля не подменяются догадками.</p><div id="g2bulk-workspace"><div class="loader"></div></div></div></details>
-    <details id="kosell-panel" class="panel section-spaced"><summary class="section-title">KOSell Rentals и Offline · открыть</summary><div class="muted">Внешний поставщик. Запрашивается только по вашему нажатию; каталоги не загружаются при открытии Mini App.</div><section class="panel section-spaced"><div class="section-title">KOSell Rentals</div><p class="muted">Аренда игровых аккаунтов, продление, получение доступа и Steam Guard. Платные действия выполняются только после отдельного подтверждения.</p><div id="kosell-workspace"><div class="muted">Нажмите заголовок KOSell выше, чтобы загрузить инструменты.</div></div></section><section class="panel section-spaced"><div class="section-title">KOSell Offline</div><p class="muted">Каталог офлайн-аккаунтов, подписка реселлера, библиотека и автоматическая выдача после подтверждённой оплаты Playerok.</p><div id="kosell-offline-workspace"><div class="muted">Загрузка отложена до открытия раздела KOSell.</div></div></section></details></div>`;
+    <details class="panel section-spaced" id="provider-connections"><summary>Состояние подключений</summary>
+      <div id="plugin-list" class="operation-result"><div class="loader"></div></div></details></div>`;
+  void mountProcurementTest(document.getElementById("procurement-test"), document.getElementById("manual-test-orders"),
+    document.getElementById("auto-test-orders"), document.getElementById("supplier-orders-note"));
+  if (inManagement) selectSupplierTab(false);
+  document.getElementById("supplier-tab-orders")?.addEventListener("click", () => selectSupplierTab("orders"));
+  document.getElementById("supplier-show-tools")?.addEventListener("click", () => {
+    selectSupplierTab(false);
+    kosellPanel.open = true;
+    kosellPanel.scrollIntoView({ block: "nearest" });
+  });
   const list = document.getElementById("plugin-list"); const workspace = document.getElementById("kosell-workspace");
   let autoRefreshComparison = () => {};
   document.getElementById("supplier-tab-connections")?.addEventListener("click", () => selectSupplierTab(false));
@@ -74,7 +113,24 @@ export async function renderPlugins() {
     let pluginAccessError = null;
     try { data = await api("/api/plugins"); } catch (error) { pluginAccessError = error; }
     if (!current()) return;
-    list.innerHTML = (pluginAccessError ? `<div class="muted">Не удалось прочитать подключения: ${esc(pluginAccessError.message)}. Ключи не изменены.</div>` : (data.plugins || []).slice().sort((a,b) => Number(b.connected)-Number(a.connected)).map((plugin) => `<div class="metric-row"><span><strong>${esc(plugin.title)}</strong><br><span class="muted">${esc(plugin.description)}</span></span><span class="tag ${plugin.connected ? "good" : "warn"}">${plugin.connected ? "Подключён" : "Не подключён"}</span></div>`).join(""));
+    const partnerHost = document.getElementById("supplier-partner-controls");
+    if (pluginAccessError) {
+      partnerHost.textContent = "Не удалось проверить доступ. Откройте раздел повторно. Ключи не изменены.";
+      document.getElementById("provider-comparison-panel").innerHTML =
+        '<p>Каталог недоступен. Проверьте подключение и доступ к плагинам.</p><button class="btn" id="supplier-retry">Повторить</button>';
+      document.getElementById("supplier-retry").onclick = () => renderPlugins();
+    } else {
+      initRoster(partnerHost, data, loadSupplierComparison);
+    }
+    list.innerHTML = pluginAccessError
+      ? '<p class="muted">Не удалось прочитать подключения. Ключи не изменены.</p>'
+      : (data.plugins || []).slice().sort((a,b) => Number(b.connected)-Number(a.connected)).map(plugin => {
+        const next = plugin.connected && plugin.procurement_readiness?.next_step;
+        return `<div class="metric-row"><span><strong>${esc(plugin.title)}</strong>
+          <br><span class="muted">${esc(plugin.description)}</span>
+          ${next ? `<br><span class="muted">${esc(next)}</span>` : ""}</span>
+          <span class="tag ${plugin.connected ? "good" : "warn"}">${plugin.connected ? "Подключён" : "Не подключён"}</span></div>`;
+      }).join("") || '<p class="muted">Список подключений недоступен.</p>';
     const kosell = (data.plugins || []).find((plugin) => plugin.key === "kosell_rentals");
     kosellCanAccess = !pluginAccessError;
     kosellIsConnected = Boolean(kosell && kosell.connected);
@@ -263,6 +319,9 @@ export async function renderPlugins() {
       document.getElementById("provider-comparison-filter")?.addEventListener("keydown", (event) => {
         if (event.key === "Enter") { event.preventDefault(); applyComparisonFilter(); }
       });
+      document.getElementById("provider-comparison-filter")?.addEventListener("input", event => {
+        if (!event.target.value) applyComparisonFilter();
+      });
       ["provider-comparison-status", "provider-comparison-type", "provider-comparison-delivery", "provider-comparison-region", "provider-comparison-group", "provider-comparison-quantity", "provider-comparison-provider", "provider-comparison-stock"].forEach((id) => document.getElementById(id)?.addEventListener("change", applyComparisonFilter));
       document.getElementById("provider-g2bulk-currency")?.addEventListener("change", () => {
         saveProviderComparePrefs(); loadSupplierComparison(false);
@@ -273,9 +332,11 @@ export async function renderPlugins() {
         saveProviderComparePrefs(); renderSupplierComparison();
       }));
       document.getElementById("provider-compare-game")?.addEventListener("change", async () => {
+        state.providerComparisonPage = 1;
         await loadSupplierComparison(false);
         autoRefreshComparison();
       });
+      applyComparisonFilter();
       await loadSupplierComparison(true);
       autoRefreshComparison();
     }

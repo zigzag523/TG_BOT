@@ -369,5 +369,14 @@ export async function loadFinancials(days) {
     container.innerHTML = `${summary}${salesHtml}${profitHtml}
       <p class="muted finance-coverage">Период: ${date(data.start_at)} — ${date(data.end_at)} · ${esc(data.timezone || "UTC")}. Возвраты не вычитаются автоматически.</p>
       <details class="studio-card-details"><summary>Источники и ограничения расчёта</summary><p class="muted">${failedNote}</p><p class="muted">${refundNote} Вывод средств учитывается только как оценка по вашей настройке.</p></details>`;
-  } catch (error) { if (!current()) return; container.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) {
+    if (!current()) return;
+    const retry = !error.status || error.status >= 500
+      ? '<div class="error-actions"><button type="button" class="btn btn-quiet" data-finance-retry>Повторить загрузку сводки</button></div>'
+      : "";
+    container.innerHTML = `<div class="error-panel"><div role="alert">${esc(error.message)}</div>${retry}</div>`;
+    container.querySelector("[data-finance-retry]")?.addEventListener("click", () => {
+      if (current()) loadFinancials(days);
+    });
+  }
 }

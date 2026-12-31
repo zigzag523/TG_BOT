@@ -43,8 +43,21 @@ _PASS_MARKERS = ("elite pass", "royale pass", "battle pass", "monthly pass", "se
                  "subscription", "подписка", "элитный пропуск", "пропуск")
 
 
+# A shared brand or denomination is insufficient evidence across editions.
+_OTHER_EDITION = re.compile(
+    r"\b(?:mobile *legends *adventure|mlbb *adventure|pubg *(?:mobile|m) *(?:lite|india)|"
+    r"bgmi|battlegrounds *mobile *india|pubg *new *state|free *fire *max)\b"
+)
+
+
+def _game_words(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+
+
 def normalize_game(value: Any) -> str | None:
-    text = re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+    text = _game_words(value)
+    if _OTHER_EDITION.search(text):
+        return None
     compact = text.replace(" ", "")
     # Supplier catalogues often shorten the brand to `PUBG`; in this comparison
     # context PUBG unambiguously means PUBG Mobile (desktop PUBG is not supported).
@@ -209,6 +222,14 @@ def _product_identity(game: str, title: Any, context: str = "", *, delivery: str
     return None
 
 
+# Restriction targets need not be in the regional alias table.
+_REGION_RESTRICTION = re.compile(
+    r"\b(?:except(?:ing|ions?)?|excl(?:ude[ds]?|uding|usions?)?|without|not|non|no|only|"
+    r"restricted|blocked|unavailable|unsupported|minus|кроме|без|не|только|исключ\w*|"
+    r"недоступ\w*|огранич\w*|запрещ\w*)\b", re.I,
+)
+
+
 def normalize_region(value: Any) -> str | None:
     """Country, store region and wider server region are not interchangeable."""
     raw = str(value or "").strip().casefold()
@@ -238,6 +259,11 @@ def normalize_region(value: Any) -> str | None:
     )
     for pattern, replacement in phrases:
         text = re.sub(pattern, replacement, text)
+    # Collapse MENA and Southeast Asia first, before testing list separators.
+    if (_REGION_RESTRICTION.search(text)
+            or re.search(r"[/|,;&+−–—]|\s-\s|\b(?:and|or|и|или)\b", text)
+            or re.search(r"\b(?:global|worldwide|eu|asia|cis|sea)-[a-z]{2,}\b", text)):
+        return None
     groups = {
         "GLOBAL": (r"\bglobal\b", r"\bworldwide\b", "глобал", "весь мир"),
         "EUROPE": (r"\beurope\b", r"\beuropean\b", "европ"),
@@ -410,13 +436,21 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
                category_slug: str | None = None, cache_loaded_at: Any = None,
                catalog_id=None, catalog_family=None) -> None:
     game = game_value if isinstance(game_value, str) and game_value in BRANDS else normalize_game(game_value)
-    if game is None:
+    if game is None or (game in MOBILE_GAMES and any(
+            _OTHER_EDITION.search(_game_words(part)) for part in (title, category_text, extra_context))):
         diagnostic["other_game"] += 1
         return
     delivery_context = f"{delivery_context or ''} {category_text or ''}"
     delivery = normalize_delivery(delivery_value, delivery_context)
     identity = None if game in BRANDS else _product_identity(game, title, extra_context, delivery=delivery)
     region = normalize_region(region_text)
+    # A supplier's default GLOBAL must not override an explicit exclusion in a note.
+    context = f"{title} {category_text} {extra_context}"
+    if game in MOBILE_GAMES and re.search(
+            r"\b(?:except|excl(?:ude[ds]?|uding)?|кроме|исключ\w*|"
+            r"(?:non|not|не)[ -]+(?:global|worldwide|глобал\w*)|"
+            r"(?:global|worldwide|глобал\w*)\s*(?:[/|+&]|[-–—]\s+|without\b|без\b))", context, re.I):
+        region = None
     if game in BRANDS:
         if not ((provider == "G2Bulk" and catalog_family == "products")
                 or (provider in ("ReSellCodes", "YuPay", PARTNERS["reloadly"])
@@ -515,7 +549,11 @@ def _group_reasons(offers: list[dict[str, Any]]) -> list[str]:
     if any(row.get("partner") for row in offers):
         if not _same_platform(offers):
             reasons.append("платформа не подтверждена у всех поставщиков")
-        if any(row.get("preview") for row in offers):
+        for row in offers:
+            if row["provider"] == PARTNERS["shop2topup"] and row.get("reason"):
+                reasons.append("SHOP2TOPUP — " + row["reason"])
+        if any(row.get("preview") and (row["provider"] != PARTNERS["shop2topup"] or not row.get("reason"))
+               for row in offers):
             reasons.append("условия или время цены API не подтверждены")
     for field, label in (("region", "регион"), ("delivery", "способ выдачи")):
         values = [offer.get(field) for offer in offers]
@@ -695,6 +733,20 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
     return pairs, single_source_groups, incompatible_pairs
 
 
+def _shop_preview(row):
+    fields = row.get("required_fields")
+    note = row.get("region_note")
+    reasons = ["Сверьте ограничения региона" if note else "Регион не подтверждён"]
+    if fields is None:
+        reasons.append("требования не получены")
+    elif fields:
+        labels = {"server": "сервер", "server_id": "ID сервера", "player_id": "ID игрока", "zone_id": "ID зоны"}
+        required = ", ".join(labels.get(key, key) for key in fields)
+        reasons.append(("нужен " if len(fields) == 1 else "нужны ") + required)
+    return dict(category_id=row.get("category_id"), region_note=note, required_fields=fields,
+                reason=" · ".join(reasons), preview=True)
+
+
 def _partner_offers(candidates, diag, provider, cache, game):
     payload = cache.get("payload", {})
     if payload.get("game") != game:
@@ -753,6 +805,9 @@ def _partner_offers(candidates, diag, provider, cache, game):
                 preview = True
         elif provider == PARTNERS["gamesdrop"] and payload.get("activation_country"):
             preview = True
+        if provider == PARTNERS["shop2topup"]:
+            preview = True
+            offer.update(_shop_preview(row))
         offer.update(partner=True, supplier_type=row.get("supplier_type"), preview=bool(preview),
                      category=row["game"], basis=row.get("basis"),
                      updated_at=observed or "", expires_at=expires or "")
@@ -1303,7 +1358,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                 "activation_country": row.get("activation_country"),
                                 "country_compatibility": row.get("country_compatibility"),
                                 "cache_loaded_at": row.get("cache_loaded_at"), "price": row["price"], "currency": row["currency"], "title": row["title"], "nominal": row["nominal"],
-                                "reason": "Нет подтверждённой пары или не проверены условия цены.",
+                                **(_shop_preview(row) if provider == PARTNERS["shop2topup"] else
+                                   {"reason": "Нет подтверждённой пары или не проверены условия цены."}),
                                 "region": row["region"], "delivery": row["delivery"]}
                                for row in unpaired[:40]]
 

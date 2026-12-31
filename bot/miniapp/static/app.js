@@ -2,18 +2,18 @@
  *
  * Раньше весь код лежал в этом файле; теперь экраны — ES-модули в `js/` (P1-05).
  */
-import { renderAccount } from "./js/screens/account.js?v=203";
-import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=203";
-import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?v=203";
+import { renderAccount } from "./js/screens/account.js?v=236";
+import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=236";
+import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?v=236";
 import { api, applyBootstrap, closeMoreMenu, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, toggleMoreMenu, updateWorkspaceChrome, view } from "./js/core.js?v=202";
-import { renderCrm } from "./js/screens/crm.js?v=203";
+import { renderCrm } from "./js/screens/crm.js?v=236";
 import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=204";
 import { renderHome } from "./js/screens/home.js?v=203";
-import { loadItems, renderItems } from "./js/screens/items.js?v=203";
+import { loadItems, renderItems } from "./js/screens/items.js?v=237";
 import { renderOperations } from "./js/screens/operations.js?v=203";
-import { renderPlugins } from "./js/screens/plugins.js?v=227";
-import { renderTools } from "./js/screens/tools.js?v=203";
-import { renderWallet } from "./js/screens/wallet.js?v=203";
+import { renderPlugins } from "./js/screens/plugins.js?v=235";
+import { renderTools } from "./js/screens/tools.js?v=237";
+import { renderWallet } from "./js/screens/wallet.js?v=236";
 
 import { takeNotificationRef, loadNotificationTarget } from "./js/notification-target.js?v=191";
 import { initStudioSelects, initStudioTheme } from "./js/studio.js?v=203";

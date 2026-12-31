@@ -24,6 +24,7 @@ from core.secret_store import SecretStoreError
 from plugins.contracts import ProviderPlugin
 from modules.platform_vouchers import GIFT_QUERIES, brand_of
 from plugins.registry import registry as provider_registry
+from plugins.procurement_readiness import public_procurement_readiness
 from modules.partner_catalogs import PROVIDERS as PARTNERS, scoped_key
 
 KOSell_BASE_URL = "https://ru.kosell.store/api/v1"
@@ -1350,6 +1351,7 @@ class PluginManager:
                 connected[provider] = row
         return [{"key": spec.key, "title": spec.title, "description": spec.description,
                  "capabilities": list(spec.capabilities), "connected": spec.public_read_only or spec.key in connected,
+                 "procurement_readiness": public_procurement_readiness(spec.key),
                  "status": "public_read_only" if spec.public_read_only else connected.get(spec.key, {}).get("status", "disconnected")}
                 for spec in PLUGIN_SPECS]
 
