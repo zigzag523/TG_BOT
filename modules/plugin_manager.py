@@ -22,6 +22,7 @@ from core.identifiers import is_uuid
 from core.connections import SecretStore
 from core.secret_store import SecretStoreError
 from plugins.contracts import ProviderPlugin
+from plugins.g2bulk_steam import SteamGifts
 from modules.platform_vouchers import GIFT_QUERIES, brand_of
 from plugins.registry import registry as provider_registry
 from plugins.procurement_readiness import public_procurement_readiness
@@ -1340,6 +1341,7 @@ class PluginManager:
         self.notify = notify
         self.yupay_provider: ProviderPlugin = YuPayProviderPlugin(self._yupay)
         self.foxreload_provider: ProviderPlugin = FoxReloadProviderPlugin(self._foxreload)
+        self.steam_gifts: ProviderPlugin = SteamGifts()
         self.g2bulk_provider: ProviderPlugin = G2BulkPublicProviderPlugin()
         self.resellcodes_provider: ProviderPlugin = ReSellCodesProviderPlugin(self._resellcodes)
 
