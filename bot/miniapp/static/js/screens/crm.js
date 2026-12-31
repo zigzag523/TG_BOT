@@ -63,6 +63,45 @@ export function applyBuyerProfileUpdate(buyers, buyerId, updated, card) {
   return true;
 }
 
+export function buyerCohortCard(data) {
+  if (data?.status === "history_too_large") return '<p class="muted">История превышает предел расчёта; неполную выборку не выдаём за результат.</p>';
+  if (data?.status !== "observed" || !data.summary) return '<p class="muted">Расчёт недоступен.</p>';
+  const count = value => Number.isSafeInteger(value) && value >= 0 ? esc(number(value)) : "—";
+  const decimal = value => esc(new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 }).format(value));
+  const metric = row => Number.isFinite(row?.repeat_percent) && row.repeat_percent >= 0 && row.repeat_percent <= 100
+    ? `${decimal(row.repeat_percent)}%` : "—";
+  const row = (label, entry) => `<tr><td>${esc(label)}</td><td>${count(entry.buyers)}</td>${[7,30,60,90].map(days => {
+      const value = entry.windows?.find(w => w.days === days);
+      return `<td>${metric(value)}<br><small class="muted">n=${count(value?.mature_buyers)}</small></td>`;
+    }).join("")}</tr>`;
+  const median = Number.isFinite(data.summary.median_repeat_days) && data.summary.median_repeat_days >= 0
+    ? `${decimal(data.summary.median_repeat_days)} дн.` : "—";
+  return `<p class="muted">Только наблюдаемые подтверждённые сделки с доказанной датой оплаты. Первая дата в выборке не означает первую покупку за всё время. История может быть неполной; проценты относятся только к выборке.</p>
+    <p>Сделок: ${count(data.confirmed_count)} · Без покупателя: ${count(data.missing_buyer_count)} · Без подтверждённой даты оплаты: ${count(data.missing_paid_count)} · Покупателей исключено из-за недатированных сделок: ${count(data.excluded_undated_buyers)}</p>
+    <p>В выборке ${count(data.sample_sales)} покупок, ${count(data.sample_buyers)} покупателей; повторных — ${count(data.summary.observed_repeat_buyers)}. Медиана до второй покупки: ${median}.</p>
+    ${data.cadence ? `<p>Медиана с последней наблюдаемой покупки: ${Number.isFinite(data.cadence.median_recency_days) ? decimal(data.cadence.median_recency_days) + " дн." : "—"} · Покупок на покупателя (медиана): ${Number.isFinite(data.cadence.median_observed_purchases) ? decimal(data.cadence.median_observed_purchases) : "—"}.</p>
+      <p class="muted">${Number.isSafeInteger(data.cadence.review_after_days) ? `Среди ${count(data.cadence.repeat_buyer_sample)} наблюдаемых повторных покупателей у ${count(data.cadence.repeat_buyers_without_observed_purchase)} нет следующей наблюдаемой покупки ≥ ${count(data.cadence.review_after_days)} дн. Порог — 2× типичный интервал повторных покупок, минимум 7 дней. Это ориентир для ручной оценки, не факт оттока.` : "Для оценки паузы повторных покупок пока недостаточно данных."}</p>` : ""}
+    <p class="muted">n — число покупателей, у которых уже прошло соответствующее число дней с первой наблюдаемой оплаты. Для n &lt; ${count(data.min_sample)} процент скрыт.</p>
+    <div class="table-wrap"><table><thead><tr><th>Когорта (UTC)</th><th>Покупатели</th><th>7д</th><th>30д</th><th>60д</th><th>90д</th></tr></thead><tbody>${row("Всего", data.summary)}${(Array.isArray(data.cohorts) ? data.cohorts : []).map(entry => row(entry.month, entry)).join("")}</tbody></table></div>
+    ${data.older_cohorts_omitted ? `<p class="muted">Более ранние когорты: ${count(data.older_cohorts_omitted)}. В строке «Всего» они учтены.</p>` : ""}`;
+}
+
+async function loadBuyerCohorts(connectionId, node, button) {
+  if (!Number.isSafeInteger(connectionId) || connectionId <= 0 || !node) return;
+  const current = beginRead(node);
+  if (button) button.disabled = true;
+  node.textContent = "Считаем по локальной истории…";
+  try {
+    const data = await api(`/api/buyers/cohorts?connection_id=${connectionId}`);
+    if (!current() || state.buyerConnection !== connectionId || data.connection_id !== connectionId) return;
+    node.innerHTML = buyerCohortCard(data);
+  } catch (_error) {
+    if (current() && state.buyerConnection === connectionId) node.textContent = "Не удалось получить расчёт. Проверьте выбранный магазин.";
+  } finally {
+    if (current() && button) button.disabled = false;
+  }
+}
+
 export async function loadBuyerCRM(append = false) {
   const box = document.getElementById("crm-content");
   if (!box) return;
@@ -100,7 +139,10 @@ export async function loadBuyerCRM(append = false) {
         ${state.bootstrap.dashboard.features.includes("autoreply") ? `<div class="action-row"><button class="btn btn-quiet" data-open-buyer-paid-reply>Автоответ после оплаты</button></div><div data-buyer-paid-reply></div>` : ""}
       </article>`;
     }).join("");
-    box.innerHTML = `<section class="panel"><div class="section-title">База покупателей</div><details class="studio-card-details"><summary>Как считаются данные и сегменты</summary><p class="muted">Список собирается из покупателей в сделках текущего аккаунта. VIP, «Обычный» и «Внимание» — ваши группы для сортировки, теги и заметка видны только вам, а «Чёрный список» — личная метка, которая не блокирует покупателя на Playerok. Загружено ${number(state.buyers.length)} из ${number(state.buyersTotal)}; кнопка «Показать ещё 50» добавит следующую страницу. Рекомендация — подсказка по локальной истории.</p><div class="muted">Уникальных покупателей: ${number(state.buyers.length)} из ${number(state.buyersTotal)} · Сделок в истории: ${number(data.coverage?.deals_total)} · С найденным покупателем: ${number(data.coverage?.with_buyer)} · Без ID покупателя: ${number(data.coverage?.without_buyer)} · восстановлено ID за этот запрос: ${number(data.backfilled)}</div></details><div class="toolbar studio-crm-toolbar" style="margin-top:12px"><input id="buyer-search" class="field" type="search" maxlength="100" aria-label="Имя, ник, ID, заметка или метка покупателя" placeholder="${state.buyersTotal > state.buyers.length ? `Поиск по загруженным (${state.buyers.length} из ${state.buyersTotal})` : "Поиск покупателя"}" value="${esc(state.buyerSearch)}"><select id="buyer-segment-filter" class="field select-field"><option value="all">Все сегменты</option><option value="vip">VIP</option><option value="regular">Обычные</option><option value="watch">Внимание</option><option value="blocked">Чёрный список</option></select><select id="buyer-sort" class="field select-field"><option value="spent">Сумма покупок</option><option value="sales">Количество покупок</option><option value="recent">Последняя активность</option><option value="average">Средний чек</option></select></div>${state.buyersTotal > state.buyers.length ? `<div class="muted" style="margin-top:8px">Поиск и фильтры применяются к загруженным ${state.buyers.length} из ${state.buyersTotal} покупателей. Нажмите «Показать ещё 50», чтобы загрузить следующую страницу.</div>` : ""}<div class="muted" id="buyer-filter-count"></div></section><div class="muted" id="buyer-load-warning" role="status" aria-live="polite"></div><div id="buyer-cards">${cards || `<div class="empty-state">Покупатели отображаются по уникальному Playerok ID. Старые сделки без ID учитываются отдельно в покрытии базы. Приватные контакты сюда не попадают.</div>`}</div>${state.buyerHasMore ? `<button id="buyers-more" class="btn btn-quiet">Показать ещё 50 покупателей</button>` : ""}<button id="buyers-refresh" class="btn btn-quiet">↻ Обновить покупателей</button>`;
+    box.innerHTML = `<section class="panel"><div class="section-title">База покупателей</div><details class="studio-card-details"><summary>Как считаются данные и сегменты</summary><p class="muted">Список собирается из покупателей в сделках текущего аккаунта. VIP, «Обычный» и «Внимание» — ваши группы для сортировки, теги и заметка видны только вам, а «Чёрный список» — личная метка, которая не блокирует покупателя на Playerok. Загружено ${number(state.buyers.length)} из ${number(state.buyersTotal)}; кнопка «Показать ещё 50» добавит следующую страницу. Рекомендация — подсказка по локальной истории.</p><div class="muted">Уникальных покупателей: ${number(state.buyers.length)} из ${number(state.buyersTotal)} · Сделок в истории: ${number(data.coverage?.deals_total)} · С найденным покупателем: ${number(data.coverage?.with_buyer)} · Без ID покупателя: ${number(data.coverage?.without_buyer)} · восстановлено ID за этот запрос: ${number(data.backfilled)}</div></details><div class="toolbar studio-crm-toolbar" style="margin-top:12px"><input id="buyer-search" class="field" type="search" maxlength="100" aria-label="Имя, ник, ID, заметка или метка покупателя" placeholder="${state.buyersTotal > state.buyers.length ? `Поиск по загруженным (${state.buyers.length} из ${state.buyersTotal})` : "Поиск покупателя"}" value="${esc(state.buyerSearch)}"><select id="buyer-segment-filter" class="field select-field"><option value="all">Все сегменты</option><option value="vip">VIP</option><option value="regular">Обычные</option><option value="watch">Внимание</option><option value="blocked">Чёрный список</option></select><select id="buyer-sort" class="field select-field"><option value="spent">Сумма покупок</option><option value="sales">Количество покупок</option><option value="recent">Последняя активность</option><option value="average">Средний чек</option></select></div>${state.buyersTotal > state.buyers.length ? `<div class="muted" style="margin-top:8px">Поиск и фильтры применяются к загруженным ${state.buyers.length} из ${state.buyersTotal} покупателей. Нажмите «Показать ещё 50», чтобы загрузить следующую страницу.</div>` : ""}<div class="muted" id="buyer-filter-count"></div></section>${Number.isSafeInteger(data.connection_id) && data.connection_id > 0 ? `<section class="panel"><div class="section-title">Повторные покупки</div><p class="muted">Расчёт по датам оплаты в локальной истории текущего магазина.</p><button id="buyer-cohorts-load" class="btn btn-quiet">Рассчитать когорты</button><div id="buyer-cohorts-result" role="status" aria-live="polite"></div></section>` : ""}<div class="muted" id="buyer-load-warning" role="status" aria-live="polite"></div><div id="buyer-cards">${cards || `<div class="empty-state">Покупатели отображаются по уникальному Playerok ID. Старые сделки без ID учитываются отдельно в покрытии базы. Приватные контакты сюда не попадают.</div>`}</div>${state.buyerHasMore ? `<button id="buyers-more" class="btn btn-quiet">Показать ещё 50 покупателей</button>` : ""}<button id="buyers-refresh" class="btn btn-quiet">↻ Обновить покупателей</button>`;
+    const cohortButton = document.getElementById("buyer-cohorts-load");
+    if (cohortButton) cohortButton.addEventListener("click", () =>
+      loadBuyerCohorts(data.connection_id, document.getElementById("buyer-cohorts-result"), cohortButton));
     const searchInput = document.getElementById("buyer-search");
     const segmentSelect = document.getElementById("buyer-segment-filter");
     const sortSelect = document.getElementById("buyer-sort");

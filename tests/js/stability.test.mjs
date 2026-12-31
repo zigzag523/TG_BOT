@@ -15,7 +15,7 @@ const core=await import("../../bot/miniapp/static/js/core.js?v=145");
 const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=144");
 const items=await import("../../bot/miniapp/static/js/screens/items.js?v=144");
 const wallet=await import("../../bot/miniapp/static/js/screens/wallet.js?v=144");
-const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=144");
+const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=153");
 const response=data=>({ok:true,status:200,json:async()=>data});
 function resolve(path,data) {const i=pending.findIndex(x=>x.path===path);assert.notEqual(i,-1,"Missing "+path);pending.splice(i,1)[0].resolve(response(data));}
 function setup(){pending=[];core.state.bootstrap={dashboard:{features:[],connections:[{id:1,active:true}]}};core.state.selectedItemIds.clear();core.state.items=[];core.state.itemPage=1;core.state.itemStatus="ALL";core.state.itemQuery="";core.state.itemFolders=[];core.state.itemFavoritesOnly=false;core.state.itemFolderFilter="";nodes.clear();}
@@ -1001,4 +1001,33 @@ test("shop team account controls never expose owner switch or credential form", 
   const allow = mod.accountConnectionControls({connections:rows,active_connection_status:"active",can_manage_connections:true});
   assert.match(allow,/data-connection-switch="2"/);
   assert.match(allow,/id="playerok-key"/);
+});
+
+test("cohorts say observed-only, preserve fractional rates and escape labels", () => {
+  const entry = {buyers:6, observed_repeat_buyers:2, median_repeat_days:null,
+    windows:[{days:7,mature_buyers:6,repeat_percent:16.7},{days:30,mature_buyers:1,repeat_percent:null}]};
+  const html = crm.buyerCohortCard({status:"observed", confirmed_count:12,missing_buyer_count:1,missing_paid_count:2,
+    excluded_undated_buyers:1,sample_sales:9,sample_buyers:6,min_sample:5,summary:entry,
+    cohorts:[{month:"<img>",...entry}]});
+  assert.match(html,/История может быть неполной/);
+  assert.match(html,/16,7%/);
+  assert.match(html,/—<br><small class="muted">n=1/);
+  assert.match(html,/&lt;img&gt;/);
+  assert.doesNotMatch(html,/<img>/);
+  assert.match(crm.buyerCohortCard({status:"history_too_large"}),/неполную выборку не выдаём/);
+});
+
+test("cohort query is opt-in, scoped, and stale account response cannot render", async () => {
+  setup();
+  Object.assign(core.state,{buyerSort:"spent",buyerSearch:"",buyerSegmentFilter:"all",buyers:[]});
+  const load=crm.loadBuyerCRM();
+  resolve("/api/buyers?limit=50&offset=0&sort=spent",{connection_id:1,total:0,has_more:false,items:[]});
+  await load;
+  assert.equal(pending.length,0);
+  byId("buyer-cohorts-load").dispatchEvent(new Event("click"));
+  assert.equal(pending[0].path,"/api/buyers/cohorts?connection_id=1");
+  core.state.buyerConnection=2;
+  resolve("/api/buyers/cohorts?connection_id=1",{connection_id:1,status:"history_too_large"});
+  await new Promise(r=>setTimeout(r,0));
+  assert.doesNotMatch(byId("buyer-cohorts-result").innerHTML,/предел расчёта/);
 });
