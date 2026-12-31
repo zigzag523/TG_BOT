@@ -140,6 +140,26 @@ class ProviderComparisonStage102Tests(Base):
         self.assertEqual(parse_denomination("Roblox", "10 USD"), ("10", "usd"))
         self.assertIsNone(parse_denomination("Genshin Impact", "Blessing 30 days"))
 
+    def test_ambiguous_nominal_cannot_create_false_price_match(self):
+        for title in ("2×60 UC", "2x 60 UC", "60 UC x2", "60-100 UC",
+                      "100 UC (50% bonus)", "60 UC (6 bonus)", "60 UC + bonus",
+                      "Level 10 + 60 UC", "30 days 60 UC", "60 UC + 6 UC + 1",
+                      "60 UC first-time top-up", "60 UC + 0", "-60 UC"):
+            with self.subTest(title=title):
+                self.assertIsNone(parse_denomination("PUBG Mobile", title))
+        self.assertEqual(parse_denomination("PUBG Mobile", "60 UC + 6 UC"), ("66", "uc"))
+        self.assertEqual(parse_denomination("PUBG Mobile", "60 UC + 6 bonus"), ("66", "uc"))
+        self.assertEqual(parse_denomination("PUBG Mobile", "1,000 UC"), ("1000", "uc"))
+        self.assertEqual(parse_denomination("PUBG Mobile", "60", "UC"), ("60", "uc"))
+        self._save_re_sell()
+        self._save_fox()
+        cache = self.ctx.scope.get_provider_catalog_cache("foxreload_rest")["payload"]
+        cache["products_by_category"]["fox-pubg-auto"]["data"]["products"][0]["name"] = "60 UC x2"
+        self.ctx.scope.save_provider_catalog_cache("foxreload_rest", cache)
+        result = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")
+        self.assertFalse(result["groups"])
+        self.assertEqual(result["stats"]["FoxReload"]["unparsed_denomination"], 1)
+
     def test_region_and_delivery_are_normalized_but_distinct(self):
         self.assertEqual(normalize_region("Игровая валюта · Европа"), "EUROPE")
         self.assertEqual(normalize_region("Free Fire GLOBAL"), "GLOBAL")
