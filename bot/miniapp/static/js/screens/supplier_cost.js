@@ -1,5 +1,5 @@
 /** Effective rates are entered explicitly. Undated legacy rate values are never used. */
-import { esc } from "../core.js?v=191";
+import { esc } from "../core.js?v=202";
 
 const storageKey = "pa.supplierRates.v1";
 const currencies = ["USD", "USDT", "IDR"];

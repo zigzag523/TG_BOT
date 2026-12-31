@@ -3,7 +3,7 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=202";
-import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=191";
+import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=202";
 import { bindPartners, partnerControls } from "./partner_controls.js?v=202";
 
 export async function loadYuPayCatalog(forceRefresh = false) {

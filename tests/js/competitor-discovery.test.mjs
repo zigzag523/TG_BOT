@@ -13,7 +13,7 @@ globalThis.document={getElementById:el,querySelector:()=>el("search-own"),queryS
   body:new Element("body"),documentElement:new Element("html"),addEventListener(){}};
 globalThis.window={Telegram:{WebApp:{initData:"fixture",ready(){},expand(){}}},localStorage:{getItem(){return null;}},
   setTimeout,clearTimeout};
-const {state}=await import("../../bot/miniapp/static/js/core.js?v=191");
+const {state}=await import("../../bot/miniapp/static/js/core.js?v=202");
 const {renderCompetitors,loadCompetitors}=await import("../../bot/miniapp/static/js/screens/competitors.js?v=191");
 const root=el("view");
 let rows=[], calls=[], failure=false;

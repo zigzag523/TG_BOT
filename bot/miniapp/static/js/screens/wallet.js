@@ -3,7 +3,7 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { bindInteractiveBars, renderInteractiveBars } from "../chart.js?v=191";
-import { api, beginRead, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js?v=191";
+import { api, beginRead, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js?v=202";
 
 import { isLowData } from "../display-prefs.js?v=191";
 import { bindCashPlan, cashPlanCard } from "../cash-plan.js?v=191";

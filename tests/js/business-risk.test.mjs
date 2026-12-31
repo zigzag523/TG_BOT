@@ -37,7 +37,7 @@ globalThis.fetch=(path,opts)=>{
   if(path.startsWith("/api/seller-tools/business-risks?")) return new Promise(resolve=>pending.push({path,resolve}));
   return Promise.resolve({ok:false,status:403,json:async()=>({message:"fixture denied"})});
 };
-const core=await import("../../bot/miniapp/static/js/core.js?v=191");
+const core=await import("../../bot/miniapp/static/js/core.js?v=202");
 const {renderTools}=await import("../../bot/miniapp/static/js/screens/tools.js?v=199");
 const {renderBusinessRisks}=await import("../../bot/miniapp/static/js/business-risk.js?v=191");
 const tick=()=>new Promise(resolve=>setImmediate(resolve));

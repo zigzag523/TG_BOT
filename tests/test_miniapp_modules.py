@@ -139,7 +139,7 @@ globalThis.fetch = async () => ({ ok: true, status: 200, headers: { get: () => n
   text: async () => "{}", json: async () => ({}) });
 
 const base = process.argv[2];
-const core = await import(`${base}/js/core.js?v=191`);
+const core = await import(`${base}/js/core.js?v=202`);
 if (core.state.active !== "home") throw new Error("state.active != home");
 if (core.esc("<x>") !== "&lt;x&gt;") throw new Error("esc сломан");
 const expectedMoney = `${new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 }).format(1234.5)} ₽`;
@@ -189,7 +189,7 @@ const rejections = [];
 process.on("unhandledRejection", (error) => rejections.push(String((error && error.message) || error)));
 
 const base = process.argv[2];
-const core = await import(`${base}/js/core.js?v=191`);
+const core = await import(`${base}/js/core.js?v=202`);
 core.state.bootstrap = {
   dashboard: { features: [], connections: [{ id: 1, label: "A", active: true, status: "active" }],
     active_connection_status: "active", plan: "PRO", stats_visible: true },

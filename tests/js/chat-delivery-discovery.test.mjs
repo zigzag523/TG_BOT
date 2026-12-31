@@ -17,7 +17,7 @@ globalThis.document={getElementById:el,querySelector:sel=>sel===".topbar"?{offse
   querySelectorAll:()=>[],body:new Element("body"),documentElement:new Element("html"),addEventListener(){}};
 globalThis.window={Telegram:{WebApp:{initData:"fixture",ready(){},expand(){}}},localStorage:{getItem(){return null;}},
   matchMedia:()=>({matches:mobile}),setTimeout,clearTimeout};
-const core=await import("../../bot/miniapp/static/js/core.js?v=191");
+const core=await import("../../bot/miniapp/static/js/core.js?v=202");
 const {loadChatInbox,openChat}=await import("../../bot/miniapp/static/js/screens/crm.js?v=196");
 const {syncExpiryField,loadDelivery}=await import("../../bot/miniapp/static/js/screens/delivery.js?v=191");
 const tick=()=>new Promise(resolve=>setImmediate(resolve));

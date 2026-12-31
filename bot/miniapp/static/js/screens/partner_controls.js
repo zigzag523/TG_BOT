@@ -1,5 +1,5 @@
 /** Read-only partner catalog controls; the comparison screen owns data refresh. */
-import { api, esc } from "../core.js?v=191";
+import { api, esc } from "../core.js?v=202";
 
 export function partnerControls(data) {
   const hints = { ogpixelpay: "Read-only ключ", shop2topup: "KEY_ID.KEY_SECRET", gamesdrop: "Shop Token",
