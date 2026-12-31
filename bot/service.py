@@ -1713,7 +1713,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         menu = tuple((title, f"profit_{period}") for title, period in
                      (("За 1 день", "day"), ("За 7 дней", "week"), ("За 30 дней", "month")) if period != kind)
         try:
-            self._apply_costs(ctx)
+            # Reporting is not a costing event: only previously saved cost records count.
             report = build_profit_report(ctx.scope, kind, self.repo.clock())
         except Exception as error:  # noqa: BLE001
             log.error("profit_report: %s", type(error).__name__)
@@ -1722,6 +1722,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
 
     @staticmethod
     def _apply_costs(ctx) -> int:
+        """Apply configured costs only during an explicit user-approved cost edit."""
         s = ctx.scope.get_settings()
         return ctx.scope.apply_item_costs(s.get("cost_by_item") or {}, s.get("cost_default"))
 
@@ -1747,7 +1748,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         done = self._apply_costs(ctx)
         ctx.scope.log("cost_default_set", "ok", f"applied={done}")
         return Reply(f"✅ Общая себестоимость {_fmt_money(float(value))} сохранена.\n"
-                     f"Проставлено в продажах: {done}. Новые продажи посчитаются сами. "
+                     f"Проставлено в продажах: {done}. В новых продажах без записанной себестоимости укажите её отдельно. "
                      "Себестоимость, заданная для товара или сделки, важнее общей.")
 
     def profit_sales(self, telegram_id: int) -> Reply:
@@ -1757,7 +1758,6 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
         try:
-            self._apply_costs(ctx)
             rows = ctx.scope.list_recent_confirmed_sales_for_costing(15)
         except Exception as error:  # noqa: BLE001
             log.error("profit_sales: %s", type(error).__name__)
