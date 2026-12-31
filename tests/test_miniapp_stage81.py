@@ -46,6 +46,25 @@ class TestMiniAppNotificationPreferences(Base):
         self.assertEqual(settings["stats_timezone"], "Asia/Bishkek")
         self.assertNotIn("notify_sales", self.scope(B).get_settings())
 
+    def test_deadline_and_sales_flags_remain_independent_in_saved_preferences(self):
+        # The UI preview explains the existing scheduler's dependency without
+        # normalizing or silently changing either setting.
+        result = asyncio.run(self.service.miniapp_update_notification_settings(A, {
+            "sales": "off", "deadlines": True,
+        }))
+        self.assertEqual(result["active_connection_id"], self.connection_id)
+        self.assertEqual(result["modes"]["sales"], "off")
+        self.assertIs(result["deadlines_enabled"], True)
+        settings = self.scope(A).get_settings()
+        self.assertIs(settings["notify_sales"], False)
+        self.assertIs(settings["notify_deadlines"], True)
+        result = asyncio.run(self.service.miniapp_update_notification_settings(A, {
+            "sales": "silent", "deadlines": True,
+        }))
+        self.assertEqual(result["modes"]["sales"], "silent")
+        self.assertIs(result["deadlines_enabled"], True)
+        self.assertIs(self.scope(A).get_settings()["notify_sales_silent"], True)
+
     def test_invalid_notification_settings_fail_closed(self):
         for payload in (
             {"sales": "LOUD"}, {"radar": "false"}, {"digest_hour": 24},
