@@ -266,3 +266,86 @@ test("data coverage works on WebViews without Object.hasOwn", () => {
     Object.hasOwn = original;
   }
 });
+
+test("dynamic picker rejects changed options and inherited disabled state after opening", () => {
+  const dialog = byId("studio-period-dialog");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; dialog.dispatchEvent(new Event("close")); };
+  for (const change of [
+    (sel, option) => { option.value = "new-id"; },
+    (sel, option) => { option.textContent = "Новая категория"; },
+    (sel, option) => { sel.matches = query => query === ":disabled"; },
+  ]) {
+    const select = new NodeMock(), one = {value:"a",textContent:"Выбранная"}, two = {value:"b",textContent:"Другая"};
+    select.value = "a"; select.options = [one,two];
+    Object.defineProperty(select,"selectedOptions",{get(){return select.options.filter(o=>o.value===select.value);}});
+    let changes=0;
+    select.addEventListener("change",()=>changes++);
+    studio.enhancePeriodSelect(select,"Категория",true);
+    select.after.click();
+    const choice = byId("studio-period-options").children[1];
+    change(select,two);
+    choice.click();
+    assert.equal(select.value,"a");
+    assert.equal(changes,0);
+    assert.equal(dialog.open,false);
+  }
+});
+
+test("long picker explains no matching or available options, without hidden selections", () => {
+  const dialog = byId("studio-period-dialog");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; dialog.dispatchEvent(new Event("close")); };
+  const select = new NodeMock();
+  select.options = Array.from({length:12},(_,i)=>({value:String(i),textContent:"Категория "+i}));
+  select.value="0";
+  Object.defineProperty(select,"selectedOptions",{get(){return select.options.filter(o=>o.value===select.value);}});
+  studio.enhancePeriodSelect(select,"Категория",true);
+  select.after.click();
+  const children = byId("studio-period-options").children;
+  const search = children.find(node=>node.type==="search");
+  const status = children.find(node=>node.getAttribute("role")==="status");
+  assert.ok(status);
+  search.value="Нет такой"; search.dispatchEvent(new Event("input"));
+  const choices=children.filter(node=>node.type==="button");
+  assert.equal(choices.filter(node=>!node.hidden).length,0);
+  assert.match(status.textContent,/Ничего не найдено/);
+  search.value="Категория 11";search.dispatchEvent(new Event("input"));
+  assert.equal(choices.filter(node=>!node.hidden).length,1);
+  assert.equal(status.textContent,"");
+  choices[11].click();
+  assert.equal(select.value,"11");
+  const empty = new NodeMock();
+  empty.options=[{value:"a",textContent:"Недоступная",disabled:true}];
+  empty.value="a";
+  Object.defineProperty(empty,"selectedOptions",{get(){return empty.options;}});
+  studio.enhancePeriodSelect(empty,"Категория",true);
+  empty.after.click();
+  const emptyStatus = byId("studio-period-options").children.find(node=>node.getAttribute("role")==="status");
+  assert.match(emptyStatus.textContent,/Нет доступных вариантов/);
+  dialog.dispatchEvent(new Event("cancel",{cancelable:true}));
+});
+
+
+test("all local Mini App module imports agree on their cache version", async () => {
+  const {readdir, readFile} = await import("node:fs/promises");
+  const {fileURLToPath} = await import("node:url");
+  const {dirname, resolve} = await import("node:path");
+  const root=fileURLToPath(new URL("../../bot/miniapp/static/",import.meta.url));
+  const versions=new Map();
+  async function visit(dir) {
+    for (const entry of await readdir(dir,{withFileTypes:true})) {
+      const path=resolve(dir,entry.name);
+      if (entry.isDirectory()) {await visit(path);continue;}
+      if (!entry.isFile() || !path.endsWith(".js")) continue;
+      const source=await readFile(path,"utf8");
+      for (const match of source.matchAll(/^import\s+[^;]*?from\s+["'](\.[^"']+)["']/gm)) {
+        const [target,query=""]=match[1].split("?");
+        const canonical=resolve(dirname(path),target);
+        if (!versions.has(canonical)) versions.set(canonical,query);
+        else assert.equal(query,versions.get(canonical),`Inconsistent module cache version: ${target} imported by ${path}`);
+      }
+    }
+  }
+  await visit(root);
+});

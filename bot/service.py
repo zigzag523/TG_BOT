@@ -1355,7 +1355,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 or not re.fullmatch(r"[a-f0-9]{32}", confirmation_token)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", request_id)):
             raise ValueError("invalid_promotion_purchase")
-        self.perms.authorize(telegram_id, Feature.EDIT_ITEMS, audit=False)
+        await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.EDIT_ITEMS, audit=False)
         raise ValueError(PROMOTION_NOTICE)
 
     async def miniapp_operations(self, telegram_id: int) -> dict:

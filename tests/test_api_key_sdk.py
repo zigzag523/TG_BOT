@@ -169,6 +169,45 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
             download.assert_not_called()
         self.assertEqual(set(calls), {"viewer", "MyItemsWithMetrics", "Item"})
 
+    async def test_relist_requires_raw_keep_in_sale_and_explicit_zero_default_wire(self):
+        from core.connections import ClientValidationError
+        item = {"id": "i", "name": "Existing", "status": "EXPIRED", "price": 10,
+                "user": {"id": "seller"}}
+        option = {"id": "free", "type": "DEFAULT"}
+        writes = []
+
+        async def send(request, **kwargs):
+            body = json.loads(request.content)
+            op = body["operationName"]
+            if op == "viewer":
+                data = {"viewer": {"id": "seller"}}
+            elif op == "Item":
+                data = {"item": item}
+            elif op == "ItemPriorityStatuses":
+                self.assertEqual(body["variables"], {"itemId": "i", "price": 10.0})
+                data = {"itemPriorityStatuses": [option]}
+            elif op == "PublishItem":
+                writes.append(body["variables"]["input"])
+                data = {"publishItem": {**item, "status": "APPROVED"}}
+            else:
+                self.fail(f"Unexpected SDK operation {op}")
+            return httpx.Response(200, request=request, json={"data": data})
+
+        with patch.object(self.sdk.http.client, "send", send):
+            # SDK-derived defaults are not evidence when the server omits either field.
+            with self.assertRaises(ClientValidationError):
+                await self.client.publish_item("i", "free")
+            item["keepInSale"] = False
+            with self.assertRaises(ClientValidationError):
+                await self.client.publish_item("i", "free")
+            option["price"] = 0
+            with self.assertRaises(ClientValidationError):
+                await self.client.publish_item("i", "free", keep_in_sale=True)
+            self.assertEqual(writes, [])
+            await self.client.publish_item("i", "free")
+        self.assertEqual(writes, [{"itemId": "i", "priorityStatuses": ["free"],
+                                   "transactionProviderId": "LOCAL"}])
+
     async def test_quantity_scoped_history_and_detail(self):
         marker = {"quantity": 2, "step": "ONE", "stepPriceMinor": 100, "totalMinor": 200, "unitName": "pcs"}
         row = {"id": "d", "status": "PAID", "direction": "OUT", "quantity": marker,

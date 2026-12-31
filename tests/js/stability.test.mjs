@@ -909,3 +909,83 @@ test("seller reviews stop continuation and automatic reads after rate limiting",
   assert.match(html,/Повторите позже/);
   assert.doesNotMatch(html,/seller-reviews-more/);
 });
+
+test("buyer search uses actual customer fields, not shared form labels or chat contents", async () => {
+  setup();
+  Object.assign(core.state,{buyerSort:"spent",buyerSearch:"",buyerSegmentFilter:"all",buyers:[]});
+  const alice=new Element(), bob=new Element();
+  alice.dataset.buyerCard="buyer-a";bob.dataset.buyerCard="buyer-b";
+  alice.textContent="VIP Чёрный список Сохранить карточку Секретная-фраза-из-чата";
+  bob.textContent="VIP Чёрный список Сохранить карточку";
+  byId("buyer-cards").querySelectorAll=()=>[alice,bob];
+  const load=crm.loadBuyerCRM();
+  resolve("/api/buyers?limit=50&offset=0&sort=spent",{connection_id:1,total:2,has_more:false,items:[
+    {buyer_id:"buyer-a",buyer_display_name:"Алиса",buyer_username:"alpha",segment:"regular",tags:["постоянный"],note:"доставка"},
+    {buyer_id:"buyer-b",buyer_display_name:"Боб",buyer_username:"beta",segment:"vip",tags:[],note:""}
+  ]});
+  await load;
+  const input=byId("buyer-search");
+  const search=(query,expected)=> {
+    input.value=query;input.dispatchEvent(new Event("input"));
+    assert.deepEqual([alice,bob].map(x=>!x.hidden),expected,query);
+  };
+  search("VIP",[false,true]);
+  search("сохранить карточку",[false,false]);
+  search("Секретная-фраза-из-чата",[false,false]);
+  search("Чёрный список",[false,false]);
+  search("@ALPHA",[true,false]);
+  search("доставка",[true,false]);
+  search("постоянный",[true,false]);
+  search("buyer-b",[false,true]);
+  assert.equal(pending.length,0);
+});
+
+test("buyer page failure preserves prior cards on transient error but clears them on access denial", async () => {
+  for (const status of [503,429,403]) {
+    setup();
+    Object.assign(core.state,{buyerSort:"spent",buyerSearch:"",buyerSegmentFilter:"all",buyers:[]});
+    const first=crm.loadBuyerCRM();
+    resolve("/api/buyers?limit=50&offset=0&sort=spent",{
+      connection_id:1,total:2,has_more:true,items:[{buyer_id:"buyer-a",buyer_display_name:"Алиса",segment:"regular",tags:[]}]});
+    await first;
+    const box=byId("crm-content"); assert.match(box.innerHTML,/Алиса/);
+    byId("buyers-more").disabled=true;
+    const next=crm.loadBuyerCRM(true);
+    pending.shift().resolve({ok:false,status,json:async()=>({message:"Не удалось загрузить"})});
+    await next;
+    if(status===403) {
+      assert.doesNotMatch(box.innerHTML,/Алиса/);
+      assert.deepEqual(core.state.buyers,[]);
+      assert.equal(core.state.buyerHasMore,false);
+    } else {
+      assert.match(box.innerHTML,/Алиса/);
+      assert.equal(byId("buyers-more").disabled,false);
+      assert.match(byId("buyer-load-warning").textContent,/Не удалось загрузить/);
+      if (status === 503) {
+        const retry=crm.loadBuyerCRM(true);
+        resolve("/api/buyers?limit=50&offset=1&sort=spent",{
+          connection_id:1,total:2,has_more:false,items:[{buyer_id:"buyer-b",buyer_display_name:"Боб",segment:"regular",tags:[]}]});
+        await retry;
+        assert.deepEqual(core.state.buyers.map(row=>row.buyer_id),["buyer-a","buyer-b"]);
+        assert.match(box.innerHTML,/Алиса/);
+        assert.match(box.innerHTML,/Боб/);
+      }
+    }
+  }
+});
+
+
+test("promotion estimate never renders purchase control even for a stale ready response", async () => {
+  setup(); core.state.selectedItemIds.add("own-card");
+  byId("bulk-promotion-option").value = "premium";
+  const request=items.createBulkPromotionPreview();
+  resolve("/api/items/promotion/bulk/preview", {ready:true, confirmation_token:"old-token",
+    purchase_available:true, note:"Доступен только расчёт.", options:[{id:"premium",name:"Тариф",
+      total_price:"25",items:[{name:"Карточка",price:"25"}]}]});
+  await request;
+  const html=byId("bulk-promotion-box").innerHTML;
+  assert.match(html,/Тариф/);
+  assert.doesNotMatch(html,/bulk-promotion-confirm|old-token|Купить|Подтвердить покупку/);
+  assert.match(byId("bulk-promotion-details").innerHTML,/25/);
+  assert.equal(pending.length,0);
+});
