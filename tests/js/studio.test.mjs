@@ -307,7 +307,7 @@ test("review pagination deduplicates across pages, filters unpublished reviews a
 });
 
 test("profit breakdown distinguishes actual commission, net credit and withdrawal estimate",async()=>{
-  const {renderProfitBreakdown}=await import("../../bot/miniapp/static/js/screens/analytics.js?v=194");
+  const {renderProfitBreakdown}=await import("../../bot/miniapp/static/js/screens/analytics.js?v=199");
   const html=renderProfitBreakdown({net_count:2,sales_count:3,actual_fee_count:2,
     revenue_for_net:2000,commission:300,revenue_net:1700,cost_for_net:900,net_profit:800,
     estimated_withdraw_fee:170,withdraw_fee_percent:10,profit_after_withdrawal_estimate:630,missing_cost:1});
@@ -456,4 +456,18 @@ test("all local Mini App module imports agree on their cache version", async () 
     }
   }
   await visit(root);
+});
+
+test("new supplier expenses survive returning to the comparison screen", async () => {
+  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=199");
+  byId("provider-usd-rub-rate").value = "80";
+  byId("provider-ogpixelpay-fee").value = "6.5";
+  byId("provider-shop2topup-fixed").value = "12";
+  byId("provider-gamesdrop-fee").value = "3";
+  saveProviderComparePrefs();
+  const prefs = core.readProviderComparePrefs();
+  assert.equal(prefs.fees.ogpixelpay, 6.5);
+  assert.equal(prefs.fixed.shop2topup, 12);
+  assert.equal(prefs.fees.gamesdrop, 3);
+  assert.equal(core.providerComparePrefs.fees.ogpixelpay, 6.5);
 });

@@ -2,7 +2,7 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { PROVIDER_DEFAULT_USD_RUB, api, bindProviderPager, esc, number, providerPage, state } from "../core.js?v=191";
+import { PROVIDER_DEFAULT_USD_RUB, api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=191";
 
 export async function loadYuPayCatalog(forceRefresh = false) {
   const box = document.getElementById("yupay-catalog-box"); if (!box) return;
@@ -347,6 +347,11 @@ export function saveProviderComparePrefs() {
     fees: { resell: read("provider-resellcodes-fee", 0, 1000), fox: read("provider-foxreload-fee", 0, 1000), yupay: read("provider-yupay-fee", 0, 1000), g2bulk: read("provider-g2bulk-fee", 0, 1000) },
     fixed: { resell: read("provider-resellcodes-fixed", 0), fox: read("provider-foxreload-fixed", 0), yupay: read("provider-yupay-fixed", 0), g2bulk: read("provider-g2bulk-fixed", 0) },
     g2bulkCurrency: ["USD", "RUB"].includes(document.getElementById("provider-g2bulk-currency")?.value) ? document.getElementById("provider-g2bulk-currency").value : "" };
+  for (const key of ["ogpixelpay", "shop2topup", "gamesdrop"]) {
+    prefs.fees[key] = read("provider-" + key + "-fee", 0, 1000);
+    prefs.fixed[key] = read("provider-" + key + "-fixed", 0);
+  }
+  Object.assign(providerComparePrefs, prefs);
   try { window.localStorage.setItem("pa.providerComparePrefs", JSON.stringify(prefs)); } catch (_) { /* Storage may be disabled in Telegram WebView. */ }
 }
 
