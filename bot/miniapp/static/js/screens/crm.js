@@ -217,11 +217,48 @@ async function openBuyerPaidReply(box, buyer, connection) {
   }
 }
 
+// Local drafts only: no buyer identifiers, promises or automatic sends.
+const buyerDraftKinds = Object.freeze({
+  clarify: "Уточнить вопрос",
+  status: "Уточнить состояние заказа",
+  instructions: "Помочь с инструкцией",
+  problem: "Разобрать проблему",
+  receipt: "Проверить получение",
+});
+
+function safeDraftItem(value) {
+  if (typeof value !== "string") return "";
+  const name = value.trim();
+  // A marketplace title can itself contain a link, token, credential or phone.
+  // Never put those into a suggested message; keep a neutral generic draft.
+  if (!name || name.length > 100 || !/^[\p{L}\p{N} .,+()«»_–-]+$/u.test(name)
+      || /(?:www\.|\b(?:https?|t\.me)\b|[A-Za-z0-9_-]{24,}|\d[\d .()+-]{8,}\d)/i.test(name)) return "";
+  return name;
+}
+
+export function makeBuyerDraft(kind, order = null) {
+  const label = safeDraftItem(order?.item_name);
+  const subject = label ? ` по товару «${label}»` : " по вашей покупке";
+  switch (kind) {
+    case "clarify": return `Здравствуйте! Подскажите, пожалуйста, какой вопрос${subject} нужно уточнить?`;
+    case "status": return `Здравствуйте! Уточню состояние заказа${subject} и напишу вам здесь.`;
+    case "instructions": return `Здравствуйте! На каком шаге${subject} возник вопрос? Подскажу, что делать дальше.`;
+    case "problem": return `Здравствуйте! Опишите, пожалуйста, что именно не получилось${subject}. Не отправляйте пароли или другие конфиденциальные данные.`;
+    case "receipt":
+      if (!["SENT", "CONFIRMED"].includes(String(order?.status || "").toUpperCase())) return null;
+      return `Здравствуйте! Подскажите, пожалуйста, всё ли получилось${subject}?`;
+    default: return null;
+  }
+}
+
 export async function openBuyerConversation(box, buyer, connection) {
+  const current = beginRead(box);
   box.textContent = "Проверяем переписку…";
   try {
     const data = await api(`/api/buyers/${encodeURIComponent(buyer)}/conversation?connection_id=${connection}`);
-    const history = data.history.map(row =>
+    if (!current()) return;
+    const orders = Array.isArray(data.history) ? data.history.slice(0, 20) : [];
+    const history = orders.map(row =>
       `<div>${esc(date(row.occurred_at))} · ${esc(row.item_name)} · ${esc(row.status)}</div>`).join("");
     const messages = (data.messages || []).map(row =>
       `<p><strong>${row.buyer ? "Покупатель" : "Вы"}</strong> · ${esc(row.text)}</p>`).join("");
@@ -230,7 +267,13 @@ export async function openBuyerConversation(box, buyer, connection) {
       box.innerHTML += `<p class="muted">${data.chat_id ? "Нет подтверждённого разрешения на ответ." : "Личный чат не подтверждён. Проверьте переписку в Playerok."}</p>`;
       return;
     }
-    box.innerHTML += `<textarea class="field" maxlength="2000" placeholder="Ответ покупателю"></textarea>
+    box.innerHTML += `<details class="panel studio-other-actions"><summary class="section-title">Быстрый ответ</summary>
+      <p class="muted">Выберите ситуацию и, если нужно, одну из сделок этого покупателя. Шаблон только заполняет черновик.</p>
+      <label class="muted">Ситуация<select class="field select-field" data-draft-kind>${Object.entries(buyerDraftKinds).map(([key, title]) => `<option value="${key}">${esc(title)}</option>`).join("")}</select></label>
+      <label class="muted">Сделка<select class="field select-field" data-draft-order><option value="">Без указания товара</option>${orders.map((row, index) => `<option value="${index}">${esc(safeDraftItem(row.item_name) || "Товар без названия")} · ${esc(date(row.occurred_at))}</option>`).join("")}</select></label>
+      <button type="button" class="btn btn-quiet" data-insert-draft>Вставить черновик</button><div data-draft-note aria-live="polite" class="muted"></div>
+      </details>
+      <textarea class="field" maxlength="2000" placeholder="Ответ покупателю"></textarea>
       <button class="btn btn-quiet" data-preview>Предпросмотр</button>
       <div data-result aria-live="polite"></div><button class="btn" data-confirm hidden>Подтвердить отправку</button>`;
     const field = box.querySelector("textarea");
@@ -238,11 +281,35 @@ export async function openBuyerConversation(box, buyer, connection) {
     const confirm = box.querySelector("[data-confirm]");
     const result = box.querySelector("[data-result]");
     let text = "", requestId = "";
-    field.addEventListener("input", () => {
+    function invalidatePreview() {
       confirm.hidden = true;
       result.textContent = "";
+    }
+    field.addEventListener("input", invalidatePreview);
+    const chooseDraft = box.querySelector("[data-insert-draft]");
+    chooseDraft?.addEventListener("click", () => {
+      if (!current() || field.disabled) return;
+      const note = box.querySelector("[data-draft-note]");
+      // Do not overwrite a seller's existing text or an uncertain send.
+      if (field.value.trim()) {
+        note.textContent = "Сначала сохраните или очистите текущий черновик.";
+        return;
+      }
+      const kind = box.querySelector("[data-draft-kind]").value;
+      const index = box.querySelector("[data-draft-order]").value;
+      const order = /^\d+$/.test(index) ? orders[Number(index)] || null : null;
+      const draft = makeBuyerDraft(kind, order);
+      if (!draft) {
+        note.textContent = "Выберите сделку с подтверждённой выдачей или другую ситуацию.";
+        return;
+      }
+      field.value = draft;
+      invalidatePreview();
+      note.textContent = "Черновик вставлен. Проверьте текст перед предпросмотром.";
+      field.focus();
     });
     preview.addEventListener("click", () => {
+      if (!current()) return;
       const draft = field.value.trim();
       if (!draft) { result.textContent = "Введите сообщение."; return; }
       if (draft !== text) requestId = makeRequestId();
@@ -251,7 +318,7 @@ export async function openBuyerConversation(box, buyer, connection) {
       confirm.hidden = false;
     });
     confirm.addEventListener("click", async () => {
-      if (confirm.hidden || confirm.disabled || !text || field.value.trim() !== text) return;
+      if (!current() || confirm.hidden || confirm.disabled || !text || field.value.trim() !== text) return;
       confirm.disabled = preview.disabled = field.disabled = true;
       try {
         const reply = await api(`/api/chats/${encodeURIComponent(data.chat_id)}/messages`, {
@@ -271,7 +338,7 @@ export async function openBuyerConversation(box, buyer, connection) {
       }
     });
   } catch {
-    box.textContent = "Не удалось проверить чат. Обновите список покупателей и повторите проверку.";
+    if (current()) box.textContent = "Не удалось проверить чат. Обновите список покупателей и повторите проверку.";
   }
 }
 

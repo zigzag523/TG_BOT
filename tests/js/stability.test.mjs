@@ -263,3 +263,26 @@ test("cached search is read-only, local-only and escapes cached names",async()=>
  assert.deepEqual(core.state.items.map(x=>x.id),["live"]);
  assert.deepEqual([...core.state.selectedItemIds],["live"]);
 });
+
+test("contextual buyer responses use only explicit safe order facts, never credentials", () => {
+  assert.match(crm.makeBuyerDraft("clarify", {item_name: "Steam 500 RUB"}), /Steam 500 RUB/);
+  assert.match(crm.makeBuyerDraft("problem", {item_name: "https://external.example"}), /по вашей покупке/);
+  assert.doesNotMatch(crm.makeBuyerDraft("clarify", {item_name: "0123456789ABCDEFGHijklmnopqr"}), /0123456789/);
+  assert.equal(crm.makeBuyerDraft("receipt", {status: "PAID", item_name: "Steam"}), null);
+  assert.match(crm.makeBuyerDraft("receipt", {status: "SENT", item_name: "Steam"}), /Steam/);
+  assert.equal(crm.makeBuyerDraft("receipt", null), null);
+  assert.equal(crm.makeBuyerDraft("unknown", null), null);
+});
+
+test("late buyer conversation cannot overwrite a new conversation", async () => {
+  setup();
+  const box = new Element();
+  const old = crm.openBuyerConversation(box, "old", 1);
+  const next = crm.openBuyerConversation(box, "new", 1);
+  resolve("/api/buyers/new/conversation?connection_id=1", {history:[{item_name:"new-order", status:"PAID"}], messages:[]});
+  await next;
+  resolve("/api/buyers/old/conversation?connection_id=1", {history:[{item_name:"old-order", status:"PAID"}], messages:[]});
+  await old;
+  assert.match(box.innerHTML, /new-order/);
+  assert.doesNotMatch(box.innerHTML, /old-order/);
+});
