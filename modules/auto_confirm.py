@@ -11,11 +11,27 @@ from typing import Any
 
 from core.deal_safety import requires_manual_delivery
 from core.permissions import Feature, UserContext
-from modules.customer_delivery import resolve_template
+from modules.customer_delivery import CustomerDelivery, resolve_template
 from playerok.ports import PlayerokReadPort
 
 
 class AutoConfirm:
+    def __init__(self, customer_delivery: CustomerDelivery | None = None):
+        self.customer_delivery = customer_delivery
+
+    async def current_delivery(self, ctx: UserContext, client: PlayerokReadPort, deal: dict) -> bool:
+        if (self.customer_delivery is None or requires_manual_delivery(deal)
+                or deal.get("direction") != "OUT"):
+            return False
+        return await self.customer_delivery.sent_for_review(
+            ctx, client, str(deal.get("id") or ""), str(deal.get("item_id") or ""),
+            str(deal.get("chat_id") or "")) is True
+
+    async def current_candidate(self, ctx: UserContext, client: PlayerokReadPort, deal_id: str, item_id: str) -> bool:
+        """Only persisted candidates may recover the chat from the scoped delivery."""
+        return self.customer_delivery is not None and await self.customer_delivery.sent_for_review(
+            ctx, client, deal_id, item_id, None) is True
+
     async def set_enabled(self, ctx: UserContext, enabled: bool) -> None:
         if Feature.AUTO_CONFIRM not in ctx.enabled_features:
             raise PermissionError("Автоподтверждение не включено для подписки.")
@@ -89,22 +105,19 @@ class AutoConfirm:
             return "unknown"
 
         bound = getattr(ctx.scope, "connection_id", None) is not None
-        async def paid_review():
-            # A local sent/verified marker is useful for manual reconciliation,
-            # but not proof of actual delivery or authorization to mutate status.
-            # An unbound scope cannot even attribute that marker to this store.
-            if bound and (await asyncio.to_thread(ctx.scope.has_event, "auto_confirm_delivery_verified", deal_id)
-                          or await asyncio.to_thread(ctx.scope.customer_delivery_status, deal_id) == "sent"):
+        if incoming_status == "PAID":
+            if not await self.current_delivery(ctx, client, deal):
+                # A prior quantity or uncertain-send hold can only require manual review.
+                if bound and await asyncio.to_thread(ctx.scope.customer_delivery_status, deal_id) == "unknown":
+                    return "needs_review"
+                return "delivery_pending"
+            if not check_current:
                 return "needs_review"
-            return "delivery_pending"
-
-        if incoming_status == "PAID" and not check_current:
-            return await paid_review()
 
         # SENT is a seller-side status, not buyer consent. A delivery callback
         # may prompt a readback but is not evidence permitting a write.
         if not bound:
-            return await paid_review() if incoming_status == "PAID" else "needs_review"
+            return "needs_review"
         try:
             fresh = await client.get_deal(deal_id)
         except asyncio.CancelledError:
@@ -113,14 +126,20 @@ class AutoConfirm:
             return "retry"
         if not self._exact_deal(fresh, deal_id, str(deal.get("item_id") or "")):
             return "stale"
+        if requires_manual_delivery(fresh):
+            return "needs_review"
+        if incoming_status == "PAID" and not await self.current_delivery(ctx, client, fresh):
+            return "delivery_pending"
         status = str(fresh.get("status") or "").upper()
         if status == "CONFIRMED":
             return "confirmed"
         if (await asyncio.to_thread(ctx.scope.get_settings)).get("auto_confirm_enabled") is not True:
             return "off"
-        if requires_manual_delivery(fresh) or status == "SENT":
+        if status == "SENT":
             return "needs_review"
-        return await paid_review() if status == "PAID" else "stale"
+        if status == "PAID":
+            return "needs_review" if incoming_status == "PAID" else "delivery_pending"
+        return "stale"
 
     async def recover_pending(self, ctx: UserContext, client: PlayerokReadPort, *, limit: int = 20,
                               should_check=None, on_checked=None) -> list[str]:
@@ -142,9 +161,15 @@ class AutoConfirm:
                 continue
             outcome = "skipped"
             try:
+                paid = row.status == "PAID"
+                if paid and not await self.current_candidate(ctx, client, deal_id, str(row.item_id or "")):
+                    continue
                 fresh = await client.get_deal(deal_id)
                 if not self._exact_deal(fresh, deal_id, str(row.item_id or "")):
                     outcome = "stale"
+                    continue
+                if requires_manual_delivery(fresh) or (paid and not await self.current_delivery(ctx, client, fresh)):
+                    outcome = "needs_review"
                     continue
                 status = str(fresh.get("status") or "").upper()
                 if status == "CONFIRMED":

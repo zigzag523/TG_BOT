@@ -21,6 +21,7 @@ class ListenerScopeTests(ListenerBase):
         self.lm.customer_delivery.handle.return_value = "sent"
         self.lm.auto_confirm = AsyncMock()
         self.lm.auto_confirm.requires_external_verification.return_value = False
+        self.lm.auto_confirm.current_delivery.return_value = True
 
     async def listen(self):
         ready = asyncio.get_running_loop().create_future()
@@ -101,6 +102,63 @@ class ListenerScopeTests(ListenerBase):
         self.lm.auto_replies.handle_paid.assert_awaited_once()
         self.lm.customer_delivery.handle.assert_not_awaited()
         self.lm.auto_confirm.handle_delivered.assert_not_awaited()
+
+    def seed_receipt(self):
+        from modules.auto_confirm import AutoConfirm
+        from modules.customer_delivery import CustomerDelivery
+
+        self.ctx1.scope.update_settings({"auto_confirm_enabled": True})
+        self.client.verified_account_id = lambda: "acc-tokA"
+        self.lm.auto_confirm = AutoConfirm(CustomerDelivery(
+            self.secrets, self.repo, perms=self.perms, manager=self.mgr))
+        self.ctx1.scope.set_customer_delivery_item("*", "fixture")
+        did, _ = self.repo.begin_customer_delivery(self.ctx1.user_id, "paid", "item", "chat",
+                                                   "fixture", "*", self.source)
+        self.repo.finish_customer_delivery(did, self.ctx1.user_id, "sent", connection_id=self.source)
+
+    async def test_current_receipt_allows_only_read_only_review(self):
+        self.seed_receipt()
+        event = dict(deal("paid", "PAID"), chat_id="chat", item_id="item")
+        self.client.get_deal = AsyncMock(return_value=event)
+        self.lm.customer_delivery.handle.return_value = "sent"
+        on_deal, _ = await self.listen()
+        await on_deal(event)
+        self.client.get_deal.assert_awaited_once_with("paid")
+        self.assertFalse(self.ctx1.scope.has_event("auto_confirm_delivery_verified", "paid"))
+        self.assertEqual(self.ctx1.scope.get_deal_by_playerok_id("paid").status, "PAID")
+
+    async def test_rekey_during_final_read_cannot_ingest_confirmation(self):
+        self.seed_receipt()
+        self.ctx1.scope.record_deal("paid", "PAID", "fixture", 100, item_id="item")
+
+        async def rotate(_):
+            connection = self.ctx1.scope.get_connection(self.source)
+            self.assertTrue(self.ctx1.scope.replace_connection_credentials_ref(
+                self.source, connection.credentials_ref, "replacement", verified_id=connection.playerok_account_id))
+            return dict(deal("paid", "CONFIRMED"), chat_id="chat", item_id="item")
+
+        self.client.get_deal = AsyncMock(side_effect=rotate)
+        self.assertFalse(await self.lm._sync_review(self.ctx1, self.client, "paid", "item", paid=True))
+        self.client.get_deal.assert_awaited_once()
+        self.assertEqual(self.ctx1.scope.get_deal_by_playerok_id("paid").status, "PAID")
+
+    async def test_rekey_after_callback_does_not_promote_old_success(self):
+        self.seed_receipt()
+        self.client.get_deal = AsyncMock()
+        on_deal, _ = await self.listen()
+
+        async def rotate(*args):
+            connection = self.ctx1.scope.get_connection(self.source)
+            self.assertTrue(self.ctx1.scope.replace_connection_credentials_ref(
+                self.source, connection.credentials_ref, "replacement", verified_id=connection.playerok_account_id))
+            return "sent"
+
+        self.lm.customer_delivery.handle.side_effect = rotate
+        await on_deal(dict(deal("paid", "PAID"), chat_id="chat", item_id="item"))
+        self.lm.customer_delivery.handle.assert_awaited_once()
+        self.assertEqual(self.ctx1.scope.get_connection(self.source).credentials_ref, "replacement")
+        self.assertFalse(self.ctx1.scope.has_event("auto_confirm_delivery_verified", "paid"))
+        self.client.get_deal.assert_not_awaited()
 
     async def test_replaced_client_cannot_dispatch_late_message(self):
         _, on_message = await self.listen()

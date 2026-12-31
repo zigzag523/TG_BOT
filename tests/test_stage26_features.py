@@ -265,7 +265,7 @@ class TestStage26Features(Base):
             self.assertEqual(result, "delivery_pending")
             self.assertTrue(ctx.scope.claim_event("auto_confirm_delivery_verified", "paid-delivered"))
             self.assertEqual(await service.handle_delivered(ctx, self.client, self.client.deals["paid-delivered"]),
-                             "needs_review")
+                             "delivery_pending")
             self.assertEqual(self.client.deals["paid-delivered"]["status"], "PAID")
             self.assertEqual(self.client.confirmed, [])
         asyncio.run(scenario())
@@ -293,7 +293,7 @@ class TestStage26Features(Base):
             await asyncio.to_thread(ingest_deal, ctx.scope, self.client.deals["recover-me"])
             self.assertEqual(await service.recover_pending(ctx, self.client), [])
 
-            # Для внешнего KOSell fulfillment доказательство `sent` также переживает рестарт.
+            # Маркер провайдера сохраняется для истории и не подтверждает выдачу конкретным магазином.
             self.client.deals["recover-plugin"] = {
                 "id": "recover-plugin", "direction": "OUT", "status": "PAID", "item_id": "item-1"
             }
