@@ -468,7 +468,8 @@ class ScopeDealsMixin:
         with self._db.tx(write=False) as c:
             return [dict(row) for row in c.execute(
                 "SELECT substr(success_at,1,10) AS day,COUNT(*) AS sales_count,"
-                "COALESCE(SUM(price),0) AS revenue,COUNT(price) AS priced_count "
+                "COALESCE(SUM(price),0) AS revenue,COUNT(price) AS priced_count,"
+                "COUNT(CASE WHEN amount_basis='gross' AND price IS NOT NULL THEN 1 END) AS gross_count "
                 "FROM deals WHERE user_id=? AND (? IS NULL OR connection_id=?) "
                 "AND success_at>=? AND success_at<? GROUP BY substr(success_at,1,10) ORDER BY day",
                 (self.user_id, *self._cxp, start, end),

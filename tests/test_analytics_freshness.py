@@ -170,6 +170,12 @@ class WalletCacheFreshnessTests(BaseAnalytics):
 
 
 class SellerIntelligenceFreshnessTests(BaseAnalytics):
+    def setUp(self):
+        super().setUp()
+        self.connection_id = self.connect_test_account(A)
+        self.scope_ = self.scope(A)
+        self.svc.perms = self.perms
+
     async def test_metrics_age_is_reported_not_hidden(self):
         self.repo.clock = lambda: self.now - timedelta(hours=3)
         self.scope_.save_item_metric_snapshots([{
@@ -177,7 +183,7 @@ class SellerIntelligenceFreshnessTests(BaseAnalytics):
             "views_counter": 100, "deals_counter": 2,
         }])
         self.repo.clock = lambda: self.now
-        result = await self.svc.miniapp_seller_intelligence(A)
+        result = await self.svc.miniapp_seller_intelligence(A, self.connection_id)
         analytics = result["analytics"]
         self.assertEqual(analytics["metrics_age_seconds"], 3 * 3600)
         self.assertFalse(analytics["metrics_stale"])
@@ -190,7 +196,7 @@ class SellerIntelligenceFreshnessTests(BaseAnalytics):
             "views_counter": 100, "deals_counter": 2,
         }])
         self.repo.clock = lambda: self.now
-        result = await self.svc.miniapp_seller_intelligence(A)
+        result = await self.svc.miniapp_seller_intelligence(A, self.connection_id)
         self.assertTrue(result["analytics"]["metrics_stale"])
 
     async def test_summary_uses_latest_snapshot_not_the_sum_of_history(self):
@@ -200,8 +206,39 @@ class SellerIntelligenceFreshnessTests(BaseAnalytics):
                 "views_counter": views, "deals_counter": 1,
             }])
             self.repo.clock = lambda: self.now + timedelta(minutes=1)
-        result = await self.svc.miniapp_seller_intelligence(A)
+        result = await self.svc.miniapp_seller_intelligence(A, self.connection_id)
         self.assertEqual(result["analytics"]["views_total"], 20, "история снимков не суммируется")
+
+    async def test_scenario_excludes_current_utc_day_and_pins_store(self):
+        for n in range(3):
+            self.scope_.record_deal(f"closed-{n}", "CONFIRMED", "Item", 100, success_at="2026-11-30T09:00:00Z", amount_basis="gross")
+        self.scope_.record_deal("today", "CONFIRMED", "Item", 500, success_at="2026-12-01T09:00:00Z", amount_basis="gross")
+        async def forbidden(*_args):
+            raise AssertionError("local-only scenario must not open Playerok client")
+        self.svc._api = forbidden
+        data = await self.svc.miniapp_seller_intelligence(A, self.connection_id)
+        self.assertEqual(data["connection_id"], self.connection_id)
+        self.assertEqual(data["forecast"]["history_end"], "2026-11-30")
+        self.assertEqual(data["forecast"]["sales_in_history"], 3)
+        from core.permissions import AccessDenied
+        with self.assertRaises(AccessDenied):
+            await self.svc.miniapp_seller_intelligence(A, self.connection_id + 1000)
+        self.scope_.update_settings({"stats_visible": False})
+        with self.assertRaises(AccessDenied):
+            await self.svc.miniapp_seller_intelligence(A, self.connection_id)
+
+    async def test_forecast_rechecks_account_after_read(self):
+        from unittest.mock import patch
+        from core.permissions import AccessDenied
+        klass = type(self.scope_)
+        original = klass.sales_daily_series
+        def replace_account(scope, start, end):
+            rows = original(scope, start, end)
+            self.scope_.set_connection_status(self.connection_id, "active", "different-account")
+            return rows
+        with patch.object(klass, "sales_daily_series", replace_account):
+            with self.assertRaises(AccessDenied):
+                await self.svc.miniapp_seller_intelligence(A, self.connection_id)
 
 
 if __name__ == "__main__":
