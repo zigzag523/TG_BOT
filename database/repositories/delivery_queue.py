@@ -85,29 +85,39 @@ class RepositoryDeliveryMixin:
             return dict(updated) if updated else None
 
     def finish_customer_delivery(self, delivery_id: int, user_id: int, status: str, error: str = "",
-                                 next_attempt_at: str | None = None, connection_id: int | None = None) -> None:
+                                 next_attempt_at: str | None = None, connection_id: int | None = None, *,
+                                 expected_attempt: int | None = None, retry_attempt_id: int | None = None) -> bool:
+        """Commit queue, reserved stock and retry outcome together for the claimed attempt."""
         if status not in ("sent", "failed", "unknown", "abandoned"):
             raise ValueError("Недопустимый статус выдачи.")
         now = self.now_iso()
         with self.db.tx() as c:
-            delivery = c.execute(
-                "SELECT playerok_deal_id FROM customer_deliveries WHERE id=? AND user_id=? "
-                "AND (? IS NULL OR connection_id=?)",
-                (delivery_id, user_id, connection_id, connection_id),
-            ).fetchone()
-            c.execute(
+            # A delayed worker must never replace a recovery decision or a newer claim.
+            updated = c.execute(
                 "UPDATE customer_deliveries SET status=?,error=?,next_attempt_at=?,sent_at=?,updated_at=? "
-                "WHERE id=? AND user_id=? AND (? IS NULL OR connection_id=?)",
+                "WHERE id=? AND user_id=? AND connection_id IS ? "
+                "AND status IN ('pending','sending','failed') "
+                "AND (? IS NULL OR (status='sending' AND attempts=?))",
                 (status, redact(error), next_attempt_at, now if status == "sent" else None,
-                 now, delivery_id, user_id, connection_id, connection_id),
-            )
-            if delivery is not None and status in {"sent", "unknown", "abandoned"}:
-                pool_status = "sent" if status == "sent" else status
+                 now, delivery_id, user_id, connection_id, expected_attempt, expected_attempt),
+            ).rowcount == 1
+            if updated and status in {"sent", "unknown", "abandoned"}:
                 c.execute(
                     "UPDATE customer_delivery_stock_items SET status=?,updated_at=? WHERE user_id=? "
-                    "AND deal_id=? AND (? IS NULL OR connection_id=?) AND status IN ('reserved','unknown')",
-                    (pool_status, now, user_id, str(delivery["playerok_deal_id"]), connection_id, connection_id),
+                    "AND connection_id IS ? AND status='reserved' AND deal_id=("
+                    "SELECT playerok_deal_id FROM customer_deliveries WHERE id=? AND user_id=? AND connection_id IS ?)",
+                    (status, now, user_id, connection_id, delivery_id, user_id, connection_id),
                 )
+            if retry_attempt_id is not None:
+                succeeded = updated and status == "sent"
+                c.execute(
+                    "UPDATE operation_attempts SET status=?,error_code=?,finished_at=? "
+                    "WHERE id=? AND user_id=? AND connection_key=? AND operation_type='customer_delivery' "
+                    "AND operation_key=? AND status='started'",
+                    ("succeeded" if succeeded else "unknown", "" if succeeded else "delivery_unknown", now,
+                     retry_attempt_id, user_id, connection_id or 0, str(delivery_id)),
+                )
+            return updated
 
     def get_customer_delivery(self, user_id: int, deal_id: str,
                               connection_id: int | None = None) -> dict | None:
