@@ -223,7 +223,14 @@ def _provider_game_name_matches(game: str, value: Any) -> bool:
         if {"pc", "steam", "desktop", "new", "state"} & tokens:
             return False
         return "pubg" in tokens or compact in {"pubgm", "pubgmobile"}
-    return game.casefold() in value.casefold()
+    aliases = {
+        "Mobile Legends": ("mobile legends", "mlbb", "мобильные легенды"),
+        "Free Fire": ("free fire", "фри фаер", "фри файер"),
+        "Roblox": ("roblox", "robux", "роблокс", "робукс", "робуксы"),
+        "Genshin Impact": ("genshin impact", "геншин импакт", "genshin"),
+    }
+    words = " " + re.sub(r"[^\w]+", " ", value.casefold()).replace("_", " ").strip() + " "
+    return any(" " + alias + " " in words for alias in aliases.get(game, (game.casefold(),)))
 
 
 FOXRELOAD_BASE_URL = "https://public-api.foxreload.com"
@@ -384,11 +391,30 @@ class FoxReloadClient:
         ):
             # A provider may expose the canonical root as "PUBG" without "Mobile".
             roots = await self._categories_by_name("PUBG")
-        # Some FoxReload accounts return no category rows for a game-name filter.
-        # Fall back to the documented root tree, then expand only matching game roots.
+        def matching_nodes(nodes: list[dict[str, Any]], remaining: int = 3) -> list[dict[str, Any]]:
+            matches = []
+            for node in nodes:
+                name = node.get("name") or node.get("slug")
+                context = " ".join(str(v) for v in (name, node.get("slug"),
+                    *(node.get("tags") if isinstance(node.get("tags"), list) else [])) if v)
+                if (node.get("id") or node.get("slug")) and name and _provider_game_name_matches(game, context):
+                    matches.append(node)
+                    continue  # The selected game root owns its nested categories.
+                children = node.get("children", node.get("items", []))
+                if remaining and isinstance(children, list):
+                    matches.extend(matching_nodes([child for child in children if isinstance(child, dict)], remaining - 1))
+            return matches
+
+        roots = matching_nodes(roots)
+        # Stored name filtering can return an unrelated folder or no rows; the
+        # documented tree supports depth 1..3. Look inside generic folders rather
+        # than assuming every game is a root. Never treat a generic folder as a game.
         if not roots:
             tree = await self._get("/api/categories/tree", params={"depth": 1})
-            roots = self._category_rows(tree)
+            roots = matching_nodes(self._category_rows(tree))
+        if not roots:
+            tree = await self._get("/api/categories/tree", params={"depth": 3})
+            roots = matching_nodes(self._category_rows(tree))
         rows: list[dict[str, Any]] = []
         seen: set[str] = set()
 
@@ -1492,7 +1518,7 @@ class PluginManager:
             raise ValueError("Выбранная игра не поддерживается FoxReload.")
         categories_map = payload.get("categories_by_game") if isinstance(payload.get("categories_by_game"), dict) else {}
         entry = categories_map.get(game) if isinstance(categories_map.get(game), dict) else None
-        if (entry and entry.get("tree_schema_version") == 2 and not force_refresh
+        if (entry and entry.get("tree_schema_version") == 3 and not force_refresh
                 and _catalog_entry_fresh(entry, minutes=10)):
             return {"game": game, "categories": entry.get("categories", []),
                     "sync": self._foxreload_sync_meta(cached), "cached": True}
@@ -1505,7 +1531,7 @@ class PluginManager:
                 return {"game": game, "categories": entry.get("categories", []), "stale": True,
                         "sync": self._foxreload_sync_meta(failed)}
             raise
-        categories_map[game] = {"categories": categories, "tree_schema_version": 2,
+        categories_map[game] = {"categories": categories, "tree_schema_version": 3,
                                 "loaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         payload["categories_by_game"] = categories_map
         payload.setdefault("products_by_category", {})
