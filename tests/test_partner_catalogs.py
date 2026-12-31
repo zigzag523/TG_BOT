@@ -37,14 +37,23 @@ class PartnerCatalogTests(Base):
     def exercise(self, provider, name, responses):
         calls = []
         nonces = set()
-        secret = "fixture-secret"
-        if provider == "steamru":
-            self.service.plugin_manager.secrets.get.return_value = json.dumps([self.token, secret])
+        secret = "https://store.example.org" if provider == "topix" else "fixture-secret"
+        paired = provider in ("steamru", "topix", "digiflazz", "reloadly")
+        store = self.service.plugin_manager.secrets
+
 
         def respond(request):
             calls.append((request.method, str(request.url), json.loads(request.content or b"{}")))
             auth = self.token if provider == "gamesdrop" else "Bearer " + self.token
-            if provider == "steamru":
+            if provider == "topix":
+                self.assertNotIn("authorization", request.headers)
+                self.assertEqual(request.headers["origin"], secret)
+            elif provider == "digiflazz" or request.url.host == "auth.reloadly.com":
+                self.assertNotIn("authorization", request.headers)
+            elif provider == "reloadly":
+                self.assertEqual(request.headers["authorization"], "Bearer mock-access")
+                self.assertEqual(request.headers["accept"], "application/com.reloadly.giftcards-v1+json")
+            elif provider == "steamru":
                 self.assertNotIn("authorization", request.headers)
                 self.assertEqual(request.headers["x-reseller-key"], self.token)
                 nonce = request.headers["x-reseller-nonce"]
@@ -62,7 +71,7 @@ class PartnerCatalogTests(Base):
             body = dict(provider=provider, game=self.game, action=action, shop="0")
             if action == "connect":
                 body["token"] = self.token
-                if provider == "steamru":
+                if paired:
                     body["api_secret"] = secret
             return asyncio.run(self.service.miniapp_comparison_catalog(OWNER, body))
 
@@ -70,13 +79,17 @@ class PartnerCatalogTests(Base):
         with patch("modules.partner_catalogs.httpx.AsyncClient",
                    side_effect=lambda **kw: client(transport=httpx.MockTransport(respond), **kw)):
             act("connect")
+            store.get.return_value = store.put.call_args.args[1]
             self.assertFalse(calls)
-            self.assertEqual(act("refresh"), {"count": 2 if provider == "gtd" else 1})
+            self.assertEqual(act("refresh"), {"count": 2 if provider in ("gtd", "topix") else 1})
             result = self.service.miniapp_plugin_provider_comparison(OWNER, self.game)
             self.assertNotIn(self.token, json.dumps(result))
             self.assertNotIn(secret, json.dumps(result))
             self.assertNotIn("a" * 32, json.dumps(result))
             self.assertTrue(result["stats"][name]["connected"])
+            if provider == "topix":
+                raw, = result["unmatched"][name]
+                self.assertEqual((raw["title"], raw["price"], raw["currency"]), ("60", "0.5", "USD"))
             if provider == "gtd":
                 variant, = result["unmatched"][name]
                 self.assertEqual((variant["basis"], variant["price"], variant["currency"]),
@@ -88,12 +101,17 @@ class PartnerCatalogTests(Base):
                     self.assertFalse(expired["groups"][0]["confirmed"])
             ctx = self.service._plugin_ctx(OWNER).for_connection(45)
             self.assertFalse(compare_cached_provider_catalogs(ctx, self.game)["stats"][name]["loaded"])
-            with self.assertRaisesRegex(ValueError, "минуту"):
+            with self.assertRaisesRegex(ValueError, "минут"):
                 act("refresh")
             act("disconnect")
             with self.assertRaisesRegex(ValueError, "подключите"):
                 act("refresh")
             self.assertFalse(self.service.miniapp_plugin_provider_comparison(OWNER, self.game)["groups"])
+        if provider == "reloadly":
+            self.assertFalse(result["groups"])
+            self.assertNotIn("mock-access", json.dumps(result))
+            card, = result["unmatched"][name]
+            return calls, None, card
         group, = result["groups"]
         return calls, group, next(row for row in group["offers"] if row["provider"] == name)
 
@@ -190,3 +208,50 @@ class PartnerCatalogTests(Base):
         self.assertEqual((offer["source_id"], offer["price"], offer["delivery"]), ("pubg:4", "0.95", "direct_topup"))
         self.assertIsNone(offer["region"])
         self.assertFalse(group["confirmed"])
+
+    def test_topix_keeps_numeric_denomination_separate(self):
+        calls, group, offer = self.exercise("topix", "Topix", [
+            {"code": "200", "info": {"pubgm": "PUBG Mobile|image", "other": "PUBG Mobile KR|image"}},
+            {"60": 0.5, "60 UC": 0.92},
+        ])
+        base = "https://api.topix.one/"
+        self.assertEqual(calls, [
+            ("POST", base + "topix_games_data", {"api_key": self.token}),
+            ("POST", base + "topix_api_denominations", {"api_key": self.token, "currency": "USD", "game": "pubgm"}),
+        ])
+        self.assertEqual((offer["price"], offer["source_id"], offer["delivery"]), ("0.92", "pubgm:60 UC", None))
+        self.assertFalse(group["confirmed"])
+
+    def test_digiflazz_prepaid_signature_and_disabled_seller(self):
+        calls, group, offer = self.exercise("digiflazz", "Digiflazz", [
+            {"data": [{"brand": "Other"}, {"brand": self.game, "product_name": "PUBG Mobile 60 UC",
+                       "type": "Umum", "buyer_sku_code": "PUBG60", "price": 14500,
+                       "buyer_product_status": True, "seller_product_status": False, "unlimited_stock": True}]}
+        ])
+        self.assertEqual(calls, [("POST", "https://api.digiflazz.com/v1/price-list", {
+            "cmd": "prepaid", "brand": self.game, "username": self.token,
+            "sign": hashlib.md5(b"fixture-tokenfixture-secretpricelist").hexdigest(),
+        })])
+        self.assertEqual((offer["currency"], offer["price"], offer["supplier_type"]), ("IDR", "14500", "Umum"))
+        self.assertTrue(offer["stock_known"])
+        self.assertFalse(offer["available"])
+        self.assertFalse(group["confirmed"])
+
+    def test_reloadly_maps_exact_face_to_sender_amount(self):
+        self.game = "Roblox"
+        calls, _, card = self.exercise("reloadly", "Reloadly", [
+            {"access_token": "mock-access"},
+            [{"denominationType": "RANGE"}, {"productId": 42, "productName": "Roblox UK", "global": False,
+              "country": {"isoName": "GB"}, "denominationType": "FIXED", "status": "ACTIVE",
+              "recipientCurrencyCode": "GBP", "senderCurrencyCode": "NGN", "senderFee": 100,
+              "discountPercentage": 10, "fixedRecipientDenominations": [10, 20],
+              "fixedRecipientToSenderDenominationsMap": [{"25.00": 999}, {"10.00": 17500}]}],
+        ])
+        self.assertEqual(calls, [
+            ("POST", "https://auth.reloadly.com/oauth/token", {"client_id": self.token,
+             "client_secret": "fixture-secret", "audience": "https://giftcards.reloadly.com",
+             "grant_type": "client_credentials"}),
+            ("GET", "https://giftcards.reloadly.com/products?productName=Roblox&includeRange=false&includeFixed=true&size=10&page=1", {}),
+        ])
+        self.assertEqual((card["title"], card["region"], card["delivery"]), ("10 GBP", "GB", "gift_card_code"))
+        self.assertEqual((card["price"], card["currency"]), ("17500", "NGN"))

@@ -378,17 +378,20 @@ export async function loadSupplierComparison(silent = false) {
 
 function partnerControls(data) {
   const hints = { ogpixelpay: "Read-only ключ", shop2topup: "KEY_ID.KEY_SECRET", gamesdrop: "Shop Token",
-    bulkepin: "API Key", gtd: "GTD API Key", steamru: "X-Reseller-Key" };
+    bulkepin: "API Key", gtd: "GTD API Key", steamru: "X-Reseller-Key",
+    topix: "API Key", digiflazz: "Username", reloadly: "Client ID" };
+  const second = { steamru: "API Secret", topix: "Origin · https://example.org",
+    digiflazz: "API Key", reloadly: "Client Secret" };
   const rows = Object.entries(data.partners || {}).map(([key, name]) => {
     const connected = data.stats[name]?.connected;
     const controls = connected
       ? '<button class="btn" data-action="refresh">Обновить цены</button><button class="btn btn-quiet" data-action="disconnect">Отключить</button>'
-      : `<input class="field" type="password" autocomplete="off" maxlength="512" placeholder="${esc(hints[key])}">${key === "steamru"
-          ? '<input class="field" data-secret type="password" autocomplete="off" maxlength="512" placeholder="API Secret">' : ""}<button class="btn" data-action="connect">Сохранить ключ</button>`;
+      : `<input class="field" type="password" autocomplete="off" maxlength="512" placeholder="${esc(hints[key])}">${second[key]
+          ? `<input class="field" data-secret type="${key === "topix" ? "url" : "password"}" autocomplete="off" maxlength="512" placeholder="${esc(second[key])}">` : ""}<button class="btn" data-action="connect">Сохранить ключ</button>`;
     return `<div class="toolbar" data-partner="${esc(key)}"><strong>${esc(name)}</strong>${controls}<span role="status"></span></div>`;
   });
   return `<details class="comparison-diagnostics"><summary>Каталоги партнёров · только чтение</summary>
-    <p class="muted">Ключ сохраняется для текущего магазина без проверки. Обновление вручную раз в минуту заменяет снимок выбранной игрой. Кроме OGPixelPay, каждый каталог показывает до 10 позиций. GTD отображается в USDT без пересчёта в рубли.</p>
+    <p class="muted">Ключ сохраняется для текущего магазина без проверки. Ручное обновление заменяет снимок выбранной игрой. Интервал для Digiflazz — 15 минут, для остальных — минута. Для Topix нужны зарегистрированный Origin и разрешённый IP сервера. Кроме OGPixelPay, каждый каталог показывает до 10 позиций. GTD, Digiflazz и Reloadly показаны в исходной валюте.</p>
     ${rows.join("")}</details>`;
 }
 
@@ -454,12 +457,15 @@ export function renderSupplierComparison() {
   const apiPrice = offer => `${Number(offer.price).toLocaleString("ru-RU", { maximumFractionDigits: 4 })} ${offer.currency}`;
   const priceBasis = offer => {
     const label = { offers: "Цена предложения", fixed: "Цена фиксированного пакета",
+      topix: "Прайс Topix · обновляется трижды в сутки",
+      digiflazz: "Прайс Digiflazz · задержка до 15 минут",
+      reloadly: "Сумма плательщика по каталогу · без расчёта скидки и сборов",
       variant: "Справочная цена варианта", quote: "Котировка" }[offer.basis];
     if (!label) return "";
     const date = offer.basis === "quote"
       ? (Date.parse(offer.expires_at) > Date.now() ? `до ${offer.expires_at}` : "срок истёк")
       : `на ${offer.cache_loaded_at}`;
-    return `${label} · ${date} · вне рейтинга`;
+    return `${label}${offer.supplier_type ? " · " + offer.supplier_type : ""} · ${date} · вне рейтинга`;
   };
   const deliveryLabel = value => ({ direct_topup: "Прямое пополнение", login_topup: "Пополнение по логину",
     redeem_code: "Код активации", gift_card_code: "Подарочная карта", esim: "eSIM-код",
@@ -485,7 +491,7 @@ export function renderSupplierComparison() {
     for (const offer of (group.offers || [])) {
       const rawPrice = Number(offer.price);
       if (!Number.isFinite(rawPrice) || rawPrice <= 0) continue;
-      if (offer.currency === "USDT") {
+      if (offer.currency === "USDT" || ["reloadly", "digiflazz", "topix"].includes(offer.basis)) {
         const quoteExpiry = Date.parse(offer.expires_at);
         if (quoteExpiry > now) nextExpiry = Math.min(nextExpiry, quoteExpiry);
         offers.push({ ...offer, preview: true });
@@ -595,9 +601,9 @@ export function renderSupplierComparison() {
 
   const pairCard = (pair) => {
     const offerCards = pair.offers.map(offer => {
-      if (offer.currency === "USDT") {
+      if (offer.currency === "USDT" || ["reloadly", "digiflazz", "topix"].includes(offer.basis)) {
         return `<div class="compare-offer"><strong>${esc(offer.provider)}</strong>
-          <div class="compare-offer-title">${esc(offer.title)}</div>
+          <div class="compare-offer-title">${esc(offer.category)} · ${esc(offer.title)}</div>
           <div class="compare-offer-price">${esc(apiPrice(offer))}</div>
           <div class="compare-offer-sub">${esc(priceBasis(offer))}</div>
           <div class="compare-offer-meta">${esc(regionLabel(offer.region))} · ${esc(deliveryLabel(offer.delivery))} · ${esc(stockLabel(offer))}</div>
@@ -640,7 +646,7 @@ export function renderSupplierComparison() {
   const summary = `<div class="kpi-grid comparison-kpis"><div class="metric"><span>Групп одинакового SKU</span><strong>${number(allPairs.length)}</strong></div><div class="metric"><span>Условия подтверждены</span><strong>${number(confirmedPairs.length)}</strong></div><div class="metric"><span>Нужна проверка региона/выдачи</span><strong>${number(metadataIncompletePairs.length)}</strong></div><div class="metric"><span>Сравнимая корзина</span><strong>${rankedPairs.length ? rub(estimatedBasket) : "—"}</strong></div></div>`;
   const diagnostics = `<details class="comparison-diagnostics"><summary>Диагностика поставщиков</summary><div class="comparison-diagnostics-grid">${providerCard("ReSellCodes")}${providerCard("FoxReload")}${providerCard("YuPay")}${providerCard("G2Bulk")}${Object.values(data.partners || {}).map(providerCard).join("")}${providerCard("KOSell Rentals")}</div></details>`;
   const unmatchedSections = Object.entries(data.unmatched || {}).filter(([, rows]) => Array.isArray(rows) && rows.length)
-    .map(([provider, rows]) => `<details class="comparison-diagnostics"><summary>${esc(provider)}: отдельные товары без пары (${number((stats[provider] || {}).unpaired_candidates || rows.length)})</summary><ul>${rows.map(row => `<li><strong>${esc(row.title || row.nominal)}</strong> · ${esc(apiPrice(row))} ${esc(priceBasis(row))} — ${esc(row.reason)}${row.region ? ` · ${esc(regionLabel(row.region))}` : ""}${row.delivery ? ` · ${esc(deliveryLabel(row.delivery))}` : ""}</li>`).join("")}</ul></details>`).join("");
+    .map(([provider, rows]) => `<details class="comparison-diagnostics"><summary>${esc(provider)}: отдельные товары без пары (${number((stats[provider] || {}).unpaired_candidates || rows.length)})</summary><ul>${rows.map(row => `<li><strong>${esc(row.title || row.nominal)}</strong> · ${esc(apiPrice(row))} ${esc(priceBasis(row))}${row.basis ? ` · ${esc(row.category)} · ${esc(row.source_id)} · ${esc(stockLabel(row))}` : ""} — ${esc(row.reason)}${row.region ? ` · ${esc(regionLabel(row.region))}` : ""}${row.delivery ? ` · ${esc(deliveryLabel(row.delivery))}` : ""}</li>`).join("")}</ul></details>`).join("");
   const pager = visiblePairs.length > pageSize ? `<div class="provider-pagination"><button class="btn btn-quiet" id="provider-comparison-prev" ${state.providerComparisonPage <= 1 ? "disabled" : ""}>Назад</button><span class="muted">Страница ${state.providerComparisonPage} из ${pageCount} · показано ${number(visiblePairs.length)} SKU</span><button class="btn btn-quiet" id="provider-comparison-next" ${state.providerComparisonPage >= pageCount ? "disabled" : ""}>Далее</button></div>` : `<div class="muted">Позиций в результате: ${number(visiblePairs.length)}.</div>`;
   const typeName = (value) => ({ currency: "Игровая валюта", gift_card: "Подарочные карты", pass: "Пропуски / подписки" }[value] || "Цифровые товары");
   const regionName = (value) => value ? regionLabel(value) : "Регион не подтверждён";

@@ -459,7 +459,7 @@ test("all local Mini App module imports agree on their cache version", async () 
 });
 
 test("new supplier expenses survive returning to the comparison screen", async () => {
-  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=200");
+  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=201");
   byId("provider-usd-rub-rate").value = "80";
   byId("provider-ogpixelpay-fee").value = "6.5";
   byId("provider-shop2topup-fixed").value = "12";
@@ -473,7 +473,7 @@ test("new supplier expenses survive returning to the comparison screen", async (
 });
 
 test("supplier comparison shows expired USDT quotes without ranking or USD conversion", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=200");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=201");
   const game = "PUBG Mobile";
   const data = core.state.providerComparisonData;
   const offer = { title: "60 UC", currency: "USDT", price: "0.96", provider: "Game TopUp Distribution",
@@ -490,5 +490,32 @@ test("supplier comparison shows expired USDT quotes without ranking or USD conve
     assert.doesNotMatch(html, /compare-offer-best/);
   } finally {
     core.state.providerComparisonData = data;
+  }
+});
+
+test("supplier comparison preserves opaque Topix units, IDR and gift-card face currency", async () => {
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=201");
+  const previous = core.state.providerComparisonData;
+  const partners = { topix: "Topix", digiflazz: "Digiflazz", reloadly: "Reloadly" };
+  const offers = [
+    { provider: "Digiflazz", title: "60 UC", currency: "IDR", price: "14500", basis: "digiflazz" },
+    { provider: "Topix", title: "60 UC", currency: "USD", price: "1", basis: "topix" },
+  ];
+  try {
+    core.state.providerComparisonData = { game: "PUBG Mobile", partners, stats: {},
+      groups: [{ nominal: "60 UC", offers }], unmatched: {
+        Topix: [{ ...offers[1], title: "86" }],
+        Reloadly: [{ basis: "reloadly", title: "10 GBP", price: "17500", currency: "NGN", region: "GB",
+          delivery: "gift_card_code" }],
+      } };
+    renderSupplierComparison();
+    const html = byId("provider-comparison-result").innerHTML;
+    assert.match(html, / IDR/);
+    assert.match(html, /10 GBP/);
+    assert.match(html, / NGN/);
+    assert.match(html, />86<\/strong>/);
+    assert.doesNotMatch(html, /compare-offer-best/);
+  } finally {
+    core.state.providerComparisonData = previous;
   }
 });

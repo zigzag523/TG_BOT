@@ -18,7 +18,8 @@ COMPARISON_PROVIDERS = tuple(
     ProviderSpec(key, title, "Цены только для чтения в сравнении поставщиков.",
                  "digital_goods", ("catalog_read", "comparison"))
     for key, title in (("ogpixelpay", "OGPixelPay"), ("shop2topup", "SHOP2TOPUP"), ("gamesdrop", "GamesDrop"),
-                       ("bulkepin", "Bulk Epin"), ("gtd", "Game TopUp Distribution"), ("steamru", "Steam.ru"))
+                       ("bulkepin", "Bulk Epin"), ("gtd", "Game TopUp Distribution"), ("steamru", "Steam.ru"),
+                       ("topix", "Topix"), ("digiflazz", "Digiflazz"), ("reloadly", "Reloadly"))
 )
 
 PROVIDERS = (
