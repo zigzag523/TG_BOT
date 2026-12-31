@@ -548,7 +548,8 @@ class AnalyticsOpsMixin:
         def verified(row):
             return (row is not None and row.status == "active"
                     and isinstance(row.credentials_ref, str) and bool(row.credentials_ref.strip())
-                    and isinstance(row.playerok_account_id, str) and bool(row.playerok_account_id.strip()))
+                    and isinstance(row.playerok_account_id, str) and bool(row.playerok_account_id.strip())
+                    and row.playerok_account_id == row.playerok_account_id.strip())
 
         def read():
             base = actor_binding(Feature.SALES_STATS)

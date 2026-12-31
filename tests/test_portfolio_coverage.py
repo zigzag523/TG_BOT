@@ -111,6 +111,21 @@ class TestPortfolioCoverage(Base):
         self.assertEqual(result["accounts"][0]["status"],"unverified")
         self.assertIsNone(result["accounts"][0]["observation"])
 
+    def test_padded_account_identifier_is_unverified_and_not_read(self):
+        self.add(A,self.a1,"sale",100,cost=20,fee=10)
+        self.scope(A).set_connection_status(self.a1,"active"," a1-private ")
+        original = UserScope.portfolio_period_rows
+        read_ids = []
+        def inspect(scope,start,end,limit,*,include_cost):
+            read_ids.append(scope.connection_id)
+            return original(scope,start,end,limit,include_cost=include_cost)
+        with patch.object(UserScope,"portfolio_period_rows",inspect):
+            result = self.read()
+        self.assertEqual(read_ids,[self.a2])
+        self.assertEqual(result["accounts"][0]["status"],"unverified")
+        self.assertIsNone(result["accounts"][0]["observation"])
+        self.assertIsNone(result["aggregate"]["contribution"])
+
     def test_profit_permission_required_before_any_cost_read_and_legacy_staff_unchanged(self):
         self.add(B,self.b1,"b",90,fee=10)
         original = UserScope.portfolio_period_rows
