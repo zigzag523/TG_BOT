@@ -93,6 +93,19 @@ export function stockCostSummary(rows) {
     }).join("")}`;
 }
 
+export function stockConsumptionSummary(rows) {
+  return `<h3>Себестоимость отправленных позиций</h3>
+    <p class="muted">Только новые зафиксированные локальные успешные отправки по этому магазину за период.
+      Старые или неоднозначные выдачи не восстанавливаются. Это не прибыль, не факт активации и не расчёт возврата.</p>
+    ${Array.isArray(rows) && rows.length ? rows.map(row => {
+      const digits = typeof row.known_minor === "string" && /^[0-9]+$/.test(row.known_minor)
+        ? row.known_minor.padStart(3, "0") : null;
+      const value = digits === null ? "н/д" : `${digits.slice(0,-2)},${digits.slice(-2)} ₽`;
+      return `<p><b>${esc(row.item_id)}</b> · ${esc(value)}<br>
+        Зафиксировано: ${number(row.receipts)} · известная цена: ${number(row.known)} · неизвестная: ${number(row.unknown)}</p>`;
+    }).join("") : '<p class="muted">Нет зафиксированных новых отправок в периоде (это не нулевая себестоимость всей истории).</p>'}`;
+}
+
 async function loadStockPlan() {
   const panel = document.getElementById("stock-plan-panel");
   if (!panel) return;
@@ -109,6 +122,7 @@ async function loadStockPlan() {
         Истекло: ${number(row.expired)} · истекает за 1 / 7 / 30 дней: ${number(row.day)} / ${number(row.week)} / ${number(row.month)}<br>
         Бессрочно: ${number(row.never)} · срок неизвестен: ${number(row.unknown)} · на сверке всего: ${number(row.held)}</p>`).join("")}
       ${stockCostSummary(data.stock_costs)}
+      ${stockConsumptionSummary(data.stock_consumption)}
       ${data.unverified ? '<p class="muted">Есть непроверенные позиции магазина. Расчёт пополнения недоступен до сверки.</p>' : ''}
       ${pools.length ? pools.map((pool, index) => `<div class="delivery-template"><div class="delivery-template-title">${esc(pool.item_id)}</div>
         <p class="muted">Подтверждённый доступный остаток: ${number(pool.available)}; подтверждённые локальные выдачи: ${pool.observed_sent > 0 ? 'не менее ' + number(pool.observed_sent) : 'н/д'}.</p>

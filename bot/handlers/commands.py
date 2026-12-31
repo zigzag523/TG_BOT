@@ -143,6 +143,26 @@ async def demo(message: Message, command: CommandObject, service: BotService) ->
         await _send(message, await _run(service.demo, message.from_user.id, reset))
 
 
+@router.message(Command("smoke_notice"))
+async def smoke_notice(message: Message, service: BotService) -> None:
+    """Explicit synthetic WebView test; the service verifies its capability."""
+    from bot.notification_buttons import notification_deal_button
+
+    if not message.from_user:
+        return
+    try:
+        target = await service.smoke_notice_target(message.from_user.id)
+        if target:
+            button = notification_deal_button("Открыть тестовую сделку", target[0], target[1], True)
+            if button:
+                await answer_text(message, "Синтетическая сделка: только просмотр, без Playerok.",
+                                  reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]))
+                return
+    except Exception as error:
+        log.debug("smoke notification unavailable: %s", type(error).__name__)
+    await answer_text(message, "Команда доступна только владельцу изолированного тестового бота после готовности HTTPS Mini App.")
+
+
 @router.message(Command("disconnect"))
 async def disconnect(message: Message, service: BotService) -> None:
     if not message.from_user:

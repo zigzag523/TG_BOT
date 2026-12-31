@@ -35,6 +35,15 @@ class NotificationOpsMixin:
 
     NOTIFY_NEXT = {"sound": "silent", "silent": "off", "off": "sound"}
 
+    async def smoke_notice_target(self, telegram_id: int) -> tuple[str, str] | None:
+        """The test-only manager explicitly exposes this capability."""
+        allowed = getattr(self.connections, "smoke_notice_allowed", None)
+        if not callable(allowed) or allowed(telegram_id) is not True:
+            return None
+        ctx = await asyncio.to_thread(self.perms.authorize_basic, telegram_id)
+        ref = await self.issue_notification_deal_ref(ctx, "smoke-local-0-1")
+        return (self.mini_app_url, ref) if ref else None
+
     def _notification_deal_context(self, telegram_id: int, connection_id: int):
         ctx = self.perms.authorize(telegram_id, Feature.NEW_SALES, audit=False)
         if ctx.team_role is not None or ctx.telegram_id != telegram_id:

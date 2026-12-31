@@ -9,7 +9,7 @@ const fields = {
 };
 globalThis.window = { Telegram: { WebApp: { initData: "synthetic" } }, setTimeout() {}, clearTimeout() {} };
 globalThis.document = { getElementById: id => fields[id] };
-const { importDeliveryStock, stockCostSummary } = await import("../../bot/miniapp/static/js/screens/delivery.js");
+const { importDeliveryStock, stockCostSummary, stockConsumptionSummary } = await import("../../bot/miniapp/static/js/screens/delivery.js");
 
 test("stock import sends the typed amount exactly and resets both fields on success", async () => {
   for (const price of ["0", "1,01", ""]) {
@@ -89,4 +89,14 @@ test("variant opt-in binds the selected revision and submits both independent de
     expires_at: null, expiry_kind: "never", enable_variant: true, revision: "a".repeat(32),
     item_variant: item, lot_variant: batch });
   assert.equal(fields["variant-lot-region"].value, "");
+});
+
+test("consumption shows only durable receipt coverage, zero and unknown separately", () => {
+  const html = stockConsumptionSummary([{item_id:"<img>",receipts:2,known:1,unknown:1,known_minor:"0"}]);
+  assert.match(html,/0,00 ₽/);
+  assert.match(html,/неизвестная: 1/);
+  assert.match(html,/не полная|не расчёт/);
+  assert.doesNotMatch(html,/<img>/);
+  assert.match(stockConsumptionSummary([{item_id:"item",receipts:1,known:0,unknown:1,known_minor:null}]),/н\/д/);
+  assert.match(stockConsumptionSummary([]),/не нулевая себестоимость/);
 });

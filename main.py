@@ -90,6 +90,13 @@ async def main() -> None:
     logsafe.install()
     logging.getLogger("httpx").setLevel(logging.WARNING)       # в URL-ах запросов не должно быть секретов
     env_path = Path(os.getenv("PA_ENV_FILE", ".env"))
+    smoke_root = None
+    if "PA_ISOLATED_MOCK_UI" in os.environ:
+        from playerok.mock_ui import validate_smoke_launch
+        try:
+            smoke_root = validate_smoke_launch(os.environ, env_path)
+        except (OSError, ValueError) as error:
+            sys.exit(str(error))
     try:
         added = ensure_env(env_path, interactive=sys.stdin.isatty())
     except ValueError as error:
@@ -98,6 +105,8 @@ async def main() -> None:
         print("В .env добавлено: " + ", ".join(added) + "\nСДЕЛАЙТЕ резервную копию PA_SECRET_ENCRYPTION_KEY и LICENSE_PEPPER "
               "ОТДЕЛЬНО от базы: без них сохранённые доступы клиентов и выданные коды восстановить нельзя.")
     load_env_file(env_path)
+    if "PA_ISOLATED_MOCK_UI" in os.environ and smoke_root is None:
+        sys.exit("Use tools/run_mock_ui.py; isolated UI cannot be enabled from an existing .env.")
     try:
         config = Config.from_env()
     except (KeyError, ValueError) as error:
@@ -143,17 +152,23 @@ async def main() -> None:
     users, licenses = UserService(repo, perms, config), LicenseService(repo, perms, config)
     # Фоновые owner-задачи запускаются до первого /start владельца. Создаём запись
     # владельца заранее; существующий status=blocked намеренно не разблокируем.
-    users.register(config.owner_telegram_id)
-    manager = ConnectionManager(
-        repo, secret_store,
-        PlayerokClientFactory(
-            min_request_interval=config.playerok_min_request_interval,
-            read_retry_attempts=4,
-            gate=ApiGate(config.playerok_global_min_interval),
-        ),
-        config,
-    )
+    owner_user = users.register(config.owner_telegram_id)
     mock = MockPlayerokService(db, config.mock_mode, repo.now_iso)
+    if smoke_root is not None:
+        from playerok.mock_ui import IsolatedMockManager
+        manager = IsolatedMockManager(repo, secret_store, mock, config, owner_user.id)
+        await manager.seed(perms.authorize_basic(config.owner_telegram_id))
+        log.info("Изолированный Mini App: только синтетический магазин, ключи Playerok заблокированы.")
+    else:
+        manager = ConnectionManager(
+            repo, secret_store,
+            PlayerokClientFactory(
+                min_request_interval=config.playerok_min_request_interval,
+                read_retry_attempts=4,
+                gate=ApiGate(config.playerok_global_min_interval),
+            ),
+            config,
+        )
 
     from bot.telegram_style import button_visuals, custom_emoji_entities
     from bot.keyboards.callbacks import BuyerActionCb

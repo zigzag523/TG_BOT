@@ -262,7 +262,22 @@ class ScopeCustomerDeliveryMixin:
                 AND policy_version=1 AND status='available' GROUP BY template_item_id ORDER BY template_item_id
             """, (end,) * 7 + (self.user_id, self.connection_id, account_id))
             return {"expiry": [dict(row) for row in expiry], "pools": [dict(row) for row in rows], "unverified": self._stock_unverified(c),
-                    "stock_costs": self._stock_costs(c, account_id)}
+                    "stock_costs": self._stock_costs(c, account_id),
+                    "stock_consumption": self._stock_consumption(c, account_id, start, end)}
+
+    def _stock_consumption(self, c, account_id: str, start: str, end: str) -> list[dict]:
+        """Durable new local sent receipts for the verified account; not settlement."""
+        rows = c.execute("""
+            SELECT item_id, COUNT(*) AS receipts, COUNT(unit_cost_minor) AS known,
+                   COUNT(*)-COUNT(unit_cost_minor) AS unknown, SUM(unit_cost_minor) AS known_minor
+            FROM customer_stock_consumption_receipts
+            WHERE user_id=? AND account_id=? AND sent_at>=? AND sent_at<=?
+            GROUP BY item_id ORDER BY item_id
+        """, (self.user_id, account_id, start, end))
+        return [{**dict(row), "currency": "RUB",
+                 "known_minor": None if row["known_minor"] is None else str(row["known_minor"])}
+                for row in rows]
+
 
     def _stock_costs(self, c, account_id: str) -> list[dict]:
         """Current positions not marked sent. Unknown may already have been sent; never infer consumption."""
