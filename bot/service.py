@@ -467,12 +467,26 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             "analytics_snapshot": self._dashboard_metrics(telegram_id, active)
                                   if active and active.status == "active" else None,
             "active_connection_status": "not_available" if is_read_only_team_member else (active.status if active else "not_connected"),
+            "deal_worklist_available": bool(
+                getattr(ctx, "team_role", None) is None and active and active.status == "active"
+                and getattr(active, "credentials_ref", None) and str(getattr(active, "playerok_account_id", None) or "").strip()
+                and self.perms.allows(ctx, Feature.SALES_STATS)
+            ),
             "catalog_saved_views_available": bool(
                 getattr(ctx, "team_role", None) is None and active and active.status == "active"
                 and getattr(active, "credentials_ref", None) and str(getattr(active, "playerok_account_id", None) or "").strip()
                 and self.perms.allows(ctx, Feature.ITEMS_LIST)
             ),
+            "onboarding_readiness": self._miniapp_onboarding_readiness(telegram_id, ctx),
+            "support_snapshot_available": bool(
+                getattr(ctx, "team_role", None) is None and active
+                and getattr(ctx.scope, "connection_id", None) == active.id
+                and getattr(active, "credentials_ref", None)
+                and str(getattr(active, "playerok_account_id", None) or "").strip()
+                and self.perms.allows(ctx, Feature.ITEMS_LIST)
+            ),
             "sales": sales,
+            "data_coverage": self._dashboard_data_coverage(telegram_id, ctx, active, settings, now),
             "sales_sync_state": sales_sync_state,
             "stats_visible": settings.get("stats_visible", True) is not False,
             "stats_timezone": str(settings.get("stats_timezone") or DEFAULT_STATS_TZ_NAME)[:64],
@@ -737,6 +751,32 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             rows = await asyncio.to_thread(ctx.scope.list_deal_financial_rows, start, end)
             confirmed = [row for row in rows if row.get("success_at")]
         return {**build_sales_heatmap(confirmed, now=now, days=days, timezone_name=timezone_name), "available": True}
+
+    async def miniapp_observed_deal_worklist(self, telegram_id: int, connection_id: int) -> dict:
+        """Owner-only read of this store's saved active statuses, not an SLA calculator."""
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+
+        def scope():
+            ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
+            if ctx.team_role is not None:
+                raise AccessDenied("team_store_grant_required", "Очередь пока доступна только владельцу магазина.")
+            ctx = ctx.for_connection(connection_id)
+            connection = ctx.scope.get_connection(connection_id)
+            if (connection is None or connection.user_id != ctx.user_id or connection.status != "active"
+                    or not connection.credentials_ref or not str(connection.playerok_account_id or "").strip()):
+                raise AccessDenied("store_unverified", "Требуется проверенный магазин.")
+            return ctx, connection
+
+        ctx, connection = await asyncio.to_thread(scope)
+        data = await asyncio.to_thread(ctx.scope.observed_deal_worklist)
+        current, current_connection = await asyncio.to_thread(scope)
+        if ((current.user_id, current.telegram_id, current.team_role, current.scope.connection_id)
+                != (ctx.user_id, ctx.telegram_id, ctx.team_role, connection_id)
+                or current_connection.playerok_account_id != connection.playerok_account_id
+                or current_connection.credentials_ref != connection.credentials_ref):
+            raise AccessDenied("store_changed", "Магазин изменился. Повторите запрос.")
+        return {"version": 1, "connection_id": connection_id, "read_only": True, **data}
 
     async def miniapp_deal_deadlines(self, telegram_id: int) -> dict:
         ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)

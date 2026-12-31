@@ -6,6 +6,68 @@ import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, dat
 
 import { bindLowDataToggle } from "../display-prefs.js?v=1";
 
+// The server returns this owner-only projection from the signed bootstrap.
+function onboardingChecklist(data) {
+  const step = data.onboarding_readiness;
+  if (!step || step.version !== 1 || !Array.isArray(data.connections)) return "";
+  const selected = data.connections.filter(row => row?.active);
+  if (selected.length > 1 || (selected[0]?.id ?? null) !== step.connection_id) return "";
+  const connLabels = { missing: "Нет подключения", disabled: "Подключения отключены",
+    pending: "Не подтверждено", unverified: "Нет локального подтверждения",
+    auth_failed: "Последняя авторизация отклонена", error: "Последняя проверка с ошибкой",
+    recorded: "Подтверждение записано локально", unknown: "Неизвестно" };
+  const accessLabels = { allowed: "Разрешён", no_subscription: "Нет действующей подписки",
+    disabled: "Недоступен на текущем тарифе или отключён", unknown: "Неизвестно" };
+  const localSnapshot = step.connection === "recorded" && step.catalog_access === "allowed"
+    && step.first_snapshot === "observed" && selected[0]?.status === "active";
+  const next = localSnapshot
+    ? "Откройте обзор и посмотрите имеющийся снимок каталога без торговых изменений."
+    : step.connection !== "recorded"
+      ? "Сначала уточните допустимый способ подключения и проверьте его состояние."
+      : step.catalog_access !== "allowed"
+        ? "Сначала проверьте текущий тариф и доступ к просмотру каталога."
+        : "Дождитесь первого локального снимка. Пока нельзя сделать вывод о наличии товаров.";
+  return `<section class="panel"><div class="section-title">Первый результат · проверочный список</div>
+    <div class="metric-row"><span class="metric-name">Подключение</span><span>${esc(connLabels[step.connection] || "Неизвестно")}</span></div>
+    <div class="metric-row"><span class="metric-name">Доступ к каталогу</span><span>${esc(accessLabels[step.catalog_access] || "Неизвестно")}</span></div>
+    <div class="metric-row"><span class="metric-name">Первый локальный снимок</span><span>${localSnapshot ? "Получен ранее" : "Неизвестно"}</span></div>
+    <p class="muted">${esc(next)}</p>
+    ${localSnapshot ? '<button id="onboarding-overview" type="button" class="btn btn-quiet">Открыть обзор</button>' : ""}
+    <p class="muted">Только локальная проверка. Полнота каталога, текущая авторизация Playerok и разрешение на хранение ключей в облаке не подтверждаются; ключ здесь не запрашивается.</p>
+    </section>`;
+}
+
+export async function loadSupportSnapshot(container, connection) {
+  if (!container || !Number.isInteger(connection) || connection <= 0) return;
+  const current = beginRead(container);
+  container.textContent = "Формируем локальный пакет без секретов…";
+  try {
+    const data = await api(`/api/diagnostics/support?connection_id=${connection}`);
+    if (!current()) return;
+    if (data.connection_id !== connection || data.schema !== 1 || typeof data.text !== "string") {
+      container.textContent = "Не удалось подтвердить область пакета. Повторите запрос.";
+      return;
+    }
+    container.innerHTML = '<label class="muted">Проверьте текст перед передачей поддержке<textarea readonly rows="9" class="field" data-support-preview></textarea></label><button type="button" class="btn btn-quiet" data-support-copy>Скопировать</button><div data-support-copy-status aria-live="polite" class="muted"></div>';
+    const field = container.querySelector("[data-support-preview]");
+    field.value = data.text;
+    const copy = container.querySelector("[data-support-copy]");
+    copy.addEventListener("click", async () => {
+      if (!current()) return;
+      const note = container.querySelector("[data-support-copy-status]");
+      try {
+        await window.navigator.clipboard.writeText(field.value);
+        if (current()) note.textContent = "Скопировано. Передайте текст поддержке вручную.";
+      } catch {
+        field.focus(); field.select();
+        if (current()) note.textContent = "Текст выделен. Скопируйте его вручную.";
+      }
+    });
+  } catch (error) {
+    if (current()) container.textContent = error.message || "Не удалось сформировать пакет.";
+  }
+}
+
 export function renderAccount() {
   const data = state.bootstrap.dashboard;
   const user = state.bootstrap.user;
@@ -23,6 +85,7 @@ export function renderAccount() {
       <label class="muted" style="display:flex;align-items:center;gap:8px;margin:8px 0"><input type="checkbox" id="low-data-toggle"> Экономить трафик</label>
       <p class="muted">В этой сессии фото товаров и следующие страницы кошелька и отзывов загружаются только по запросу. Не меняет работу магазина и автоматизаций.</p>
     </section>
+    ${onboardingChecklist(data)}
     <div class="section-head"><div class="section-title">Подключения Playerok</div><div class="section-note">${(data.connections || []).length} шт.</div></div>
     <section class="panel">${connectionRows(data.connections, true)}</section>
     <section class="panel" ${data.active_connection_status === "not_available" ? "hidden" : ""}>
@@ -48,9 +111,18 @@ export function renderAccount() {
     <div class="section-head"><div class="section-title">Центр уведомлений</div><div class="section-note">Продажи · сообщения · инциденты · дайджест</div></div>
     <section class="panel"><div id="notification-settings"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем настройки уведомлений…</div></div></section>
     <div class="section-head"><div class="section-title">Диагностика</div><div class="section-note">Без торговых изменений</div></div>
-    <section class="panel"><div id="account-diagnostics"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Проверяем локальное состояние…</div></div></section>`;
+    <section class="panel"><div id="account-diagnostics"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Проверяем локальное состояние…</div></div></section>
+    ${data.support_snapshot_available === true ? '<section class="panel"><details><summary class="section-title">Пакет для поддержки</summary><p class="muted">Только владельцу: сохранённые категории состояния без ключей, реквизитов и сырых журналов. Никуда не отправляется автоматически.</p><button id="support-snapshot-load" type="button" class="btn btn-quiet">Подготовить пакет</button><div id="support-snapshot-content"></div></details></section>' : ""}`;
+  const onboardingOverview = document.getElementById("onboarding-overview");
+  onboardingOverview?.addEventListener("click", () => {
+    if (onboardingOverview.isConnected && state.bootstrap?.dashboard === data) runAppAction("navigate", "home");
+  });
   bindLowDataToggle(document.getElementById("low-data-toggle"));
   bindConnectionSwitch();
+  document.getElementById("support-snapshot-load")?.addEventListener("click", () => {
+    const store = state.bootstrap?.dashboard?.connections?.find(row => row.active);
+    loadSupportSnapshot(document.getElementById("support-snapshot-content"), store?.id);
+  });
   document.getElementById("save-key").addEventListener("click", async event => {
     const field = document.getElementById("playerok-key");
     const target = document.getElementById("key-target").value;
