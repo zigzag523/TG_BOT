@@ -279,6 +279,75 @@ class ItemOpsMixin:
             "status": status,
             "search_scope": "page",
         }
+    def _bound_catalog_read_context(self, telegram_id: int, connection_id: int):
+        ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST)
+        if ctx.team_role is not None:
+            raise AccessDenied("team_store_grant_required", "Доступ сотрудников к магазину пока недоступен.")
+        ctx = ctx.for_connection(connection_id)
+        row = ctx.scope.get_connection(connection_id)
+        if (row is None or row.user_id != ctx.user_id or row.status != "active"
+                or not row.credentials_ref or not str(row.playerok_account_id or "").strip()):
+            raise AccessDenied("store_unverified", "Требуется проверенный магазин.")
+        return ctx, row
+
+    async def miniapp_bound_catalog_page(self, telegram_id: int, connection_id: int,
+                                         *, status: str = "ALL", favorites_only: bool = False) -> dict:
+        """One warm, explicit-store page for display only (#29 partial).
+
+        No implicit active selector, cache upsert, connection recovery, or action IDs.
+        """
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        if not isinstance(status, str) or status not in {"ALL", *ITEM_STATUSES}:
+            raise ValueError("invalid_item_status")
+        if type(favorites_only) is not bool:
+            raise ValueError("invalid_favorites_only")
+        ctx, row = await asyncio.to_thread(self._bound_catalog_read_context, telegram_id, connection_id)
+        client = self.connections.verified_cached_client(ctx, row)
+
+        def recheck(current_ctx, current_row):
+            if (current_ctx.user_id != ctx.user_id or current_ctx.telegram_id != ctx.telegram_id
+                    or current_row.credentials_ref != row.credentials_ref
+                    or current_row.playerok_account_id != row.playerok_account_id
+                    or self.connections.verified_cached_client(current_ctx, current_row) is not client):
+                raise AccessDenied("store_changed", "Магазин изменился. Повторите запрос.")
+
+        data = await client.list_my_items(None if status == "ALL" else status, None, 24)
+        current_ctx, current_row = await asyncio.to_thread(
+            self._bound_catalog_read_context, telegram_id, connection_id)
+        recheck(current_ctx, current_row)
+        raw = data.get("items")
+        if not isinstance(raw, list) or len(raw) > 24 or type(data.get("has_next")) is not bool:
+            raise ValueError("invalid_catalog_page")
+        ids = []
+        for item in raw:
+            if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                    or not 1 <= len(item["id"]) <= 128):
+                raise ValueError("invalid_catalog_page")
+            if item.get("owner_id") and item["owner_id"] != row.playerok_account_id:
+                raise AccessDenied("store_mismatch", "Магазин изменился. Повторите запрос.")
+            if status != "ALL" and item.get("status") != status:
+                raise ValueError("invalid_catalog_page")
+            ids.append(item["id"])
+        favorites = await asyncio.to_thread(current_ctx.scope.catalog_page_favorites, ids)
+        final_ctx, final_row = await asyncio.to_thread(
+            self._bound_catalog_read_context, telegram_id, connection_id)
+        recheck(final_ctx, final_row)
+        items = []
+        for item in raw:
+            favorite = item["id"] in favorites
+            if favorites_only and not favorite:
+                continue
+            name = item.get("name")
+            item_status = item.get("status")
+            items.append({"name": (name if isinstance(name, str) and name else "Без названия")[:180],
+                          "status": item_status if isinstance(item_status, str) and item_status in ITEM_STATUSES else "UNKNOWN",
+                          "favorite": favorite})
+        return {"version": 1, "connection_id": connection_id, "status": status,
+                "favorites_only": favorites_only, "items": items, "page": 1, "page_size": 24,
+                "loaded_count": len(raw), "has_next": data["has_next"],
+                "coverage": "first_page_only", "read_only": True}
+
     @staticmethod
     def _rub_cost(value) -> float:
         text = str(value).strip().replace(",", ".")
@@ -316,8 +385,9 @@ class ItemOpsMixin:
         ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.PROFIT)
         rows = self._local_preview(ctx, "cost", token=token)
         await asyncio.to_thread(ctx.scope.apply_cost_preview, rows)
-        await asyncio.to_thread(self._apply_costs, ctx)
-        return {"saved": len(rows)}
+        corrected = await asyncio.to_thread(ctx.scope.apply_item_costs,
+                                            {row["id"]: row["cost_price"] for row in rows}, selected_only=True)
+        return {"saved": len(rows), "corrected_sales": corrected}
 
     async def miniapp_item_cost_set(self, telegram_id: int, item_id: str, cost_price) -> dict:
         """Себестоимость собственной карточки в текущем аккаунте; None очищает значение."""
@@ -331,12 +401,13 @@ class ItemOpsMixin:
             raise ValueError("invalid_cost_batch")
         if cost_price is None or cost_price == "":
             changed = await asyncio.to_thread(ctx.scope.clear_catalog_item_cost_default, item_key)
-            message = "Себестоимость удалена." if changed else "Для этой карточки себестоимость не была задана."
+            message = "Настройка себестоимости удалена; история продаж сохранена." if changed else "Для этой карточки себестоимость не была задана."
         else:
             amount = self._rub_cost(cost_price)
             await asyncio.to_thread(ctx.scope.set_catalog_item_cost_default, item_key, amount, amount, "RUB")
-            message = "Себестоимость сохранена для этой карточки и будет учитываться в расчёте прибыли."
-        await asyncio.to_thread(self._apply_costs, ctx)
+            corrected = await asyncio.to_thread(ctx.scope.apply_item_costs, {item_key: amount}, selected_only=True)
+            message = (f"Себестоимость сохранена для карточки; обновлено продаж без ручной себестоимости: {corrected}. "
+                       "Для новых продаж нужна подтверждённая дата сделки.")
         await asyncio.to_thread(ctx.scope.log, "miniapp_item_cost", "ok", f"item_id={item_key};set={cost_price is not None and cost_price != ''}")
         return {"success": True, "cost_price": None if cost_price is None or cost_price == "" else amount,
                 "message": message}
@@ -547,18 +618,21 @@ class ItemOpsMixin:
         """Запоминает себестоимость товара и явно применяет её к имеющимся продажам."""
         try:
             ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
+            if ctx.scope.connection_id is None:
+                return Reply("Выберите аккаунт Playerok для изменения себестоимости товара.")
             pk, _, raw = (arg or "").partition("_")
             ref = ctx.scope.get_deal_ref(int(pk))
             amount = Decimal(raw)
-            if ref is None or not ref["item_id"] or not amount.is_finite() or amount < 0 or amount > Decimal("1000000000000"):
+            if ref is None or not ref["item_id"] or not amount.is_finite() or amount < 0 or amount >= Decimal("1000000000000"):
                 raise ValueError
             settings = ctx.scope.get_settings()
             costs = dict(settings.get("cost_by_item") or {})
             if len(costs) >= 500 and ref["item_id"] not in costs:
                 return Reply("Слишком много товаров с запомненной себестоимостью.")
+            ctx.scope.set_catalog_item_cost_default(ref["item_id"], float(amount), float(amount), "RUB")
             costs[str(ref["item_id"])] = float(amount)
             ctx.scope.update_settings({"cost_by_item": costs})
-            done = ctx.scope.apply_item_costs(costs, settings.get("cost_default"))
+            done = ctx.scope.apply_item_costs({str(ref["item_id"]): float(amount)}, selected_only=True)
             ctx.scope.log("cost_item_set", "ok", f"applied={done}")
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
@@ -566,7 +640,7 @@ class ItemOpsMixin:
             return Reply("Не удалось сохранить. Откройте «🧾 Продажи и себестоимость» заново.")
         name = " ".join(str(ref["item_name"] or "").split())[:50]
         return Reply(f"✅ Для «{name}» запомнила себестоимость {_fmt_money(float(amount))}.\n"
-                     f"Проставлено в продажах без себестоимости: {done}. В новых продажах без записанной себестоимости укажите её отдельно.")
+                     f"Проставлено в продажах выбранного товара без ручной себестоимости: {done}. В новых продажах без записанной себестоимости укажите её отдельно.")
     async def items_list(self, telegram_id: int, status: str = "ALL", page: str | int = 1) -> Reply:
         status = (status or "ALL").strip().upper()
         if status != "ALL" and not ITEM_STATUS_RE.fullmatch(status):

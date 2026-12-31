@@ -68,7 +68,7 @@ from modules.automation import AutomationRunner, AutomationInputError, describe_
 from modules.event_workflows import validate_workflow
 from modules.listing import ListingDraftManager
 from sales_stats import DEFAULT_STATS_TZ_NAME
-from database.repository import (ConnectionConflictError, ConnectionLimitError, LicenseAlreadyUsed, LicenseNotFound,
+from database.repository import (ConnectionConflictError, ConnectionLimitError, DealCostScopeChanged, LicenseAlreadyUsed, LicenseNotFound,
                                  LicenseRevoked, Repository, UserBlockedError, iso)
 
 from bot.dialog_state import DIALOG_TTL, DialogState
@@ -98,6 +98,7 @@ from bot.services.buyer_ops import BuyerOpsMixin
 from bot.services.excel_ops import ExcelOpsMixin
 
 log = logging.getLogger(__name__)
+_COST_SCOPE_CHANGED = "Магазин, права доступа или продажа изменились. Выберите магазин в /accounts и откройте «Продажи и себестоимость» заново."
 
 EXCEL_DUPLICATE_DETAILS_LIMIT = 10  # один стандартный пакет; полный поиск — отдельная кнопка «Дубли»
 BAD_CODE = "❌ Код недействителен или уже использован."
@@ -466,6 +467,11 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             "analytics_snapshot": self._dashboard_metrics(telegram_id, active)
                                   if active and active.status == "active" else None,
             "active_connection_status": "not_available" if is_read_only_team_member else (active.status if active else "not_connected"),
+            "catalog_saved_views_available": bool(
+                getattr(ctx, "team_role", None) is None and active and active.status == "active"
+                and getattr(active, "credentials_ref", None) and str(getattr(active, "playerok_account_id", None) or "").strip()
+                and self.perms.allows(ctx, Feature.ITEMS_LIST)
+            ),
             "sales": sales,
             "sales_sync_state": sales_sync_state,
             "stats_visible": settings.get("stats_visible", True) is not False,
@@ -1720,24 +1726,40 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             return Reply(GENERIC_ERROR)
         return Reply(report, menu)
 
-    @staticmethod
-    def _apply_costs(ctx) -> int:
-        """Apply configured costs only during an explicit user-approved cost edit."""
-        s = ctx.scope.get_settings()
-        return ctx.scope.apply_item_costs(s.get("cost_by_item") or {}, s.get("cost_default"))
-
     def set_default_cost(self, telegram_id: int, raw: str) -> Reply:
-        """Общая себестоимость: для продаж без своей. «off» — убрать. Себестоимость товара/сделки важнее общей."""
+        """Keep the legacy price floor separate from explicit shop sale costs."""
         try:
             ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
         text = str(raw).strip().lower()
+        parts = text.split(maxsplit=1)
+        if parts and parts[0] == "sales":
+            if ctx.team_role is not None or not ctx.scope.connection_id:
+                return Reply("Только владелец может задать себестоимость продаж. Выберите магазин в /accounts.")
+            arg = parts[1] if len(parts) == 2 else ""
+            if arg != "off" and not re.fullmatch(r"[0-9]{1,10}([.,][0-9]{1,2})?", arg):
+                return Reply("Для новых продаж выбранного магазина: /cost_default sales 150 или /cost_default sales off.")
+            amount = None if arg == "off" else float(arg.replace(",", "."))
+            if amount is not None and amount > 1e9:
+                return Reply("Сумма не должна превышать 1 000 000 000 ₽.")
+            shop = ctx.scope.get_connection(ctx.scope.connection_id)
+            if not shop or shop.status != "active" or not (shop.playerok_account_id or "").strip():
+                return Reply("Выберите активный магазин в /accounts.")
+            try:
+                ctx.scope.set_shop_sale_cost(telegram_id, shop.playerok_account_id, amount)
+            except ValueError:
+                return Reply("Сумма не сохранена. Выберите магазин здесь или в /accounts, затем повторите команду.",
+                             ((f"Выбрать магазин …{shop.playerok_account_id[-4:]}", f"m:acc:switch:{shop.id}"),))
+            state = "отключена" if amount is None else f"{_fmt_money(amount)} для новых продаж с подтверждённой датой"
+            return Reply(f"✅ Магазин …{shop.playerok_account_id[-4:]}. Общая себестоимость {state}. "
+                         "Настройки товара имеют приоритет. История и защитная цена не изменены.")
         if text in ("off", "нет", "-", "убрать"):
             ctx.scope.update_settings({"cost_default": None})
-            removed = ctx.scope.clear_default_costs()
             ctx.scope.log("cost_default_set", "ok", "off")
-            return Reply(f"✅ Общая себестоимость убрана. Снято с продаж: {removed}.")
+            return Reply("✅ Общая себестоимость убрана из настроек защитной цены. "
+                         "Записанная себестоимость продаж сохранена. Для отключения общей суммы новых продаж "
+                         "выбранного магазина: /cost_default sales off.")
         try:
             value = Decimal(text.replace(",", ".").replace(" ", ""))
             if not value.is_finite() or value < 0 or value > Decimal("1000000000"):
@@ -1745,11 +1767,10 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         except (InvalidOperation, ValueError):
             return Reply("Общая себестоимость — неотрицательное число, например 150. Чтобы убрать: off.")
         ctx.scope.update_settings({"cost_default": float(value)})
-        done = self._apply_costs(ctx)
-        ctx.scope.log("cost_default_set", "ok", f"applied={done}")
-        return Reply(f"✅ Общая себестоимость {_fmt_money(float(value))} сохранена.\n"
-                     f"Проставлено в продажах: {done}. В новых продажах без записанной себестоимости укажите её отдельно. "
-                     "Себестоимость, заданная для товара или сделки, важнее общей.")
+        ctx.scope.log("cost_default_set", "ok", "preference_only")
+        return Reply(f"✅ Общая себестоимость {_fmt_money(float(value))} сохранена для расчёта защитной цены.\n"
+                     "История продаж не изменена. Для новых продаж выберите магазин в /accounts "
+                     "и отдельно укажите сумму, например /cost_default sales 150.")
 
     def profit_sales(self, telegram_id: int) -> Reply:
         """Показывает только собственные подтверждённые сделки, чтобы пользователь мог указать себестоимость."""
@@ -1780,20 +1801,49 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         except Exception as error:  # noqa: BLE001
             log.warning("ensure_sync: %s", type(error).__name__)
 
+    def _cost_context(self, telegram_id: int):
+        ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
+        return ctx, ctx.scope.manual_cost_binding(ctx.telegram_id, ctx.team_role, ctx.plan.value, ctx.is_owner)
+
+    @staticmethod
+    def _cost_store_label(binding: dict) -> str:
+        account = binding["account_id"]
+        return f"Магазин: …{account[-4:]}" if account else "Локальная история без магазина"
+
+    def _cost_display(self, ref: dict, binding: dict) -> str:
+        name = " ".join(str(ref["item_name"] or "Без названия").split())[:60]
+        return (f"💵 {name}\n{self._cost_store_label(binding)}\nЦена продажи: {_fmt_money(ref['price'])}"
+                "\n\nСколько этот товар стоил вам? Пришлите число.")
+
+    @staticmethod
+    def _cost_ref_error(ref: dict | None) -> str | None:
+        if ref is None:
+            return "Сделка не найдена в ваших данных. Проверьте ID или дождитесь синхронизации истории."
+        if ref["success_at"] is None:
+            return "Себестоимость можно указать только для подтверждённой продажи (CONFIRMED)."
+        if ref["price"] is None:
+            return "У сделки неизвестна цена Playerok. Себестоимость пока нельзя связать с прибылью."
+        return None
+
     def cost_deal_start(self, telegram_id: int, pk: str) -> Reply:
+        tid = int(telegram_id)
+        old = self._dialog.get(tid)
+        if old is not None and old.kind == "cost":
+            self._dialog.pop(tid, None)
         try:
-            ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
-            ref = ctx.scope.get_deal_ref(int(pk))
+            ctx, binding = self._cost_context(tid)
+            ref = ctx.scope.manual_cost_ref(binding, pk=int(pk))
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
+        except DealCostScopeChanged:
+            return Reply(_COST_SCOPE_CHANGED)
         except (ValueError, TypeError):
             return Reply("Кнопка устарела. Откройте «🧾 Продажи и себестоимость» заново.")
-        if ref is None or ref["price"] is None:
-            return Reply("Продажа не найдена или у неё неизвестна цена.")
-        self._dialog[int(telegram_id)] = _Dialog("cost", "cost", self.repo.clock() + DIALOG_TTL,
-                                                 {"id": ref["playerok_deal_id"], "pk": ref["id"], "item_id": ref["item_id"]})
-        name = " ".join(str(ref["item_name"] or "Без названия").split())[:60]
-        return self._dialog_reply(f"💵 {name}\nЦена продажи: {_fmt_money(ref['price'])}\n\nСколько этот товар стоил вам? Пришлите число.")
+        if error := self._cost_ref_error(ref):
+            return Reply(error)
+        self._dialog[tid] = _Dialog("cost", "cost", self.repo.clock() + DIALOG_TTL,
+                                    {"binding": binding, "ref": ref})
+        return self._dialog_reply(self._cost_display(ref, binding))
 
 
     def commission_menu(self, telegram_id: int, note: str = "") -> Reply:
@@ -1892,36 +1942,86 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
 
 
     def set_deal_cost(self, telegram_id: int, playerok_deal_id: str, cost_raw: str) -> Reply:
-        """Записывает/обновляет себестоимость по внешнему ID сделки Playerok."""
+        """An explicit /cost command targets the exact current selected shop."""
+        return self._save_deal_cost(telegram_id, playerok_deal_id, cost_raw)
+
+    def _save_deal_cost(self, telegram_id: int, playerok_deal_id: str, cost_raw: str,
+                        *, binding: dict | None = None, ref: dict | None = None) -> Reply:
         try:
-            ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
-        except AccessDenied as error:
-            return Reply(f"🚫 {error}")
-        deal_key = " ".join(str(playerok_deal_id or "").split())
-        if not deal_key or len(deal_key) > 128:
-            return Reply("Формат: /cost ID_СДЕЛКИ СЕБЕСТОИМОСТЬ")
-        deal = ctx.scope.get_deal_by_playerok_id(deal_key)
-        if deal is None:
-            return Reply("Сделка не найдена в ваших данных. Проверьте ID или дождитесь синхронизации истории.")
-        if deal.success_at is None:
-            return Reply("Себестоимость можно указать только для подтверждённой продажи (CONFIRMED).")
-        if deal.price is None:
-            return Reply("У сделки неизвестна цена Playerok. Себестоимость пока нельзя связать с прибылью.")
-        try:
+            # Reauthorize in this synchronous worker; never trust dialog-time grants.
+            ctx, current = self._cost_context(telegram_id)
+            if binding is not None and (current != binding or ref is None):
+                raise DealCostScopeChanged
+            deal_key = " ".join(str(playerok_deal_id or "").split())
+            if not deal_key or len(deal_key) > 128:
+                return Reply("Формат: /cost ID_СДЕЛКИ СЕБЕСТОИМОСТЬ")
+            target = ctx.scope.manual_cost_ref(current, pk=ref["id"]) if ref else (
+                ctx.scope.manual_cost_ref(current, deal_key=deal_key))
+            if ref is not None and target != ref:
+                raise DealCostScopeChanged
+            if error := self._cost_ref_error(target):
+                return Reply(error)
             raw = str(cost_raw).strip().replace(",", ".")
             amount = Decimal(raw)
             if not amount.is_finite() or amount < 0 or amount > Decimal("1000000000000"):
                 raise InvalidOperation
             cost = float(amount)
-            profit = ctx.scope.set_profit(deal.id, cost)
+            profit = ctx.scope.set_manual_deal_profit(current, target, cost)
+        except AccessDenied as error:
+            return Reply(f"🚫 {error}")
+        except DealCostScopeChanged:
+            return Reply(_COST_SCOPE_CHANGED)
         except (InvalidOperation, ValueError, TypeError):
             return Reply("Себестоимость должна быть числом от 0 до 1 000 000 000 000. Пример: /cost ID 250")
         except Exception as error:  # noqa: BLE001
             log.error("set_deal_cost: %s", type(error).__name__)
             return Reply(GENERIC_ERROR)
         return Reply(f"✅ Себестоимость сохранена для сделки {deal_key}.\n"
-                     f"Цена продажи: {_fmt_money(deal.price)}\nСебестоимость: {_fmt_money(cost)}\n"
+                     f"Цена продажи: {_fmt_money(target['price'])}\nСебестоимость: {_fmt_money(cost)}\n"
                      f"Валовая прибыль: {_fmt_money(profit)}")
+
+    def _cost_dialog_input(self, tid: int, state: _Dialog, value: str) -> Reply:
+        # Run the whole cost dialog step in the worker, including reauthorization.
+        if self._dialog.get(tid) is not state:
+            return Reply(_COST_SCOPE_CHANGED)
+        if state.data.get("binding") is None:
+            self._dialog.pop(tid, None)
+            return Reply(_COST_SCOPE_CHANGED)
+        if state.step == "deal":
+            if len(value) > 128 or any(ch.isspace() for ch in value):
+                return self._dialog_reply("ID — одно слово без пробелов (до 128 символов). Пришлите ещё раз.")
+            try:
+                ctx, binding = self._cost_context(tid)
+                if binding != state.data["binding"]:
+                    raise DealCostScopeChanged
+                ref = ctx.scope.manual_cost_ref(binding, deal_key=value)
+            except AccessDenied as error:
+                self._dialog.pop(tid, None)
+                return Reply(f"🚫 {error}")
+            except DealCostScopeChanged:
+                self._dialog.pop(tid, None)
+                return Reply(_COST_SCOPE_CHANGED)
+            if error := self._cost_ref_error(ref):
+                return self._dialog_reply(error)
+            state.data["ref"], state.step = ref, "cost"
+            return self._dialog_reply(self._cost_display(ref, binding))
+        ref = state.data.get("ref")
+        if state.step != "cost" or not ref:
+            self._dialog.pop(tid, None)
+            return Reply(_COST_SCOPE_CHANGED)
+        reply = self._save_deal_cost(tid, ref["playerok_deal_id"], value,
+                                     binding=state.data["binding"], ref=ref)
+        if reply.text == _COST_SCOPE_CHANGED or reply.text.startswith("🚫"):
+            self._dialog.pop(tid, None)
+            return reply
+        if reply.text.startswith("✅"):
+            self._dialog.pop(tid, None)
+            amount = value.replace(",", ".")
+            if (state.data["binding"]["connection_id"] is not None and ref["item_id"]
+                    and re.fullmatch(r"\d{1,12}(\.\d{1,6})?", amount)):
+                return Reply(reply.text, (("📌 Для всех продаж этого товара", f"m:profit:cost_item:{ref['id']}_{amount}"),))
+            return reply
+        return self._dialog_reply(reply.text + "\n\nПришлите значение ещё раз или нажмите «Отмена».")
 
     def set_commission(self, telegram_id: int, args: str = "") -> Reply:
         """/commission — список; /commission ID 10|20; /commission default 10|20; /commission del ID."""
@@ -3393,7 +3493,17 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             return Reply("Сейчас идёт подключение аккаунта. Завершите его или отправьте /cancel.")
         tid = int(telegram_id)
         expires = self.repo.clock() + DIALOG_TTL
-        first = {"edit": "item", "price": "item", "cost": "deal", "age": "days", "bulk": "ids",
+        if kind == "cost":
+            try:
+                binding = await asyncio.to_thread(ctx.scope.manual_cost_binding, ctx.telegram_id,
+                                                  ctx.team_role, ctx.plan.value, ctx.is_owner)
+                sales = await asyncio.to_thread(build_costing_sales_list, ctx.scope)
+            except DealCostScopeChanged:
+                self._dialog.pop(tid, None)
+                return Reply(_COST_SCOPE_CHANGED)
+            self._dialog[tid] = _Dialog(kind, "deal", expires, {"binding": binding})
+            return self._dialog_reply(f"{self._cost_store_label(binding)}\n\n{sales}\n\n💵 Пришлите ID сделки из списка.")
+        first = {"edit": "item", "price": "item", "age": "days", "bulk": "ids",
                  "arule": "phrase", "ptext": "text", "cdadd": "item", "cdall": "payload",
                  "cdname": "phrase", "cdlimit": "item", "autotask": "interval",
                  "wdfee": "wd", "costdef": "value", "recreate_ack": "item"}[kind]
@@ -3406,7 +3516,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                    "cdlimit": "🔢 Лимит выдач\nПришлите ID товара (или * для общего шаблона).",
                    "autotask": "⏱ Новое расписание перевыставления EXPIRED\nКак часто проверять товары? Интервал от 15 до 1440 минут.",
                    "bulk": "🧰 Массовое изменение до 50 своих карточек\nПришлите ID через запятую, пробел или с новой строки. Сначала будет предпросмотр; изменения — только после отдельного подтверждения.",
-                   "costdef": "💵 Общая себестоимость — для всех продаж, где своя не указана.\nПришлите число (например 150) или off, чтобы убрать. Себестоимость товара или сделки важнее общей.",
+                   "costdef": "💵 Общая себестоимость — настройка защитной цены, не пересчёт истории продаж.\nПришлите число (например 150) или off, чтобы убрать. Для истории укажите себестоимость сделки или выбранного товара.",
                    "wdfee": "🏦 Комиссия вывода зависит от карты и страны. Пришлите процент (например 3 или 1.5); 0 — без комиссии.",
                    "recreate_ack": "⚠️ Снятие блокировки неизвестной операции\nПришлите ID СТАРОЙ карточки. Продолжить можно только после проверки на Playerok: копии (черновика) не должно быть."}
         if kind in prompts:
@@ -3414,9 +3524,6 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         if kind in ("edit", "price"):
             title = "✏️ Изменить карточку" if kind == "edit" else "💲 Изменить цену"
             return self._dialog_reply(f"{title}\nПришлите полный ID товара из строки 🆔 в разделе «📋 Список».")
-        if kind == "cost":
-            sales = await asyncio.to_thread(self.profit_sales, telegram_id)
-            return self._dialog_reply(f"{sales.text}\n\n💵 Пришлите ID сделки из списка.")
         current = expiry_days_from_settings(await asyncio.to_thread(ctx.scope.get_settings))
         presets = tuple((f"{n} дн.", f"m:dlg:pick:{n}") for n in (3, 7, 10, 15, 20, 29))
         return self._dialog_reply(
@@ -3443,6 +3550,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             return self._dialog_reply("Пришлите текстом значение.")
         state.expires = self.repo.clock() + DIALOG_TTL
         kind, step = state.kind, state.step
+
+        if kind == "cost":
+            return await asyncio.to_thread(self._cost_dialog_input, tid, state, value)
 
         if kind == "catalog_search":
             if len(value) < 2 or len(value) > 100:
@@ -3687,12 +3797,10 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         elif kind == "price":
             reply = await self.price_set(tid, f"{state.data['id']} {value}")
         else:
-            reply = await asyncio.to_thread(self.set_deal_cost, tid, state.data["id"], value)
+            self._dialog.pop(tid, None)
+            return Reply("Диалог устарел. Откройте меню заново.")
         if reply.text.startswith("✅"):
             self._dialog.pop(tid, None)
-            amount = value.replace(",", ".")
-            if kind == "cost" and state.data.get("pk") and state.data.get("item_id") and re.fullmatch(r"\d{1,12}(\.\d{1,6})?", amount):
-                return Reply(reply.text, (("📌 Для всех продаж этого товара", f"m:profit:cost_item:{state.data['pk']}_{amount}"),))
             return reply
         return self._dialog_reply(reply.text + "\n\nПришлите значение ещё раз или нажмите «Отмена».")
 

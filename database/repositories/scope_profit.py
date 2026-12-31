@@ -4,13 +4,116 @@
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 
-from .support import DealNotFound
+from .support import DealCostScopeChanged, DealNotFound
 
 class ScopeProfitMixin:
     """Прибыль, себестоимость и кеш каталога."""
+
+    def _manual_cost_binding(self, c, actor: int, role: str | None, plan: str, service_owner: bool) -> dict:
+        """Exact seller, actor and current store; no all-stores wildcard for writes."""
+        owner = c.execute("SELECT id AS user_id,telegram_id FROM users WHERE id=? AND status='active'",
+                          (self.user_id,)).fetchone()
+        if owner is None:
+            raise DealCostScopeChanged
+        if role is None:
+            if owner["telegram_id"] != actor:
+                raise DealCostScopeChanged
+        else:
+            # Recheck the identity grant inside the same transaction as the write.
+            personal = c.execute("SELECT p.id,p.status FROM users p JOIN team_members tm "
+                                 "ON tm.member_telegram_id=p.telegram_id "
+                                 "WHERE tm.owner_user_id=? AND p.telegram_id=?", (self.user_id, actor)).fetchone()
+            if (role != "operator" or (personal and (
+                    personal["status"] != "active"
+                    or self._repo._user_has_personal_account(c, personal["id"])))):
+                raise DealCostScopeChanged
+            if not c.execute("SELECT 1 FROM team_members WHERE owner_user_id=? AND member_telegram_id=? "
+                             "AND role=? AND consent_status='accepted'", (self.user_id, actor, role)).fetchone():
+                raise DealCostScopeChanged
+
+        # PermissionService remains the authority; the write transaction must
+        # also fail closed if the specific grant it just authorized disappeared.
+        if not service_owner:
+            now = self._now()
+            grant = c.execute("SELECT plan,enabled_features FROM subscriptions WHERE user_id=? "
+                              "AND status='active' AND starts_at<=? AND expires_at>? ORDER BY expires_at DESC LIMIT 1",
+                              (self.user_id, now, now)).fetchone()
+            if grant is None or grant["plan"] != plan or "profit" not in json.loads(grant["enabled_features"]):
+                raise DealCostScopeChanged
+
+        settings = c.execute("SELECT settings_json FROM user_settings WHERE user_id=?", (self.user_id,)).fetchone()
+        selected = json.loads(settings["settings_json"]).get("active_connection_id") if settings else None
+        shops = c.execute("SELECT id,connection_status,playerok_account_id FROM playerok_connections "
+                          "WHERE user_id=? ORDER BY id", (self.user_id,)).fetchall()
+        cid = self.connection_id
+        if cid is None:
+            # Old local-only imports have explicitly NULL connection_id, not all stores.
+            if shops or selected is not None:
+                raise DealCostScopeChanged
+            account = None
+        else:
+            candidates = [r for r in shops if r["connection_status"] != "disabled"]
+            # A unique connected account can be implicit. Never silently fall
+            # back from a stale selection or choose arbitrarily among accounts.
+            if ((selected is not None and (type(selected) is not int or selected != cid))
+                    or (selected is None and len(candidates) != 1)):
+                raise DealCostScopeChanged
+            shop = next((r for r in candidates if r["id"] == cid), None)
+            account = shop["playerok_account_id"] if shop else None
+            if (shop is None or shop["connection_status"] != "active"
+                    or not account or account.strip() != account):
+                raise DealCostScopeChanged
+        return dict(user_id=self.user_id, connection_id=cid, account_id=account, actor=actor, role=role,
+                    plan=plan, service_owner=service_owner)
+
+    def manual_cost_binding(self, actor: int, role: str | None, plan: str, service_owner: bool) -> dict:
+        with self._db.tx(write=False) as c:
+            return self._manual_cost_binding(c, actor, role, plan, service_owner)
+
+    def _assert_manual_cost_binding(self, c, binding: dict) -> None:
+        if binding != self._manual_cost_binding(c, binding["actor"], binding["role"],
+                                                binding["plan"], binding["service_owner"]):
+            raise DealCostScopeChanged
+
+    def _manual_cost_ref(self, c, *, pk: int | None = None, deal_key: str | None = None) -> dict | None:
+        # Exact NULL for legacy local imports; never (?) IS NULL OR ... here.
+        rows = c.execute(
+            "SELECT id,playerok_deal_id,item_id,item_name,price,success_at FROM deals "
+            "WHERE user_id=? AND connection_id IS ? AND "
+            "((? IS NOT NULL AND id=?) OR (? IS NOT NULL AND playerok_deal_id=?)) LIMIT 2",
+            (self.user_id, self.connection_id, pk, pk, deal_key, deal_key),
+        ).fetchall()
+        return dict(rows[0]) if len(rows) == 1 else None
+
+    def manual_cost_ref(self, binding: dict, *, pk: int | None = None, deal_key: str | None = None) -> dict | None:
+        with self._db.tx(write=False) as c:
+            self._assert_manual_cost_binding(c, binding)
+            return self._manual_cost_ref(c, pk=pk, deal_key=deal_key)
+
+    def set_manual_deal_profit(self, binding: dict, ref: dict, cost_price: float) -> float:
+        """Commit the exact displayed sale and selected store in one write transaction."""
+        cost = float(cost_price)
+        if not 0 <= cost <= 1e12:
+            raise ValueError("Себестоимость должна быть неотрицательным числом.")
+        with self._db.tx() as c:
+            self._assert_manual_cost_binding(c, binding)
+            row = self._manual_cost_ref(c, pk=ref["id"])
+            if row is None or row != ref or row["success_at"] is None or row["price"] is None:
+                raise DealCostScopeChanged
+            return self._write_manual_profit(c, row["id"], row["price"], cost)
+
+    def _write_manual_profit(self, c, deal_id: int, price: float, cost: float) -> float:
+        profit = price - cost
+        c.execute(
+            "INSERT INTO profit_records(user_id, deal_id, cost_price, profit) VALUES (?,?,?,?) "
+            "ON CONFLICT(deal_id) DO UPDATE SET cost_price = excluded.cost_price, profit = excluded.profit, "
+            "is_default = 0, cost_version_id = NULL, cost_event_at = NULL WHERE profit_records.user_id = excluded.user_id",
+            (self.user_id, deal_id, cost, profit))
+        return profit
 
     def set_profit(self, deal_id: int, cost_price: float) -> float:
         cost = float(cost_price)
@@ -23,13 +126,7 @@ class ScopeProfitMixin:
                 raise DealNotFound("Сделка не найдена.")
             if r["price"] is None:
                 raise ValueError("У сделки неизвестна цена — прибыль не считается.")
-            profit = r["price"] - cost
-            c.execute(
-                "INSERT INTO profit_records(user_id, deal_id, cost_price, profit) VALUES (?,?,?,?) "
-                "ON CONFLICT(deal_id) DO UPDATE SET cost_price = excluded.cost_price, profit = excluded.profit, "
-                "is_default = 0 WHERE profit_records.user_id = excluded.user_id",
-                (self.user_id, deal_id, cost, profit))
-            return profit
+            return self._write_manual_profit(c, deal_id, r["price"], cost)
 
     def get_profit(self, deal_id: int) -> dict | None:
         with self._db.tx(write=False) as c:
@@ -74,6 +171,77 @@ class ScopeProfitMixin:
             "source_currency=excluded.source_currency,fx_rate=excluded.fx_rate,updated_at=excluded.updated_at",
             (self.user_id, self.connection_id, item, rub, amount, currency, rate, self._now()),
         )
+        self._append_cost_version(c, item, rub)
+
+    def set_shop_sale_cost(self, telegram_id: int, expected_account: str, rub: float | None) -> None:
+        """Owner opt-in only. Never trust the first-shop fallback from active_connection_id."""
+        if not self.connection_id or not expected_account or (rub is not None and
+                (type(rub) not in (int, float) or not 0 <= rub <= 1e9)):
+            raise ValueError("invalid_shop_cost")
+        with self._db.tx() as c:
+            row = c.execute(
+                "SELECT s.settings_json FROM users u JOIN user_settings s ON s.user_id=u.id "
+                "JOIN playerok_connections p ON p.user_id=u.id "
+                "WHERE u.id=? AND u.telegram_id=? AND u.status='active' AND p.id=? AND p.playerok_account_id=?",
+                (self.user_id, telegram_id, self.connection_id, expected_account),
+            ).fetchone()
+            selected = json.loads(row["settings_json"]).get("active_connection_id") if row else None
+            if type(selected) is not int or selected != self.connection_id:
+                raise ValueError("stale_shop")
+            self._append_cost_version(c, "", rub, general=True)
+
+    def _append_cost_version(self, c, item, rub, *, general=False):
+        if item.startswith("catalog:"):  # Template key, not a sold listing.
+            return
+        if not general and not item.strip():
+            raise ValueError("invalid_cost_item")
+        effective = self._repo.clock().astimezone(timezone.utc).isoformat(timespec="microseconds")
+        written = c.execute(
+            "INSERT INTO item_cost_versions(user_id,connection_id,account_id,item_id,effective_at,cost_price_rub,is_general) "
+            "SELECT user_id,id,playerok_account_id,?,?,?,? FROM playerok_connections "
+            "WHERE user_id=? AND id=? AND connection_status='active' AND trim(playerok_account_id)<>''",
+            (item, effective, rub, int(general), self.user_id, self.connection_id),
+        )
+        if written.rowcount != 1:
+            raise ValueError("inactive_shop")
+
+    def _capture_sale_cost(self, c, deal_id, item_id, confirmed_at):
+        """Called only on first live confirmation, in the deal write transaction."""
+        if not self.connection_id or not str(item_id or "").strip() or not confirmed_at:
+            return
+        try:
+            event = (confirmed_at if isinstance(confirmed_at, datetime) else
+                     datetime.fromisoformat(str(confirmed_at).replace("Z", "+00:00")))
+            if event.tzinfo is None or event > self._repo.clock():
+                return
+            stamp = event.astimezone(timezone.utc).isoformat(timespec="microseconds")
+        except (TypeError, ValueError, OverflowError):
+            return
+        # Match the persisted item too. A conflicting confirmation must not
+        # attach the cost of a different listing to an existing PAID deal.
+        c.execute(
+            """
+            INSERT INTO profit_records(user_id, deal_id, cost_price, profit, cost_version_id, cost_event_at, is_default)
+            SELECT d.user_id, d.id, v.cost_price_rub, d.price-v.cost_price_rub, v.id, ?, v.is_general
+            FROM deals d JOIN playerok_connections p ON p.user_id=d.user_id AND p.id=d.connection_id
+            -- Select IDs before testing cost. An explicit item clear blocks the shop fallback.
+            JOIN item_cost_versions v ON v.id=COALESCE(
+                (SELECT id FROM item_cost_versions
+                 WHERE user_id=d.user_id AND connection_id=d.connection_id AND account_id=p.playerok_account_id
+                   AND item_id=d.item_id AND is_general=0 AND effective_at<=?
+                 ORDER BY effective_at DESC, id DESC LIMIT 1),
+                (SELECT id FROM item_cost_versions
+                 WHERE user_id=d.user_id AND connection_id=d.connection_id AND account_id=p.playerok_account_id
+                   AND item_id='' AND is_general=1 AND effective_at<=?
+                 ORDER BY effective_at DESC, id DESC LIMIT 1)
+            )
+            WHERE d.user_id=? AND d.connection_id=? AND d.id=? AND d.item_id=?
+              AND p.connection_status='active' AND d.category='success'
+              AND d.price IS NOT NULL AND v.cost_price_rub IS NOT NULL
+            ON CONFLICT(deal_id) DO NOTHING
+            """,
+            (stamp, stamp, stamp, self.user_id, self.connection_id, deal_id, item_id),
+        )
 
     def apply_cost_preview(self, rows: list[dict]) -> None:
         """Compare and write all approved values under one SQLite write lock."""
@@ -113,6 +281,8 @@ class ScopeProfitMixin:
                 "DELETE FROM playerok_item_cost_defaults WHERE user_id=? AND connection_id=? AND item_id=?",
                 (self.user_id, self.connection_id, item),
             )
+            if cur.rowcount:
+                self._append_cost_version(c, item, None)
         return cur.rowcount > 0
 
     def catalog_item_cost(self, item_id: str) -> dict | None:

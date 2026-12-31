@@ -30,7 +30,12 @@ class PortsContractTests(unittest.TestCase):
         import ast
         tree = ast.parse(inspect.getsource(PlayerokClient))
         aliases = {"purchase_promotion", "mark_chat_read", "report_deal_problem"}
-        writes = {"items.create", "items.update", "items.publish", "items.remove", "chats.send", "deals.update"}
+        # Forbidden listing writes are not merely non-retryable: the real
+        # adapter must never invoke them. Public port signatures remain intact.
+        forbidden = {"self._account.items.create", "self._account.items.remove"}
+        referenced = {ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+        self.assertFalse(forbidden & referenced)
+        writes = {"items.update", "items.publish", "chats.send", "deals.update"}
         found = set()
         for method in tree.body[0].body:
             if not isinstance(method, ast.AsyncFunctionDef):

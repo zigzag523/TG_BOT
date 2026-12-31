@@ -89,8 +89,41 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
             item = await self.client.get_item("i")
             self.assertEqual((item["views_counter"], item["deals_counter"]), (400, 1))
 
+    async def test_listing_create_copy_delete_policy_denies_before_any_io(self):
+        from core.connections import ClientValidationError
+
+        # The SDK exposes these methods, but Playerok sale terms forbid software
+        # creating/deleting new listings. Even remote drafts are new listings.
+        valid = {"game_category_id": "cat", "obtaining_type_id": "obt",
+                 "name": "Draft", "price": 10, "description": "", "attachments": [b"fixture"]}
+        snapshot = {"id": "i", "category_id": "cat", "obtaining_id": "obt",
+                    "name": "Copy", "price": 10, "description": "", "attributes": {},
+                    "fields": [], "photo_urls": ["https://cdn.playerok.com/photo.jpg"]}
+        with (patch.object(self.sdk.http.client, "send", new_callable=AsyncMock) as send,
+              patch("httpx.AsyncClient.get", new_callable=AsyncMock) as download,
+              patch.object(self.client, "_api_call", new_callable=AsyncMock,
+                           side_effect=AssertionError("policy denied before API")) as api,
+              patch.object(self.client, "get_item", new_callable=AsyncMock,
+                           side_effect=AssertionError("policy denied before read")) as read):
+            calls = [(self.client.create_item, (payload,))
+                     for payload in (valid, {}, None, {"quantity": False})]
+            calls += [(self.client.create_recreated_item, (payload,))
+                      for payload in (snapshot, {}, None, {"quantity": False},
+                                      {"id": "old", "blockers": ["legacy"]})]
+            calls += [(self.client.remove_item, ("i", status))
+                      for status in (None, "APPROVED", "DRAFT", "PENDING", "SOLD", "REMOVED", "")]
+            for method, args in calls:
+                with self.subTest(method=method.__name__, args=args):
+                    with self.assertRaisesRegex(ClientValidationError, "правила"):
+                        await method(*args)
+            send.assert_not_called()
+            download.assert_not_called()
+            api.assert_not_called()
+            read.assert_not_called()
+
     async def test_quantity_listing_readable_but_never_copied_or_repriced(self):
         from PlayerokAPI.types import Item, ItemProfile
+        from core.connections import ClientValidationError
         from core.listing_safety import QuantityItemError
         from playerok.client import _item_dict
 
@@ -121,8 +154,9 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.get_public_item_summary("i"))["quantity"], marker)
             snapshot = await self.client.get_recreate_snapshot("i")
             self.assertIn("Playerok", snapshot["blockers"][0])
+            # The policy denial is now unconditional, also covering legacy quantity drafts.
             for source in (snapshot, {"quantity": False}, {"id": "i", "photo_urls": ["fixture"]}):
-                with self.assertRaises(QuantityItemError):
+                with self.assertRaisesRegex(ClientValidationError, "правила"):
                     await self.client.create_recreated_item(source)
             with self.assertRaises(QuantityItemError):
                 await self.client.edit_item("i", {"price": 4, "name": "changed"})
@@ -130,7 +164,8 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
                 await self.client.free_priority_status("i", 5)
             with self.assertRaises(QuantityItemError):
                 await self.client.publish_item("i", "free", keep_in_sale=True)
-            self.assertFalse(await self.client.remove_item("i", expected_status="APPROVED"))
+            with self.assertRaisesRegex(ClientValidationError, "правила"):
+                await self.client.remove_item("i", expected_status="APPROVED")
             download.assert_not_called()
         self.assertEqual(set(calls), {"viewer", "MyItemsWithMetrics", "Item"})
 
