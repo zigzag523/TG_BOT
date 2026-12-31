@@ -344,9 +344,11 @@ export async function loadFinancials(days) {
     }
     // Keep the two amounts sellers compare together, including unknown coverage.
     const knownProfit = profit && Number(profit.net_count) > 0 && profit.net_profit != null && profit.net_profit !== "" && Number.isFinite(Number(profit.net_profit));
+    const headlineMetric = (label, value, tone = "") => metric(label, value,
+      `${tone} ${value.length > 12 ? "finance-kpi-long" : ""}`.trim());
     const summary = `<div class="kpi-grid finance-headline">
-      ${metric("Выручка до возвратов", sales ? money(sales.revenue) : "—", "kpi-cyan")}
-      ${metric("Прибыль до вывода", knownProfit ? money(profit.net_profit) : "—")}
+      ${headlineMetric("Выручка до возвратов", sales ? money(sales.revenue) : "—", "kpi-cyan")}
+      ${headlineMetric("Прибыль до вывода", knownProfit ? money(profit.net_profit) : "—")}
     </div>
     <p class="muted finance-coverage">${profit ? (knownProfit ? `Прибыль по ${number(profit.net_count)} продажам с известными зачислением и себестоимостью, до возвратов.` : "Прибыль пока не рассчитана: нужна подтверждённая себестоимость и зачисление.") : "Учёт прибыли недоступен на текущем тарифе."}</p>`;
     const countAndAmount = (count, amount) => {

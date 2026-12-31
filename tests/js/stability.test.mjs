@@ -47,6 +47,10 @@ test("finance compares gross and known profit in one summary while keeping unkno
   const unknown=byId("finance-content").innerHTML;
   assert.match(unknown,/Прибыль пока не рассчитана/);
   assert.match(unknown,/3 · сумма неизвестна/);
+  const large=analytics.loadFinancials(90);
+  resolve("/api/finance?days=90",{...finance(999999999.99),profit:{net_count:1,net_profit:-12345678.01}});
+  await large;
+  assert.equal((byId("finance-content").innerHTML.match(/finance-kpi-long/g)||[]).length,2);
 });
 
 test("old item page cannot overwrite new filter results",async()=>{
