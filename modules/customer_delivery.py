@@ -130,14 +130,21 @@ class CustomerDelivery:
         # of the coroutine cannot delete a ref which SQLite is still committing.
         await asyncio.to_thread(save_template)
 
+    @staticmethod
+    async def _active_account(ctx: UserContext) -> str | None:
+        if ctx.scope.connection_id is None or ctx.scope.user_id != ctx.user_id:
+            return None
+        connection = await asyncio.to_thread(ctx.scope.get_connection, ctx.scope.connection_id)
+        if not connection or connection.status != "active":
+            return None
+        account = connection.playerok_account_id
+        return account if account and account.strip() == account else None
+
     async def add_stock(self, ctx: UserContext, item_id: str, entries: list[str], *, require_selected: bool = False) -> dict:
         """Stores unique delivery payloads encrypted; each pool entry can be consumed once."""
         self._require(ctx)
-        if ctx.scope.connection_id is None or ctx.scope.user_id != ctx.user_id:
-            raise StockImportError("stock_scope_changed")
-        connection = await asyncio.to_thread(ctx.scope.get_connection, ctx.scope.connection_id)
-        if (not connection or connection.status != "active" or not connection.playerok_account_id
-                or connection.playerok_account_id.strip() != connection.playerok_account_id):
+        account = await self._active_account(ctx)
+        if account is None:
             raise StockImportError("stock_scope_changed")
         key = await self._key(ctx, str(item_id).strip())
         template = await asyncio.to_thread(ctx.scope.get_customer_delivery_item, key)
@@ -154,7 +161,7 @@ class CustomerDelivery:
             raise CustomerDeliveryError(f"Каждая позиция должна быть не длиннее {MAX_PAYLOAD} символов.")
 
         def save_stock():
-            batch = StockBatch(ctx.user_id, connection.playerok_account_id, template["secret_ref"],
+            batch = StockBatch(ctx.user_id, account, template["secret_ref"],
                                require_selected, self.secrets, values)
             try:
                 batch.encrypt()
@@ -309,14 +316,17 @@ class CustomerDelivery:
 
     async def handle(self, ctx: UserContext, client: PlayerokWritePort, deal: dict[str, Any]) -> str:
         self._require(ctx)
-        if ctx.scope.connection_id is None or ctx.scope.user_id != ctx.user_id:
-            return "needs_review"
         if deal.get("direction") != "OUT" or deal.get("status") not in ("PAID", "SENT"):
             return "skipped"
         deal_id, item_id, chat_id = (str(deal.get(k) or "") for k in ("id", "item_id", "chat_id"))
         if not deal_id or not item_id or not chat_id:
             return "incomplete"
         if requires_manual_delivery(deal):
+            return "needs_review"
+        # Gate upstream reads locally. The reservation and claim still recheck
+        # their own proofs atomically if the connection changes during a read.
+        account = await self._active_account(ctx)
+        if account is None:
             return "needs_review"
         details = deal if deal.get("item_name") else await client.get_deal(deal_id)
         if requires_manual_delivery(details):
@@ -326,6 +336,8 @@ class CustomerDelivery:
         if not template or not template.get("enabled"):
             return "not_configured"
         stock_key = str(template["item_id"])
+        if await self._active_account(ctx) != account:
+            return "needs_review"
         fresh = await client.get_deal(deal_id)
         if requires_manual_delivery(fresh):
             return "needs_review"

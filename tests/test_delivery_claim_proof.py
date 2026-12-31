@@ -203,11 +203,48 @@ class DeliveryProofTests(StockFixture):
     def test_unbound_or_disabled_cannot_consume_static_limit(self):
         self.limit_static()
         self.ctx.scope.disable_connection_and_take_credentials_ref(self.cid)
-        for ctx in (self.ctx.for_connection(None), self.ctx):
-            asyncio.run(self.delivery.handle(ctx, self.client, self.deal))
-            self.assertIsNone(self.current())
-            self.assertEqual(self.ctx.scope.get_customer_delivery_item("*")["stock_left"], 1)
+        with (patch.object(self.store, "get") as read,
+              patch.object(self.repo, "begin_customer_delivery", wraps=self.repo.begin_customer_delivery) as reserve):
+            for ctx in (self.ctx.for_connection(None), self.ctx):
+                for name in ("Dummy", ""):
+                    asyncio.run(self.delivery.handle(ctx, self.client, dict(self.deal, item_name=name)))
+                    self.client.get_deal.assert_not_awaited()
+                    self.assertIsNone(self.current())
+                    self.assertEqual(self.ctx.scope.get_customer_delivery_item("*")["stock_left"], 1)
+            read.assert_not_called()
+            reserve.assert_not_called()
         self.client.send_message.assert_not_awaited()
+
+    def test_disabled_during_name_lookup_stops_before_refresh(self):
+        self.limit_static()
+
+        async def disable(_):
+            self.ctx.scope.disable_connection_and_take_credentials_ref(self.cid)
+            return self.deal
+
+        self.client.get_deal.side_effect = disable
+        result = asyncio.run(self.delivery.handle(self.ctx, self.client, dict(self.deal, item_name="")))
+        self.assertEqual(result, "needs_review")
+        self.client.get_deal.assert_awaited_once_with("order")
+        self.client.send_message.assert_not_awaited()
+        self.assertIsNone(self.current())
+        self.assertEqual(self.ctx.scope.get_customer_delivery_item("*")["stock_left"], 1)
+
+    def test_disabled_during_final_read_rolls_back_reservation(self):
+        self.limit_static()
+
+        async def disable(_):
+            self.ctx.scope.disable_connection_and_take_credentials_ref(self.cid)
+            return self.deal
+
+        self.client.get_deal.side_effect = disable
+        with patch.object(self.store, "get") as read:
+            asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal))
+            read.assert_not_called()
+        self.client.get_deal.assert_awaited_once_with("order")
+        self.client.send_message.assert_not_awaited()
+        self.assertIsNone(self.current())
+        self.assertEqual(self.ctx.scope.get_customer_delivery_item("*")["stock_left"], 1)
 
     def test_unknown_static_last_send_not_retried(self):
         self.limit_static()
