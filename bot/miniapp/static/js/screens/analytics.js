@@ -72,7 +72,7 @@ export function renderAnalytics() {
     ${pageHeader("Показатели и данные", "Аналитика", "Продажи и прибыль за период из локальной истории. Анализ каталога и прогноз — отдельно.")}
       <div class="section-head"><div class="section-title">Финансы за период</div><select id="finance-period" class="field select-field" style="max-width:130px"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option></select></div>
       <section class="panel"><div id="finance-content"><div class="muted">Загружаем финансовую сводку…</div></div></section>
-      ${state.bootstrap?.dashboard?.features?.includes("profit") && state.bootstrap.dashboard.connections?.some(row => row.active && row.status === "active") ? '<section class="panel"><details class="studio-card-details"><summary class="section-title">Экономика по товарам</summary><p class="muted">Локальные данные по карточкам за выбранный выше период.</p><button id="sku-economics-load" type="button" class="btn btn-quiet">Показать расчёт</button><button id="sku-economics-compare" type="button" class="btn btn-quiet">Сравнить с предыдущим периодом</button><div id="sku-economics-content" aria-live="polite"></div></details></section>' : ""}
+      ${state.bootstrap?.dashboard?.features?.includes("profit") && state.bootstrap.dashboard.connections?.some(row => row.active && row.status === "active") ? '<section class="panel"><details class="studio-card-details" open><summary class="section-title">Экономика по товарам</summary><p class="muted">Локальные данные по карточкам за выбранный выше период.</p><button id="sku-economics-load" type="button" class="btn btn-quiet">Показать расчёт</button><button id="sku-economics-compare" type="button" class="btn btn-quiet">Сравнить с предыдущим периодом</button><div id="sku-economics-content" aria-live="polite"></div></details></section>' : ""}
     <div class="action-row"><button id="export-finance" class="btn btn-quiet">↓ Скачать CSV</button></div>
     ${ownerPortfolio ? accountsPanelMarkup() : ""}
     <details class="panel studio-other-actions" id="analytics-advanced"><summary class="section-title">Каталог, прогноз и подробная статистика</summary>
@@ -342,22 +342,32 @@ export async function loadFinancials(days) {
       container.innerHTML = `<div class="empty-state">Финансовая аналитика недоступна на текущем тарифе или выключена настройками.</div>`;
       return;
     }
+    // Keep the two amounts sellers compare together, including unknown coverage.
+    const knownProfit = profit && Number(profit.net_count) > 0 && profit.net_profit != null && profit.net_profit !== "" && Number.isFinite(Number(profit.net_profit));
+    const headlineMetric = (label, value, tone = "") => metric(label, value,
+      `${tone} ${value.length > 12 ? "finance-kpi-long" : ""}`.trim());
+    const summary = `<div class="kpi-grid finance-headline">
+      ${headlineMetric("Выручка до возвратов", sales ? money(sales.revenue) : "—", "kpi-cyan")}
+      ${headlineMetric("Прибыль до вывода", knownProfit ? money(profit.net_profit) : "—")}
+    </div>
+    <p class="muted finance-coverage">${profit ? (knownProfit ? `Прибыль по ${number(profit.net_count)} продажам с известными зачислением и себестоимостью, до возвратов.` : "Прибыль пока не рассчитана: нужна подтверждённая себестоимость и зачисление.") : "Учёт прибыли недоступен на текущем тарифе."}</p>`;
+    const countAndAmount = (count, amount) => {
+      if (count == null && amount == null) return "Нет данных";
+      return `${number(count)} · ${amount == null ? "сумма неизвестна" : money(amount)}`;
+    };
+    const row = (label, value) => `<div class="metric-row finance-status-row"><div class="metric-name">${esc(label)}</div><div class="metric-value">${esc(value)}</div></div>`;
     const salesHtml = sales ? `
-      <div class="section-title">Сделки</div>
-      <div class="kpi-grid" style="margin-top:10px">
-        ${metric("Подтверждено", number(sales.confirmed_count))}
-        ${metric("Выручка до возвратов", money(sales.revenue), "kpi-cyan")}
-      </div>
-      <div class="metric-row"><div class="metric-name">Оплачено, ожидает завершения (сейчас)</div><div class="metric-value">${number(sales.waiting_count)} · ${money(sales.waiting_total)}</div></div>
-      <div class="metric-row"><div class="metric-name">Сделки с возвратом · сумма записей</div><div class="metric-value">${number(data.refunds?.count)} · ${money(data.refunds?.amount)}</div></div>
-      <div class="metric-row"><div class="metric-name">Неудачные сделки</div><div class="metric-value">${number(data.cancellations?.count)} · ${money(data.cancellations?.amount)}</div></div>
-      <div class="muted">${failedNote}</div>
+      <div class="section-title">Состояние сделок</div>
+      ${row("Подтверждённые продажи", number(sales.confirmed_count))}
+      ${row("Ожидают завершения (сейчас)", countAndAmount(sales.waiting_count, sales.waiting_total))}
+      ${row("Сделки с возвратом · записи", countAndAmount(data.refunds?.count, data.refunds?.amount))}
+      ${row("Неудачные сделки", countAndAmount(data.cancellations?.count, data.cancellations?.amount))}
       ${(data.refunds?.unknown_date_count || data.cancellations?.unknown_date_count) ? `<div class="muted">В истории есть события без даты Playerok: возвратов ${number(data.refunds?.unknown_date_count)} · неудачных сделок ${number(data.cancellations?.unknown_date_count)}. Они включены в общие итоги, но не могут быть отнесены к выбранному периоду.</div>` : ""}
       ${sales.missing_price_count ? `<div class="muted">Продаж без цены: ${number(sales.missing_price_count)}</div>` : ""}
-    ` : `<div class="muted">Статистика сделок недоступна.</div>`;
-    const profitHeadline = profit ? `<div class="kpi-grid">${metric("Прибыль до вывода", Number(profit.net_count) > 0 ? money(profit.net_profit) : "—")}</div><p class="muted">По ${number(profit.net_count)} продажам с известными зачислением и себестоимостью, до возвратов.</p>` : "";
-    const profitHtml = profit ? `<details class="studio-card-details"><summary>Как рассчитана прибыль</summary>${renderProfitBreakdown(profit)}</details>`
-      : '<div class="muted" style="margin-top:12px">Расчёт прибыли доступен с функцией «Учёт прибыли».</div>';
-    container.innerHTML = `${profitHeadline}${salesHtml}${profitHtml}<div class="muted" style="margin-top:12px">Период: ${date(data.start_at)} — ${date(data.end_at)} · часовой пояс ${esc(data.timezone || "UTC")}<br>${refundNote} Возвраты не вычитаются автоматически. Вывод средств учитывается только как оценка по вашей настройке.</div>`;
+    ` : '<div class="muted">Статистика сделок недоступна.</div>';
+    const profitHtml = profit ? `<details class="studio-card-details"><summary>Как рассчитана прибыль</summary>${renderProfitBreakdown(profit)}</details>` : "";
+    container.innerHTML = `${summary}${salesHtml}${profitHtml}
+      <p class="muted finance-coverage">Период: ${date(data.start_at)} — ${date(data.end_at)} · ${esc(data.timezone || "UTC")}. Возвраты не вычитаются автоматически.</p>
+      <details class="studio-card-details"><summary>Источники и ограничения расчёта</summary><p class="muted">${failedNote}</p><p class="muted">${refundNote} Вывод средств учитывается только как оценка по вашей настройке.</p></details>`;
   } catch (error) { if (!current()) return; container.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }

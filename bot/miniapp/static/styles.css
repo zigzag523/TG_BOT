@@ -2416,3 +2416,12 @@ body { font-family:var(--font-sans); font-variant-numeric:tabular-nums; }
 .compact-money-total { border-radius:10px;background:var(--accent-soft);padding:10px 8px;margin:5px 0;gap:8px;font-weight:700; }
 .compact-finance-details { margin-top:7px; }
 .crm-head .tag[hidden] { display:none!important; }
+
+/* Finance first: pair the two related amounts and keep row values legible. */
+.finance-headline.kpi-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.finance-headline .kpi { min-width:0; }
+.finance-headline .kpi-value { overflow-wrap:break-word; }
+.finance-headline .finance-kpi-long .kpi-value { font-size:clamp(14px,4.2vw,20px); letter-spacing:-.02em; }
+.finance-coverage { margin:7px 0 12px; }
+.finance-status-row .metric-name { flex:1 1 0; min-width:0; }
+.finance-status-row .metric-value { flex:0 0 auto; max-width:55%; overflow-wrap:anywhere; }
