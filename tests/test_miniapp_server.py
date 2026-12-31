@@ -1424,15 +1424,15 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return {"success": True}
 
-        first = manager.start(777, "relist", runner, idempotency_key="once")
-        second = manager.start(777, "relist", runner, idempotency_key="once")
+        first = manager.start(777, "relist", runner, idempotency_key="once", request_hash=hashlib.sha256(b"once").hexdigest())
+        second = manager.start(777, "relist", runner, idempotency_key="once", request_hash=hashlib.sha256(b"once").hexdigest())
         self.assertEqual(first["job_id"], second["job_id"])
         self.assertTrue(second["reused"])
         self.assertIsNone(manager.get(888, first["job_id"]))
         release.set()
         await asyncio.sleep(0.02)
         self.assertEqual(manager.get(777, first["job_id"])["status"], "succeeded")
-        third = manager.start(777, "relist", runner, idempotency_key="once")
+        third = manager.start(777, "relist", runner, idempotency_key="once", request_hash=hashlib.sha256(b"once").hexdigest())
         self.assertEqual(third["job_id"], first["job_id"])
         await manager.close()
 
@@ -1484,14 +1484,14 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         async def runner():
             return {"success": True}
 
-        first = manager.start(777, "first", runner, idempotency_key="one")
+        first = manager.start(777, "first", runner, idempotency_key="one", request_hash=hashlib.sha256(b"one").hexdigest())
         await asyncio.sleep(0.01)
         self.assertEqual(manager.get(777, first["job_id"])["status"], "succeeded")
-        second = manager.start(777, "second", runner, idempotency_key="two")
+        second = manager.start(777, "second", runner, idempotency_key="two", request_hash=hashlib.sha256(b"two").hexdigest())
         await asyncio.sleep(0.01)
         self.assertEqual(manager.get(777, second["job_id"])["status"], "succeeded")
         # At capacity, the oldest completed result is discarded before a new job.
-        third = manager.start(777, "third", runner, idempotency_key="three")
+        third = manager.start(777, "third", runner, idempotency_key="three", request_hash=hashlib.sha256(b"three").hexdigest())
         self.assertIsNone(manager.get(777, first["job_id"]))
         await asyncio.sleep(0.01)
         self.assertEqual(manager.get(777, third["job_id"])["status"], "succeeded")
