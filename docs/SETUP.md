@@ -73,7 +73,7 @@ Playerok и режимы:
 
 | Переменная | По умолчанию | Описание |
 |---|---|---|
-| `PA_MOCK_MODE` | `false` | демо-режим без реального Playerok (отдельные `mock_*` таблицы) |
+| `PA_MOCK_MODE` | `false` | демо-команда /demo (отдельные `mock_*` таблицы; не блокирует реальные подключения). Для отдельного тестового Mini App используйте `python -m tools.run_mock_ui`. |
 
 Mini App (см. `docs/MINI_APP_DEPLOYMENT.md`):
 

@@ -1,0 +1,45 @@
+"""Launch a fresh isolated Telegram Mini App test with a separate test bot."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+def prepare_env(root: Path, source: dict[str, str], port: int) -> dict[str, str]:
+    from playerok.mock_ui import MARKER
+
+    marker = root / ".tg-mock-ui"
+    marker.write_text(MARKER + "\n", encoding="ascii")
+    marker.chmod(0o600)
+    env = {key: value for key, value in source.items()
+           if not key.startswith(("PA_", "PLAYEROK_", "PLK_"))
+           and key not in {"TG_BOT_TOKEN", "OWNER_TELEGRAM_ID", "LICENSE_PEPPER"}}
+    env.update(PA_ISOLATED_MOCK_UI="1", PA_ISOLATED_MOCK_UI_ROOT=str(root), PA_MOCK_MODE="1",
+               PA_ENV_FILE=str(root / "smoke.env"), PA_DB_PATH=str(root / "smoke.sqlite3"),
+               PA_SECRET_STORE_PATH=str(root / "secrets"), PA_BACKUP_DIR=str(root / "backups"),
+               PA_MINI_APP_HOST="127.0.0.1", PA_MINI_APP_PORT=str(port),
+               PA_MINI_APP_CLOUDFLARE="1", PA_MINI_APP_NOTIFICATION_LINKS="1")
+    return env
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8091)
+    args = parser.parse_args()
+    if not 1024 <= args.port <= 65535:
+        parser.error("port must be 1024–65535")
+    from playerok.mock_ui import ROOT_PREFIX
+    root = Path(tempfile.mkdtemp(prefix=ROOT_PREFIX, dir=Path.home())).resolve()
+    env = prepare_env(root, dict(os.environ), args.port)
+    print("Только новый тестовый Telegram-бот. Не вводите токен боевого бота или ключ Playerok.")
+    print("Создана отдельная тестовая папка:", root)
+    project = Path(__file__).resolve().parents[1]
+    return subprocess.call([sys.executable, str(project / "main.py")], cwd=project, env=env)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
