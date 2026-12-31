@@ -263,3 +263,39 @@ test("cached search is read-only, local-only and escapes cached names",async()=>
  assert.deepEqual(core.state.items.map(x=>x.id),["live"]);
  assert.deepEqual([...core.state.selectedItemIds],["live"]);
 });
+
+test("seller-entered scenario calculates exact break-even and weighted hourly contribution", async () => {
+  const tools = await import("../../bot/miniapp/static/js/screens/tools.js?v=149");
+  assert.deepEqual(tools.breakEvenScenario("3000", "150", "1500"), {status:"ok", break_even_orders:20, goal_orders:30});
+  assert.deepEqual(tools.breakEvenScenario("0", "0,01", "0"), {status:"ok", break_even_orders:0, goal_orders:0});
+  assert.deepEqual(tools.breakEvenScenario("0.3", "0.10", "0.01"), {status:"ok",break_even_orders:3,goal_orders:4});
+  assert.deepEqual(tools.breakEvenScenario("", "150", "500"), {status:"unknown"});
+  assert.deepEqual(tools.breakEvenScenario("3000", "0", "100"), {status:"nonpositive"});
+  assert.deepEqual(tools.breakEvenScenario("3000", "-1", "100"), {status:"nonpositive"});
+  assert.deepEqual(tools.breakEvenScenario("3e3", "150", "100"), {status:"unknown"});
+  assert.deepEqual(tools.breakEvenScenario("-3000", "150", "100"), {status:"unknown"});
+  assert.deepEqual(tools.activeHourScenario("400", "100"), {status:"ok", contribution_per_hour:240});
+  assert.deepEqual(tools.activeHourScenario("200", "90"), {status:"ok", contribution_per_hour:133.33});
+  assert.deepEqual(tools.activeHourScenario("-200", "90"), {status:"ok", contribution_per_hour:-133.33});
+  assert.deepEqual(tools.activeHourScenario("0", "60"), {status:"ok", contribution_per_hour:0});
+  assert.deepEqual(tools.activeHourScenario("", "60"), {status:"unknown"});
+  assert.deepEqual(tools.activeHourScenario("200", "0"), {status:"unknown"});
+});
+
+test("scenario UI calculates locally and clears stale results when assumptions change", async () => {
+  setup();
+  const tools = await import("../../bot/miniapp/static/js/screens/tools.js?v=149");
+  tools.bindBusinessScenarios();
+  byId("scenario-fixed").value = "3000";
+  byId("scenario-contribution").value = "150";
+  byId("scenario-target").value = "1500";
+  byId("scenario-break-even").dispatchEvent(new Event("click"));
+  assert.match(byId("scenario-break-even-result").textContent, /20 заказов.*30 заказов/);
+  byId("scenario-target").dispatchEvent(new Event("input"));
+  assert.equal(byId("scenario-break-even-result").textContent, "");
+  byId("scenario-hour-contribution").value = "400";
+  byId("scenario-hours-minutes").value = "100";
+  byId("scenario-hour").dispatchEvent(new Event("click"));
+  assert.match(byId("scenario-hour-result").textContent, /240 ₽/);
+  assert.equal(pending.length, 0);
+});
