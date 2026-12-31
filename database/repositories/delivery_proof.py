@@ -4,16 +4,25 @@ The outer customer_deliveries row is always aliased d. Only fixed SQL is
 composed here. Scope and attempt parameters are bound by the caller.
 """
 
+# A reconnect may move queue rows to another connection. Never move this proof.
+BINDING_PROVEN = """
+EXISTS (
+    SELECT 1 FROM customer_delivery_bindings b
+    JOIN playerok_connections p ON p.user_id=b.user_id AND p.id=b.connection_id
+    WHERE b.delivery_id=d.id AND b.user_id=d.user_id AND b.connection_id=d.connection_id
+      AND b.playerok_deal_id=d.playerok_deal_id AND p.connection_status='active'
+      AND b.playerok_account_id=p.playerok_account_id
+      AND b.credentials_ref=p.encrypted_credentials_reference
+      AND p.playerok_account_id<>'' AND trim(p.playerok_account_id)=p.playerok_account_id
+      AND b.credentials_ref<>'' AND trim(b.credentials_ref)=b.credentials_ref
+)
+"""
+
 # Absence of a reservation is not evidence of a static delivery. Require the
 # actual scoped template ref as well, and exclude orphaned or moved stock refs.
-SOURCE_PROVEN = """
+SOURCE_PROVEN = BINDING_PROVEN + """AND
 d.sent_at IS NULL AND d.secret_ref<>'' AND d.playerok_deal_id<>''
 AND d.item_id<>'' AND d.chat_id<>''
-AND EXISTS (
-    SELECT 1 FROM playerok_connections p
-    WHERE p.user_id=d.user_id AND p.id=d.connection_id AND p.connection_status='active'
-      AND p.playerok_account_id<>'' AND trim(p.playerok_account_id)=p.playerok_account_id
-)
 AND (
     (
         EXISTS (

@@ -8,7 +8,7 @@ from collections.abc import Callable
 
 from ..models import Plan
 
-from .delivery_proof import CLAIMABLE, SOURCE_PROVEN
+from .delivery_proof import BINDING_PROVEN, CLAIMABLE, SOURCE_PROVEN
 from .support import (
     DeliveryStockEmpty,
     DeliveryTemplateChanged,
@@ -26,7 +26,8 @@ class RepositoryDeliveryMixin:
     def begin_customer_delivery(self, user_id: int, deal_id: str, item_id: str, chat_id: str,
                                 secret_ref: str, stock_key: str | None = None,
                                 connection_id: int | None = None, *, require_current_template: bool = False,
-                                guard: Callable[[], bool] | None = None) -> tuple[int, bool]:
+                                guard: Callable[[], bool] | None = None,
+                                actor_telegram_id: int | None = None) -> tuple[int, bool]:
         with self.db.tx() as c:
             # BEGIN IMMEDIATE prevents changes while the read-only permission
             # service checks the same database and we reserve the exact source.
@@ -76,6 +77,19 @@ class RepositoryDeliveryMixin:
                 "VALUES (?,?,?,?,?,?,?,?)",
                 (user_id, connection_id, str(deal_id), str(item_id), str(chat_id), selected_secret_ref, now, now),
             )
+            # Capture only at first insertion, under the same write lock as the guard.
+            # Internal owner-only reservations default to the store owner's identity.
+            c.execute(
+                "INSERT INTO customer_delivery_bindings(delivery_id,user_id,connection_id,playerok_deal_id,"
+                "playerok_account_id,credentials_ref,actor_telegram_id) "
+                "SELECT ?,p.user_id,p.id,?,p.playerok_account_id,p.encrypted_credentials_reference,"
+                "COALESCE(?,u.telegram_id) FROM playerok_connections p JOIN users u ON u.id=p.user_id "
+                "WHERE p.user_id=? AND p.id=? AND p.connection_status='active' "
+                "AND p.playerok_account_id<>'' AND trim(p.playerok_account_id)=p.playerok_account_id "
+                "AND p.encrypted_credentials_reference<>'' "
+                "AND trim(p.encrypted_credentials_reference)=p.encrypted_credentials_reference",
+                (cur.lastrowid, str(deal_id), actor_telegram_id, user_id, connection_id),
+            )
             # Validate the actual reserved source before committing the decrement.
             # A failed check rolls back both the queue insert and the reservation.
             if (require_current_template or (stock and stock["stock_left"] is not None)) and not c.execute(
@@ -87,7 +101,8 @@ class RepositoryDeliveryMixin:
 
     def claim_customer_delivery(self, delivery_id: int, user_id: int, max_attempts: int = 5,
                                 connection_id: int | None = None, *,
-                                guard: Callable[[], bool] | None = None, new_only: bool = False) -> dict | None:
+                                guard: Callable[[], bool] | None = None, new_only: bool = False,
+                                actor_telegram_id: int | None = None) -> dict | None:
         """Claim only pending or known-unsent failed rows, in the exact queue scope."""
         now = self.now_iso()
         with self.db.tx() as c:
@@ -97,8 +112,11 @@ class RepositoryDeliveryMixin:
                 "UPDATE customer_deliveries AS d SET status='sending',attempts=attempts+1,updated_at=? "
                 "WHERE d.id=? AND d.user_id=? AND d.connection_id=? AND d.attempts < ? "
                 "AND (? = 0 OR d.status='pending') "
+                "AND (? IS NULL OR EXISTS (SELECT 1 FROM customer_delivery_bindings b "
+                "WHERE b.delivery_id=d.id AND b.actor_telegram_id=?)) "
                 "AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?) AND " + CLAIMABLE,
-                (now, delivery_id, user_id, connection_id, max_attempts, int(new_only), now),
+                (now, delivery_id, user_id, connection_id, max_attempts, int(new_only),
+                 actor_telegram_id, actor_telegram_id, now),
             ).rowcount != 1:
                 return None
             updated = c.execute(
@@ -163,6 +181,17 @@ class RepositoryDeliveryMixin:
                      retry_attempt_id, user_id, connection_id or 0, str(delivery_id)),
                 )
             return updated
+
+    def customer_delivery_sent_current(self, user_id: int, connection_id: int, deal_id: str,
+                                       item_id: str, chat_id: str, *, guard: Callable[[], bool]) -> bool:
+        """Only attribute a historical success to its exact original store and deal."""
+        with self.db.tx() as c:
+            return guard() and c.execute(
+                "SELECT 1 FROM customer_deliveries d WHERE d.user_id=? AND d.connection_id=? "
+                "AND d.playerok_deal_id=? AND d.item_id=? AND d.chat_id=? AND d.status='sent' "
+                "AND d.sent_at IS NOT NULL AND " + BINDING_PROVEN,
+                (user_id, connection_id, deal_id, item_id, chat_id),
+            ).fetchone() is not None
 
     def get_customer_delivery(self, user_id: int, deal_id: str,
                               connection_id: int | None = None) -> dict | None:
