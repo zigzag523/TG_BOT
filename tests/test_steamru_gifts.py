@@ -34,14 +34,23 @@ class SteamRuGiftAPI(unittest.IsolatedAsyncioTestCase):
         self.card = dict(**self.game, editions=[dict(edition="base", name="Base", regions=[
             dict(code="CIS", countries=["KG", "KZ"], price_usd=9.889),
             dict(code="TR", countries=["TR"], price_usd=7.5)])])
+        self.key_variant = dict(app_id=42, option_id=7, name="Base", content_kind="game",
+                                platform="steam", region="GLOBAL", countries=["KG", "KZ"],
+                                excluded_countries=["KZ"], price_usd=8.5, stock=3,
+                                min_quantity=1, max_quantity=3)
+        self.key_card = dict(**self.game, variants=[self.key_variant, dict(self.key_variant, option_id=8,
+                             name="DLC", content_kind="dlc", stock=0, max_quantity=0, excluded_countries=None)])
         self.response = None
 
         def handle(request):
             self.calls.append(request)
             if self.response is not None:
                 return self.response
-            data = (dict(games=[self.game], page=1, per_page=24, total=1, total_pages=1)
-                    if request.url.path.endswith("/gifts") else self.card)
+            if request.url.path.endswith(("/gifts", "/keys")):
+                data = dict(games=[self.game if request.url.path.endswith("/gifts") else self.key_variant],
+                            page=1, per_page=24, total=1, total_pages=1)
+            else:
+                data = self.key_card if "/keys/" in request.url.path else self.card
             return httpx.Response(200, json=dict(ok=True, data=data))
 
         service = PluginOpsMixin()
@@ -57,9 +66,9 @@ class SteamRuGiftAPI(unittest.IsolatedAsyncioTestCase):
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
 
-    async def get(self, suffix="?shop=11", actor=777, method="GET"):
+    async def get(self, suffix="?shop=11", actor=777, method="GET", *, keys=False):
         headers = {"Authorization": "tma " + signed_init_data(actor)} if actor else {}
-        return await self.client.request(method, PATH + suffix, headers=headers)
+        return await self.client.request(method, (PATH.replace("steam-gifts", "steam-keys") if keys else PATH) + suffix, headers=headers)
 
     async def test_search_signed_existing_key_and_revision_cache(self):
         query = "?shop=11&search=Example&page=1&limit=24"
@@ -102,6 +111,35 @@ class SteamRuGiftAPI(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sub_id", str(body))
         self.assertNotIn("hidden", str(body))
         self.assertNotIn(self.credentials[0], str(body))
+
+    async def test_key_catalog_separate_from_gifts(self):
+        search = await (await self.get(keys=True)).json()
+        self.assertEqual(search["family"], "keys")
+        self.assertEqual(search["games"], [dict(appid=42, name="Base", available=None)])
+        self.assertNotIn("price_usd", str(search))
+        self.assertEqual(self.calls[-1].url.path, "/api/reseller/v1/catalog/keys")
+        detail = await (await self.get("/42?shop=11", keys=True)).json()
+        self.assertFalse(detail["orderable"])
+        self.assertEqual(detail["currency"], "USD")
+        base, dlc = detail["variants"]
+        self.assertEqual((base["option_id"], base["content_kind"], base["stock"]), (7, "game", 3))
+        self.assertEqual((base["countries"], base["excluded_countries"]), (["KG"], ["KZ"]))
+        self.assertEqual((dlc["content_kind"], dlc["stock"], dlc["max_quantity"]), ("dlc", 0, 0))
+        self.assertIsNone(dlc["excluded_countries"])
+        gift = await (await self.get("/42?shop=11")).json()
+        self.assertEqual(gift["family"], "gifts")
+        self.assertIn("editions", gift)
+        self.assertEqual(len(self.calls), 3)
+
+    async def test_key_catalog_fail_closed(self):
+        for rows in ([self.key_variant, self.key_variant], [dict(self.key_variant, content_kind="unknown")],
+                     [dict(self.key_variant, app_id=43)], [dict(self.key_variant, countries=["invalid"])],
+                     [dict(self.key_variant, stock=-1)]):
+            self.response = httpx.Response(200, json=dict(ok=True, data=dict(self.key_card, variants=rows)))
+            self.assertEqual((await self.get("/42?shop=11", keys=True)).status, 502)
+        self.assertEqual((await self.get("/42?shop=12", keys=True)).status, 400)
+        self.assertEqual((await self.get("/42?shop=11", keys=True, method="POST")).status, 405)
+        self.assertEqual(len(self.calls), 5)
 
     async def test_deny_before_reading_key_or_network(self):
         self.assertEqual((await self.get(actor=None)).status, 401)

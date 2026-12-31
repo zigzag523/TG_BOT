@@ -149,10 +149,10 @@ class PluginOpsMixin:
             raise PluginError(code, message.get(exc.status, "Каталог Steam временно недоступен."),
                               status=exc.status, retry_after=exc.retry_after) from None
 
-    async def miniapp_steamru_gifts(self, telegram_id: int, action: str, params: dict) -> dict:
+    async def miniapp_steamru_gifts(self, telegram_id: int, action: str, params: dict, *, family: str = "gifts") -> dict:
         ctx = self._plugin_ctx(telegram_id)
         try:
-            return await self.plugin_manager.steamru_gifts.execute(ctx, action, params)
+            return await self.plugin_manager.steamru_gifts.execute(ctx, action, params, family=family)
         except CatalogError as exc:
             messages = {409: ("catalog_connection", "Проверьте сохранённое подключение Steam.ru и выбранный магазин."),
                         401: ("provider_auth", "Steam.ru отклонил сохранённый ключ."),

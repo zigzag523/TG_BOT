@@ -1,4 +1,4 @@
-"""Read-only Steam.ru gift catalog on an existing scoped credential.
+"""Read-only Steam.ru game gifts and activation keys on a scoped credential.
 
 Provider edition strings are not Steam package IDs. Return separate reference
 prices; never create a purchase or infer compatibility with another vendor.
@@ -21,7 +21,7 @@ from core.secret_store import SecretStoreError
 from modules.partner_catalogs import _SteamAuth, scoped_key
 from plugins.g2bulk_steam import CatalogError, _check, _identifier, _name, _query
 
-_URL = "https://api.steam.ru/api/reseller/v1/catalog/gifts"
+_URL = "https://api.steam.ru/api/reseller/v1/catalog/"
 
 
 def _game(row):
@@ -29,7 +29,14 @@ def _game(row):
     return dict(appid=_identifier(row.get("app_id")), name=_name(row.get("name")), available=None)
 
 
-def _normalize(body, appid, params):
+def _country_list(countries):
+    _check(isinstance(countries, list) and len(countries) <= 256
+           and all(type(country) is str and re.fullmatch(r"[A-Z]{2}", country) for country in countries)
+           and len(set(countries)) == len(countries))
+    return countries
+
+
+def _normalize(body, appid, params, family="gifts"):
     _check(isinstance(body, dict) and body.get("ok") is True and not body.get("error"))
     data = body.get("data")
     _check(isinstance(data, dict))
@@ -44,9 +51,39 @@ def _normalize(body, appid, params):
                and type(total) is int and total >= len(rows))
         games = [_game(row) for row in rows]
         _check(len({row["appid"] for row in games}) == len(games))
-        return dict(provider="steamru", page=page, limit=limit, has_more=page < pages, games=games)
+        return dict(provider="steamru", family=family, page=page, limit=limit, has_more=page < pages, games=games)
     game = _game(data)
     _check(game["appid"] == appid and data.get("currency", "USD") == "USD")
+    if family == "keys":
+        variants = data.get("variants")
+        _check(isinstance(variants, list) and len(variants) <= 300)
+        parsed = {}
+        for row in variants:
+            _check(isinstance(row, dict) and row.get("currency", "USD") == "USD"
+                   and _identifier(row.get("app_id")) == appid)
+            option = _identifier(row.get("option_id"))
+            kind, platform, region = row.get("content_kind"), row.get("platform"), row.get("region")
+            price, stock = row.get("price_usd"), row.get("stock")
+            low, high = row.get("min_quantity"), row.get("max_quantity")
+            _check(option not in parsed and kind in ("game", "edition", "dlc")
+                   and isinstance(platform, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", platform)
+                   and isinstance(region, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", region)
+                   and type(price) in (int, Decimal) and re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,12})?", str(price))
+                   and price > 0 and type(stock) is int and stock >= 0
+                   and type(low) is int and type(high) is int and 1 <= low
+                   and (high >= low or (stock == 0 and high == 0)))
+            countries = _country_list(row.get("countries"))
+            excluded = row.get("excluded_countries")
+            if excluded is not None:
+                excluded = _country_list(excluded)
+                # Explicit package exclusions take precedence over a broad country list.
+                countries = [country for country in countries if country not in excluded]
+            parsed[option] = dict(option_id=option, name=_name(row.get("name")), content_kind=kind,
+                                  platform=platform, region=region, countries=countries,
+                                  excluded_countries=excluded, stock=stock, min_quantity=low,
+                                  max_quantity=high, indicative_price=str(price))
+        return dict(provider="steamru", family="keys", game=game, prices_checked_at=None,
+                    variants=list(parsed.values()), currency="USD", orderable=False)
     editions = data.get("editions")
     _check(isinstance(editions, list) and len(editions) <= 100)
     parsed = {}
@@ -67,7 +104,7 @@ def _normalize(body, appid, params):
                    and re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,12})?", str(price)) and price > 0)
             prices[region] = dict(region=region, countries=countries, indicative_price=str(price))
         parsed[code] = dict(edition_id=code, name=_name(edition.get("name")), regions=list(prices.values()))
-    return dict(provider="steamru", game=game, prices_checked_at=None,
+    return dict(provider="steamru", family="gifts", game=game, prices_checked_at=None,
                 editions=list(parsed.values()), currency="USD", orderable=False)
 
 
@@ -78,7 +115,9 @@ class SteamRuGifts:
         self.cache, self.requests, self.inflight = OrderedDict(), deque(), set()
         self.blocked_until = {}
 
-    async def execute(self, ctx, action, values):
+    async def execute(self, ctx, action, values, *, family="gifts"):
+        if family not in ("gifts", "keys"):
+            raise ValueError("invalid_family")
         if ctx.team_role is not None:
             raise PermissionError("owner_required")
         if values.get("shop") != str(ctx.scope.connection_id or 0):
@@ -91,7 +130,7 @@ class SteamRuGifts:
         if not connection or connection.get("status") != "active":
             raise CatalogError(409)
         revision = connection["secret_ref"]
-        key = (ctx.telegram_id, ctx.user_id, ctx.scope.connection_id, revision, appid, tuple(params.items()))
+        key = (ctx.telegram_id, ctx.user_id, ctx.scope.connection_id, revision, family, appid, tuple(params.items()))
         now = self.clock()
         if key in self.cache:
             expiry, value = self.cache[key]
@@ -116,8 +155,8 @@ class SteamRuGifts:
                         not part.isascii() or not part.isprintable() or " " in part for part in credentials)):
                 raise CatalogError(409)
             async with asyncio.timeout(8):
-                body = await self._read(credentials, revision, appid, params)
-            result = _normalize(body, appid, params)
+                body = await self._read(credentials, revision, appid, params, family)
+            result = _normalize(body, appid, params, family)
             result["fetched_at"] = datetime.now(timezone.utc).isoformat()
             # The provider does not report time of pricing, only our observation.
             if any(part in json.dumps(result, ensure_ascii=False) for part in credentials):
@@ -135,8 +174,9 @@ class SteamRuGifts:
         self.cache[key] = (self.clock() + 120, result)
         return deepcopy(result)
 
-    async def _read(self, credentials, revision, appid, params):
-        url = _URL if appid is None else f"{_URL}/{appid}"
+    async def _read(self, credentials, revision, appid, params, family):
+        fixed = _URL + family
+        url = fixed if appid is None else f"{fixed}/{appid}"
         async with httpx.AsyncClient(auth=_SteamAuth(*credentials), transport=self.transport, timeout=5,
                                      follow_redirects=False, trust_env=False,
                                      headers={"Accept-Encoding": "identity"}) as client:
