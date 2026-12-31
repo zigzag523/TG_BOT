@@ -101,14 +101,14 @@ class CustomerDeliveryClaimTests(Base):
 
         original = self.repo.claim_customer_delivery
 
-        def race(delivery_id, user_id, max_attempts=5, connection_id=None):
+        def race(delivery_id, user_id, max_attempts=5, connection_id=None, **kwargs):
             self.repo.finish_customer_delivery(
                 delivery_id, user_id, "unknown", "concurrent_unknown", connection_id=connection_id,
             )
-            return original(delivery_id, user_id, max_attempts, connection_id)
+            return original(delivery_id, user_id, max_attempts, connection_id, **kwargs)
 
         with patch.object(self.repo, "claim_customer_delivery", new=race):
-            result = asyncio.run(CustomerDelivery(self.secrets, self.repo).handle(self.ctx, Client(), deal))
+            result = asyncio.run(CustomerDelivery(self.secrets, self.repo, perms=self.perms).handle(self.ctx, Client(), deal))
         self.assertEqual(result, "unknown")
         self.assertEqual(sends, [])
         record = self.repo.get_customer_delivery(self.uid, "race", self.cid)

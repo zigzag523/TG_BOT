@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
+from core.permissions import Feature, PermissionService
 from database.engine import Database
 from database.repository import Repository
 from modules.customer_delivery import CustomerDelivery
@@ -26,7 +27,7 @@ class DeliveryProofTests(StockFixture):
         self.now += timedelta(minutes=11)
         repo = Repository(Database(self.db.path), clock=lambda: self.now)
         ctx = replace(self.ctx, scope=repo.scope(self.uid, self.cid))
-        return asyncio.run(CustomerDelivery(self.store, repo).recover(ctx, self.client))
+        return asyncio.run(CustomerDelivery(self.store, repo, perms=PermissionService(repo, self.config)).recover(ctx, self.client))
 
     def assert_held(self):
         row = self.current()
@@ -190,9 +191,9 @@ class DeliveryProofTests(StockFixture):
         self.limit_static()
         claim = self.repo.claim_customer_delivery
 
-        def pause(*args):
+        def pause(*args, **kwargs):
             self.ctx.scope.toggle_customer_delivery_item("*", False)
-            return claim(*args)
+            return claim(*args, **kwargs)
 
         with patch.object(self.repo, "claim_customer_delivery", side_effect=pause), patch.object(self.store, "get") as read:
             self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
@@ -214,6 +215,111 @@ class DeliveryProofTests(StockFixture):
             read.assert_not_called()
             reserve.assert_not_called()
         self.client.send_message.assert_not_awaited()
+
+    def revoke_feature(self):
+        with self.db.tx() as c:
+            c.execute("UPDATE subscriptions SET enabled_features='[]' WHERE user_id=?", (self.uid,))
+
+    def rekey(self):
+        original = self.ctx.scope.get_connection(self.cid)
+        self.assertTrue(self.ctx.scope.replace_connection_credentials_ref(
+            self.cid, original.credentials_ref, "replacement-fixture-ref", verified_id=original.playerok_account_id))
+
+    def deny_during_read(self, change, ctx=None):
+        self.limit_static()
+
+        async def changed(_):
+            change()
+            return self.deal
+
+        self.client.get_deal.side_effect = changed
+        with patch.object(self.store, "get") as read:
+            result = asyncio.run(self.delivery.handle(ctx or self.ctx, self.client, self.deal))
+            read.assert_not_called()
+        self.assertEqual(result, "needs_review")
+        self.client.get_deal.assert_awaited_once()
+        self.client.send_message.assert_not_awaited()
+        self.assertIsNone(self.current())
+        self.assertEqual(self.ctx.scope.get_customer_delivery_item("*")["stock_left"], 1)
+
+    def test_grant_revoked_during_final_read(self):
+        self.deny_during_read(self.revoke_feature)
+
+    def test_account_reassigned_during_final_read(self):
+        self.deny_during_read(lambda: self.ctx.scope.set_connection_status(self.cid, "active", "other-shop"))
+
+    def test_same_store_rekey_during_final_read(self):
+        self.deny_during_read(self.rekey)
+
+    def test_operator_removed_during_final_read(self):
+        invite = self.ctx.scope.team_member_add(771001, "operator")
+        self.accept_team_invite(771001, self.uid)
+        ctx = self.perms.authorize(771001, Feature.AUTO_DELIVERY).for_connection(self.cid)
+        self.deny_during_read(lambda: self.ctx.scope.team_member_remove(invite["id"]), ctx)
+
+    def test_valid_background_store_survives_selection_change(self):
+        other = self.connect_test_account(A, "other-shop")
+        self.assertTrue(self.ctx.scope.set_active_connection(other))
+        self.assertNotEqual(self.perms.authorize(A, Feature.AUTO_DELIVERY).scope.connection_id, self.cid)
+        self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "sent")
+        self.client.send_message.assert_awaited_once_with("chat", "dummy-template")
+        self.assertEqual(self.current()["status"], "sent")
+        self.assertIsNone(self.repo.get_customer_delivery(self.uid, "order", other))
+
+    def test_rekey_at_reservation_keeps_pool_available(self):
+        self.add("fixture-pool")
+        begin = self.repo.begin_customer_delivery
+
+        def rekey_then_begin(*args, **kwargs):
+            self.rekey()
+            return begin(*args, **kwargs)
+
+        with patch.object(self.repo, "begin_customer_delivery", side_effect=rekey_then_begin) as reserve:
+            self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
+            reserve.assert_called_once()
+        self.client.send_message.assert_not_awaited()
+        self.assertIsNone(self.current())
+        self.assertEqual(self.rows("SELECT status FROM customer_delivery_stock_items"), [("available",)])
+
+    def test_blocked_actor_at_claim_does_not_claim_or_write_nested_audit(self):
+        claim = self.repo.claim_customer_delivery
+
+        def block_then_claim(*args, **kwargs):
+            self.repo.set_user_status(self.uid, "blocked")
+            return claim(*args, **kwargs)
+
+        with (patch.object(self.repo, "claim_customer_delivery", side_effect=block_then_claim),
+              patch.object(self.repo, "log", side_effect=AssertionError), patch.object(self.store, "get") as read):
+            self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
+            read.assert_not_called()
+        self.client.send_message.assert_not_awaited()
+        self.assertEqual(self.current()["attempts"], 0)
+
+    def test_rekey_during_secret_read_prevents_send_and_stock_alerts(self):
+        self.limit_static()
+
+        def rekey_and_return(*args):
+            self.rekey()
+            return "synthetic"
+
+        with (patch.object(self.store, "get", side_effect=rekey_and_return),
+              patch.object(self.delivery, "_after_consume") as after):
+            self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
+            after.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+        self.assertEqual(self.current()["status"], "unknown")
+
+    def test_authorization_lost_after_decryption_holds_claim_without_sending(self):
+        def revoke_and_return(*args):
+            self.revoke_feature()
+            return "synthetic"
+
+        with patch.object(self.store, "get", side_effect=revoke_and_return) as read:
+            self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")
+            read.assert_called_once()
+        self.client.send_message.assert_not_awaited()
+        self.assertEqual(self.current()["status"], "unknown")
+        self.assertFalse(self.current()["sent_at"])
 
     def test_disabled_during_name_lookup_stops_before_refresh(self):
         self.limit_static()
@@ -259,9 +365,9 @@ class DeliveryProofTests(StockFixture):
         self.limit_static()
         claim = self.repo.claim_customer_delivery
 
-        def replace_template(*args):
+        def replace_template(*args, **kwargs):
             self.ctx.scope.set_customer_delivery_item("*", "replacement-ref")
-            return claim(*args)
+            return claim(*args, **kwargs)
 
         with patch.object(self.repo, "claim_customer_delivery", side_effect=replace_template), patch.object(self.store, "get") as read:
             self.assertEqual(asyncio.run(self.delivery.handle(self.ctx, self.client, self.deal)), "needs_review")

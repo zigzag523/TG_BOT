@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from ..models import Plan
 
 from .delivery_proof import CLAIMABLE, SOURCE_PROVEN
@@ -13,13 +15,23 @@ from .support import (
     redact,
 )
 
+
+class DeliveryBindingChanged(Exception):
+    """The incoming delivery lost its original authorization or store."""
+
+
 class RepositoryDeliveryMixin:
     """Очереди выдачи: цифровые товары и автовыдача."""
 
     def begin_customer_delivery(self, user_id: int, deal_id: str, item_id: str, chat_id: str,
                                 secret_ref: str, stock_key: str | None = None,
-                                connection_id: int | None = None, *, require_current_template: bool = False) -> tuple[int, bool]:
+                                connection_id: int | None = None, *, require_current_template: bool = False,
+                                guard: Callable[[], bool] | None = None) -> tuple[int, bool]:
         with self.db.tx() as c:
+            # BEGIN IMMEDIATE prevents changes while the read-only permission
+            # service checks the same database and we reserve the exact source.
+            if guard is not None and not guard():
+                raise DeliveryBindingChanged
             row = c.execute(
                 "SELECT id FROM customer_deliveries WHERE user_id=? AND playerok_deal_id=? "
                 "AND (? IS NULL OR connection_id=?)",
@@ -74,10 +86,13 @@ class RepositoryDeliveryMixin:
             return int(cur.lastrowid), True
 
     def claim_customer_delivery(self, delivery_id: int, user_id: int, max_attempts: int = 5,
-                                connection_id: int | None = None) -> dict | None:
+                                connection_id: int | None = None, *,
+                                guard: Callable[[], bool] | None = None) -> dict | None:
         """Claim only pending or known-unsent failed rows, in the exact queue scope."""
         now = self.now_iso()
         with self.db.tx() as c:
+            if guard is not None and not guard():
+                return None
             if c.execute(
                 "UPDATE customer_deliveries AS d SET status='sending',attempts=attempts+1,updated_at=? "
                 "WHERE d.id=? AND d.user_id=? AND d.connection_id=? AND d.attempts < ? "
@@ -97,9 +112,11 @@ class RepositoryDeliveryMixin:
             ).fetchone()
             return dict(updated) if updated else None
 
-    def customer_delivery_claim_current(self, record: dict) -> bool:
+    def customer_delivery_claim_current(self, record: dict, *, guard: Callable[[], bool] | None = None) -> bool:
         """Recheck the attempt and its source after awaits, without reading secrets."""
-        with self.db.tx(write=False) as c:
+        with self.db.tx(write=guard is not None) as c:
+            if guard is not None and not guard():
+                return False
             return c.execute(
                 "SELECT 1 FROM customer_deliveries d JOIN playerok_connections p "
                 "ON p.user_id=d.user_id AND p.id=d.connection_id "

@@ -142,7 +142,7 @@ class TestDefaultTemplate(ServiceBase):
 
     def test_default_fallback_own_priority_and_stock(self):
         self.connect_test_account(A)
-        cd, ctx = CustomerDelivery(self.secrets, self.repo), self.perms.authorize(A, Feature.AUTO_DELIVERY)
+        cd, ctx = CustomerDelivery(self.secrets, self.repo, perms=self.perms), self.perms.authorize(A, Feature.AUTO_DELIVERY)
 
         class C:
             sent = []
@@ -163,7 +163,7 @@ class TestDefaultTemplate(ServiceBase):
         self.assertEqual(C.sent, ["GENERAL", "OWN", "GENERAL"])
 
     def test_template_add_caches_owned_item_name_for_miniapp(self):
-        cd = CustomerDelivery(self.secrets, self.repo)
+        cd = CustomerDelivery(self.secrets, self.repo, perms=self.perms)
         ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
 
         class Client:
@@ -178,7 +178,7 @@ class TestDefaultTemplate(ServiceBase):
         self.assertEqual([row["id"] for row in cached], ["owned-item-1"])
 
     def test_add_many_dedup_and_bad_id(self):
-        cd, ctx = CustomerDelivery(self.secrets, self.repo), self.perms.authorize(A, Feature.AUTO_DELIVERY)
+        cd, ctx = CustomerDelivery(self.secrets, self.repo, perms=self.perms), self.perms.authorize(A, Feature.AUTO_DELIVERY)
 
         class C:
             async def get_item(self, i):
