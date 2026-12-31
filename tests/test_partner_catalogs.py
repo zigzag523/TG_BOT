@@ -225,6 +225,65 @@ class PartnerCatalogTests(Base):
         self.assertEqual((offer["price"], offer["delivery"], offer["region"]), ("0.95", "direct_topup", None))
         self.assertFalse(group["confirmed"])
 
+    def test_shop2topup_category_refresh_and_partial_failure(self):
+        scope = self.scope(OWNER)
+        key = scoped_key(scope, "shop2topup")
+        scope.save_plugin_connection(key, "a" * 32)
+        body = dict(provider="shop2topup", game=self.game, action="refresh", shop="0")
+        note = "Only packs with bonuses in CIS"
+        product = dict(item_id=42, category_id=12, category_name=self.game, name="60 UC", product_type="topup")
+        quote = dict(item_id=42, item_name="60 UC", currency="USD", unit_price="0.95", in_stock=True,
+                     timestamp=self.now.isoformat())
+        replies = {
+            "subcategories": [product, dict(product, item_id=43, name="120 UC")],
+            "subcategory/42/price": quote,
+            "subcategory/43/price": dict(quote, item_id=43, item_name="120 UC"),
+            "categories": [dict(id=12, name=self.game, region_note=note)],
+            "category/12/requirements": [dict(field_name="player_id", data_type="text"),
+                                         dict(field_name="server", data_type="single_select",
+                                              select_options=["Asia", "Europe"])],
+        }
+
+        def respond(request):
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.headers["authorization"], "Bearer " + self.token)
+            value = replies[request.url.path.split("/catalog/")[1]]
+            if value is None:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"success": True, "data": value})
+
+        client = httpx.AsyncClient
+        with patch("modules.partner_catalogs.httpx.AsyncClient",
+                   side_effect=lambda **kw: client(transport=httpx.MockTransport(respond), **kw)):
+            self.assertEqual(asyncio.run(self.service.miniapp_comparison_catalog(OWNER, body)), {"count": 2})
+            result = self.service.miniapp_plugin_provider_comparison(OWNER, self.game)
+            group, = result["groups"]
+            self.assertFalse(group["confirmed"])
+            offer = next(r for r in group["offers"] if r["provider"] == "SHOP2TOPUP")
+            unmatched, = result["unmatched"]["SHOP2TOPUP"]
+            for row in (offer, unmatched):
+                self.assertTrue(row["preview"])
+                self.assertEqual(row["category_id"], 12)
+                self.assertEqual(row["region_note"], note)
+                self.assertEqual(row["required_fields"], ["player_id", "server"])
+                self.assertIn("сервер", row["reason"])
+                self.assertIsNone(row["region"])
+            self.assertNotIn("Europe", json.dumps(result))
+            before = snapshot(scope, key, self.game)[1]
+            quote["unit_price"] = "0.01"
+            for path in ("category/12/requirements", "categories", "subcategory/43/price"):
+                saved, replies[path] = replies[path], None
+                with self.db.tx() as db:
+                    db.execute("UPDATE provider_catalog_cache SET last_attempt_at='2020-01-01T00:00:00+00:00'")
+                with self.assertRaisesRegex(ValueError, "Каталог недоступен"):
+                    asyncio.run(self.service.miniapp_comparison_catalog(OWNER, body))
+                failed = snapshot(scope, key, self.game)[1]
+                self.assertEqual(failed["sync_status"], "error")
+                self.assertEqual(failed["payload"], before["payload"])
+                self.assertEqual(failed["last_success_at"], before["last_success_at"])
+                replies[path] = saved
+            self.service.plugin_manager.secrets.put.assert_not_called()
+
     def test_gamesdrop_exact_group_and_expiry(self):
         common = dict(offerGroupId=101, productName=self.game, regionCode="GLB", platformCode="mobile",
                       currency="USD", isRequiredGameUserId=True, isRequiredGameServerId=False,

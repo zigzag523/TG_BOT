@@ -515,7 +515,11 @@ def _group_reasons(offers: list[dict[str, Any]]) -> list[str]:
     if any(row.get("partner") for row in offers):
         if not _same_platform(offers):
             reasons.append("платформа не подтверждена у всех поставщиков")
-        if any(row.get("preview") for row in offers):
+        for row in offers:
+            if row["provider"] == PARTNERS["shop2topup"] and row.get("reason"):
+                reasons.append("SHOP2TOPUP — " + row["reason"])
+        if any(row.get("preview") and (row["provider"] != PARTNERS["shop2topup"] or not row.get("reason"))
+               for row in offers):
             reasons.append("условия или время цены API не подтверждены")
     for field, label in (("region", "регион"), ("delivery", "способ выдачи")):
         values = [offer.get(field) for offer in offers]
@@ -695,6 +699,20 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
     return pairs, single_source_groups, incompatible_pairs
 
 
+def _shop_preview(row):
+    fields = row.get("required_fields")
+    note = row.get("region_note")
+    reasons = ["Сверьте ограничения региона" if note else "Регион не подтверждён"]
+    if fields is None:
+        reasons.append("требования не получены")
+    elif fields:
+        labels = {"server": "сервер", "server_id": "ID сервера", "player_id": "ID игрока", "zone_id": "ID зоны"}
+        required = ", ".join(labels.get(key, key) for key in fields)
+        reasons.append(("нужен " if len(fields) == 1 else "нужны ") + required)
+    return dict(category_id=row.get("category_id"), region_note=note, required_fields=fields,
+                reason=" · ".join(reasons), preview=True)
+
+
 def _partner_offers(candidates, diag, provider, cache, game):
     payload = cache.get("payload", {})
     if payload.get("game") != game:
@@ -753,6 +771,9 @@ def _partner_offers(candidates, diag, provider, cache, game):
                 preview = True
         elif provider == PARTNERS["gamesdrop"] and payload.get("activation_country"):
             preview = True
+        if provider == PARTNERS["shop2topup"]:
+            preview = True
+            offer.update(_shop_preview(row))
         offer.update(partner=True, supplier_type=row.get("supplier_type"), preview=bool(preview),
                      category=row["game"], basis=row.get("basis"),
                      updated_at=observed or "", expires_at=expires or "")
@@ -1303,7 +1324,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                 "activation_country": row.get("activation_country"),
                                 "country_compatibility": row.get("country_compatibility"),
                                 "cache_loaded_at": row.get("cache_loaded_at"), "price": row["price"], "currency": row["currency"], "title": row["title"], "nominal": row["nominal"],
-                                "reason": "Нет подтверждённой пары или не проверены условия цены.",
+                                **(_shop_preview(row) if provider == PARTNERS["shop2topup"] else
+                                   {"reason": "Нет подтверждённой пары или не проверены условия цены."}),
                                 "region": row["region"], "delivery": row["delivery"]}
                                for row in unpaired[:40]]
 
