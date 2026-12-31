@@ -23,6 +23,7 @@ from core.connections import SecretStore
 from core.secret_store import SecretStoreError
 from plugins.contracts import ProviderPlugin
 from plugins.g2bulk_steam import SteamGifts
+from plugins.g2bulk_fields import enrich_topups
 from modules.steamru_gifts import SteamRuGifts
 from modules.platform_vouchers import GIFT_QUERIES, brand_of
 from plugins.registry import registry as provider_registry
@@ -692,6 +693,12 @@ class G2BulkClient:
                 if offer_currency:
                     normalized_item["currency"] = str(offer_currency).upper()
                 offers.append(normalized_item)
+            # A conflicting game-level restriction must not be lost when
+            # projecting the catalogue to the cached comparison snapshot.
+            regions = [row["region"] for row in (game, game_info, catalogue_response) if "region" in row]
+            for offer in offers:
+                if any(not isinstance(region, str) or region != offer.get("region") for region in regions):
+                    offer["region"] = None
             matched.append({"target_game": target, "code": code,
                             "name": str(game_info.get("name") or name),
                             "currency": str(catalogue_currency).upper() if catalogue_currency else None,
@@ -709,6 +716,9 @@ class G2BulkPublicProviderPlugin(ProviderPlugin):
     key = "g2bulk_public"
     title = "G2Bulk Public Catalog"
 
+    def __init__(self, *, fields_transport=None):
+        self.fields_transport = fields_transport
+
     async def health(self, ctx: UserContext) -> dict[str, Any]:
         return {"public_catalog": True, "credentials_required": False}
 
@@ -716,7 +726,9 @@ class G2BulkPublicProviderPlugin(ProviderPlugin):
                       operation_key: str) -> dict[str, Any]:
         if payload not in ({}, None) or action != "catalog_read":
             raise PluginError("read_only", "G2Bulk доступен только для чтения публичного каталога.")
-        return await G2BulkClient().game_catalog()
+        catalog = await G2BulkClient().game_catalog()
+        await enrich_topups(catalog["games"], self.fields_transport)
+        return catalog
 
 
 RESELLCODES_BASE_URL = "https://resell.codes/api/v1"
