@@ -3,6 +3,7 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { api, beginRead, apiUpload, makeRequestId, date, esc, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js?v=144";
+import { bindMultiStoreInbox, multiStoreInboxCard } from "../multi-store-inbox.js?v=2";
 
 export function renderCrm() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -12,10 +13,12 @@ export function renderCrm() {
   view.innerHTML = `
     ${pageHeader("Покупатели", "Клиенты и чаты", "Покупатели, диалоги и автоответы.")}
     <div class="crm-tabs"><button id="crm-buyers-tab" class="btn crm-tab ${state.crmTab === "buyers" ? "" : "btn-quiet"}" ${!canBuyers ? "disabled" : ""}>Покупатели</button><button id="crm-chats-tab" class="btn crm-tab ${state.crmTab === "chats" ? "" : "btn-quiet"}" ${!canChats ? "disabled" : ""}>Чаты</button><button id="crm-autoreply-tab" class="btn crm-tab ${state.crmTab === "autoreply" ? "" : "btn-quiet"}" ${!canAutoReply ? "disabled" : ""}>Автоответы</button></div>
+    ${state.crmTab === "chats" && canChats ? multiStoreInboxCard(state.bootstrap.dashboard) : ""}
     <div id="crm-content"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем клиентов</div></section></div>`;
   document.getElementById("crm-buyers-tab").addEventListener("click", () => { state.crmTab = "buyers"; renderCrm(); });
   document.getElementById("crm-chats-tab").addEventListener("click", () => { state.crmTab = "chats"; renderCrm(); });
   document.getElementById("crm-autoreply-tab").addEventListener("click", () => { state.crmTab = "autoreply"; renderCrm(); });
+  if (state.crmTab === "chats" && canChats) bindMultiStoreInbox(state.bootstrap.dashboard);
   if (state.crmTab === "buyers" && canBuyers) loadBuyerCRM();
   else if (state.crmTab === "chats" && canChats) loadChatInbox();
   else if (state.crmTab === "autoreply" && canAutoReply) loadAutoReplies();

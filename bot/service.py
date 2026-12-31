@@ -489,6 +489,10 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 and self.perms.allows(ctx, Feature.SALES_STATS)
                 and (self.perms.allows(ctx, Feature.PROFIT) or self.perms.allows(ctx, Feature.AUTO_DELIVERY))
             ),
+            "multi_store_inbox_available": bool(
+                getattr(ctx,"team_role",None) is None and self.perms.allows(ctx,Feature.NEW_MESSAGES)
+                and sum(row.status=="active" for row in connections)>=2
+            ),
             "portfolio_coverage_available": bool(
                 getattr(ctx, "team_role", None) is None and self.perms.allows(ctx, Feature.SALES_STATS)
             ),

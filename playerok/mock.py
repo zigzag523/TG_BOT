@@ -527,6 +527,10 @@ class MockPlayerokClient(PlayerokReadPort):
             raise ValueError("Демо-чат не найден.")
         return {"id": str(chat_id), "user_ids": [], "deal_ids": [deal_id], "messages": []}
 
+    async def list_chat_observation_page(self, first: int = 20) -> dict[str, Any]:
+        self._check()
+        return {"items":[],"loaded_count":0,"excluded_count":0,"has_next":False,"coverage":"first_page_only"}
+
     async def list_chats(self, cursor: str | None = None, first: int = 24) -> dict[str, Any]:
         self._check()
         return {"items": [], "has_next": False, "end_cursor": None}
