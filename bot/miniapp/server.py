@@ -2050,7 +2050,7 @@ def create_app(config: Config, service) -> web.Application:
         params = {"appid": request.match_info["appid"]} if detail else dict(request.query)
         return web.json_response(await service.miniapp_steam_gifts(actor, "detail" if detail else "search", params))
 
-    async def steamru_gifts(request: web.Request) -> web.Response:
+    async def steamru_catalog(request: web.Request, family: str) -> web.Response:
         actor = identity(request).telegram_id
         detail = "appid" in request.match_info
         if len(request.query) != len(set(request.query)) or (detail and set(request.query) != {"shop"}):
@@ -2058,7 +2058,13 @@ def create_app(config: Config, service) -> web.Application:
         params = dict(request.query)
         if detail:
             params["appid"] = request.match_info["appid"]
-        return web.json_response(await service.miniapp_steamru_gifts(actor, "detail" if detail else "search", params))
+        return web.json_response(await service.miniapp_steamru_gifts(actor, "detail" if detail else "search", params, family=family))
+
+    async def steamru_gifts(request: web.Request) -> web.Response:
+        return await steamru_catalog(request, "gifts")
+
+    async def steamru_keys(request: web.Request) -> web.Response:
+        return await steamru_catalog(request, "keys")
 
     async def plugin_supplier_item(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -2913,6 +2919,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/plugins/g2bulk/steam-gifts/{appid}", steam_gifts, allow_head=False)
     app.router.add_get("/api/plugins/steamru/steam-gifts", steamru_gifts, allow_head=False)
     app.router.add_get("/api/plugins/steamru/steam-gifts/{appid}", steamru_gifts, allow_head=False)
+    app.router.add_get("/api/plugins/steamru/steam-keys", steamru_keys, allow_head=False)
+    app.router.add_get("/api/plugins/steamru/steam-keys/{appid}", steamru_keys, allow_head=False)
     app.router.add_post("/api/plugins/comparison/item", plugin_supplier_item)
     app.router.add_post("/api/plugins/comparison/refresh", plugin_refresh_prices)
     app.router.add_post("/api/plugins/comparison/catalog", plugin_comparison_catalog)

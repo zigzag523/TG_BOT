@@ -74,3 +74,28 @@ purchase endpoint, order permission, key management or fabricated match exists.
 `python -m pytest -q tests/test_steam_gifts.py tests/test_steamru_gifts.py`
 uses signed synthetic sessions and a MockTransport; there is no authenticated
 request to the real provider and no verified production permission.
+
+## Steam.ru game activation keys (separate product family)
+
+The same [OpenAPI](https://docs.steam.ru/openapi.json) documents
+`GET /catalog/keys` and `GET /catalog/keys/{app_id}`. Unlike gifts or wallet
+codes, these return activation-key options, including DLC without its base game.
+They must never be grouped with gifts or with each other based only on the app ID.
+
+* GET `/api/plugins/steamru/steam-keys?shop=11&search=Example&page=1&limit=24`
+  returns provider, `family:"keys"`, fetched_at, page, limit, has_more and game
+  list. The API's listing is the base game's cheapest position; its price is
+  deliberately not displayed as the price of another edition or final quote.
+* GET `/api/plugins/steamru/steam-keys/42?shop=11` returns provider, family, game,
+  fetched_at, prices_checked_at=null, currency USD, orderable=false and
+  `variants`: exact `option_id`, name, content_kind (game/edition/dlc), platform,
+  region, countries, excluded_countries, reported stock, min_quantity,
+  max_quantity, indicative_price. A null excluded_countries means the supplier
+  did not provide precise exclusions; explicit exclusions override broad country
+  lists. Available country data can itself fall back to region-wide defaults;
+  this is reference information, not proof of activation on a specific account.
+
+Both catalogs share the same owner permission, shop/revision-scoped limits and
+credential handling, but different cache keys. No account validation or purchase
+requests are sent. Key-specific tests use synthetic stock, DLC, country exclusions,
+invalid/duplicate identifiers and separate cached gift/activation-key responses.
