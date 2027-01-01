@@ -143,3 +143,30 @@ class SignedTopix(ServiceBase,unittest.IsolatedAsyncioTestCase):
         with patch("modules.topix_game_catalogue.admit_topix_read",side_effect=rotate):
             await self.read(product_id=PID,expected=403)
         self.assertEqual(self.calls,[])
+
+    async def test_rate_limit_service_body_never_becomes_denomination(self):
+        original=self.respond
+        def error(request):
+            result=original(request)
+            return (httpx.Response(200,json={"status":429,"retry_after":60})
+                    if request.url.path.endswith("topix_api_denominations") else result)
+        self.respond=error
+        data=await self.read(product_id=PID,expected=502)
+        self.assertNotIn("detail",data)
+        self.assertNotIn("variants",data)
+        self.assertNotIn("supplier_price_usd",str(data))
+        self.assertEqual(len(self.calls),2)
+
+    async def test_error_code_and_mixed_service_body_reject_entire_map(self):
+        original=self.respond
+        for body in ({"success":0,"error_code":403}, {VID:0.71,"Error-Code":403},
+                     {VID:0.71,"metadata":{"status":429}}):
+            with self.subTest(body=body):
+                def error(request):
+                    result=original(request)
+                    return httpx.Response(200,json=body) if request.url.path.endswith("topix_api_denominations") else result
+                self.respond=error
+                data=await self.read(product_id=PID,expected=502)
+                self.assertNotIn("detail",data)
+                self.assertNotIn("variants",data)
+                self.assertNotIn("supplier_price_usd",str(data))

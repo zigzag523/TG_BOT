@@ -20,6 +20,18 @@ BASE = "https://api.topix.one/"
 PAGE_SIZE, GAME_CAP, DETAIL_CAP, HARD_CAP = 20, 600, 100, 5000
 ID = re.compile(r"[A-Za-z0-9_.-]{1,80}\Z")
 PRICE = re.compile(r"[0-9]{1,12}(?:\.[0-9]{1,8})?\Z")
+# The documented successful denomination response is a flat name -> price map.
+# Service envelope fields must invalidate the *whole* map, including mixed rows.
+SERVICE_FIELDS = frozenset({"code", "message", "messages", "status", "statuscode", "success", "ok",
+    "error", "errors", "errorcode", "errormessage", "errordescription", "retryafter", "retryin",
+    "retry", "detail", "details", "data", "info", "result", "response", "requestid", "timestamp"})
+
+
+def _is_service_map(prices):
+    return any(re.sub(r"[^a-z0-9]", "", key.casefold()) in SERVICE_FIELDS
+               or isinstance(value, (dict, list)) for key, value in prices.items())
+
+
 ORIGIN = re.compile(r"https://[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+\Z")
 
 
@@ -104,7 +116,7 @@ async def browse_topix_games(ctx,secrets,*,shop,page=1,search="",product_id=None
                 selected=next((row for row in products if row["product_id"]==product_id),None)
                 if selected is None:raise ValueError("game_not_on_page")
                 prices=await read("topix_api_denominations",{"game":product_id,"currency":"USD"})
-                if "code" in prices or "message" in prices or len(prices)>HARD_CAP:
+                if len(prices)>HARD_CAP or _is_service_map(prices):
                     raise ValueError("invalid_prices")
                 stamp=clock().isoformat()
                 variants=[item for denom,raw in list(prices.items())[:DETAIL_CAP] if (item:=_variant(product_id,denom,raw,stamp))]
