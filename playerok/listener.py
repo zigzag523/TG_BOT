@@ -15,7 +15,7 @@ from typing import Awaitable, Callable
 from core.deal_safety import explicit_payment_time, requires_manual_delivery
 from core.connections import (ClientAuthError, ClientError, ClientRateLimited, ClientTransientError, ConnectionManager, ConnectionNotFound)
 from modules.chat_resolver import resolve_chat_id
-from core.permissions import Feature, PermissionService, UserContext
+from core.permissions import AccessDenied, Feature, PermissionService, UserContext
 from database.repository import Repository, UserScope
 from datetime import datetime, timezone
 
@@ -26,6 +26,9 @@ BALANCE_PARALLEL = 3
 DEAL_SYNC_PAGE_SIZE = 20
 DEAL_SYNC_PAGE_PAUSE = 0.2
 HISTORY_RECONNECT_TTL = 900.0
+RECENT_PAID_MAX_PAGES = 3
+RECENT_PAID_EVERY = 120.0
+RECENT_PAID_PAGE_TIMEOUT = 10.0
 ITEMS_RECONNECT_TTL = 600.0
 REVIEWS_RECONNECT_TTL = 600.0
 CHAT_CACHE_POSITIVE_TTL = 3600.0
@@ -105,6 +108,7 @@ class ListenerManager:
         self._auto_confirm_backoff: dict[tuple[int, str], tuple[float, int]] = {}
         self._sync_page_pause = max(0.0, float(sync_page_pause))
         self._history_sync_sem = asyncio.Semaphore(2)  # не более двух параллельных исторических обходов
+        self._recent_paid_sem = asyncio.Semaphore(2)  # bounded recent observations do not wait behind history
 
     async def start(self, ctx: UserContext, connection_id: int) -> bool:
         """Запускает слушатель; повторный вызов для работающего — ничего не делает."""
@@ -348,6 +352,131 @@ class ListenerManager:
                 log.info("История сделок сверена (user_id=%s, pages=%s, changed=%s)",
                          ctx.user_id, pages, changed)
             return pages, changed
+
+    def _recent_paid_binding(self, ctx: UserContext, client, connection_id: int):
+        """Verify the exact authorized cached account on the worker, including commit-time."""
+        try:
+            fresh = self.perms.authorize(ctx.telegram_id, Feature.SALES_STATS, audit=False)
+            if ((fresh.user_id, fresh.telegram_id, fresh.team_role)
+                    != (ctx.user_id, ctx.telegram_id, ctx.team_role)
+                    or ctx.scope.connection_id != connection_id):
+                return None
+            bound = fresh.for_connection(connection_id)
+            row = bound.scope.get_connection(connection_id)
+            if row is None or self.connections.verified_cached_client(bound, row) is not client:
+                return None
+            return row.id, row.playerok_account_id, row.credentials_ref
+        except (AccessDenied, ConnectionNotFound):
+            return None
+
+    async def _sync_recent_paid(self, ctx: UserContext, client, connection_id: int, resume=None):
+        """Observe recent OUT/PAID rows only; NEVER invoke the live event handler.
+
+        Every pass starts at the head, occasionally continues a bounded tail
+        cursor while the same WebSocket is healthy. A cursor is only local to
+        that session; coverage is always explicitly limited, not global proof.
+        """
+        if not callable(getattr(client, "list_my_deals", None)):
+            return None
+        async with self._recent_paid_sem:
+            binding = await asyncio.to_thread(self._recent_paid_binding, ctx, client, connection_id)
+            if binding is None:
+                return None
+
+            def guard():
+                return self._recent_paid_binding(ctx, client, connection_id) == binding
+
+            cursor = None
+            seen = set()
+            pages = observed = changed = unknown_paid_at = scanned = 0
+            coverage = "partial"
+            reason = "interrupted"
+            continuation = None
+            try:
+                for _ in range(RECENT_PAID_MAX_PAGES):
+                    if not await asyncio.to_thread(guard):
+                        return None
+                    # On 3.11 wait_for can swallow listener cancellation when its
+                    # inner task has just completed. Keep the deadline in this task.
+                    async with asyncio.timeout(RECENT_PAID_PAGE_TIMEOUT):
+                        page = await client.list_my_deals(cursor=cursor, first=DEAL_SYNC_PAGE_SIZE)
+                    if not await asyncio.to_thread(guard):
+                        return None
+                    if (not isinstance(page, dict) or not isinstance(page.get("items"), list)
+                            or len(page["items"]) > DEAL_SYNC_PAGE_SIZE):
+                        coverage, reason = "partial", "invalid_page"
+                        break
+                    for deal in page["items"]:
+                        if (not isinstance(deal, dict) or deal.get("direction") != "OUT"
+                                or deal.get("status") != "PAID"):
+                            continue
+                        # Never infer paid time, and never treat a future time
+                        # as verified. Unknown payment time stays visible for review.
+                        paid = explicit_payment_time(deal)
+                        if paid is None or paid > self.repo.clock():
+                            unknown_paid_at += 1
+                            deal = {**deal, "paid_at": None}
+                        result = await asyncio.to_thread(
+                            ingest_deal, ctx.scope, deal, historical=True, guard=guard)
+                        if result == "binding_changed":
+                            return None
+                        observed += int(result != "ignored")
+                        changed += int(result in ("new", "updated"))
+                    pages += 1
+                    count = page.get("page_count", len(page["items"]))
+                    scanned += count if type(count) is int and count >= len(page["items"]) else len(page["items"])
+                    total = page.get("total")
+                    more = bool(page.get("has_next")) or (
+                        (pages == 1 or resume is None) and type(total) is int and total > scanned)
+                    if page.get("history_source") == "chats":
+                        coverage, reason = "partial", "chat_source"
+                    if not more:
+                        continuation = None
+                        if reason == "interrupted":
+                            coverage, reason = "bounded_end", None
+                        break
+                    next_cursor = page.get("end_cursor")
+                    if (not isinstance(next_cursor, str) or not next_cursor or len(next_cursor) > 512
+                            or next_cursor == cursor or next_cursor in seen):
+                        coverage, reason = "partial", "invalid_cursor"
+                        break
+                    # The first page is always fetched; a prior bounded pass can
+                    # continue deeper without starving pages after a busy prefix.
+                    if pages == 1 and isinstance(resume, str) and 0 < len(resume) <= 512:
+                        next_cursor = resume
+                        coverage, reason = "partial", "continued_session"
+                    seen.add(next_cursor)
+                    cursor = continuation = next_cursor
+                else:
+                    coverage, reason = "partial", "page_limit"
+            except (ClientTransientError, ClientRateLimited, asyncio.TimeoutError):
+                coverage, reason = "partial", "read_failed"
+                continuation = None
+                raise
+            finally:
+                if await asyncio.to_thread(guard):
+                    await asyncio.to_thread(ctx.scope.update_settings, {
+                        "sales_recent_observation": {
+                            "state": coverage, "reason": reason, "at": self.repo.clock().isoformat(),
+                            "pages": pages, "observed": observed, "changed": changed,
+                            "unknown_paid_at": unknown_paid_at, "scope": "recent_paid_observation_only",
+                        },
+                    }, guard=guard)
+            return continuation
+
+    async def _recent_paid_loop(self, ctx: UserContext, client, connection_id: int) -> None:
+        resume = None
+        while True:
+            try:
+                resume = await self._sync_recent_paid(ctx, client, connection_id, resume)
+            except asyncio.CancelledError:
+                raise
+            except ClientAuthError:
+                raise
+            except Exception as error:  # Keep the live stream independent of the bounded read.
+                resume = None
+                log.warning("Recent PAID observation user_id=%s: %s", ctx.user_id, type(error).__name__)
+            await asyncio.sleep(RECENT_PAID_EVERY)
 
     async def _sync_sales_history_until_success(self, ctx: UserContext, client) -> tuple[int, int]:
         """Повторяет временно неудачную сверку, пока WebSocket работает или задачу не отменили."""
@@ -673,6 +802,8 @@ class ListenerManager:
             completed_history() if history_fresh
             else self._sync_sales_history_until_success(ctx, client)
         )
+        recent_task = (asyncio.create_task(self._recent_paid_loop(ctx, client, connection_id))
+                       if connection_id is not None else None)
         items_task = (asyncio.create_task(self._sync_items_loop(ctx, client, connection_id))
                       if self.item_sync is not None and connection_id is not None else None)
         online_task = asyncio.create_task(self._online_keepalive_loop(ctx, client))
@@ -689,22 +820,23 @@ class ListenerManager:
                     review_task = asyncio.create_task(
                         self._sync_seller_reviews_loop(ctx, client, connection_id)
                     )
-            done, _ = await asyncio.wait((event_task, sync_task), return_when=asyncio.FIRST_COMPLETED)
-            # Если WebSocket завершился первым — не продолжаем бесполезный обход истории.
-            if event_task in done:
-                await event_task
-                return
-            try:
-                await sync_task
-            except ClientAuthError:
-                raise
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # noqa: BLE001 — WebSocket продолжает принимать новые события
-                log.warning("Сверка истории user_id=%s: %s", ctx.user_id, type(error).__name__)
-            await event_task
+            pending = {event_task, sync_task}
+            if recent_task is not None:
+                pending.add(recent_task)
+            while event_task in pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                if event_task in done:
+                    await event_task
+                    return
+                for task in done:
+                    try:
+                        await task
+                    except (ClientAuthError, asyncio.CancelledError):
+                        raise
+                    except Exception as error:  # Live stream remains independent of reads.
+                        log.warning("Сверка истории user_id=%s: %s", ctx.user_id, type(error).__name__)
         finally:
-            extra = tuple(t for t in (items_task, online_task, auto_confirm_task, review_task, balance_task) if t is not None)
+            extra = tuple(t for t in (items_task, online_task, auto_confirm_task, review_task, balance_task, recent_task) if t is not None)
             for task in (event_task, sync_task, *extra):
                 if not task.done():
                     task.cancel()
