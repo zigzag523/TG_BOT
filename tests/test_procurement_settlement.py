@@ -76,6 +76,34 @@ class Settlement(Base):
         with self.db.tx(write=False) as c:
             self.assertEqual(c.execute("PRAGMA synchronous").fetchone()[0],1)
 
+    def test_verified_actual_capture_returns_unused_hold_and_refunds_exact_cost(self):
+        self.ledger.reserve(self.p)
+        self.proofs["receipt"] = VerifiedProof(self.p, "receipt", Outcome.SUCCESS, 550)
+        self.assertEqual(self.ledger.reconcile(self.p,"receipt"), Result("SUCCESS",False,0))
+        self.check(450,0,550)
+        self.assertEqual(self.settle(Outcome.BUYER_REVERSED,"sale"), Result("SUCCESS",True,550))
+        self.restart()
+        self.assertEqual(self.ledger.reconcile(self.p,"receipt"), Result("SUCCESS",True,550))
+        for actual in (None,700,549,0,True):
+            self.proofs["bad"] = VerifiedProof(self.p,"bad",Outcome.REFUNDED,actual)
+            with self.assertRaises(Conflict):
+                self.ledger.reconcile(self.p,"bad")
+        self.check(450,0,550)
+        self.proofs["refund"] = VerifiedProof(self.p,"refund",Outcome.REFUNDED,550)
+        self.assertEqual(self.ledger.reconcile(self.p,"refund"),Result("REFUNDED",True,0))
+        self.check(1000,0,0)
+        self.restart()
+        self.assertEqual(self.ledger.reconcile(self.p,"refund"),Result("REFUNDED",True,0))
+        self.check(1000,0,0)
+
+    def test_invalid_actual_capture_never_consumes_hold(self):
+        self.ledger.reserve(self.p)
+        for actual in (701,0,-1,True,1.5):
+            self.proofs["bad"] = VerifiedProof(self.p,"bad",Outcome.SUCCESS,actual)
+            with self.assertRaises(Conflict):
+                self.ledger.reconcile(self.p,"bad")
+        self.check(300,700,0)
+
     def test_exact_terms_and_no_alternate_attempt(self):
         for amount in (0, -1, 1.0, True, 2**53):
             with self.assertRaises(ValueError):

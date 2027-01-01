@@ -199,6 +199,7 @@ class Config:
     activation_max_failures: int = 5
     activation_window_seconds: int = 900
     manual_procurement_credit: bool = False
+    yupay_live_purchase: bool = False
     _limits_map: dict[str, int] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     # --- проверка значений -------------------------------------------------
@@ -327,6 +328,7 @@ class Config:
             playerok_global_min_interval=_env_float(env, "PLAYEROK_GLOBAL_MIN_INTERVAL", 0.25, minimum=0.0),
             mock_mode=_env_bool(env, "PA_MOCK_MODE", False),
             manual_procurement_credit=_env_bool(env, "PA_MANUAL_PROCUREMENT_CREDIT", False),
+            yupay_live_purchase=_env_bool(env, "PA_YUPAY_LIVE_PURCHASE", False),
             mini_app_url=_env_text(env, "PA_MINI_APP_URL"),
             mini_app_host=_env_text(env, "PA_MINI_APP_HOST", "127.0.0.1"),
             mini_app_port=_env_int(env, "PA_MINI_APP_PORT", 8090, minimum=1, maximum=65_535),

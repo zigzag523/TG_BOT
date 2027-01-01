@@ -3025,6 +3025,8 @@ def create_app(config: Config, service) -> web.Application:
         app.router.add_post("/api/admin/procurement/yupay/roblox-check", owner_yupay_evidence)
         from .procurement_balance import register_procurement_balance
         register_procurement_balance(app, service, identity)
+        from .procurement_operator import register_operator_funding
+        register_operator_funding(app, config, service, identity, check_write_origin, json_body)
         if credit_enabled:
             from .procurement_credit import register_manual_credit
             register_manual_credit(app, config, service, identity, check_write_origin, json_body)

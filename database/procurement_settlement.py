@@ -50,6 +50,9 @@ class VerifiedProof:
     purchase: Purchase
     proof_ref: str
     outcome: Outcome
+    # Proven exact RUB settlement (not the reserved cap). Legacy fixed-price
+    # adapters may leave this None; partial captures require an explicit proof.
+    actual_minor: int | None = None
 
 
 @dataclass(frozen=True)
@@ -68,23 +71,51 @@ def _events(c, p):
         return None
     if tuple(row) != astuple(p):
         raise Conflict
-    return {Outcome(r["outcome"]): r["proof_ref"] for r in c.execute(
-        "SELECT outcome,proof_ref FROM procurement_proofs WHERE purchase_id=?", (p.purchase_id,))}
+    events = {}
+    for r in c.execute(
+        "SELECT r.outcome,r.proof_ref,e.amount_minor,e.kind,e.reservation FROM procurement_proofs r "
+        "LEFT JOIN procurement_entries e ON e.id=r.entry_id AND e.user_id=? AND e.currency=? "
+        "WHERE r.purchase_id=?", (p.user_id,p.currency,p.purchase_id)):
+        outcome, amount = Outcome(r["outcome"]), r["amount_minor"]
+        if outcome == Outcome.BUYER_REVERSED:
+            if amount is not None:
+                raise Conflict
+        else:
+            if type(amount) is not int or not 0 < amount <= p.amount_minor:
+                raise Conflict
+            kind = r["kind"]
+            if kind in ("capture","release") and r["reservation"] != p.purchase_id:
+                raise Conflict
+            if ((outcome == Outcome.SUCCESS and kind != "capture")
+                    or (outcome == Outcome.DECLINED and (kind != "release" or amount != p.amount_minor))
+                    or (outcome == Outcome.REFUNDED and kind not in ("release","credit"))):
+                raise Conflict
+        events[outcome] = (r["proof_ref"], amount)
+    if Outcome.REFUNDED in events:
+        expected = events[Outcome.SUCCESS][1] if Outcome.SUCCESS in events else p.amount_minor
+        if events[Outcome.REFUNDED][1] != expected:
+            raise Conflict
+    return events
 
 
 def _result(p, events):
     reversed_sale = Outcome.BUYER_REVERSED in events
     status = next((o.value for o in (Outcome.REFUNDED, Outcome.SUCCESS, Outcome.DECLINED)
                    if o in events), "UNKNOWN")
-    return Result(status, reversed_sale, p.amount_minor if reversed_sale and status == "SUCCESS" else 0)
+    if reversed_sale and status == "SUCCESS":
+        captured = events[Outcome.SUCCESS][1]
+        if type(captured) is not int or not 0 < captured <= p.amount_minor:
+            raise Conflict
+        return Result(status, True, captured)
+    return Result(status, reversed_sale, 0)
 
 
-def _post(c, p, kind):
+def _post(c, p, kind, amount=None):
     # A post-capture refund is an offsetting credit linked to the original capture by the proof.
     return c.execute(
         "INSERT INTO procurement_entries(user_id,currency,kind,amount_minor,evidence_ref,reservation) "
         "VALUES (?,'RUB',?,?,?,?)",
-        (p.user_id, kind, p.amount_minor, f"purchase:{kind}:{p.purchase_id}",
+        (p.user_id, kind, p.amount_minor if amount is None else amount, f"purchase:{kind}:{p.purchase_id}",
          None if kind == "credit" else p.purchase_id)).lastrowid
 
 
@@ -135,7 +166,7 @@ class PurchaseLedger:
             events = _events(c, p)
             if events is None:
                 raise Conflict
-            if proof_ref in events.values():
+            if any(ref == proof_ref for ref, _amount in events.values()):
                 return _result(p, events)
             if c.execute("SELECT 1 FROM procurement_proofs WHERE proof_ref=?", (proof_ref,)).fetchone():
                 raise Conflict
@@ -149,19 +180,39 @@ class PurchaseLedger:
             outcome = proof.outcome
             if outcome in events:
                 raise Conflict
-            entry = None
-            if outcome != Outcome.BUYER_REVERSED:
+            entry, settled = None, None
+            actual = proof.actual_minor
+            if actual is not None and (type(actual) is not int or not 0 < actual <= p.amount_minor):
+                raise Conflict
+            if outcome == Outcome.BUYER_REVERSED:
+                if actual is not None:
+                    raise Conflict
+            else:
                 status = _result(p, events).status
                 if status == "UNKNOWN":
-                    kind = "capture" if outcome == Outcome.SUCCESS else "release"
+                    if outcome == Outcome.SUCCESS:
+                        kind, settled = "capture", p.amount_minor if actual is None else actual
+                    else:
+                        # Final no-charge/refunded-before-capture releases entire hold.
+                        if actual is not None:
+                            raise Conflict
+                        kind, settled = "release", p.amount_minor
                 elif status == "SUCCESS" and outcome == Outcome.REFUNDED:
-                    kind = "credit"
+                    kind, settled = "credit", events[Outcome.SUCCESS][1]
+                    if type(settled) is not int or not 0 < settled <= p.amount_minor:
+                        raise Conflict
+                    if actual is not None and actual != settled:
+                        raise Conflict
+                    # Legacy fixed-price proofs may omit amount; a partial
+                    # capture requires exact full refund evidence.
+                    if settled != p.amount_minor and actual is None:
+                        raise Conflict
                 else:
                     raise Conflict
-                entry = _post(c, p, kind)
+                entry = _post(c, p, kind, settled)
             c.execute("INSERT INTO procurement_proofs(proof_ref,purchase_id,outcome,entry_id) VALUES(?,?,?,?)",
                       (proof_ref, p.purchase_id, outcome.value, entry))
             if seller_balance(c, p.user_id)["status"] != "ready":
                 raise Conflict
-            events[outcome] = proof_ref
+            events[outcome] = (proof_ref, settled)
             return _result(p, events)

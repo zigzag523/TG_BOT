@@ -30,13 +30,21 @@ def _snapshot(currency, rows):
             holds[ref] = amount
             available -= amount
             reserved += amount
-        elif kind in ("capture", "release") and holds.pop(ref, None) == amount:
-            reserved -= amount
-            if kind == "capture":
+        elif kind in ("capture", "release") and ref in holds:
+            held = holds.pop(ref)
+            if kind == "release":
+                if amount != held:
+                    return _empty("unknown")
+                reserved -= held
+                available += held
+            else:
+                if amount > held or (amount < held and not (
+                        row["proof_outcome"] == "SUCCESS" and row["proof_hold"] == held)):
+                    return _empty("unknown")
+                reserved -= held
+                available += held - amount
                 captures[ref] = amount
                 spent += amount
-            else:
-                available += amount
         else:
             return _empty("unknown")
         if max(available + reserved, spent) > MAX_MINOR:
@@ -56,8 +64,11 @@ def seller_balance(c, user_id):
         return _empty("not_configured")
     return _snapshot(account["currency"], c.execute(
         "SELECT e.currency,CASE WHEN r.outcome='REFUNDED' AND e.kind='credit' THEN 'refund' ELSE e.kind END kind,"
-        "e.amount_minor,COALESCE(e.reservation,r.purchase_id) reservation,e.recorded_at "
+        "e.amount_minor,COALESCE(e.reservation,r.purchase_id) reservation,e.recorded_at,"
+        "r.outcome AS proof_outcome,p.amount_minor AS proof_hold "
         "FROM procurement_entries e LEFT JOIN procurement_proofs r ON r.entry_id=e.id "
+        "LEFT JOIN procurement_purchases p ON p.purchase_id=r.purchase_id AND p.user_id=e.user_id "
+        "AND p.currency=e.currency AND p.purchase_id=e.reservation "
         "WHERE e.user_id=? ORDER BY e.id", (user_id,)))
 
 

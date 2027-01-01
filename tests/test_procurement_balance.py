@@ -101,6 +101,13 @@ class ProcurementBalance(ServiceBase, unittest.IsolatedAsyncioTestCase):
         self.users.set_blocked(OWNER, self.scope(B).user_id, True)
         await self.read(B, 403)
 
+    async def test_unproven_partial_capture_is_not_a_valid_balance(self):
+        self.configure()
+        self.entry("credit",1000,"credit")
+        self.entry("hold",700,"hold","one")
+        self.entry("capture",500,"capture","one")
+        self.assertEqual((await self.read())["status"],"unknown")
+
     async def test_mismatch_unknown_and_duplicate_or_wrong_currency_rejected(self):
         self.configure()
         self.entry("credit", 500, "receipt")
