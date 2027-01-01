@@ -10,7 +10,7 @@ import { bindCashPlan, cashPlanCard } from "../cash-plan.js?v=266";
 
 import { mountBalance } from "../procurement-balance.js?v=273";
 import { mountCredit } from "../procurement-credit.js?v=273";
-import { mountProcurementOrders } from "../procurement-orders.js?v=316";
+import { mountProcurementOrders } from "../procurement-orders.js?v=318";
 import { mountOperatorFunding } from "../procurement-operator.js?v=292";
 
 const MAX_WALLET_PAGES = 10;

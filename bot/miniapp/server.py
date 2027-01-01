@@ -817,7 +817,8 @@ def create_app(config: Config, service) -> web.Application:
                 "can_manual_procurement_credit": owner and credit_enabled,
                 "can_check_yupay_roblox_catalog": owner,
                 "can_read_procurement_orders": owner_probe_enabled and dashboard.get("can_manage_connections") is True,
-                "can_check_procurement_payment": can_request_mapping,
+                "can_check_procurement_payment": owner_probe_enabled and dashboard.get("can_manage_connections") is True
+                    and dashboard.get("active_connection_status") == "active" and "sales_stats" in (dashboard.get("features") or []),
                 "can_request_procurement_mapping": can_request_mapping,
             },
             "dashboard": dashboard,

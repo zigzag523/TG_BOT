@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {test} from "node:test";
 globalThis.window={Telegram:{WebApp:{initData:"signed"}},localStorage:{getItem:()=>null}};
 globalThis.document={getElementById:()=>null};
-const {orderAction,orderMarkup,validOrder}=await import("../../bot/miniapp/static/js/procurement-orders.js?v=316");
+const {orderAction,orderMarkup,validOrder}=await import("../../bot/miniapp/static/js/procurement-orders.js?v=318");
 const {prepareQuoteBody}=await import("../../bot/miniapp/static/js/screens/catalogue_exact_quote.js?v=314");
 const o={order_id:"a".repeat(32),fingerprint:"b".repeat(64),sku_name:"<img src=x>",sku_id:"sku-exact",provider_price_usd:"0.80",region:"US",currency:"RUB",
  total_minor:8000,actual_minor:null,expires_at:Math.floor(Date.now()/1000)+120,status:"READY",
@@ -32,7 +32,7 @@ test("only correct sufficient exact quote can create intent, not submit",()=>{
 });
 
 test("normal order list requires route capability, loads only when opened, clears on close",async()=>{
- const {mountProcurementOrders}=await import("../../bot/miniapp/static/js/procurement-orders.js?v=316");
+ const {mountProcurementOrders}=await import("../../bot/miniapp/static/js/procurement-orders.js?v=318");
  const {state}=await import("../../bot/miniapp/static/js/core.js?v=266");
  const button={},list={textContent:"",innerHTML:"",querySelectorAll:()=>[]};
  const box={isConnected:true,open:false,hidden:true,querySelector:k=>k==="[data-order-refresh]"?button:list};

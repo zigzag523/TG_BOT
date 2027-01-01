@@ -9,6 +9,8 @@ import asyncio
 import json
 from uuid import UUID, uuid4
 
+from core.permissions import Feature
+
 from modules.auto_procurement_plan import ProductIdentity, ApprovedRoute, _ref, _revision, _minor
 from modules.auto_procurement_rules import AutoRuleStore, ListingProof, RouteProof, seller_revision, operator_revision
 from playerok.ports import ListingObservation, PaidEvidenceAvailability
@@ -64,8 +66,9 @@ class IdentityMappings:
     def _now(self):
         return int(self.repo.clock().timestamp())
 
-    def _seller_connection(self,actor,cid,*,selected):
-        ctx=self.rules._seller(actor)
+    def _seller_connection(self,actor,cid,*,selected,payment=False):
+        ctx=self.perms.authorize(actor,Feature.SALES_STATS,audit=False) if payment else self.rules._seller(actor)
+        require(ctx.team_role is None,"seller_owner_required")
         require(_minor(cid,1) and (not selected or ctx.scope.connection_id==cid),"listing_shop_changed")
         ctx=ctx.for_connection(cid)
         connection=ctx.scope.get_connection(cid)
@@ -89,13 +92,13 @@ class IdentityMappings:
                 "listing_connection_changed")
         return SellerListingRead(ctx.user_id,actor,cid,revision,obs,self._now())
 
-    async def read_paid_evidence(self,actor,cid,deal_id,item_id,*,selected=True):
+    async def read_paid_evidence(self,actor,cid,deal_id,item_id=None,*,selected=True):
         """Read-only missing-field diagnosis, no proof creation or state mutation."""
-        ctx,connection,revision=await asyncio.to_thread(self._seller_connection,actor,cid,selected=selected)
+        ctx,connection,revision=await asyncio.to_thread(self._seller_connection,actor,cid,selected=selected,payment=True)
         client=self.connections.verified_cached_client(ctx,connection)
         report=await asyncio.wait_for(client.get_procurement_paid_evidence_availability(deal_id,
                         expected_item=item_id,expected_account=connection.playerok_account_id),timeout=15)
-        current,conn,newrev=await asyncio.to_thread(self._seller_connection,actor,cid,selected=selected)
+        current,conn,newrev=await asyncio.to_thread(self._seller_connection,actor,cid,selected=selected,payment=True)
         require(current.user_id==ctx.user_id and revision==newrev and
                 self.connections.verified_cached_client(current,conn) is client
                 and type(report) is PaidEvidenceAvailability and report.can_submit is False,

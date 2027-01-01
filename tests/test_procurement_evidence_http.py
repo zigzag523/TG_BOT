@@ -41,7 +41,7 @@ class TestSignedEvidence(ServiceBase,IsolatedAsyncioTestCase):
                 self.scope(A).replace_connection_credentials_ref(self.cid,row.credentials_ref,"rotated",verified_id=ACCOUNT)
             return {"deal":self.raw}
         async def sales(item_id,status,*,limit):
-            self.assertEqual((item_id,status,limit),(ITEM,"PAID",1))
+            self.assertEqual((item_id,status,limit),(ITEM,self.raw["status"],1))
             self.sales_calls+=1
             return SimpleNamespace(items=[],has_next_page=False)
         model=PlayerokClient(SimpleNamespace(graphql=SimpleNamespace(execute=execute),items=SimpleNamespace(sales=sales)),None)
@@ -91,6 +91,37 @@ class TestSignedEvidence(ServiceBase,IsolatedAsyncioTestCase):
             self.assertEqual(c.execute("SELECT COUNT(*) FROM procurement_entries").fetchone()[0],0)
             self.assertEqual(c.execute("SELECT COUNT(*) FROM auto_procurement_identity_mappings").fetchone()[0],0)
 
+
+    async def test_direct_deal_id_and_historical_confirmed_are_diagnostic_only(self):
+        body=dict(shop=self.cid,deal_id=DEAL)
+        result=await self.post(body=body)
+        self.assertTrue(result["exact_own_out_paid"])
+        self.assertTrue(result["exact_own_out"])
+        self.assertEqual(result["deal_status"],"PAID")
+        self.assertEqual(self.sales_calls,1)
+        self.raw["status"]="CONFIRMED"
+        result=await self.post(body=body)
+        self.assertTrue(result["exact_own_out"])
+        self.assertFalse(result["exact_own_out_paid"])
+        self.assertEqual(result["deal_status"],"CONFIRMED")
+        self.assertFalse(result["can_submit"])
+        self.assertEqual(self.sales_calls,2)
+        self.raw["item"]["user"]={"id":"other-seller"}
+        await self.post(body=body,status=400)
+        self.assertEqual(self.sales_calls,2)
+        del self.raw["item"]["user"]
+        self.raw["item"]["__typename"]="Item"
+        await self.post(body=body,status=400)
+        self.assertEqual(self.sales_calls,2)
+        self.raw["item"]["__typename"]="MyItem"
+        # The old item-scoped route still rejects a mismatched item.
+        await self.post(body=body|{"item_id":"00000000-0000-4000-8000-000000000099"},status=400)
+        self.assertEqual(self.sales_calls,2)
+        # A seller with own sales statistics may diagnose without Automation/Profit.
+        self.repo.set_subscription_features(self.scope(A).user_id,["sales_stats"])
+        self.assertEqual((await self.post(body=body))["deal_status"],"CONFIRMED")
+        self.repo.set_subscription_features(self.scope(A).user_id,[])
+        await self.post(body=body,status=403)
     async def test_revoke_credential_during_read(self):
         self.rotate=True
         await self.post(status=400)

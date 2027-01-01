@@ -2176,12 +2176,12 @@ class PlayerokClient:
         end = getattr(page, "end_cursor", None)
         return {"raw": raw, "has_next": bool(getattr(page, "has_next_page", False)), "end_cursor": end and str(end)}
 
-    async def get_procurement_paid_evidence_availability(self, deal_id: str, *, expected_item: str, expected_account: str):
+    async def get_procurement_paid_evidence_availability(self, deal_id: str, *, expected_item: str | None, expected_account: str):
         """Inspect own outgoing deal's documented projection; no invented fields."""
         from playerok.payment_evidence import paid_evidence_availability,with_item_sale,explicit_item_owner_conflict
 
         if (not isinstance(deal_id,str) or not _UUID_RE.fullmatch(deal_id)
-                or not isinstance(expected_item,str) or not _UUID_RE.fullmatch(expected_item)
+                or (expected_item is not None and (not isinstance(expected_item,str) or not _UUID_RE.fullmatch(expected_item)))
                 or not expected_account or self.verified_account_id()!=expected_account):
             raise ValueError("paid_evidence_scope")
         graphql=getattr(self._account,"graphql",None) or getattr(getattr(self._account,"deals",None),"_graphql",None)
@@ -2194,15 +2194,19 @@ class PlayerokClient:
         item=raw.get("item") if isinstance(raw,dict) else None
         if (self.verified_account_id()!=expected_account or not isinstance(raw,dict)
                 or raw.get("id")!=deal_id or raw.get("direction")!="OUT"
-                or not isinstance(item,dict) or item.get("__typename")!="MyItem" or item.get("id")!=expected_item
+                or not isinstance(item,dict) or item.get("__typename")!="MyItem"
+                or not isinstance(item.get("id"),str) or not _UUID_RE.fullmatch(item["id"])
+                or (expected_item is not None and item["id"]!=expected_item)
                 or explicit_item_owner_conflict(item,expected_account)):
             raise ValueError("paid_evidence_scope")
-        report=paid_evidence_availability(raw,expected_deal=deal_id,expected_item=expected_item,expected_account=expected_account)
+        resolved_item=item["id"]  # only from this authenticated own MyItem
+        report=paid_evidence_availability(raw,expected_deal=deal_id,expected_item=resolved_item,expected_account=expected_account)
         # Documented pinned SDK ItemSale contains paidAt. Request only the
-        # first PAID record, with exact ID/buyer check; no historical scan.
+        # first matching current-status record; historical statuses are
+        # diagnostic corroboration only, not a PAID trigger or settlement proof.
         sales=getattr(getattr(self._account,"items",None),"sales",None)
-        if report.exact_own_out_paid and report.has_explicit_single_quantity and callable(sales):
-            page=await self._api_call(sales,expected_item,"PAID",limit=1)
+        if report.exact_own_out and report.deal_status in ("PAID","SENT","CONFIRMED") and report.has_explicit_single_quantity and callable(sales):
+            page=await self._api_call(sales,resolved_item,report.deal_status,limit=1)
             if self.verified_account_id()!=expected_account:
                 raise ValueError("paid_evidence_scope")
             report=with_item_sale(report,page,raw,expected_deal=deal_id)

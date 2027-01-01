@@ -22,9 +22,9 @@ def register_procurement_evidence(app,config,service,identity,check_write_origin
         actor=identity(request).telegram_id
         check_write_origin(request)
         body=await json_body(request,max_bytes=1024,unique_fields=True)
-        if (request.query or set(body)!={"shop","deal_id","item_id"}
+        if (request.query or set(body) not in ({"shop","deal_id"},{"shop","deal_id","item_id"})
                 or type(body["shop"]) is not int or not 0<body["shop"]<2**53
-                or not _uuid(body["deal_id"]) or not _uuid(body["item_id"])):
+                or not _uuid(body["deal_id"]) or ("item_id" in body and not _uuid(body["item_id"]))):
             raise ValueError("invalid_paid_evidence")
         perms=getattr(service,"perms",None)
         repo=getattr(service,"repo",None)
@@ -33,7 +33,7 @@ def register_procurement_evidence(app,config,service,identity,check_write_origin
                 or getattr(perms,"repo",None) is not repo or getattr(connections,"secrets",None) is None):
             raise web.HTTPServiceUnavailable(reason="Procurement context unavailable")
         report=await IdentityMappings(perms,connections,connections.secrets).read_paid_evidence(
-            actor,body["shop"],body["deal_id"],body["item_id"])
+            actor,body["shop"],body["deal_id"],body.get("item_id"))
         # Only the field-presence report, no raw values or permission to spend.
         return web.json_response(asdict(report))
 

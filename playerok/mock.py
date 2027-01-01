@@ -436,7 +436,7 @@ class MockPlayerokClient(PlayerokReadPort):
         self._check()
         return self.store.create_item(self.user_id, snapshot, self._now())
 
-    async def get_procurement_paid_evidence_availability(self, deal_id: str, *, expected_item: str, expected_account: str):
+    async def get_procurement_paid_evidence_availability(self, deal_id: str, *, expected_item: str | None, expected_account: str):
         self._check()
         raise ValueError("paid_evidence_scope")
 
