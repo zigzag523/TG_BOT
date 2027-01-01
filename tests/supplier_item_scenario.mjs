@@ -80,7 +80,8 @@ if (saved) {
   state.providerComparisonData = disconnected;
   draw();
   assert.match(estimate(), /Единственный вариант · ReSellCodes/);
-  assert.match(estimate(), /Нет активного подключения/);
+  assert.match(estimate(), /SKU исчез или изменился/);
+  assert.doesNotMatch(estimate(), /FoxReload · fox-60-uc/);
   setRate("USD", null);
   draw();
   assert.match(estimate(), /Нет доступных маршрутов/);

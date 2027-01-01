@@ -1627,22 +1627,21 @@ class PluginManager:
         check_revision()
         return {**result, "sync": self._yupay_sync_meta(saved)}
 
-    async def connect_foxreload(self, ctx: UserContext, api_key: str) -> dict:
+    async def connect_foxreload(self, ctx: UserContext, api_key: str, *, reauthorize) -> dict:
+        guard = supplier_owner_guard(ctx, reauthorize)
         api_key = str(api_key or "").strip()
         if not 8 <= len(api_key) <= 512 or any(ch.isspace() for ch in api_key):
             raise ValueError("Некорректный API-ключ FoxReload.")
-        ref = self.secrets.put(ctx.user_id, api_key)
-        try:
-            profile = await FoxReloadClient(self.secrets.get(ref, ctx.user_id)).me()
-            if profile.get("isActive") is False:
-                raise PluginError("account_inactive", "Аккаунт FoxReload не активен.")
-        except Exception:
-            self.secrets.delete(ref, ctx.user_id)
-            raise
         previous_row = ctx.scope.get_plugin_connection("foxreload_rest")
         previous = previous_row.get("secret_ref") if previous_row else None
+        profile = await FoxReloadClient(api_key).me()
+        guard()
+        if profile.get("isActive") is False:
+            raise PluginError("account_inactive", "Аккаунт FoxReload не активен.")
+        ref = self.secrets.put(ctx.user_id, api_key)
         try:
-            ctx.scope.save_plugin_connection("foxreload_rest", ref, "{}")
+            ctx.scope.save_plugin_connection("foxreload_rest", ref, "{}", expected_ref=previous,
+                                             reauthorize=guard)
         except Exception:
             self.secrets.delete(ref, ctx.user_id)
             raise
@@ -1654,18 +1653,45 @@ class PluginManager:
         ctx.scope.log("plugin_foxreload_connect", "ok", "profile_verified_read_only")
         return {"connected": True, "plugin": "foxreload_rest", "profile": profile}
 
-    def _foxreload(self, ctx: UserContext) -> FoxReloadClient:
+    @staticmethod
+    def _foxreload_ref(ctx, expected=None):
         row = ctx.scope.get_plugin_connection("foxreload_rest")
-        if row is None or row["status"] != "active":
+        ref = row.get("secret_ref") if row and row["status"] == "active" else None
+        if expected is not None and ref != expected:
+            raise PluginError("connection_changed", "Подключение FoxReload изменилось.", status=409)
+        if not ref:
             raise PluginError("not_connected", "Сначала подключите API-ключ FoxReload.")
+        return ref
+
+    async def _foxreload_snapshot(self, ctx):
+        ref = self._foxreload_ref(ctx)
+        cached = await _catalog_cache_get(ctx.scope, "foxreload_rest") or {}
+        self._foxreload_ref(ctx, ref)
+        return ref, cached
+
+    async def _foxreload_publish(self, ctx, ref, value, *, failed=False):
+        write = ctx.scope.mark_provider_catalog_sync_error if failed else ctx.scope.save_provider_catalog_cache
         try:
-            key = self.secrets.get(row["secret_ref"], ctx.user_id)
+            result = await asyncio.to_thread(write, "foxreload_rest", value, expected_ref=ref)
+        except ValueError:
+            self._foxreload_ref(ctx, ref)
+            raise
+        self._foxreload_ref(ctx, ref)
+        return result
+
+    def _foxreload(self, ctx: UserContext, expected=None) -> FoxReloadClient:
+        ref = self._foxreload_ref(ctx, expected)
+        try:
+            key = self.secrets.get(ref, ctx.user_id)
         except SecretStoreError as exc:
             raise PluginError("secret_unavailable", "API-ключ FoxReload недоступен; переподключите интеграцию.") from exc
         return FoxReloadClient(key)
 
     async def foxreload_me(self, ctx: UserContext) -> dict:
-        return await self.foxreload_provider.health(ctx)
+        ref = self._foxreload_ref(ctx)
+        profile = await self._foxreload(ctx, ref).me()
+        self._foxreload_ref(ctx, ref)
+        return profile
 
     @staticmethod
     def _foxreload_sync_meta(cache: dict | None) -> dict[str, Any]:
@@ -1678,13 +1704,13 @@ class PluginManager:
     async def foxreload_catalog(self, ctx: UserContext, *, game: str | None = None,
                                 force_refresh: bool = False) -> dict:
         supported_games = [label for label, _ in FOXRELOAD_GAME_QUERIES]
-        cached = await _catalog_cache_get(ctx.scope, "foxreload_rest") or {}
-        payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         if game is None:
             return {"supported_games": supported_games, "categories": [],
-                    "sync": self._foxreload_sync_meta(cached)}
+                    "sync": self._foxreload_sync_meta(await _catalog_cache_get(ctx.scope, "foxreload_rest"))}
         if game not in supported_games:
             raise ValueError("Выбранная игра не поддерживается FoxReload.")
+        ref, cached = await self._foxreload_snapshot(ctx)
+        payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         categories_map = payload.get("categories_by_game") if isinstance(payload.get("categories_by_game"), dict) else {}
         entry = categories_map.get(game) if isinstance(categories_map.get(game), dict) else None
         if (entry and entry.get("tree_schema_version") == 3 and not force_refresh
@@ -1692,9 +1718,9 @@ class PluginManager:
             return {"game": game, "categories": entry.get("categories", []),
                     "sync": self._foxreload_sync_meta(cached), "cached": True}
         try:
-            categories = await self._foxreload(ctx).categories_for_game(game)
+            categories = await self._foxreload(ctx, ref).categories_for_game(game)
         except PluginError as error:
-            failed = await _catalog_cache_error(ctx.scope, "foxreload_rest", error.code)
+            failed = await self._foxreload_publish(ctx, ref, error.code, failed=True)
             ctx.scope.log("plugin_foxreload_categories_sync", "fail", error.code)
             if entry:
                 return {"game": game, "categories": entry.get("categories", []), "stale": True,
@@ -1704,7 +1730,7 @@ class PluginManager:
                                 "loaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         payload["categories_by_game"] = categories_map
         payload.setdefault("products_by_category", {})
-        saved = await _catalog_cache_save(ctx.scope, "foxreload_rest", payload)
+        saved = await self._foxreload_publish(ctx, ref, payload)
         ctx.scope.log("plugin_foxreload_categories_sync", "ok", f"game={game};categories={len(categories)}")
         return {"game": game, "categories": categories, "sync": self._foxreload_sync_meta(saved)}
 
@@ -1712,7 +1738,7 @@ class PluginManager:
                                            force_refresh: bool = False) -> dict:
         if not isinstance(category_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", category_id):
             raise ValueError("Некорректный ID категории FoxReload.")
-        cached = await _catalog_cache_get(ctx.scope, "foxreload_rest") or {}
+        ref, cached = await self._foxreload_snapshot(ctx)
         payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         category_meta = None
         for entry in (payload.get("categories_by_game", {}) or {}).values():
@@ -1730,7 +1756,7 @@ class PluginManager:
                 and _catalog_entry_fresh(saved_entry, minutes=10)):
             return {**saved_entry.get("data", {}), "sync": self._foxreload_sync_meta(cached), "cached": True}
         try:
-            data = await self._foxreload(ctx).products_for_selected_category(
+            data = await self._foxreload(ctx, ref).products_for_selected_category(
                 category_id, game=str(category_meta["game"]), category_name=str(category_meta.get("path") or category_meta["name"]))
             # Enrich descendant products with their actual nested category metadata.
             category_index: dict[str, dict[str, Any]] = {}
@@ -1757,7 +1783,7 @@ class PluginManager:
                 })
             data["products"] = enriched_products
         except PluginError as error:
-            failed = await _catalog_cache_error(ctx.scope, "foxreload_rest", error.code)
+            failed = await self._foxreload_publish(ctx, ref, error.code, failed=True)
             ctx.scope.log("plugin_foxreload_products_sync", "fail", error.code)
             if saved_entry and isinstance(saved_entry.get("data"), dict):
                 return {**saved_entry["data"], "stale": True, "sync": self._foxreload_sync_meta(failed)}
@@ -1765,7 +1791,7 @@ class PluginManager:
         products_cache[category_id] = {"data": data, "metadata_schema_version": 2,
                                        "loaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         payload["products_by_category"] = products_cache
-        saved = await _catalog_cache_save(ctx.scope, "foxreload_rest", payload)
+        saved = await self._foxreload_publish(ctx, ref, payload)
         ctx.scope.log("plugin_foxreload_products_sync", "ok",
                       f"category={category_id};products={data.get('product_count', 0)}")
         return {**data, "sync": self._foxreload_sync_meta(saved)}
@@ -1969,7 +1995,7 @@ class PluginManager:
             self._require_yupay_owner(ctx)
             previous = ctx.scope.get_plugin_connection(plugin_key)
             row = ctx.scope.delete_yupay_connection(ctx.telegram_id, previous["secret_ref"] if previous else None)
-        elif plugin_key == "resellcodes_rest":
+        elif plugin_key in {"resellcodes_rest", "foxreload_rest"}:
             if reauthorize is None:
                 raise ValueError("Необходимо проверить права владельца.")
             guard = supplier_owner_guard(ctx, reauthorize)

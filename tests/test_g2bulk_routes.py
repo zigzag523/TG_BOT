@@ -9,6 +9,7 @@ from core.permissions import Feature
 from modules.provider_comparison import compare_cached_provider_catalogs
 from modules.supplier_item import _refresh
 from tests.resellcodes_fixture import save_rsc
+from tests.foxreload_fixture import save_fox
 from tests.base import Base, OWNER
 
 
@@ -63,7 +64,7 @@ class G2BulkRoutes(Base):
         for peer in ("ReSellCodes", "FoxReload"):
             if peer == "FoxReload":
                 save_rsc(self.ctx.scope, {})
-                self.ctx.scope.save_provider_catalog_cache("foxreload_rest", {
+                save_fox(self.ctx.scope, {
                     "categories_by_game": {"PUBG Mobile": {"categories": [
                         dict(id="fox", game="PUBG Mobile", name="PUBG Mobile Global Auto")]}},
                     "products_by_category": {"fox": {"data": dict(game="PUBG Mobile", currency="USD",
