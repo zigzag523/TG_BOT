@@ -22,9 +22,9 @@ globalThis.fetch = async (url, options) => {
   return { ok: true, json: async () => url.includes("cached-search")
     ? { connection_id: Number(data.shop), items: [{ name: card.title, id: card.item_id }] } : card };
 };
-const { state } = await import("../bot/miniapp/static/js/core.js?v=264");
-const { supplierCost, setRate } = await import("../bot/miniapp/static/js/screens/supplier_cost.js?v=264");
-const { renderItemPanel, itemEstimate } = await import("../bot/miniapp/static/js/screens/supplier_item.js?v=264");
+const { state } = await import("../bot/miniapp/static/js/core.js?v=265");
+const { supplierCost, setRate } = await import("../bot/miniapp/static/js/screens/supplier_cost.js?v=265");
+const { renderItemPanel, itemEstimate } = await import("../bot/miniapp/static/js/screens/supplier_item.js?v=265");
 setRate("USD", 100);
 state.providerComparisonData = lone || data;
 const draw = () => {

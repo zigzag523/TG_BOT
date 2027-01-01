@@ -2,13 +2,13 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { comparisonFilters, filterComparisonPairs, renderReferenceOffers, renderTopupRequirements } from "./supplier_reference.js?v=264";
-import { deliveryLabel, regionLabel, topupRouteLabel } from "./supplier_route_label.js?v=264";
-import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=264";
-import { renderItemPanel, sameProduct } from "./supplier_item.js?v=264";
-import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=264";
-import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=264";
-import { activationLabel } from "./partner_controls.js?v=264";
+import { comparisonFilters, filterComparisonPairs, renderReferenceOffers, renderTopupRequirements } from "./supplier_reference.js?v=265";
+import { deliveryLabel, regionLabel, topupRouteLabel } from "./supplier_route_label.js?v=265";
+import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=265";
+import { renderItemPanel, sameProduct } from "./supplier_item.js?v=265";
+import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=265";
+import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=265";
+import { activationLabel } from "./partner_controls.js?v=265";
 
 export async function loadYuPayCatalog(forceRefresh = false) {
   const box = document.getElementById("yupay-catalog-box"); if (!box) return;

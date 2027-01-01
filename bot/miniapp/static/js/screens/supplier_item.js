@@ -1,7 +1,7 @@
 /** Explicit, device-local links. Preview routes are separately opted in on the server. */
-import { offerDescription, supplierRouteLabel } from "./supplier_route_label.js?v=264";
-import { priceChangeLabel } from "./supplier_price_history.js?v=264";
-import { api, esc, state } from "../core.js?v=264";
+import { offerDescription, supplierRouteLabel } from "./supplier_route_label.js?v=265";
+import { priceChangeLabel } from "./supplier_price_history.js?v=265";
+import { api, esc, state } from "../core.js?v=265";
 
 const sessions = new WeakMap();
 const windowMs = 10 * 60 * 1000;

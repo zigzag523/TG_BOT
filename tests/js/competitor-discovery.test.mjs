@@ -13,8 +13,8 @@ globalThis.document={getElementById:el,querySelector:()=>el("search-own"),queryS
   body:new Element("body"),documentElement:new Element("html"),addEventListener(){}};
 globalThis.window={Telegram:{WebApp:{initData:"fixture",ready(){},expand(){}}},localStorage:{getItem(){return null;}},
   setTimeout,clearTimeout};
-const {state}=await import("../../bot/miniapp/static/js/core.js?v=264");
-const {renderCompetitors,loadCompetitors}=await import("../../bot/miniapp/static/js/screens/competitors.js?v=264");
+const {state}=await import("../../bot/miniapp/static/js/core.js?v=265");
+const {renderCompetitors,loadCompetitors}=await import("../../bot/miniapp/static/js/screens/competitors.js?v=265");
 const root=el("view");
 let rows=[], calls=[], failure=false;
 globalThis.fetch=async(path,opts)=>{

@@ -4,8 +4,8 @@
  * Сводка из dashboard; распределение продаж из существующего read-only heatmap.
  * Ни одного нового серверного API или торговой операции.
  */
-import { api, bindQuickNav, connectionStatus, esc, money, number, runAppAction, state, timestamp, view } from "../core.js?v=264";
-import { enhancePeriodSelect, studioIcon } from "../studio.js?v=264";
+import { api, bindQuickNav, connectionStatus, esc, money, number, runAppAction, state, timestamp, view } from "../core.js?v=265";
+import { enhancePeriodSelect, studioIcon } from "../studio.js?v=265";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 
@@ -222,6 +222,25 @@ async function loadHomeWeekdays(container, select) {
   }
 }
 
+const compactHome = window.matchMedia?.("(max-width: 1000px)");
+
+function placeHomeAttention() {
+  const attention = document.getElementById("home-attention");
+  if (!attention?.parentElement) return;
+  const mobile = compactHome?.matches;
+  const anchor = document.getElementById(mobile ? "home-chart-details" : "daily-shortcuts");
+  if (mobile && !anchor) {
+    document.querySelector(".studio-home-main")?.append(attention);
+    return;
+  }
+  if (anchor && (mobile ? anchor.previousElementSibling : anchor.nextElementSibling) !== attention) {
+    anchor.insertAdjacentElement(mobile ? "beforebegin" : "afterend", attention);
+  }
+}
+
+if (compactHome?.addEventListener) compactHome.addEventListener("change", placeHomeAttention);
+else compactHome?.addListener?.(placeHomeAttention);
+
 export function renderHome() {
   const data = state.bootstrap.dashboard;
   const sales = data.stats_visible === false ? null : data.sales;
@@ -272,6 +291,7 @@ export function renderHome() {
         ${sales?.balance_at ? `<div class="studio-balance-at">Баланс: снимок от ${esc(timestamp(sales.balance_at))}</div>` : ""}
       </aside>
     </div>`;
+  placeHomeAttention();
   bindQuickNav();
   const refresh = document.getElementById("studio-home-refresh");
   refresh?.addEventListener("click", () => {

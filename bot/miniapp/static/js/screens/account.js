@@ -2,10 +2,10 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { bindCostPackage, costPackageCard } from "../cost-package.js?v=264";
-import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js?v=264";
+import { bindCostPackage, costPackageCard } from "../cost-package.js?v=265";
+import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js?v=265";
 
-import { bindLowDataToggle } from "../display-prefs.js?v=264";
+import { bindLowDataToggle } from "../display-prefs.js?v=265";
 
 // The server returns this owner-only projection from the signed bootstrap.
 function onboardingChecklist(data) {

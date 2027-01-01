@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { observeSupplierPrices, priceChangeLabel } from "../../bot/miniapp/static/js/screens/supplier_price_history.js?v=264";
+import { observeSupplierPrices, priceChangeLabel } from "../../bot/miniapp/static/js/screens/supplier_price_history.js?v=265";
 test("only a new verified quote on the same store and exact SKU reports a native price change", () => {
   let saved = "", writes = 0;
   const storage = { getItem: () => saved || null, setItem: (_key, value) => { saved = value; writes++; } };

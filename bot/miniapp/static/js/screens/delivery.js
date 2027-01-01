@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, esc, number, pageHeader, state, toast, view } from "../core.js?v=264";
-import { manualStockPlan } from "../stock-planning.js?v=264";
+import { api, beginRead, date, esc, number, pageHeader, state, toast, view } from "../core.js?v=265";
+import { manualStockPlan } from "../stock-planning.js?v=265";
 
 const variantFields = { platform: "Платформа (STEAM)", region: "Регион (KZ)",
   denomination: "Номинал (4000)", currency: "Валюта номинала (KZT)" };

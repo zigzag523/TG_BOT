@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, esc, initData, metric, money, number, pageHeader, pollJob, runAppAction, state, timestamp, toast, view } from "../core.js?v=264";
-import { readWorkflowDraft, mountWorkflowPreview } from "../workflow-preview.js?v=264";
+import { api, beginRead, date, esc, initData, metric, money, number, pageHeader, pollJob, runAppAction, state, timestamp, toast, view } from "../core.js?v=265";
+import { readWorkflowDraft, mountWorkflowPreview } from "../workflow-preview.js?v=265";
 
 export function renderOperations() {
   const features = new Set(state.bootstrap.dashboard.features || []);

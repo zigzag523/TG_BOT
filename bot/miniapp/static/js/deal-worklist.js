@@ -1,6 +1,6 @@
 /** Observed own deal statuses: local display only, no SLA or actions. */
-import { api, beginRead, esc, number, state, timestamp } from "./core.js?v=264";
-import { mountManualChecklist } from "./manual-checklist.js?v=264";
+import { api, beginRead, esc, number, state, timestamp } from "./core.js?v=265";
+import { mountManualChecklist } from "./manual-checklist.js?v=265";
 
 function worklistStore() {
   const dashboard = state.bootstrap?.dashboard;

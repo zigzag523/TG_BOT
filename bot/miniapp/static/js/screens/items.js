@@ -2,12 +2,12 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, downloadListingTemplate, esc, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, timestamp, toast, uploadListingWorkbook, view } from "../core.js?v=264";
+import { api, beginRead, date, downloadListingTemplate, esc, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, timestamp, toast, uploadListingWorkbook, view } from "../core.js?v=265";
 
-import { isLowData } from "../display-prefs.js?v=264";
-import { catalogViewStore, renderCatalogViews } from "../catalog-views.js?v=264";
+import { isLowData } from "../display-prefs.js?v=265";
+import { catalogViewStore, renderCatalogViews } from "../catalog-views.js?v=265";
 
-import { productPhotoUrl, productPhoto, watchPhoto, productMark as photoMark } from "./item-photo.js?v=264";
+import { productPhotoUrl, productPhoto, watchPhoto, productMark as photoMark } from "./item-photo.js?v=265";
 
 export function productMark(item) { return photoMark(item); }
 

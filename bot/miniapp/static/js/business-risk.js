@@ -1,5 +1,5 @@
 /** Local observed business evidence, no trading actions or automated notifications. */
-import { api, beginRead, esc, money, number, state } from "./core.js?v=264";
+import { api, beginRead, esc, money, number, state } from "./core.js?v=265";
 
 function currentStore() {
   const d = state.bootstrap?.dashboard;

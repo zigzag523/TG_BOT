@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, apiUpload, makeRequestId, date, esc, isTransientHttpError, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js?v=264";
-import { bindMultiStoreInbox, multiStoreInboxCard } from "../multi-store-inbox.js?v=264";
+import { api, beginRead, apiUpload, makeRequestId, date, esc, isTransientHttpError, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js?v=265";
+import { bindMultiStoreInbox, multiStoreInboxCard } from "../multi-store-inbox.js?v=265";
 
 export function renderCrm() {
   const features = new Set(state.bootstrap.dashboard.features || []);

@@ -1,4 +1,4 @@
-import { api, esc, makeRequestId } from "../core.js?v=264";
+import { api, esc, makeRequestId } from "../core.js?v=265";
 
 const prefix = "/api/procurement/mock/auto/";
 const amount = value => Number.isSafeInteger(value) ? `${value} TEST` : "—";
