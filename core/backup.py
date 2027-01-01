@@ -10,7 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from database.engine import Database
-from core.restore_quarantine import assert_unquarantined, mark_staged_restore, sync_directory
+from core.restore_quarantine import (assert_unquarantined, file_digest, mark_staged_restore, marker_path,
+                                     rollback_source, sync_directory)
 
 PREFIX = "assistant-"
 
@@ -216,3 +217,43 @@ def restore_backup(db_path: Path | str, backup_path: Path | str, *,
             database_lock.close()
         if lock_handle is not None:
             lock_handle.close()
+
+
+def rollback_restore(db_path: Path | str, *, lock_root: Path | None = None) -> dict:
+    """Cancel a quarantined restore by returning to its exact pre-restore safety copy.
+
+    Does not authorize the historical snapshot or assert external reconciliation.
+    The marker remains until the previously active DB is durably back in place.
+    """
+    from core.instance_lock import acquire_database_lock, acquire_instance_lock
+
+    db_path = Path(db_path).resolve()
+    with acquire_instance_lock(lock_root or db_path.parent), acquire_database_lock(db_path):
+        source = rollback_source(db_path)
+        _verify_backup(source)
+        assert_unquarantined(source)
+        pinned_digest = file_digest(source)
+        fd, temp_name = tempfile.mkstemp(prefix=f".{db_path.name}-cancel-restore-", dir=db_path.parent)
+        temp = Path(temp_name)
+        try:
+            with os.fdopen(fd, "wb") as dst, source.open("rb") as src:
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
+            # Revalidate the pinned original, not just an internally valid SQLite file.
+            if file_digest(temp) != pinned_digest or rollback_source(db_path) != source:
+                raise RuntimeError("Предыдущая копия изменилась; отмена восстановления заблокирована.")
+            _verify_backup(temp)
+            assert_unquarantined(temp)
+            os.chmod(temp, 0o600)
+            os.replace(temp, db_path)
+            sync_directory(db_path.parent)
+            for suffix in ("-wal", "-shm"):
+                Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+            _verify_backup(db_path)
+            sync_directory(db_path.parent)
+            marker_path(db_path).unlink()
+            sync_directory(db_path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
+        return {"restored": str(db_path), "source": str(source)}

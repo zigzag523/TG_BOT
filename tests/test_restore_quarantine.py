@@ -4,7 +4,7 @@ from pathlib import Path
 import sqlite3
 from unittest.mock import AsyncMock, patch
 
-from core.backup import make_backup, restore_backup
+from core.backup import make_backup, restore_backup, rollback_restore
 from core.restore_quarantine import RestoreQuarantined, assert_unquarantined, marker_path
 from core.stock_identity import StockLot
 from database.engine import Database
@@ -50,6 +50,11 @@ class RestoreQuarantine(StockFixture):
             c.execute("CREATE TABLE unexpected(x)")
         with self.assertRaises(RestoreQuarantined):
             restore_backup(self.db.path, backup, force=True)
+        rollback_restore(self.db.path, lock_root=Path(self.tmp.name))
+        assert_unquarantined(self.db.path)
+        # The pre-restore record is back; the new PAID receives the unused unit.
+        self.assertEqual(send('second'), 'sent')
+        self.assertEqual([x.args[1] for x in client.send_message.await_args_list], ['synthetic-old','synthetic-new'])
 
     def test_interrupted_replace_leaves_external_fence_on_original_db(self):
         backup = self.snapshot()
@@ -63,3 +68,12 @@ class RestoreQuarantine(StockFixture):
             self.assertIsNone(c.execute("SELECT 1 FROM sqlite_master WHERE name='restore_quarantine'").fetchone())
         with self.assertRaises(RestoreQuarantined), self.db.tx():
             self.fail('write must not begin')
+
+    def test_rollback_refuses_changed_safety_copy(self):
+        backup = self.snapshot()
+        result = restore_backup(self.db.path, backup, lock_root=Path(self.tmp.name))
+        with Path(result['safety_copy']).open('ab') as stream:
+            stream.write(b'changed')
+        with self.assertRaises(RestoreQuarantined):
+            rollback_restore(self.db.path, lock_root=Path(self.tmp.name))
+        self.assertTrue(marker_path(self.db.path).exists())

@@ -8,10 +8,12 @@ Neither proves reconciliation, and no automatic clearing is supported.
 from __future__ import annotations
 
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import uuid
 
 
@@ -65,6 +67,33 @@ def sync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def file_digest(path: Path) -> str:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise RestoreQuarantined()
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def rollback_source(db_path: Path) -> Path:
+    """Only the exact safety copy pinned before this restore, never an arbitrary backup."""
+    marker = marker_path(db_path)
+    if not stat.S_ISREG(marker.lstat().st_mode) or marker.stat().st_size > 4096:
+        raise RestoreQuarantined()
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        name, digest = data["safety_copy"], data["safety_sha256"]
+        if (not isinstance(name, str) or Path(name).name != name
+                or not name.startswith(db_path.name + ".pre-restore-")
+                or not isinstance(digest, str) or len(digest) != 64):
+            raise RestoreQuarantined()
+    except (KeyError, TypeError, ValueError):
+        raise RestoreQuarantined() from None
+    source = db_path.parent / name
+    if file_digest(source) != digest:
+        raise RestoreQuarantined()
+    return source
+
+
 def mark_staged_restore(temp: Path, db_path: Path, safety_copy: Path | None) -> Path:
     """Prepare embedded+external fences before the restored DB replaces the live path."""
     generation = uuid.uuid4().hex
@@ -81,11 +110,17 @@ def mark_staged_restore(temp: Path, db_path: Path, safety_copy: Path | None) -> 
         conn.close()
     with temp.open("rb") as f:
         os.fsync(f.fileno())
+    safety_digest = None
+    if safety_copy is not None:
+        with safety_copy.open("rb") as source:
+            os.fsync(source.fileno())
+        safety_digest = file_digest(safety_copy)
     marker = marker_path(db_path)
     fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     # A partial marker must still block startup if writing/fsync fails.
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump({"generation": generation, "safety_copy": safety_copy.name if safety_copy else None}, stream)
+        json.dump({"generation": generation, "safety_copy": safety_copy.name if safety_copy else None,
+                   "safety_sha256": safety_digest}, stream)
         stream.flush()
         os.fsync(stream.fileno())
     sync_directory(marker.parent)
