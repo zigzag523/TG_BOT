@@ -90,42 +90,6 @@ class Contracts(unittest.TestCase):
                     expected.append(("POST", root + "/order-status", dict(order_id=7, reveal=True)))
                 self.assertEqual(self.calls[-len(expected):], expected)
 
-    def test_bulk_manual_only(self):
-        for kind, selection, fields, qty in [
-            ("topups", dict(category_id="sku", offer_id="12"), dict(player_id="00003"), 1),
-            ("giftcards", dict(offer_id="12"), {}, 1),
-            ("game_keys", dict(game_id=3, offer_id=12), {}, 1),
-            ("steam_topup", dict(amount="1"), dict(steam_login="example"), 1),
-            ("steam_gifts", dict(app_id=3), dict(invite_url="https://example.invalid"), 1),
-            ("telegram_stars", dict(quantity=50), dict(username="example"), 1),
-            ("telegram_premium", dict(months=3), dict(username="example"), 1),
-            ("manual", dict(offer_id=3), dict(recipient="example"), 1),
-        ]:
-            with self.subTest(kind=kind):
-                self.select("bulkepin", kind, selection, fields, qty)
-                q, _ = self.flow()
-                self.assertFalse(q.funds_reserved or q.supplier_cap_proven)
-                params = dict(selection, fields=fields) if kind == "topups" else dict(selection, **fields)
-                body = dict(kind=kind, product_key="sku", quantity=qty, params=params)
-                self.assertEqual(self.calls[-3:], [
-                    ("POST", "/api/public/v1/quote", body),
-                    ("POST", "/api/public/v1/orders", dict(body, idempotency_key=q.client_ref)),
-                    ("GET", "/api/public/v1/orders/7", None)])
-                with self.assertRaisesRegex(ValueError, "manual_only"):
-                    create(self.item, self.order, self.transport, reviewed=q)
-
-    def test_bulk_duplicates_and_price_drift(self):
-        self.select("bulkepin", "giftcards", dict(offer_id=1), {}, 1)
-        q = quote(self.item, self.order, self.transport)
-        self.bulk_code = 200
-        self.assertEqual(self.confirm(q).state, "unknown")
-        self.created.update(duplicate=True)
-        self.assertEqual(self.confirm(q).state, "pending")
-        self.created.update(total=2.51, status="completed")
-        self.assertEqual(self.confirm(q).state, "unknown")
-        self.created.update(total=2.5, idempotency_key="different")
-        self.assertEqual(self.confirm(q).state, "unknown")
-
     def test_reject_before_create(self):
         q = quote(self.item, self.order, self.transport)
         for bad in (replace(q, expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)),
@@ -272,7 +236,7 @@ class SharedPort(unittest.IsolatedAsyncioTestCase):
         from plugins.secondary_port import SecondarySupplier
 
         product = Product("game", "giftcards", 1, "code", "US", "pc", "code", "v", "terms")
-        for provider in ("bulkepin", "gtd"):
+        for provider in ("gtd",):
             mock = Contracts()
             mock.setUp()
             mock.select(provider, "giftcards", dict(product="a" * 24, variant="b" * 24), {})
