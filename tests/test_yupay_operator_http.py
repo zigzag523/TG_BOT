@@ -1,5 +1,7 @@
 """Use real signed Mini App authorization and synthetic provider GET only."""
 from dataclasses import asdict, replace
+from datetime import timedelta
+import json
 import unittest
 from unittest.mock import patch
 
@@ -19,7 +21,8 @@ PROFILE = {"action": "read_my_saved_yupay_operator_profile"}
 
 
 class OperatorHTTP(ServiceBase, unittest.IsolatedAsyncioTestCase):
-    config_overrides = dict(telegram_bot_token=TOKEN, rate_limit_requests=100)
+    config_overrides = dict(telegram_bot_token=TOKEN, rate_limit_requests=100,
+                            manual_procurement_credit=True, yupay_live_purchase=True)
 
     async def client(self, **changes):
         config = replace(self.config, **changes)
@@ -95,3 +98,57 @@ class OperatorHTTP(ServiceBase, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(c.execute("SELECT count(*) FROM yupay_operator_funding_policies").fetchone()[0],1)
             self.assertEqual(c.execute("SELECT count(*) FROM procurement_entries").fetchone()[0],0)
         self.assertTrue(all(method == "GET" for method,_ in self.calls))
+
+    async def test_consumed_receipt_cannot_reset_baseline_signed(self):
+        from database.models import Plan
+        from database.procurement_credit import record_manual_credit
+        from modules.yupay_manual_purchase import ManualPurchase, VoucherSelection
+        from tests.test_yupay_live_contract import ORDER, CREATE, READ
+
+        self.give(A,Plan.ULTRA)
+        cid=self.connect_test_account(A,"seller-shop")
+        record_manual_credit(self.perms,OWNER,dict(seller_telegram_id=A,amount_minor=15000,currency="RUB",
+            payment_id="TEST-CREDIT",attestation="external_payment_received_and_checked"))
+        async def attest(terms,status=200):
+            profile=await self.post("operator-profile",PROFILE)
+            return await self.post("funding-attest",dict(terms,profile_observed_at=profile["observed_at"],
+                profile_revision=profile["profile_revision"]),status=status)
+        initial=await attest(self.terms)
+        posts=[]
+        def supplier(request):
+            if request.url.path.endswith("/me"):
+                return self.provider(request)
+            if request.url.path.endswith("/vouchers/roblox"):
+                return httpx.Response(200,json={"brand":{"slug":"roblox","region":"us"},"skus":[
+                    {"sku_id":ORDER.sku,"name":"50 Robux","price_usd":"0.80","in_stock":True,"stock":1,"fields":[]}]})
+            stamp=self.now.isoformat()
+            delivered=(self.now+timedelta(seconds=1)).isoformat()
+            if request.method=="POST":
+                posts.append(json.loads(request.content)["order_id"])
+                return httpx.Response(201,json=CREATE|dict(order_id=posts[-1],price_usd="0.80",created_at=stamp))
+            return httpx.Response(200,json=READ|dict(order_id=posts[-1],price_usd="0.80",created_at=stamp,
+                paid_at=stamp,delivered_at=delivered,delivery=READ["delivery"]|{"delivered_at":delivered}))
+        service=ManualPurchase(self.perms,self.secrets,transport_factory=lambda key:
+            YuPayMerchantTransport(key,transport=httpx.MockTransport(supplier)))
+        selection=VoucherSelection(cid,"seller-shop","roblox","us","50 Robux",ORDER.sku)
+        order=service.prepare_from_operator(A,selection,request_key="signed-consumed-receipt")
+        oid=order["order_id"]
+        consent=service.review(OWNER,oid,provider_authorized=True,distribution_authorized=True,
+            provider_authority_ref="synthetic-provider",distribution_authority_ref="synthetic-distribution")
+        self.assertEqual(service.submit(A,oid,consent_digest=consent),"UNKNOWN")
+        self.assertEqual(service.reconcile(A,oid),"SUCCESS")
+        self.assertEqual(len(posts),1)
+        self.balance="5.20"
+        current=await self.post("operator-profile",PROFILE)
+        self.assertEqual(current["funding_status"],"owner_attested")
+        renewal=await attest(dict(self.terms,expires_at=self.terms["expires_at"]+60))
+        self.assertNotEqual(renewal["policy_id"],initial["policy_id"])
+        self.balance="6.00"
+        mismatch=await self.post("operator-profile",PROFILE)
+        self.assertEqual(mismatch["funding_status"],"balance_unreconciled")
+        await attest(dict(self.terms,expires_at=self.terms["expires_at"]+120),status=400)
+        again=await self.post("operator-profile",PROFILE)
+        self.assertEqual(again["funding_status"],"balance_unreconciled")
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM yupay_operator_funding_policies").fetchone()[0],2)
+        self.assertEqual(len(posts),1)

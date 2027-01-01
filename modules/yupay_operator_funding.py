@@ -160,11 +160,19 @@ class OperatorFunding:
             self._current(c,owner,ref)
             require(self._checkpoint(c)==checkpoint,"merchant_orders_changed")
             require(self.repo.clock().timestamp()<terms.expires_at,"funding_expiry")
-            prior=c.execute("SELECT merchant_id,funded_usd,paid_rub_minor FROM yupay_operator_funding_policies "
-                            "WHERE owner_user_id=? AND receipt_id=? LIMIT 1",(owner.id,terms.receipt_id)).fetchone()
+            prior=c.execute("SELECT * FROM yupay_operator_funding_policies "
+                            "WHERE owner_user_id=? AND receipt_id=? ORDER BY observed_at DESC,rowid DESC LIMIT 1",
+                            (owner.id,terms.receipt_id)).fetchone()
             if prior:
                 require((prior["merchant_id"],prior["funded_usd"],prior["paid_rub_minor"]) ==
                         (merchant,canonical,terms.paid_rub_minor),"funding_receipt_conflict")
+                latest=c.execute("SELECT policy_id FROM yupay_operator_funding_policies WHERE owner_user_id=? "
+                                 "ORDER BY observed_at DESC,rowid DESC LIMIT 1",(owner.id,)).fetchone()
+                require(latest and latest["policy_id"]==prior["policy_id"],"funding_receipt_superseded")
+                # Renewal of an already consumed receipt must retain its
+                # proven remaining USD, not turn unexplained replenishment
+                # into a new baseline. Works even with rotated credentials.
+                self.verify_deposit(c,prior,opening)
             replay=c.execute("SELECT policy_id FROM yupay_operator_funding_policies WHERE fingerprint=?",(fingerprint,)).fetchone()
             if replay:
                 policy_id=replay["policy_id"]
