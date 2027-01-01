@@ -11,8 +11,7 @@ from uuid import UUID, uuid4
 
 from modules.auto_procurement_plan import ProductIdentity, ApprovedRoute, _ref, _revision, _minor
 from modules.auto_procurement_rules import AutoRuleStore, ListingProof, RouteProof, seller_revision, operator_revision
-from playerok.procurement_identity import ListingObservation
-from playerok.payment_evidence import PaidEvidenceAvailability
+from playerok.ports import ListingObservation, PaidEvidenceAvailability
 from plugins.order_contracts import require
 from plugins.order_journal import digest
 from plugins.yupay_merchant_transport import YuPayMerchantTransport
