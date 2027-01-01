@@ -10,10 +10,11 @@ export function catalogueRows(data, now = Date.now()) {
     const current = !data.stale && data.sync?.status !== "error" && !brand.last_refresh_failed &&
       Number.isFinite(age) && age >= 0 && age < 10 * 60 * 1000;
     for (const product of brand.products || []) for (const sku of product.skus || []) {
-      const status = !current ? "unknown" : sku.in_stock === false || sku.stock === 0 ? "out" :
+      const price = typeof sku.price_usd === "string" && /^[0-9]{1,10}(?:\.[0-9]{1,6})?$/.test(sku.price_usd) && /[1-9]/.test(sku.price_usd) ? sku.price_usd : null;
+      const status = !current || price === null ? "unknown" : sku.in_stock === false || sku.stock === 0 ? "out" :
         sku.in_stock === true && (sku.stock === null || Number.isInteger(sku.stock) && sku.stock > 0) ? "available" : "unknown";
       rows.push({ id: sku.sku_id, name: sku.name, brand: brand.name, section: brand.section, region: brand.region,
-        status, stock: sku.stock, price: sku.price_usd, loadedAt: brand.loaded_at });
+        status, stock: sku.stock, price, loadedAt: brand.loaded_at });
     }
   }
   return rows.sort((a,b) => a.brand.localeCompare(b.brand) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
@@ -41,10 +42,10 @@ export function mountProductCatalogue(host, connected, openConnections) {
       [row.brand,row.name,row.region,row.id].join(" ").toLocaleLowerCase().includes(query));
     const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
     page = Math.min(page, pages);
-    const partial = data.partial || data.stale || data.sync?.status === "error" || all.some(row => row.status === "unknown");
+    const partial = data.partial || data.limit_hit || data.stale || data.sync?.status === "error" || all.some(row => row.status === "unknown");
     result.innerHTML = `<p class="muted">${partial ? "Данные неполные или требуют обновления" : "Загружен весь доступный каталог"} · Бренды ${esc(data.done ?? "—")} из ${esc(data.total ?? "—")} · неподтверждённых SKU: ${esc(data.rejected_skus ?? "—")} · пропущенных брендов: ${esc(data.rejected_brands ?? "—")}</p>${data.limit_hit ? '<p class="muted">Достигнут лимит снимка. Каталог не полный.</p>' : ""}
       <p class="muted">Найдено: ${rows.length} из ${all.length} загруженных товаров.</p>
-      <div class="provider-offer-list">${rows.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE).map(row => `<article class="provider-offer-card"><div class="provider-offer-head"><strong>${esc(row.name)}</strong><strong>${esc(row.price)} USD</strong></div><div class="provider-offer-meta"><span>${esc(row.brand)}</span><span>${row.section === "topups" ? "Пополнение" : "Подарочная карта"}</span><span>Регион: ${esc(row.region ?? "не указан")}</span></div><details><summary>1 предложение · YuPay · ${row.status === "available" ? "В наличии" : row.status === "out" ? "Нет в наличии" : "Наличие не подтверждено"}</summary><p class="muted">SKU: ${esc(row.id)} · остаток: ${esc(row.stock ?? "не учитывается")} · данные: ${esc(row.loadedAt)}. Цена поставщика без пересчёта комиссий; не означает возможность заказа.</p></details></article>`).join("") || '<p class="muted">В загруженной части каталога нет подходящих товаров. Проверьте фильтр или загрузите ещё.</p>'}</div>
+      <div class="provider-offer-list">${rows.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE).map(row => `<article class="provider-offer-card"><div class="provider-offer-head"><strong>${esc(row.name)}</strong><strong>${row.price === null ? "Цена неизвестна" : (row.status === "unknown" ? "Справочно: " : "") + esc(row.price) + " USD"}</strong></div><div class="provider-offer-meta"><span>${esc(row.brand)}</span><span>${row.section === "topups" ? "Пополнение" : "Подарочная карта"}</span><span>Регион: ${esc(row.region ?? "не указан")}</span></div><details><summary>1 предложение · YuPay · ${row.status === "available" ? "В наличии" : row.status === "out" ? "Нет в наличии" : "Наличие не подтверждено"}</summary><p class="muted">SKU: ${esc(row.id)} · остаток: ${esc(row.stock ?? "не учитывается")} · данные: ${esc(row.loadedAt)}. Цена поставщика без пересчёта комиссий; не означает возможность заказа.</p></details></article>`).join("") || '<p class="muted">В загруженной части каталога нет подходящих товаров. Проверьте фильтр или загрузите ещё.</p>'}</div>
       <div class="provider-pagination"><button class="btn btn-quiet" data-catalogue-prev ${page===1?"disabled":""}>Назад</button><span>${page} / ${pages}</span><button class="btn btn-quiet" data-catalogue-next ${page===pages?"disabled":""}>Далее</button></div>`;
     result.querySelector("[data-catalogue-prev]")?.addEventListener("click", () => {page--; render();});
     result.querySelector("[data-catalogue-next]")?.addEventListener("click", () => {page++; render();});
@@ -59,8 +60,9 @@ export function mountProductCatalogue(host, connected, openConnections) {
     button.disabled = true;
     result.textContent = "Загружаем товары…";
     try {
-      data = await api("/api/plugins/yupay/catalog?game=catalogue" + (refresh ? "&refresh=1" : ""));
+      const next = await api("/api/plugins/yupay/catalog?game=catalogue" + (refresh ? "&refresh=1" : ""));
       if (!current()) return;
+      data = next;
       page = 1; render();
     } catch (error) {
       if (current()) { data = undefined; result.textContent = "Каталог недоступен: " + error.message; }

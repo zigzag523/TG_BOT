@@ -54,3 +54,36 @@ test("mounted product view uses authenticated GET and only shows confirmed avail
   nodes.load.dispatchEvent(new Event("click"));
   await new Promise(resolve=>setImmediate(resolve));
 });
+
+test("late response does not replace current catalogue state and incomplete/stale prices are explicit", async()=>{
+  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=274");
+  class Node extends EventTarget {
+    constructor(){super();this.isConnected=true;this.value="";this.innerHTML="";this.textContent="";}
+    querySelector(){return null;}
+  }
+  const nodes = Object.fromEntries(["search","status","load","result"].map(k=>[k,new Node()]));
+  nodes.status.value="all";
+  const host = new Node();
+  host.querySelector=selector=>nodes[selector.match(/catalogue-(\w+)/)?.[1]] || null;
+  window.setTimeout=setTimeout;window.clearTimeout=clearTimeout;
+  const pending=[];
+  globalThis.fetch=()=>new Promise(resolve=>pending.push(resolve));
+  const fresh=new Date().toISOString();
+  const payload=name=>({...data,partial:false,limit_hit:true,brands:[brand("Dynamic brand",{loaded_at:fresh,last_refresh_failed:true},[
+    {...sku("x",3),name}, {...sku("y",3),name:"Missing price",price_usd:null}
+  ])]});
+  const respond=(i,name)=>pending[i]({ok:true,json:async()=>payload(name)});
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  mountProductCatalogue(host,true,()=>{});
+  nodes.load.dispatchEvent(new Event("click"));
+  assert.equal(pending.length,2);
+  respond(1,"Current product"); await flush();
+  assert.match(nodes.result.innerHTML,/Current product/);
+  assert.match(nodes.result.innerHTML,/Данные неполные/);
+  assert.match(nodes.result.innerHTML,/Справочно: 1\.25 USD/);
+  assert.match(nodes.result.innerHTML,/Цена неизвестна/);
+  respond(0,"Old product"); await flush();
+  nodes.search.dispatchEvent(new Event("input"));
+  assert.match(nodes.result.innerHTML,/Current product/);
+  assert.doesNotMatch(nodes.result.innerHTML,/Old product/);
+});
