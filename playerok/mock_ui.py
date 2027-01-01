@@ -1,7 +1,7 @@
 """Dedicated, owner-only synthetic Mini App smoke boundary.
 
 Unlike the ordinary /demo helper, this factory cannot create a live client.
-The launcher uses new, isolated paths and never accepts a real Playerok key.
+The launcher uses isolated paths and never accepts a real Playerok key.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from core.connections import ClientValidationError, ConnectionManager
 from core.permissions import AccessDenied
 from database.shared_catalog import SQLiteSharedCatalog
 from playerok.mock import MockPlayerokClient
+from playerok.mock_session import RESUME, SmokeSession, verify_session
 
 
 MARKER = "TG_BOT_ISOLATED_MOCK_UI_v1"
@@ -73,11 +74,14 @@ def validate_smoke_launch(env: Mapping[str, str], env_path: Path, *, home: Path 
     expected = {"PA_ENV_FILE": root / "smoke.env", "PA_DB_PATH": root / "smoke.sqlite3",
                 "PA_SECRET_STORE_PATH": root / "secrets", "PA_BACKUP_DIR": root / "backups"}
     reuse = env.get("PA_ISOLATED_MOCK_UI_REUSE_SETTINGS")
-    if reuse not in (None, "1"):
+    resume = env.get(RESUME)
+    if reuse not in (None, "1") or resume not in (None, "1") or (resume and reuse):
         raise ValueError("Invalid isolated test settings flag.")
     for key, path in expected.items():
         if Path(env.get(key, "")) != path or path.is_symlink():
             raise ValueError("Isolated UI must start with fresh test paths.")
+        if resume:
+            continue
         if reuse == "1" and key == "PA_ENV_FILE":
             # The launcher may seed only two settings into this new private file.
             from bootstrap_env import parse_env
@@ -93,6 +97,16 @@ def validate_smoke_launch(env: Mapping[str, str], env_path: Path, *, home: Path 
                 "PA_MINI_APP_URL", "PA_MINI_APP_TUNNEL_TOKEN_FILE"):
         if env.get(key):
             raise ValueError("Inherited production settings are not allowed in isolated UI.")
+    if resume:
+        allowed = set(expected) | {RESUME, "PA_ISOLATED_MOCK_UI", "PA_ISOLATED_MOCK_UI_ROOT",
+                                   "PA_MOCK_MODE", "PA_MINI_APP_HOST", "PA_MINI_APP_PORT",
+                                   "PA_MINI_APP_CLOUDFLARE", "PA_MINI_APP_NOTIFICATION_LINKS"}
+        if (env.get("PA_MINI_APP_HOST") != "127.0.0.1"
+                or any(k.startswith(("PA_", "PLAYEROK_", "PLK_")) and k not in allowed for k in env)):
+            raise ValueError("Unexpected inherited session settings.")
+        verify_session(root, consume=True)
+    elif any(p.name not in {".tg-mock-ui", "smoke.env"} for p in root.iterdir()):
+        raise ValueError("Unexpected fresh test files.")
     return root
 
 
@@ -118,6 +132,7 @@ class IsolatedMockManager(ConnectionManager):
         self.test_factory = IsolatedMockFactory(mock.store, owner_user_id)
         self.test_owner = int(owner_user_id)
         self.mock = mock
+        self._session = None
         super().__init__(repo, secrets, self.test_factory, config)
 
     def smoke_notice_allowed(self, telegram_id: int) -> bool:
@@ -148,6 +163,14 @@ class IsolatedMockManager(ConnectionManager):
 
     async def seed(self, ctx):
         self._require_owner(ctx)
+        if os.environ.get(RESUME) == "1":
+            shop, = ctx.scope.list_connections(include_disabled=True)
+            if (shop.id != ctx.scope.connection_id or shop.status != "active"
+                    or shop.playerok_account_id != f"mock-account-{ctx.user_id}"):
+                raise ValueError("Invalid synthetic shop.")
+            self._track_session(shop)
+            await self.connect(ctx, shop.id)
+            return shop.id
         if ctx.scope.list_connections(include_disabled=True):
             raise ValueError("Isolated UI must start with an empty connection registry.")
         self.mock.seed_demo(ctx)
@@ -164,4 +187,22 @@ class IsolatedMockManager(ConnectionManager):
                 scope.record_deal(f"smoke-local-{i}-{num}", "CONFIRMED", "Synthetic Starter Pack",
                                   100+i, item_id="item-001", paid_at=paid, success_at=paid,
                                   buyer_id=f"smoke-buyer-{i}", amount_basis="net", historical=True)
+        self._track_session(scope.get_connection(cid))
         return cid
+
+    def _track_session(self, shop):
+        if os.environ.get("PA_ISOLATED_MOCK_UI") == "1":
+            root = Path(os.environ["PA_ISOLATED_MOCK_UI_ROOT"])
+            if (self.config.mock_mode is not True or Path(self.repo.db.path) != root / "smoke.sqlite3"
+                    or self.config.secret_store_path != root / "secrets"
+                    or self.secrets.get(shop.credentials_ref, self.test_owner) != self.test_factory.marker):
+                raise ValueError("Invalid isolated session.")
+            self._session = SmokeSession(root, self.config.owner_telegram_id, shop.credentials_ref)
+        elif RESUME in os.environ:
+            raise ValueError("Resume requires isolated launch.")
+
+    async def shutdown(self):
+        await super().shutdown()
+        if self._session is not None:
+            await asyncio.to_thread(self._session.finish)
+            self._session = None
