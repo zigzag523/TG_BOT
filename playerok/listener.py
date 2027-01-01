@@ -218,6 +218,7 @@ class ListenerManager:
         # A failed upstream read also gets a short cooldown; otherwise every Mini App
         # bootstrap could immediately repeat a failing Playerok request.
         self._balance_at[connection_id] = self._clock()
+        client = None
         try:
             client = await self.connections.get_client(ctx, connection_id)
             raw_balance = await client.get_balance()
@@ -248,7 +249,7 @@ class ListenerManager:
         except asyncio.CancelledError:
             raise
         except ClientAuthError:
-            await self._safe_auth_failed(ctx, connection_id)
+            await self._safe_auth_failed(ctx, connection_id, client)
             return False
         except (InvalidOperation, KeyError, TypeError):
             return False
@@ -726,6 +727,7 @@ class ListenerManager:
         delay = FIRST_DELAY
         while await asyncio.to_thread(self.perms.has_access, ctx.user_id):
             started = self._clock()
+            client = None
             try:
                 client = await self.connections.get_client(ctx, connection_id)
 
@@ -918,8 +920,9 @@ class ListenerManager:
             except ConnectionNotFound:
                 return
             except ClientAuthError:
-                await self._safe_auth_failed(ctx, connection_id)
-                return                                              # без нового входа продолжать бессмысленно
+                if await self._safe_auth_failed(ctx, connection_id, client):
+                    return  # current session rejected; reauth required
+                # A newer client may already be installed. Continue listener recovery.
             except ClientRateLimited:
                 delay = max(delay, RATE_LIMIT_DELAY)
             except Exception as error:   # noqa: BLE001
@@ -956,13 +959,23 @@ class ListenerManager:
             await asyncio.to_thread(ctx.scope.log, "chat_resolved", "ok", f"deal={deal_id}")
         return chat_id
 
-    async def _safe_auth_failed(self, ctx: UserContext, connection_id: int) -> None:
+    async def _safe_auth_failed(self, ctx: UserContext, connection_id: int, client) -> bool:
         try:
-            await self.connections.on_auth_error(ctx, connection_id)
+            if client is None:
+                # connect() performs its own failure transition under the lock.
+                row = await asyncio.to_thread(ctx.scope.get_connection, connection_id)
+                if row is None or row.status == "disabled":
+                    return True
+                rejected = row.status == "auth_failed"
+            else:
+                rejected = await self.connections.on_auth_error(ctx, connection_id, source_client=client)
         except ConnectionNotFound:
-            return
+            return True
+        if not rejected:
+            return False
         if self.notify:
             try:
                 await self.notify(ctx.telegram_id, "⚠️ Playerok отклонил доступ к вашему аккаунту. Войдите заново: /reauth")
             except Exception as error:   # noqa: BLE001
                 log.warning("notify: %s", type(error).__name__)
+        return True
