@@ -557,6 +557,10 @@ class ManualPurchase:
                 pending=c.execute("SELECT 1 FROM yupay_live_manual_orders WHERE order_id=? AND user_id=? "
                                   "AND fingerprint=? AND state='unknown'",(p.purchase_id,p.user_id,p.fingerprint)).fetchone()
                 require(pending,"hold_missing")
+            # Last in-process authority check after the final hold read.
+            config=self.perms.config
+            require(config.owner_telegram_id==intent["owner_telegram_id"],"owner_changed")
+            require(config.mock_mode is False and config.yupay_live_purchase is True,"live_disabled")
             return True
         with self.transport_factory(key) as t:
             current_read()

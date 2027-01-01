@@ -228,6 +228,31 @@ class TestManual(ServiceBase):
         self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"DECLINED")
         self.assertEqual(self.calls,before)
 
+    def test_configured_owner_changed_in_final_hold_read_is_definite_no_post(self):
+        from unittest.mock import patch
+        consent=self.review()
+        original=self.db._connect
+        replaced=False
+        def connect():
+            conn=original()
+            def trace(sql):
+                nonlocal replaced
+                if "SELECT 1 FROM yupay_live_manual_orders" in sql and "state='unknown'" in sql:
+                    replaced=True
+                    self.service.perms.config=replace(self.config,owner_telegram_id=B)
+            conn.set_trace_callback(trace)
+            return conn
+        with patch.object(self.db,"_connect",connect):
+            self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"DECLINED")
+        self.assertTrue(replaced)
+        self.assertFalse(any(m=="POST" for m,p in self.calls))
+        self.service.perms.config=self.config
+        balance=self.scope(A).procurement_balance()
+        self.assertEqual((balance["available_minor"],balance["reserved_minor"],balance["spent_minor"]),(15000,0,0))
+        before=list(self.calls)
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"DECLINED")
+        self.assertEqual(self.calls,before)
+
     def test_configured_owner_changed_during_intent_encryption_cannot_commit(self):
         from unittest.mock import patch
         original=self.secrets.put
