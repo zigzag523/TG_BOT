@@ -2178,7 +2178,7 @@ class PlayerokClient:
 
     async def get_procurement_paid_evidence_availability(self, deal_id: str, *, expected_item: str, expected_account: str):
         """Inspect own outgoing deal's documented projection; no invented fields."""
-        from playerok.payment_evidence import paid_evidence_availability
+        from playerok.payment_evidence import paid_evidence_availability,with_item_sale
 
         if (not isinstance(deal_id,str) or not _UUID_RE.fullmatch(deal_id)
                 or not isinstance(expected_item,str) or not _UUID_RE.fullmatch(expected_item)
@@ -2196,7 +2196,16 @@ class PlayerokClient:
                 or raw.get("id")!=deal_id or raw.get("direction")!="OUT"
                 or not isinstance(item,dict) or item.get("__typename")!="MyItem" or item.get("id")!=expected_item):
             raise ValueError("paid_evidence_scope")
-        return paid_evidence_availability(raw,expected_deal=deal_id,expected_item=expected_item,expected_account=expected_account)
+        report=paid_evidence_availability(raw,expected_deal=deal_id,expected_item=expected_item,expected_account=expected_account)
+        # Documented pinned SDK ItemSale contains paidAt. Request only the
+        # first PAID record, with exact ID/buyer check; no historical scan.
+        sales=getattr(getattr(self._account,"items",None),"sales",None)
+        if report.exact_own_out_paid and report.has_explicit_single_quantity and callable(sales):
+            page=await self._api_call(sales,expected_item,"PAID",limit=1)
+            if self.verified_account_id()!=expected_account:
+                raise ValueError("paid_evidence_scope")
+            report=with_item_sale(report,page,raw,expected_deal=deal_id)
+        return report
 
     async def get_deal(self, deal_id: str) -> dict:
         """Свежие данные сделки; дополнительная проекция выбирает updatedAt."""

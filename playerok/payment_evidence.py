@@ -1,5 +1,5 @@
 """Sanitized presence report for the pinned SDK Deal response, never permission to buy."""
-from dataclasses import dataclass
+from dataclasses import dataclass,replace
 from datetime import datetime
 from decimal import Decimal,InvalidOperation
 
@@ -38,6 +38,10 @@ class PaidEvidenceAvailability:
     has_explicit_single_quantity: bool
     missing: tuple[str,...]
     can_submit: bool=False
+    item_sale_probe: str="not_checked"
+    item_sale_exact_join: bool=False
+    item_sale_explicit_paid_at: bool=False
+    item_sale_coverage_partial: bool=False
 
 
 def paid_evidence_availability(raw,*,expected_deal,expected_item,expected_account):
@@ -56,3 +60,25 @@ def paid_evidence_availability(raw,*,expected_deal,expected_item,expected_accoun
                has_explicit_seller_id=bool(expected_account and _id(item.get("user") if type(item) is dict else None)==expected_account),
                has_explicit_single_quantity="quantity" in raw and raw["quantity"] is None)
     return PaidEvidenceAvailability(**flags,missing=tuple(k for k,v in flags.items() if not v))
+
+
+def with_item_sale(report,page,raw,*,expected_deal):
+    """Only corroborate a single documented ItemSale sample, never infer a join.
+
+    limit=1 is intentional: the query is an explicit diagnostic, not a history
+    scan. An unmatched or partial page must never imply no paid sale exists.
+    """
+    rows=getattr(page,"items",None)
+    partial=getattr(page,"has_next_page",None)
+    if type(rows) is not list or len(rows)>1 or type(partial) is not bool:
+        return replace(report,item_sale_probe="invalid_response")
+    if not rows:
+        return replace(report,item_sale_probe="not_found",item_sale_coverage_partial=partial)
+    sale=getattr(rows[0],"raw",None)
+    buyer=_id(raw.get("user"))
+    if (type(sale) is not dict or not buyer or sale.get("id")!=expected_deal
+            or str(sale.get("status","")).upper()!="PAID"
+            or _id(sale.get("buyer"))!=buyer or "quantity" not in sale or sale["quantity"] is not None):
+        return replace(report,item_sale_probe="no_exact_match",item_sale_coverage_partial=partial)
+    return replace(report,item_sale_probe="matched",item_sale_exact_join=True,
+                   item_sale_explicit_paid_at=_time(sale.get("paidAt")),item_sale_coverage_partial=partial)

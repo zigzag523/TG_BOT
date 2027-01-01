@@ -91,3 +91,15 @@ M3 должен оставаться остановленным. Ручная з
 без пропусков не является доказательством семантики оплаты и всегда
 содержит `can_submit=false`. Для диагностики требуется добровольно
 выбранная продавцом собственная сделка; автоматических сетевых проверок нет.
+
+Дополнительный документированный источник времени — SDK 0.6.1
+`items.sales(item_id, "PAID", limit=1)` (BFF `GET /item/{id}/deals`, auth=True).
+Диагностика читает только первую строку и отдельно сообщает точное
+совпадение ID сделки, покупателя, статуса и пустого quantity, наличие
+`ItemSale.raw.paidAt`, признак неполного покрытия. Не сопоставляет по
+цене или названию и не считает ненайденную строку отсутствием оплаты.
+`ItemSale.price/raw_price` относятся к товару и не подтверждают кредит
+или валюту транзакции. Источник описан в
+[SDK ItemsMethods.sales](https://playerok-api.readthedocs.io/ru/latest/_modules/PlayerokAPI/methods/items.html#ItemsMethods.sales)
+и [ItemSale](https://playerok-api.readthedocs.io/ru/latest/_modules/PlayerokAPI/types.html#ItemSale.from_dict).
+Реальная проверка exact join и RUB всё ещё нужна; покупка выключена.

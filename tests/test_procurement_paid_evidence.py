@@ -49,3 +49,45 @@ def test_real_adapter_uses_only_known_projection_and_own_exact_deal():
         with pytest.raises(ValueError):
             await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="seller")
     asyncio.run(scenario())
+
+
+def test_documented_items_sales_exact_match_is_only_timestamp_corroboration():
+    import asyncio
+    from types import SimpleNamespace
+    from PlayerokAPI.types import ItemSale
+    from playerok.client import PlayerokClient
+    async def scenario():
+        deal="00000000-0000-4000-8000-000000000002"
+        item="00000000-0000-4000-8000-000000000001"
+        raw={"id":deal,"direction":"OUT","status":"PAID","item":{"__typename":"MyItem","id":item},
+             "user":{"id":"buyer-private"},"chat":{"id":"chat-private"},"quantity":None,
+             "transaction":{"id":"tx-private","value":"80","operation":"SELL"}}
+        sale={"id":deal,"status":"PAID","buyer":{"id":"buyer-private"},"quantity":None,
+              "paidAt":"2026-12-01T00:00:00Z","item":{"price":"100","rawPrice":"110"}}
+        calls=[]
+        async def get_me():
+            return SimpleNamespace(id="seller")
+        async def execute(query,variables,operation_name=None,auth=False):
+            assert auth and variables=={"id":deal}
+            return {"deal":raw}
+        async def sales(item_id,status,*,limit):
+            calls.append((item_id,status,limit))
+            return SimpleNamespace(items=[ItemSale.from_dict(sale)],has_next_page=True)
+        c=PlayerokClient(SimpleNamespace(get_me=get_me,graphql=SimpleNamespace(execute=execute),
+            items=SimpleNamespace(sales=sales)),None)
+        await c.whoami()
+        report=await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="seller")
+        assert report.item_sale_exact_join and report.item_sale_explicit_paid_at and report.item_sale_coverage_partial
+        assert not report.has_explicit_paid_at and not report.has_explicit_currency and not report.can_submit
+        assert "private" not in repr(report)
+        assert calls==[(item,"PAID",1)]
+        sale["id"]="different"
+        report=await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="seller")
+        assert report.item_sale_probe=="no_exact_match" and not report.item_sale_explicit_paid_at
+        sale["id"]=deal; sale["buyer"]={"id":"wrong"}
+        report=await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="seller")
+        assert not report.item_sale_exact_join
+        sale["buyer"]={"id":"buyer-private"}; del sale["quantity"]
+        report=await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="seller")
+        assert not report.item_sale_exact_join and not report.can_submit
+    asyncio.run(scenario())
