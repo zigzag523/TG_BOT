@@ -47,6 +47,10 @@ def _digest(value) -> str:
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def catalogue_binding_digest(user_id, connection_id, account_id, shop_key_ref, supplier_key_ref):
+    return _digest((user_id, (connection_id, account_id, shop_key_ref), supplier_key_ref))
+
+
 def catalogue_now_seconds(value):
     if not isinstance(value, datetime) or value.tzinfo is None:
         raise ValueError("invalid_estimate_clock")

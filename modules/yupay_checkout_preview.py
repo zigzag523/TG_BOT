@@ -99,7 +99,7 @@ def _selected_quote(perms, actor, body):
     revision=digest([selection._identity_fingerprint,selection._snapshot_fingerprint,
                      selection.sku_id,selection.section,selection.observed_at])
     exact=VoucherSelection(shop.id,shop.playerok_account_id,selection.brand_slug,selection.region,
-                           selection.sku_name,selection.sku_id,revision,selection.expires_at)
+                           selection.sku_name,selection.sku_id,revision,selection.expires_at,selection._identity_fingerprint)
     return ctx,selection,exact,revision,guard,authorized
 
 

@@ -139,6 +139,7 @@ class CheckoutOrdersHTTP(ServiceBase,unittest.IsolatedAsyncioTestCase):
         restarted=await self.client(yupay_live_purchase=True)
         self.assertEqual((await self.get(path+body["order_id"],client=restarted))["status"],"UNKNOWN")
         self.assertEqual((await self.post(body,path=path+"submit",client=restarted))["status"],"UNKNOWN")
+        self.scope(A).delete_plugin_connection("yupay_reseller")
         result=await self.post(body,path=path+"reconcile",client=restarted)
         self.assertEqual((result["status"],result["actual_minor"]),("SUCCESS",8000))
         self.assertEqual(self.posts,1)
@@ -155,3 +156,26 @@ class CheckoutOrdersHTTP(ServiceBase,unittest.IsolatedAsyncioTestCase):
         with self.db.tx(write=False) as c:
             self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_live_manual_intents").fetchone()[0],1)
         self.assertEqual(self.posts,0)
+
+    async def test_unsubmitted_intent_revoked_on_seller_supplier_disconnect_or_rotation(self):
+        client=await self.client(yupay_live_purchase=True)
+        path="/api/procurement/yupay/orders/"
+        for mode in ("rotate","disconnect"):
+            self.body["request_key"]="revocation-preview-"+mode
+            _,intent=await self.prepare(client)
+            body=dict(order_id=intent["order_id"],fingerprint=intent["fingerprint"],confirm=True)
+            await self.post(body|dict(provider_authority_ref="fixture-provider",distribution_authority_ref="fixture-resale"),
+                actor=OWNER,path="/api/admin/procurement/yupay/orders/review",client=client)
+            self.assertTrue((await self.get(path+body["order_id"],client=client))["can_submit"])
+            if mode=="rotate":
+                self.scope(A).save_plugin_connection("yupay_reseller",self.secrets.put(self.scope(A).user_id,"ypk_rotated"))
+            else:
+                self.scope(A).delete_plugin_connection("yupay_reseller")
+            state=await self.get(path+body["order_id"],client=client)
+            self.assertEqual(state["status"],"EXPIRED")
+            self.assertFalse(state["can_submit"])
+            await self.post(body,path=path+"submit",status=400,client=client)
+            self.assertEqual(self.posts,0)
+            self.assertEqual(self.scope(A).procurement_balance()["reserved_minor"],0)
+            self.scope(A).save_plugin_connection("yupay_reseller",self.seller_ref)
+            self.save_cache(self.cache)
