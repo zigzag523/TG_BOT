@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
+from decimal import Decimal
 from datetime import datetime, timezone
 
 from core.identifiers import is_uuid
@@ -11,7 +13,11 @@ from core.listing_safety import is_quantity_item
 from core.permissions import AccessDenied, Feature
 from modules.partner_catalogs import PROVIDERS, manage_catalog
 from modules.profit import commission_rate
-from modules.provider_comparison import SUPPORTED_GAMES, compare_cached_provider_catalogs
+from modules.platform_vouchers import BRANDS, brand_of, identify
+from modules.provider_comparison import (
+    MOBILE_GAMES, SUPPORTED_GAMES, _UNIT_ALIASES, compare_cached_provider_catalogs,
+    normalize_region, parse_denomination,
+)
 
 
 def _digest(*parts):
@@ -75,6 +81,72 @@ async def _refresh(manager, ctx, game, ref):
     return bool(data.get("refresh_limited"))
 
 
+# Only interpret positively identifiable, single-denomination titles. Other seller
+# text (bundles, ranges, variants, services, multi-game titles) is not evidence.
+_MOBILE_TITLE = re.compile(
+    r"(?P<game>" + "|".join(re.escape(game) for game in MOBILE_GAMES) + r")\s+"
+    r"(?P<amount>[0-9]{1,9}(?:\.[0-9]{1,2})?)\s*"
+    r"(?P<unit>" + "|".join(re.escape(alias) for alias, _ in _UNIT_ALIASES) + r")"
+    r"(?:\s+\(?(?P<region>GLOBAL|WORLDWIDE|USA|US|UK|GB|BRAZIL|BR|RUSSIA|RU|"
+    r"EUROPE|EU|CIS|ASIA|SEA|TURKEY|TR|INDIA|IN|INDONESIA|ID|"
+    r"JAPAN|JP|CANADA|CA|AUSTRALIA|AU|MEXICO|MX|SINGAPORE|SG)\)?)?",
+    re.IGNORECASE,
+)
+
+
+def _listing_hint(title):
+    """A narrow hint can disprove a choice, but never authorise a purchase."""
+    match = _MOBILE_TITLE.fullmatch(str(title).strip())
+    if match:
+        game = next(game for game in MOBILE_GAMES if game.casefold() == match["game"].casefold())
+        nominal = parse_denomination(game, f"{match['amount']} {match['unit']}")
+        if nominal:
+            quantity, unit = nominal
+            return {"game": game, "quantity": quantity, "unit": unit,
+                    "region": normalize_region(match["region"])}
+    game = brand_of(title)
+    if game in BRANDS:
+        card = identify(game, game, title, {}, "", "listing")
+        if card and card[0]:
+            identity, region = card
+            return {"game": game, "quantity": identity["quantity"], "unit": identity["unit"],
+                    "region": region}
+    return {}
+
+
+def _listing_conflict(hint, rows):
+    """Return the first positively established mismatch, never an approval."""
+    # Region/product and quantity are independent of the current listed sale price.
+    # No structure/categories or description text are treated as approved identity.
+    for row in rows:
+        for field in ("game", "unit", "region", "quantity"):
+            selected, known = row.get(field), hint.get(field)
+            if selected is None or known is None or selected == "" or known == "":
+                continue
+            different = Decimal(selected) != Decimal(known) if field == "quantity" else selected != known
+            if different:
+                label = {"game": "игра", "unit": "единица товара", "region": "регион",
+                         "quantity": "номинал"}[field]
+                return f"Выбранный SKU противоречит названию карточки: {label} не совпадает. Проверьте товар."
+    return None
+
+
+def _stored_listing_conflict(ctx, game, hint, refs):
+    # The stored route is a preview hint, not approval. Only current unique
+    # opaque refs resolve; vanished/ambiguous refs remain unverified/removable.
+    if not hint or not refs:
+        return None
+    data = compare_cached_provider_catalogs(ctx, game)
+    offers = [offer for group in data["groups"] for offer in group["offers"]]
+    offers.extend(data.get("standalone_offers", []))
+    rows = []
+    for ref in refs:
+        matching = [offer for offer in offers if offer.get("link_ref") == ref]
+        if len(matching) == 1:
+            rows.append(matching[0])
+    return _listing_conflict(hint, rows)
+
+
 def _validate_routes(ctx, game, refs):
     """Resolve opaque IDs in one confirmed product group. Public prices are reference only."""
     if not refs:
@@ -96,7 +168,7 @@ def _validate_routes(ctx, game, refs):
                and r.get("stock_mode") != "on_demand" and r.get("country_compatibility") != "blocked"
                and (not r.get("activation_country") or r.get("country_compatibility") == "allowed")
                for r in rows):
-            return
+            return rows
     raise ValueError("Проверьте подключения и совпадение выбранных SKU.")
 
 
@@ -139,18 +211,30 @@ async def comparison_item(service, actor, body):
     except (TypeError, ValueError, KeyError, OverflowError):
         price = None
     version = _digest(expected, item_id, item["name"], item.get("description"))
+    hint = _listing_hint(item["name"])
+    checked = False
     if refs is not None:
         if version != body["version"]:
             raise ValueError("Карточка изменилась. Проверьте привязки заново.")
         previous = ctx.scope.card_preview_routes(item_id, body["game"], version)
         # Removing even a disappeared SKU must remain possible.
         if not set(refs).issubset(previous):
-            _validate_routes(ctx, body["game"], refs)
+            rows = _validate_routes(ctx, body["game"], refs)
+            mismatch = _listing_conflict(hint, rows)
+            if mismatch:
+                raise ValueError(mismatch)
+            checked = True
     routes = ctx.scope.card_preview_routes(item_id, body["game"], version, refs)
     withdrawal = settings.get("withdraw_fee_percent")
+    conflict = ("Название противоречит выбранной игре."
+                if hint.get("game") not in (None, body["game"]) else
+                None if checked else _stored_listing_conflict(ctx, body["game"], hint, routes))
     return {
         "scope": expected, "item_id": item_id, "title": item["name"][:180], "status": item.get("status"),
         "version": version, "routes": routes, "can_submit": False,
+        "compatibility_status": "conflict" if conflict else "unverified",
+        "compatibility_reason": (conflict or
+            "Совместимость товара не подтверждена; привязка предназначена только для предварительного расчёта."),
         "price": price if price and math.isfinite(price) and price > 0 else None,
         "commission": commission_rate(settings, item_id),
         "withdrawal": withdrawal if type(withdrawal) in (int, float) and 0 <= withdrawal < 100 else None,

@@ -38,7 +38,9 @@ test("mounted product view uses authenticated GET and only shows confirmed avail
   const fresh = new Date().toISOString();
   const response={...data,brands:[brand("Real connected brand",{loaded_at:fresh},[
     {...sku("good",3),name:"Available product"}, {...sku("bad",0),name:"Out of stock product"}
-  ])],done:1,total:1};
+  ]),brand("Steam Wallet",{loaded_at:fresh,section:"vouchers",region:"us"},[
+    {...sku("01a042ce-7bf4-7880-83bc-d9688237c93c",3),name:"10 USD"}
+  ])],done:2,total:2};
   const calls=[];
   globalThis.fetch=async (path,opts)=>{calls.push([path,opts.method,opts.headers.Authorization]);return {ok:true,json:async()=>response};};
   mountProductCatalogue(host,true,()=>{});
@@ -46,6 +48,8 @@ test("mounted product view uses authenticated GET and only shows confirmed avail
   assert.deepEqual(calls,[["/api/plugins/yupay/catalog?game=catalogue","GET","tma signed"]]);
   assert.match(nodes.result.innerHTML,/Available product/);
   assert.match(nodes.result.innerHTML,/data-catalogue-draft="good"/);
+  assert.match(nodes.result.innerHTML,/data-catalogue-preview="01a042ce-7bf4-7880-83bc-d9688237c93c"/);
+  assert.doesNotMatch(nodes.result.innerHTML,/data-catalogue-preview="good"/);
   assert.doesNotMatch(nodes.result.innerHTML,/Out of stock product/);
   nodes.status.value="out"; nodes.status.dispatchEvent(new Event("change"));
   assert.match(nodes.result.innerHTML,/Out of stock product/);

@@ -5,7 +5,7 @@
 import { comparisonFilters, filterComparisonPairs, renderReferenceOffers, renderTopupRequirements } from "./supplier_reference.js?v=266";
 import { deliveryLabel, regionLabel, topupRouteLabel } from "./supplier_route_label.js?v=266";
 import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=266";
-import { renderItemPanel, sameProduct } from "./supplier_item.js?v=266";
+import { renderItemPanel, sameProduct } from "./supplier_item.js?v=277";
 import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=266";
 import { api, beginRead, bindProviderPager, esc, number, providerPage, providerComparePrefs, state, timestamp } from "../core.js?v=266";
 import { activationLabel } from "./partner_controls.js?v=266";
