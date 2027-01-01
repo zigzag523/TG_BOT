@@ -12,6 +12,7 @@ import { initRoster } from "./partner_controls.js?v=266";
 import { mountProductCatalogue } from "./product_catalogue.js?v=274";
 import { yuPayCheckMarkup, mountYuPayCheck } from "./yupay_check.js?v=270";
 import { partnerFees } from "./supplier_cost.js?v=266";
+import { partnerFeeFields } from "./supplier_fee_fields.js?v=276";
 
 function kosellMaxPrice(value) {
   const cap = String(value || "").trim().replace(",", ".");
@@ -20,14 +21,6 @@ function kosellMaxPrice(value) {
     return null;
   }
   return cap;
-}
-
-function partnerFeeFields() {
-  return Object.entries(partnerFees).map(([key, name]) =>
-    [["fee", "%", providerComparePrefs.fees, 1000], ["fixed", "₽", providerComparePrefs.fixed, 100000]]
-      .map(([kind, unit, values, max]) => `<label class="field-label">${esc(name)} · доп. расходы, ${unit}
-        <input id="provider-${key}-${kind}" class="field" type="number" min="0" max="${max}" step="0.01"
-          value="${esc(values[key] || 0)}"></label>`).join("")).join("");
 }
 
 export function selectSupplierTab(compare) {
