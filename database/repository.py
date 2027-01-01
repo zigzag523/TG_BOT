@@ -31,6 +31,7 @@ from .repositories.scope_connections import ScopeConnectionsMixin
 from .repositories.scope_customer_delivery import ScopeCustomerDeliveryMixin
 from .repositories.scope_deals import ScopeDealsMixin
 from .repositories.scope_deal_reports import ScopeDealReportsMixin
+from .repositories.scope_procurement import ScopeProcurementMixin
 from .repositories.scope_events import ScopeEventsMixin
 from .repositories.scope_health import ScopeHealthMixin
 from .repositories.scope_key_lifecycle import ScopeKeyLifecycleMixin
@@ -105,6 +106,7 @@ class UserScope(
     ScopeReviewsMixin,
     ScopeDealsMixin,
     ScopeDealReportsMixin,
+    ScopeProcurementMixin,
     ScopeEventsMixin,
     ScopeProfitMixin,
     ScopeCatalogMixin,
