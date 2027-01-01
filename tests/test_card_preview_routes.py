@@ -34,11 +34,12 @@ class CardRoutes(ServiceBase, unittest.IsolatedAsyncioTestCase):
             ("foxreload_rest", "products_by_category", "fox-pubg-auto"),
             ("resellcodes_rest", "offers_by_category", "topups:pubg_mobile_auto"),
         ]:
-            scope.save_plugin_connection(name, "a" * 32)
+            if not scope.get_plugin_connection(name):
+                scope.save_plugin_connection(name, "a" * 32)
             payload = scope.get_provider_catalog_cache(name)["payload"]
             entry = payload[key][path]["data"]
             (entry.get("products") or entry["offers"])[0]["platform"] = "Mobile"
-            scope.save_provider_catalog_cache(name, payload)
+            scope.save_provider_catalog_cache(name, payload, expected_ref="a" * 32)
         item_id = "12345678-1234-1234-1234-123456789012"
         scope.update_settings({"commission_by_item": {item_id: 20}, "withdraw_fee_percent": 5})
         self.item = dict(id=item_id, name="PUBG Mobile 60 UC", price=150, status="APPROVED")

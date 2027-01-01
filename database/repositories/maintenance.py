@@ -57,7 +57,7 @@ class RepositoryMaintenanceMixin:
                 "'excel_import_row','buyer_confirm','buyer_refund','auto_confirm_unknown',"
                 "'auto_confirm_delivery_verified','auto_confirm_external_required',"
                 "'miniapp_promotion_purchase','miniapp_bulk_promotion','miniapp_deal_problem',"
-                "'paid_reply','deal_event_reply','review_auto_reply',"
+                "'paid_reply','deal_event_reply','review_auto_reply','buyer_silence_reminder',"
                 "'event_workflow_step_done','event_workflow_step_pending','event_workflow_step_schedule_pending',"
                 "'workflow_action_done','workflow_action_pending') ORDER BY processed_at,id LIMIT ?)",
                 (str(cutoff), bounded),

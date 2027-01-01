@@ -15,6 +15,8 @@ from decimal import Decimal
 import httpx
 
 from core.secret_store import SecretStoreError
+from core.partner_identity import partner_cache_key
+from core.provider_owner import supplier_owner_guard
 from plugins.registry import COMPARISON_PROVIDERS
 
 PROVIDERS = {spec.key: spec.title for spec in COMPARISON_PROVIDERS}
@@ -67,10 +69,7 @@ def scoped_key(scope, provider):
 
 
 def _cache_key(key, connection, game=None):
-    identity = key + ":" + connection["secret_ref"]
-    if game is not None:
-        identity += ":" + game
-    return "partner_" + hashlib.sha256(identity.encode()).hexdigest()[:32]
+    return partner_cache_key(key, connection["secret_ref"], game)
 
 
 def snapshot(scope, key, game=None):
@@ -78,13 +77,12 @@ def snapshot(scope, key, game=None):
     if not connection or connection["status"] != "active":
         return None, {}
     latest = scope.get_provider_catalog_cache(_cache_key(key, connection)) or {}
-    if game is None:
-        return connection, latest  # Shared provider-wide rate limit.
-    selected = scope.get_provider_catalog_cache(_cache_key(key, connection, game))
+    selected = latest if game is None else scope.get_provider_catalog_cache(_cache_key(key, connection, game))
     if selected is None:
-        # Legacy single-game snapshots keep their original timestamp, never
-        # promote another game's data or copy it through a save (which retimes it).
+        # Legacy single-game snapshots preserve their original timestamp.
         selected = latest if latest.get("payload", {}).get("game") == game else {}
+    if scope.get_plugin_connection(key) != connection:
+        raise ValueError("Подключение поставщика изменилось. Обновите каталог.")
     return connection, selected
 
 
@@ -743,12 +741,16 @@ _READERS = {"ogpixelpay": _ogpixelpay, "shop2topup": _shop2topup, "gamesdrop": _
             "topix": _topix, "digiflazz": _digiflazz, "reloadly": _reloadly}
 
 
-async def manage_catalog(ctx, secrets, provider, game, action, token="", api_secret="", country_code=None):
+async def manage_catalog(ctx, secrets, provider, game, action, token="", api_secret="", country_code=None, *, reauthorize=None):
     from modules.platform_vouchers import BRANDS
     from modules.provider_comparison import MOBILE_GAMES
 
     scope = ctx.scope
     key = scoped_key(scope, provider)
+    if action in ("connect", "disconnect"):
+        if reauthorize is None:
+            raise ValueError("Необходимо проверить права владельца.")
+        guard = supplier_owner_guard(ctx, reauthorize)
     voucher_allowed = (isinstance(game, str) and game in BRANDS
                        and provider == "reloadly" and ctx.team_role is None)
     if (game not in MOBILE_GAMES and not voucher_allowed) or action not in ("connect", "refresh", "disconnect"):
@@ -759,6 +761,9 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
             raise ValueError("Укажите двухбуквенный код страны или оставьте поле пустым.")
         country_code = country_code.upper()
     if action != "refresh":
+        games = (*MOBILE_GAMES, *BRANDS)
+        previous = scope.get_plugin_connection(key)
+        expected = previous["secret_ref"] if previous else None
         if action == "connect":
             parts = [token, api_secret] if provider in _PAIRED else [token]
             if any(not isinstance(part, str) or not 1 <= len(part) <= 512
@@ -770,15 +775,14 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
                 raise ValueError("Проверьте длину секрета.")
             if provider == "topix" and not re.fullmatch(r"https://[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", api_secret):
                 raise ValueError("Укажите зарегистрированный Origin в формате https://example.org.")
-            previous = scope.get_plugin_connection(key)
             ref = secrets.put(ctx.user_id, json.dumps(parts) if provider in _PAIRED else token)
             try:
-                scope.save_plugin_connection(key, ref)
+                scope.save_plugin_connection(key, ref, expected_ref=expected, partner_games=games, reauthorize=guard)
             except Exception:
                 secrets.delete(ref, ctx.user_id)
                 raise
         else:
-            previous = scope.delete_plugin_connection(key)
+            previous = scope.delete_plugin_connection(key, expected_ref=expected, partner_games=games, reauthorize=guard)
         if previous:
             try:
                 secrets.delete(previous["secret_ref"], ctx.user_id)
@@ -800,17 +804,12 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
         stored = selected.get("payload", {}).get("activation_country")
         country_code = stored if isinstance(stored, str) and re.fullmatch("[A-Z]{2}", stored) else ""
     revision = connection["secret_ref"]
-    cache_key = _cache_key(key, connection)
-    game_key = _cache_key(key, connection, game)
     previous_game = cache.get("payload", {}).get("game")
-    if previous_game in MOBILE_GAMES or (provider == "reloadly" and isinstance(previous_game, str)
-                                         and previous_game in BRANDS):
-        scope.preserve_provider_catalog_cache(cache_key, _cache_key(key, connection, previous_game),
-                                              game=previous_game)
-    # The shared attempt clock prevents changing games to bypass provider limits.
-    # Only this game's snapshot becomes stale on a failed or cancelled read.
-    scope.mark_provider_catalog_sync_error(cache_key, "refresh_pending")
-    scope.mark_provider_catalog_sync_error(game_key, "refresh_pending")
+    if previous_game not in MOBILE_GAMES and not (provider == "reloadly" and isinstance(previous_game, str) and previous_game in BRANDS):
+        previous_game = None
+    # Both attempt clocks, and preservation of the previous game's legacy
+    # snapshot, share the transaction that checks the current credential ref.
+    scope.write_partner_cache_pair(key, revision, game, error="refresh_pending", preserve_game=previous_game)
     try:
         token = secrets.get(revision, ctx.user_id)
         args = ()
@@ -825,14 +824,18 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
             parts = [token]
             options = {"headers": {"Authorization": token if provider == "gamesdrop" else f"Bearer {token}"}}
         if provider == "gamesdrop":
-            _, prior = snapshot(scope, key, game)
+            prior_connection, prior = snapshot(scope, key, game)
+            if prior_connection != connection:
+                raise ValueError("Подключение изменилось.")
             prior_rows = prior.get("payload", {}).get("rows") or []
             if prior_rows:
                 args = (country_code or "", prior_rows)
             elif country_code:
                 args = (country_code,)
         if provider == "shop2topup":
-            _, prior = snapshot(scope, key, game)
+            prior_connection, prior = snapshot(scope, key, game)
+            if prior_connection != connection:
+                raise ValueError("Подключение изменилось.")
             args = (prior.get("payload", {}).get("rows") or [],)
         async with asyncio.timeout(23), httpx.AsyncClient(
                 **options, timeout=7, follow_redirects=False, trust_env=False) as client:
@@ -842,20 +845,21 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
         if any(json.dumps(part, ensure_ascii=False)[1:-1] in encoded for part in protected):
             raise ValueError("unexpected_response")
     except asyncio.CancelledError:
-        scope.mark_provider_catalog_sync_error(cache_key, "refresh_cancelled")
-        scope.mark_provider_catalog_sync_error(game_key, "refresh_cancelled")
+        try:
+            scope.write_partner_cache_pair(key, revision, game, error="refresh_cancelled")
+        except ValueError:
+            pass  # A rotated/disconnected key must not resurrect old rows.
         raise
     except (SecretStoreError, httpx.HTTPError, TimeoutError, ValueError, KeyError, TypeError, AttributeError) as error:
         failure = _catalog_error(provider, error)
-        scope.mark_provider_catalog_sync_error(cache_key, failure.code)
-        scope.mark_provider_catalog_sync_error(game_key, failure.code)
+        scope.write_partner_cache_pair(key, revision, game, error=failure.code)
         raise failure from None
     if scope.get_plugin_connection(key) != connection:
         raise ValueError("Подключение изменилось.")
     payload = {"game": game, "rows": rows}
     if provider == "gamesdrop":
         payload["activation_country"] = country_code or None
-    scope.save_provider_catalog_cache(game_key, payload)
-    # Preserve the previous reader's latest-game record for compatibility.
-    scope.save_provider_catalog_cache(cache_key, payload)
+    scope.write_partner_cache_pair(key, revision, game, payload=payload)
+    if scope.get_plugin_connection(key) != connection:
+        raise ValueError("Подключение изменилось.")
     return {"count": len(rows)}

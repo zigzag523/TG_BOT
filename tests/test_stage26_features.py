@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 from cryptography.fernet import Fernet
 
-from core.permissions import Feature
+from core.connections import ClientAuthError, ClientNotSent
+from core.permissions import Feature, PermissionService
 from core.secret_store import EncryptedFileSecretStore
-from database.repository import iso
+from database.repository import Repository, iso
 from modules.auto_confirm import AutoConfirm
 from modules.auto_replies import AutoReplies
 from modules.automation import AutomationRunner
@@ -149,6 +151,65 @@ class TestStage26Features(Base):
             deal = {"playerok_deal_id": "deal-1", "buyer_id": "buyer-1", "item_name": "PUBG"}
             self.assertEqual(await service.send_buyer_reminder(ctx, self.client, deal), "buyer_replied")
             self.assertEqual(self.client.messages, [])
+        asyncio.run(scenario())
+
+    def _reminder_fixture(self, deal_id):
+        ctx = self.perms.authorize(A, Feature.AUTOREPLY)
+        self.client.deals[deal_id] = {"id": deal_id, "direction": "OUT", "status": "SENT",
+                                      "chat_id": "chat-1", "buyer_id": "buyer-1"}
+        ctx.scope.update_settings({"buyer_reminder_enabled": True})
+        self.client.chat_messages = [{"sender_id": "seller-1", "created_at": "2026-12-12T10:00:00Z"}]
+        return ctx, {"playerok_deal_id": deal_id, "buyer_id": "buyer-1"}
+
+    def test_buyer_reminder_ack_loss_retains_unknown_across_restart_and_cleanup(self):
+        async def scenario():
+            original_send = self.client.send_message
+            for index, error in enumerate((TimeoutError("lost ACK"), asyncio.CancelledError(), ClientAuthError("auth"))):
+                with self.subTest(error=type(error).__name__):
+                    deal_id = f"reminder-{index}"
+                    ctx, deal = self._reminder_fixture(deal_id)
+                    async def accepted_then_failed(chat_id, text):
+                        await original_send(chat_id, text)
+                        raise error
+                    count = len(self.client.messages)
+                    with patch.object(self.client, "send_message", accepted_then_failed):
+                        if isinstance(error, (asyncio.CancelledError, ClientAuthError)):
+                            with self.assertRaises(type(error)):
+                                await AutoReplies().send_buyer_reminder(ctx, self.client, deal)
+                        else:
+                            self.assertEqual(await AutoReplies().send_buyer_reminder(ctx, self.client, deal), "unknown")
+                    self.assertEqual(len(self.client.messages), count + 1)
+                    self.assertTrue(ctx.scope.has_event("buyer_silence_reminder", deal_id))
+                    logs = [log for log in ctx.scope.list_logs() if log["operation"] == "buyer_silence_reminder"]
+                    # The legacy CHECK-limited audit table stores unknown as fail + marker.
+                    self.assertEqual(logs[0]["result"], "fail")
+                    self.assertTrue(logs[0]["details"].startswith("unknown;"))
+                    self.assertNotIn("buyer-1", logs[0]["details"])
+
+                    # Normal retention cleanup may run after a process restart.
+                    self.repo.prune_processed_events_batch(iso(self.now + timedelta(days=120)))
+                    restarted = Repository(self.db, clock=lambda: self.now)
+                    fresh = PermissionService(restarted, self.config).authorize(A, Feature.AUTOREPLY)
+                    self.assertEqual(await AutoReplies().send_buyer_reminder(fresh, self.client, deal), "duplicate")
+                    self.assertEqual(len(self.client.messages), count + 1)
+        asyncio.run(scenario())
+
+    def test_buyer_reminder_only_retries_proven_pre_send_failure(self):
+        async def scenario():
+            ctx, deal = self._reminder_fixture("deal-1")
+            service = AutoReplies()
+            with patch.object(self.client, "get_deal", side_effect=TimeoutError("read failed")):
+                with self.assertRaises(TimeoutError):
+                    await service.send_buyer_reminder(ctx, self.client, deal)
+            self.assertFalse(ctx.scope.has_event("buyer_silence_reminder", "deal-1"))
+            with patch.object(self.client, "send_message", side_effect=ClientNotSent("before sending")):
+                with self.assertRaises(ClientNotSent):
+                    await service.send_buyer_reminder(ctx, self.client, deal)
+            self.assertFalse(ctx.scope.has_event("buyer_silence_reminder", "deal-1"))
+            self.assertEqual(self.client.messages, [])
+            self.assertEqual(await service.send_buyer_reminder(ctx, self.client, deal), "sent")
+            self.assertEqual(await service.send_buyer_reminder(ctx, self.client, deal), "duplicate")
+            self.assertEqual(len(self.client.messages), 1)
         asyncio.run(scenario())
 
     def test_buyer_reminder_repository_is_scoped_to_sent_deals(self):
