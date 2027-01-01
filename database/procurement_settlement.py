@@ -103,7 +103,7 @@ class PurchaseLedger:
     def reserve(self, p: Purchase, *, guard=None) -> tuple[Result, bool]:
         """Return current state and whether THIS transaction created the hold."""
         p.validate()
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             events = _events(c, p)
             if events is not None:
                 return _result(p, events), False
@@ -131,7 +131,7 @@ class PurchaseLedger:
         p.validate()
         if type(proof_ref) is not str or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,192}", proof_ref):
             raise ValueError("invalid proof reference")
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             events = _events(c, p)
             if events is None:
                 raise Conflict

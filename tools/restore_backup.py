@@ -64,7 +64,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("нужен --backup <файл> или --list")
 
     try:
-        result = restore_backup(db_path, Path(args.backup), force=args.force)
+        result = restore_backup(db_path, Path(args.backup), lock_root=Path(__file__).resolve().parents[1], force=args.force)
     except (RuntimeError, OSError, FileNotFoundError) as error:
         print(f"Восстановление не выполнено: {error}", file=sys.stderr)
         return 1

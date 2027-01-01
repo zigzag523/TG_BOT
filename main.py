@@ -34,7 +34,7 @@ if _missing_modules:
         "Не копируйте только main.py и bot/service.py."
     )
 
-from core.instance_lock import acquire_instance_lock
+from core.instance_lock import acquire_database_lock, acquire_instance_lock
 from bootstrap_env import ensure_env, load_env_file
 from telegram_bootstrap import create_validated_bot
 from config import Config
@@ -111,6 +111,12 @@ async def main() -> None:
         config = Config.from_env()
     except (KeyError, ValueError) as error:
         sys.exit(f"Ошибка конфигурации ({type(error).__name__}). Нужны OWNER_TELEGRAM_ID и LICENSE_PEPPER; см. .env.example")
+    # Serialize the actual DB as well as the project, including custom paths.
+    # Keep the handle for the entire main coroutine (before network/bootstrap).
+    try:
+        _database_lock_handle = acquire_database_lock(config.db_path)
+    except RuntimeError as error:
+        sys.exit(str(error))
     if not config.telegram_bot_token:
         sys.exit("TG_BOT_TOKEN не задан.")
     for warning in storage_hardening_warnings(config):

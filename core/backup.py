@@ -152,16 +152,19 @@ def restore_backup(db_path: Path | str, backup_path: Path | str, *,
     `force=True` разрешает восстановление без проверки блокировки экземпляра (только для
     скриптов/тестов; в CLI по умолчанию выключено).
     """
-    from core.instance_lock import acquire_instance_lock
+    from core.instance_lock import acquire_database_lock, acquire_instance_lock
 
     db_path, backup_path = Path(db_path), Path(backup_path)
     _verify_backup(backup_path)
 
-    lock_handle = None
+    lock_handle = database_lock = None
     if not force:
         try:
             lock_handle = acquire_instance_lock(lock_root or db_path.resolve().parent)
+            database_lock = acquire_database_lock(db_path)
         except RuntimeError as error:
+            if lock_handle is not None:
+                lock_handle.close()
             raise RuntimeError(f"{error}\nОстановите бота перед восстановлением базы.") from None
     try:
         stamp = clock().strftime("%Y%m%dT%H%M%SZ")
@@ -202,5 +205,7 @@ def restore_backup(db_path: Path | str, backup_path: Path | str, *,
         return {"restored": str(db_path), "source": str(backup_path),
                 "safety_copy": str(safety_copy) if safety_copy else None}
     finally:
+        if database_lock is not None:
+            database_lock.close()
         if lock_handle is not None:
             lock_handle.close()
