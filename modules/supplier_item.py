@@ -64,7 +64,7 @@ async def _refresh(manager, ctx, game, ref):
     elif name == "FoxReload":
         data = await manager.foxreload_category_products(ctx, category, force_refresh=True)
     elif name == "YuPay":
-        data = await manager.yupay_catalog(ctx, force_refresh=True)
+        data = await manager.yupay_catalog(ctx, force_refresh=True, game=game)
     elif name == "G2Bulk":
         data = await manager.g2bulk_catalog(ctx, force_refresh=True)
     else:

@@ -109,6 +109,17 @@ class OwnerReadiness(ServiceBase, unittest.IsolatedAsyncioTestCase):
                           gift["required_fields"], gift["price_usd"]), ("10", "USD", 3, "us", [], "9.77"))
         self.assertNotIn("robux", gift)
 
+    async def test_voucher_explicit_robux_not_topup_or_currency(self):
+        self.save()
+        self.responses = {"/merchant/v2/me": PROFILE, "/merchant/v2/topups": {"brands": []},
+                          "/merchant/v2/vouchers": {"brands": [CARD]},
+                          "/merchant/v2/vouchers/roblox-gift-cards": {"brand": CARD, "skus": [dict(GIFT, name="50 Robux", fields=None, price_usd="0.7700")]}}
+        result = await self.post()
+        self.assertEqual(result["readiness"], "catalog_verified")
+        item = result["items"][0]
+        self.assertEqual((item["section"], item["robux"], item["price_usd"], item["required_fields"]), ("vouchers", 50, "0.7700", []))
+        self.assertNotIn("face_currency", item)
+
     async def test_ambiguity(self):
         self.save()
         self.responses = {"/merchant/v2/me": PROFILE, "/merchant/v2/topups": {"brands": [BRAND]},

@@ -67,7 +67,7 @@ def _item(section, binding, row):
     slug, brand, region = binding
     sku, name, price, stock = row["sku_id"], row["name"], row["price_usd"], row.get("stock")
     if (type(sku) is not str or str(UUID(sku)) != sku or not UUID(sku).int
-            or type(price) is not str or not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,2})?", price)
+            or type(price) is not str or not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,6})?", price)
             or not price.strip("0.") or row.get("currency", "USD") != "USD"
             or type(row["in_stock"]) is not bool
             or stock is not None and (type(stock) is not int or not 0 <= stock <= 10**9)):
@@ -91,9 +91,10 @@ def _item(section, binding, row):
         units = {"robux": int(match[1])}
     else:
         match = _CARD.fullmatch(name)
-        if not match or fields not in (None, []):
+        robux = re.fullmatch(r"(?i)(?:roblox )?([1-9][0-9]{0,8}) robux", name)
+        if fields not in (None, []) or (not match and not robux):
             return None
-        units = dict(face_value=match[1], face_currency=match[2].upper())
+        units = dict(face_value=match[1], face_currency=match[2].upper()) if match else {"robux": int(robux[1])}
     return dict(section=section, brand_slug=slug, sku_id=sku, denomination=name,
                 region=region, price_usd=price, stock=stock, in_stock=row["in_stock"] and stock != 0,
                 required_fields=required, optional_fields=optional, **units)

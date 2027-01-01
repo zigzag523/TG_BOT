@@ -83,16 +83,23 @@ class _BoundCatalog:
             raise ValueError("connection_changed")
         return self.connection
 
+    def _guard_catalog(self, key, expected_ref=None):
+        if key != self.key and not (self.key == "yupay_reseller" and key.startswith("yupay_v2_")):
+            raise ValueError("connection_changed")
+        self.get_plugin_connection(self.key)
+        if expected_ref is not None and expected_ref != self.connection["secret_ref"]:
+            raise ValueError("connection_changed")
+
     def get_provider_catalog_cache(self, key):
-        self.get_plugin_connection(key)
+        self._guard_catalog(key)
         return self.scope.get_provider_catalog_cache(key)
 
-    def save_provider_catalog_cache(self, key, data):
-        self.get_plugin_connection(key)
+    def save_provider_catalog_cache(self, key, data, *, expected_ref=None):
+        self._guard_catalog(key, expected_ref)
         return self.scope.save_provider_catalog_cache(key, data, expected_ref=self.connection["secret_ref"])
 
-    def mark_provider_catalog_sync_error(self, key, code):
-        self.get_plugin_connection(key)
+    def mark_provider_catalog_sync_error(self, key, code, *, expected_ref=None):
+        self._guard_catalog(key, expected_ref)
         return self.scope.mark_provider_catalog_sync_error(key, code, expected_ref=self.connection["secret_ref"])
 
 
@@ -136,16 +143,27 @@ async def _source(service, actor, ctx, key, body, report):
     if not connection or connection["status"] != "active":
         return "disconnected"
     ctx = replace(ctx, scope=_BoundCatalog(ctx.scope, key, connection))
-    cache = ctx.scope.get_provider_catalog_cache(key) or {}
+    if key == "yupay_reseller":
+        from modules.yupay_catalog import game_cache_key
+        cache = ctx.scope.get_provider_catalog_cache(game_cache_key(game)) or {}
+    else:
+        cache = ctx.scope.get_provider_catalog_cache(key) or {}
     if cache.get("sync_status") == "error" and _recent(cache.get("last_attempt_at"), 60):
         return "limited"
     try:
         if key == "yupay_reseller":
-            return _state(await manager.yupay_catalog(ctx))
+            result = await manager.yupay_catalog(ctx, game=game)
+            state = _state(result)
+            if state != "error" and "complete" in result:
+                report.update(complete=result["complete"], done=result["done"], total=result["total"],
+                              rejected_skus=result["rejected_skus"])
+                if result["partial"]:
+                    return "partial"
+            return state
         return await _categories(manager, ctx, key, game, cache, body, report)
     except asyncio.CancelledError:
         try:
-            ctx.scope.mark_provider_catalog_sync_error(key, "refresh_cancelled")
+            ctx.scope.mark_provider_catalog_sync_error(game_cache_key(game) if key == "yupay_reseller" else key, "refresh_cancelled")
         except ValueError:
             pass  # No longer our credential revision.
         raise

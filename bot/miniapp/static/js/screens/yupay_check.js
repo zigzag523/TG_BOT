@@ -33,9 +33,9 @@ function renderItem(row) {
   const availability = row.in_stock === true ? "в наличии"
     : row.in_stock === false ? "нет в наличии" : "неизвестно";
   const stock = Number.isSafeInteger(row.stock) && row.stock >= 0 ? row.stock : "неизвестно";
-  const price = typeof row.price_usd === "string" && /^[0-9]{1,10}(?:\.[0-9]{1,2})?$/.test(row.price_usd)
+  const price = typeof row.price_usd === "string" && /^[0-9]{1,10}(?:\.[0-9]{1,6})?$/.test(row.price_usd)
     ? `${row.price_usd} USD` : "неизвестно";
-  const kind = row.section === "topups" ? "Пополнение" : row.section === "vouchers" ? "Подарочная карта" : "Тип неизвестен";
+  const kind = row.section === "topups" ? "Пополнение" : row.section === "vouchers" ? "Ваучер / код" : "Тип неизвестен";
   return `<li><strong>${kind} · ${value(row.denomination)}</strong><br>
     SKU: ${value(row.sku_id)} · Регион: ${value(row.region)}<br>
     Наличие: ${availability} · Остаток: ${stock} · Цена: ${price}<br>

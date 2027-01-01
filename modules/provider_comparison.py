@@ -869,7 +869,7 @@ def _partner_offers(candidates, diag, provider, cache, game):
 
 
 def _yupay_platform_vouchers(candidates, diag, brand, selected_game, cache):
-    """Only documented fixed voucher prices in the existing v1 catalogue.
+    """Only documented fixed voucher prices in the cached catalogue.
 
     v1 does not guarantee a country field. Names alone stay reference-only;
     never infer a precise region from the currency or account login.
@@ -1136,15 +1136,21 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                        category_text=product.get("_pa_category") or category.get("name"),
                        cache_loaded_at=cached.get("last_success_at"))
 
-    cached = ctx.scope.get_provider_catalog_cache("yupay_reseller") or {}
+    from modules.yupay_catalog import game_cache_key
+    cached_v2 = ctx.scope.get_provider_catalog_cache(game_cache_key(selected_game)) or {}
+    cached = cached_v2 if cached_v2.get("last_success_at") else (ctx.scope.get_provider_catalog_cache("yupay_reseller") or {})
     payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
+    yupay_cache = cached
     diag = diagnostics["YuPay"]
+    if payload.get("catalog_schema_version") == 2:
+        diag.update(complete=payload["complete"], partial=payload["partial"],
+                    brands_loaded=payload["done"], brands_total=payload["total"])
     brands = payload.get("brands", [])
     for brand in brands if isinstance(brands, list) else []:
         if not isinstance(brand, dict):
             continue
         if selected_game in BRANDS:
-            _yupay_platform_vouchers(candidates, diag, brand, selected_game, cached)
+            _yupay_platform_vouchers(candidates, diag, brand, selected_game, {**cached, "last_success_at": brand.get("loaded_at")} if payload.get("catalog_schema_version") == 2 else cached)
             continue
         brand_text = " ".join(str(value) for value in (brand.get("name"), brand.get("slug")) if value)
         for product in brand.get("products", []) if isinstance(brand.get("products"), list) else []:
@@ -1210,9 +1216,14 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                               else "Поле способа выдачи API" if explicit_delivery
                                               else inferred_delivery_evidence or ""),
                            stock_override=((True, True, "по запросу")
-                                           if category_slug == "top-ups" and sku.get("stock") is None else None),
+                                           if category_slug == "top-ups" and sku.get("stock") is None and not isinstance(sku.get("in_stock"), bool) else None),
                            category_slug=category_slug,
-                           cache_loaded_at=cached.get("last_success_at"))
+                           cache_loaded_at=brand.get("loaded_at") if payload.get("catalog_schema_version") == 2 else cached.get("last_success_at"))
+
+    if cached_v2.get("last_success_at") and cached_v2.get("sync_status") == "error":
+        for offer in candidates:
+            if offer["provider"] == "YuPay":
+                offer.update(cache_fresh=False, preview=True, cache_refresh_failed=True)
 
     # G2Bulk has two read-only catalogues: game top-ups and voucher products.
     # Newly read exact API amount/unit_price uses the documented USD. Old
@@ -1373,7 +1384,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                 connection, cache = snapshot(ctx.scope, cache_key, selected_game)
                 _partner_offers(candidates, diagnostics[provider], provider, cache, selected_game)
         else:
-            cache = ctx.scope.get_provider_catalog_cache(cache_key) or {}
+            cache = yupay_cache if provider == "YuPay" else (ctx.scope.get_provider_catalog_cache(cache_key) or {})
             connection = ctx.scope.get_plugin_connection(cache_key) if cache_key != "g2bulk_public" else None
         stats[provider] = {
             **diagnostics[provider],
