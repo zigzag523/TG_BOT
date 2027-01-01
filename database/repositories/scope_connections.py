@@ -105,7 +105,7 @@ class ScopeConnectionsMixin:
                     c.execute(
                         "UPDATE processed_events SET event_id=? || ':' || event_id "
                         "WHERE user_id=? AND event_type NOT IN "
-                        "('fulfillment_hold','fulfillment_local','fulfillment_kosell') "
+                        "('fulfillment_hold','fulfillment_local','fulfillment_kosell','fulfillment_procurement') "
                         "AND NOT EXISTS (SELECT 1 FROM playerok_connections pc "
                         "WHERE pc.user_id=processed_events.user_id AND "
                         "substr(processed_events.event_id,1,length(CAST(pc.id AS TEXT))+1)=CAST(pc.id AS TEXT)||':')",

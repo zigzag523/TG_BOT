@@ -5,6 +5,8 @@ import sqlite3
 from threading import Barrier
 
 from database.engine import Database
+from database.models import Plan
+from database.repositories.support import DeliveryBindingChanged
 from database.procurement_settlement import (
     Conflict, InsufficientFunds, Outcome, Purchase, PurchaseLedger, Result, VerifiedProof,
 )
@@ -186,6 +188,106 @@ class Settlement(Base):
 
         with ThreadPoolExecutor(max_workers=len(args)) as pool:
             return list(pool.map(run, args))
+
+    def test_existing_fulfillment_claim_blocks_paid_deal_reserve_and_manual_stays_separate(self):
+        scope=self.repo.scope(self.scope(A).user_id,self.cid)
+        binding=scope.get_connection(self.cid)
+        claim=scope.claim_fulfillment(binding,self.p.deal_id)
+        self.assertIsNotNone(claim)
+        with self.assertRaises(Conflict):
+            self.ledger.reserve(self.p)
+        self.check(1000,0,0)
+        manual=replace(self.p,purchase_id="manual-op",deal_id="manual:manual-op",amount_minor=100)
+        self.assertTrue(self.ledger.reserve(manual)[1])
+        self.check(900,100,0)
+
+    def test_atomic_conversion_of_exact_claim_and_replay(self):
+        scope=self.repo.scope(self.scope(A).user_id,self.cid)
+        binding=scope.get_connection(self.cid)
+        claim=scope.claim_fulfillment(binding,self.p.deal_id)
+        other=scope.claim_fulfillment(binding,"another")
+        with self.assertRaises(Conflict):
+            self.ledger.reserve(self.p,fulfillment_claim=other)
+        self.check(1000,0,0)
+        self.assertTrue(self.ledger.reserve(self.p,fulfillment_claim=claim)[1])
+        self.restart()
+        self.assertFalse(self.ledger.reserve(self.p,fulfillment_claim=claim)[1])
+        self.assertIsNone(scope.claim_fulfillment(binding,self.p.deal_id))
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT event_type FROM processed_events WHERE id=?",(claim,)).fetchone()[0],"fulfillment_procurement")
+        self.repo.prune_processed_events_batch("2099-01-01T00:00:00Z")
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT event_type FROM processed_events WHERE id=?",(claim,)).fetchone()[0],"fulfillment_procurement")
+        self.check(300,700,0)
+
+    def test_ledger_and_legacy_dispatch_compete_for_exact_sale(self):
+        scope=self.repo.scope(self.scope(A).user_id,self.cid)
+        binding=scope.get_connection(self.cid)
+        def run(kind):
+            if kind=="ledger":
+                return self.ledger.reserve(self.p)[1]
+            return scope.claim_fulfillment(binding,self.p.deal_id) is not None
+        results=self.race(run,"ledger","local")
+        self.assertEqual(sum(value is True for value in results),1)
+        if results[0] is True:
+            self.assertIsNone(scope.claim_fulfillment(binding,self.p.deal_id))
+            self.check(300,700,0)
+        else:
+            self.assertIs(results[0],Conflict)
+            self.check(1000,0,0)
+
+    def test_procurement_hold_blocks_direct_legacy_journal_creation(self):
+        self.ledger.reserve(self.p)
+        uid=self.p.user_id
+        for connection in (self.cid,None):
+            with self.subTest(connection=connection),self.assertRaises(DeliveryBindingChanged):
+                self.repo.begin_customer_delivery(uid,self.p.deal_id,"item","chat","fixture-ref",connection_id=connection)
+        mapping={"kosell_product_id":1,"duration_hours":2,"currency":"USD"}
+        with self.assertRaises(ValueError):
+            self.repo.begin_kosell_fulfillment(uid,self.cid,self.p.deal_id,"item","chat","buyer",mapping,"op-k")
+        with self.assertRaises(ValueError):
+            self.repo.begin_kosell_offline_fulfillment(uid,self.cid,self.p.deal_id,"item","chat","buyer",mapping,"op-o")
+        with self.db.tx(write=False) as c:
+            for table in ("customer_deliveries","kosell_fulfillments","kosell_offline_fulfillments"):
+                self.assertEqual(c.execute("SELECT COUNT(*) FROM "+table).fetchone()[0],0)
+        self.check(300,700,0)
+
+    def test_preexisting_stock_or_kosell_journal_blocks_purchase_without_listener_marker(self):
+        uid=self.p.user_id
+        mapping={"kosell_product_id":1,"duration_hours":2,"currency":"USD"}
+        self.repo.begin_customer_delivery(uid,self.p.deal_id,"item","chat","fixture-ref",connection_id=self.cid)
+        self.repo.begin_kosell_fulfillment(uid,self.cid,"rental","item","chat","buyer",mapping,"op-k")
+        self.repo.begin_kosell_offline_fulfillment(uid,self.cid,"offline","item","chat","buyer",mapping,"op-o")
+        for deal_id in (self.p.deal_id,"rental","offline"):
+            with self.subTest(deal=deal_id),self.assertRaises(Conflict):
+                self.ledger.reserve(replace(self.p,deal_id=deal_id))
+        self.check(1000,0,0)
+        # Another verified account of the same seller does not inherit the hold.
+        self.connect_test_account(A,"a2")
+        self.assertTrue(self.ledger.reserve(replace(self.p,account_id="a2"))[1])
+
+    def test_legacy_owner_license_issue_cannot_overlap_exact_purchase(self):
+        self.repo.begin_delivery("license-deal","item","buyer","chat","x"*64,"ABCD",Plan.PRO,30,"fixture")
+        with self.assertRaises(Conflict):
+            self.ledger.reserve(replace(self.p,deal_id="license-deal"))
+        self.ledger.reserve(self.p)
+        with self.assertRaises(DeliveryBindingChanged):
+            self.repo.begin_delivery(self.p.deal_id,"item","buyer","chat","y"*64,"EFGH",Plan.PRO,30,"fixture")
+        self.assertIsNone(self.repo.get_delivery(self.p.deal_id))
+
+    def test_guard_rollback_keeps_the_original_claim_and_balance(self):
+        scope=self.repo.scope(self.p.user_id,self.cid)
+        binding=scope.get_connection(self.cid)
+        claim=scope.claim_fulfillment(binding,self.p.deal_id)
+        def reject(c):
+            self.assertEqual(c.execute("PRAGMA synchronous").fetchone()[0],2)
+            raise ValueError("fixture denied")
+        with self.assertRaises(ValueError):
+            self.ledger.reserve(self.p,fulfillment_claim=claim,guard=reject)
+        self.check(1000,0,0)
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT event_type FROM processed_events WHERE id=?",(claim,)).fetchone()[0],"fulfillment_hold")
+        self.assertTrue(self.ledger.reserve(self.p,fulfillment_claim=claim)[1])
 
     def test_racing_shops_cannot_overspend(self):
         self.connect_test_account(A, "a2")

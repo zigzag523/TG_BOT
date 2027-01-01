@@ -9,6 +9,7 @@ import re
 
 from core.identifiers import is_uuid
 from core.partner_identity import partner_cache_key
+from ..fulfillment_fence import procurement_exists_for_connection
 
 
 class RepositoryPluginsMixin:
@@ -182,6 +183,8 @@ class RepositoryPluginsMixin:
                                  chat_id: str, buyer_id: str | None, mapping: dict, operation_key: str) -> tuple[dict, bool]:
         now = self.now_iso()
         with self.db.tx() as c:
+            if procurement_exists_for_connection(c,user_id,connection_id,str(deal_id)):
+                raise ValueError("Сделка уже закреплена за закупкой.")
             row = c.execute("SELECT * FROM kosell_fulfillments WHERE user_id=? AND connection_id=? AND playerok_deal_id=?",
                             (int(user_id), int(connection_id), str(deal_id))).fetchone()
             if row:
@@ -277,6 +280,8 @@ class RepositoryPluginsMixin:
                                          mapping: dict, operation_key: str) -> tuple[dict, bool]:
         now = self.now_iso()
         with self.db.tx() as c:
+            if procurement_exists_for_connection(c,user_id,connection_id,str(deal_id)):
+                raise ValueError("Сделка уже закреплена за закупкой.")
             row = c.execute("SELECT * FROM kosell_offline_fulfillments WHERE user_id=? AND connection_id=? AND playerok_deal_id=?",
                             (int(user_id), int(connection_id), str(deal_id))).fetchone()
             if row:

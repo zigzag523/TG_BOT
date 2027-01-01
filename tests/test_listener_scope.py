@@ -69,6 +69,28 @@ class ListenerScopeTests(ListenerBase):
         self.lm.plugin_manager.kosell_auto_fulfill.assert_not_awaited()
         self.assertEqual(self.route_claims(), ["fulfillment_hold"])
 
+    async def test_existing_paid_purchase_blocks_listener_and_survives_retention(self):
+        from database.procurement_settlement import Purchase,PurchaseLedger
+        event=self.paid_dispatch()
+        account=self.ctx1.scope.get_connection(self.source).playerok_account_id
+        uid=self.ctx1.user_id
+        with self.db.tx() as c:
+            c.execute("INSERT INTO procurement_accounts VALUES (?,'RUB','fixture')",(uid,))
+            c.execute("INSERT INTO procurement_entries(user_id,currency,kind,amount_minor,evidence_ref) "
+                      "VALUES (?,'RUB','credit',1000,'fixture-paid')",(uid,))
+        ledger=PurchaseLedger(self.db,lambda c,ref:None)
+        p=Purchase("fixture-op",uid,account,event["id"],"a"*64,200,"RUB")
+        self.assertTrue(ledger.reserve(p)[1])
+        receive,_=await self.listen()
+        for status in ("PAID","SENT"):
+            await receive(dict(event,status=status))
+        self.repo.prune_processed_events_batch("2099-01-01T00:00:00Z")
+        await receive(event)
+        self.assertEqual(self.route_claims(),["fulfillment_procurement"])
+        self.lm.customer_delivery.handle.assert_not_awaited()
+        self.lm.plugin_manager.kosell_auto_fulfill.assert_not_awaited()
+        self.assertEqual(ledger.status(p).status,"UNKNOWN")
+
     async def test_overlapping_listener_workers_share_claim_before_lookup(self):
         from playerok.listener import ListenerManager
 

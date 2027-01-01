@@ -4,10 +4,10 @@
 """
 from __future__ import annotations
 
-import json
 from datetime import timedelta
 
 from .support import iso
+from ..fulfillment_fence import existing_claims, fulfillment_key, procurement_exists
 
 class ScopeEventsMixin:
     """Идемпотентность событий и строк импорта Excel."""
@@ -19,13 +19,11 @@ class ScopeEventsMixin:
             return None
         # Independent of connection row/relogin. JSON prevents delimiter collisions
         # and avoids the numeric prefix rewritten on account reconnection.
-        key = json.dumps(["playerok", account, deal_id], separators=(",", ":"))
-        with self._db.tx() as c:  # BEGIN IMMEDIATE serializes all three states across workers.
+        key = fulfillment_key(account, deal_id)
+        with self._db.tx(durable=True) as c:  # Shared durable fence before irreversible routes.
             if not self._fulfillment_source(c, binding):
                 return None
-            if c.execute("SELECT 1 FROM processed_events WHERE user_id=? AND event_id=? "
-                         "AND event_type IN ('fulfillment_hold','fulfillment_local','fulfillment_kosell')",
-                         (self.user_id, key)).fetchone():
+            if procurement_exists(c, self.user_id, account, deal_id) or existing_claims(c, self.user_id, account, deal_id):
                 return None
             return c.execute("INSERT INTO processed_events(user_id,event_id,event_type,processed_at) "
                              "VALUES(?,?,'fulfillment_hold',?)", (self.user_id, key, self._now())).lastrowid
@@ -39,10 +37,11 @@ class ScopeEventsMixin:
 
     def decide_fulfillment(self, claim: int, binding, deal_id: str, item_id: str, status: str, mapped: bool) -> str:
         """Only the winner may change its hold to one dispatch, never to a receipt."""
-        key = json.dumps(["playerok", binding.playerok_account_id, deal_id], separators=(",", ":"))
+        key = fulfillment_key(binding.playerok_account_id, deal_id)
         args = (self.user_id, self.connection_id, deal_id)
-        with self._db.tx() as c:
-            if not self._fulfillment_source(c, binding):
+        with self._db.tx(durable=True) as c:
+            if (not self._fulfillment_source(c, binding)
+                    or procurement_exists(c,self.user_id,binding.playerok_account_id,deal_id)):
                 return "hold"
             paid = c.execute("SELECT status,item_id,paid_at_verified,paid_at FROM deals "
                              "WHERE user_id=? AND connection_id=? AND playerok_deal_id=?", args).fetchone()
