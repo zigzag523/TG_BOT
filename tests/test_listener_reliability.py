@@ -75,6 +75,32 @@ class ListenerReconnectTests(ListenerBase):
             self.assertFalse(self.lm._tasks[self.cid[A]][1].done())
             await self.lm.stop_connection(self.cid[A])
 
+    async def test_stop_when_recent_page_completes_does_not_lose_cancellation(self):
+        ctx, cid = self.ctx[A], self.cid[A]
+        ctx.scope.update_settings({"sales_sync": {"state": "done", "at": self.now.isoformat()}})
+        client = await self.mgr.get_client(ctx, cid)
+        stopping = asyncio.get_running_loop().create_future()
+
+        async def last_page(**kwargs):
+            # Stop in the same event-loop turn in which the page becomes ready.
+            stopping.set_result(asyncio.create_task(self.lm.stop_connection(cid)))
+            return {"items": [], "has_next": False}
+
+        client.list_my_deals = last_page
+        self.assertTrue(await self.lm.start(ctx, cid))
+        listener = self.lm._tasks[cid][1]
+        async with asyncio.timeout(5):
+            stop = await stopping
+        try:
+            done, _ = await asyncio.wait({stop}, timeout=2)
+            self.assertIn(stop, done, "listener shutdown stuck after recent page returned")
+            await stop
+            self.assertTrue(listener.done())
+        finally:
+            if not stop.done():
+                stop.cancel()
+                await asyncio.gather(stop, return_exceptions=True)
+
     async def test_recent_observation_is_bounded_and_continues_without_losing_head(self):
         scope = self.ctx[A].scope
         client = await self.mgr.get_client(self.ctx[A], self.cid[A])
