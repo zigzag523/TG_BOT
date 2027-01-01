@@ -16,6 +16,7 @@ from plugins.order_contracts import require, token
 from plugins.order_journal import digest
 from plugins.yupay_live_contract import Request, Pin, usd
 from plugins.yupay_merchant_transport import YuPayMerchantTransport
+from modules.procurement_quote import PriceEvidence, FXEvidence, Charges, assess_quote
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class Checkout:
     denomination: str
     total_minor: int
     expires_at: int
+    cost_evidence_json: str = ""  # canonical trusted quote inputs, encrypted with intent
 
     def purchase(self):
         self.request.validate()
@@ -81,19 +83,43 @@ class ManualPurchase:
             for spec in fields:
                 _field(spec, supplied.get(spec["key"]))
 
-    def prepare(self, actor, proposal: Checkout):
+    @staticmethod
+    def _quote(i, now, *, actual_usd=None):
+        # Proven funding rate and fee policy are pinned to the claim time.
+        # Re-evaluate the same contract for the actual supplier charge, never
+        # multiply by an unverified client FX or reuse the reserved maximum.
+        values = json.loads(i.cost_evidence_json)
+        price = PriceEvidence(**values["price"])
+        fx = FXEvidence(**values["fx"])
+        charges = Charges(**values["charges"])
+        require(price.currency == "USD" and usd(str(price.amount)) == usd(i.request.cap), "quote_amount")
+        if actual_usd is not None:
+            require(usd(actual_usd) <= usd(i.request.cap), "cap_exceeded")
+            price = replace(price, amount=actual_usd)
+        result = assess_quote(price,fx,charges,expected_provider="yupay_reseller",expected_sku=i.request.sku,now=now)
+        require(result.cost_basis == "verified" and type(result.total_minor) is int
+                and 0 < result.total_minor <= i.total_minor, "quote_unverified")
+        if actual_usd is None:
+            require(result.total_minor == i.total_minor, "quote_total_changed")
+        return result.total_minor
+
+    def prepare(self, actor, proposal: Checkout, *, price: PriceEvidence, fx: FXEvidence, charges: Charges):
         """Internal trusted quote adapter only, not a client-supplied checkout route.
 
         Generates a new opaque order ID. No transport; a separate system-owner
         review validates provider facts and the approved exact RUB amount.
         """
-        require(type(proposal) is Checkout and proposal.request.section == "vouchers", "voucher_only")
+        require(type(proposal) is Checkout and proposal.request.section == "vouchers" and not proposal.cost_evidence_json, "voucher_only")
+        require(type(price) is PriceEvidence and type(fx) is FXEvidence and type(charges) is Charges, "trusted_quote_required")
         require(self.perms.config.mock_mode is False, "mock_disabled")
-        i = replace(proposal, request=replace(proposal.request, operation=uuid.uuid4().hex))
+        evidence=json.dumps({"price":asdict(price),"fx":asdict(fx),"charges":asdict(charges)},
+                            sort_keys=True,separators=(",",":"),default=str)
+        i = replace(proposal, request=replace(proposal.request, operation=uuid.uuid4().hex), cost_evidence_json=evidence)
         self._actor(actor, i, write=True)
         p = i.purchase()
         now = int(self.repo.clock().timestamp())
-        require(now < i.expires_at <= now + 300, "expired")
+        require(now < i.expires_at <= min(now + 300, price.expires_at, fx.expires_at, charges.expires_at), "expired")
+        self._quote(i,now)
         owner, operator = self._owner_row()
         with self.repo.db.tx(write=False) as c:
             shop = self._shop(c, i)
@@ -144,6 +170,7 @@ class ManualPurchase:
                           "WHERE u.telegram_id=? AND u.status='active' AND pc.plugin_key='yupay_reseller' "
                           "AND pc.secret_ref=? AND pc.status='active'", (intent["owner_telegram_id"], intent["operator_key_ref"])).fetchone(), "operator_changed")
         require(self.repo.clock().timestamp() < i.expires_at, "expired")
+        self._quote(i,int(self.repo.clock().timestamp()))
 
     def _reviewed(self, c, p, intent):
         return c.execute("SELECT 1 FROM yupay_live_manual_reviews WHERE order_id=? AND user_id=? "
@@ -184,13 +211,18 @@ class ManualPurchase:
 
     def _ledger(self, p, *, voucher):
         def lookup(c, ref):
-            row = c.execute("SELECT state,fingerprint,artifact_ref,artifact_digest FROM yupay_live_manual_orders WHERE order_id=? AND user_id=?", (p.purchase_id,p.user_id)).fetchone()
+            row = c.execute("SELECT state,fingerprint,artifact_ref,artifact_digest,actual_minor FROM yupay_live_manual_orders WHERE order_id=? AND user_id=?", (p.purchase_id,p.user_id)).fetchone()
             if not row or row["fingerprint"] != p.fingerprint:
                 return None
             mapping = {"delivered": Outcome.SUCCESS, "refunded": Outcome.REFUNDED, "declined": Outcome.DECLINED}
             outcome = mapping.get(row["state"])
             if outcome is Outcome.SUCCESS and voucher and not (row["artifact_ref"] and row["artifact_digest"]):
                 return None
+            if outcome is Outcome.SUCCESS:
+                actual = row["actual_minor"]
+                if type(actual) is not int or not 0 < actual <= p.amount_minor:
+                    return None
+                return VerifiedProof(p,ref,outcome,actual)
             return VerifiedProof(p, ref, outcome) if outcome else None
         return PurchaseLedger(self.repo.db, lookup)
 
@@ -274,8 +306,12 @@ class ManualPurchase:
                         return "UNKNOWN"
             else:
                 return "UNKNOWN"
-        if obs.state == "delivered" and usd(pin.charged_usd) != usd(i.request.cap):
-            return "UNKNOWN"  # exact actual-cost settlement still needs a verified adjustment
+        actual = None
+        if obs.state == "delivered":
+            try:
+                actual = self._quote(i,row["claimed_at"],actual_usd=pin.charged_usd)
+            except (ValueError,TypeError,KeyError):
+                return "UNKNOWN"  # unverified cost never releases or overcaptures
         ref=None
         if obs.state == "delivered" and i.request.section == "vouchers":
             require(code and obs.artifact_digest, "artifact")
@@ -283,7 +319,7 @@ class ManualPurchase:
         if obs.state in ("delivered","refunded"):
             try:
                 with self.repo.db.tx(durable=True) as c:
-                    changed=c.execute("UPDATE yupay_live_manual_orders SET state=?,artifact_ref=?,artifact_digest=? WHERE order_id=? AND fingerprint=? AND state='pending'", (obs.state,ref,obs.artifact_digest,p.purchase_id,p.fingerprint)).rowcount
+                    changed=c.execute("UPDATE yupay_live_manual_orders SET state=?,artifact_ref=?,artifact_digest=?,actual_minor=? WHERE order_id=? AND fingerprint=? AND state='pending'", (obs.state,ref,obs.artifact_digest,actual,p.purchase_id,p.fingerprint)).rowcount
                 if not changed and ref:
                     self.secrets.delete(ref,i.user_id)
             except BaseException:

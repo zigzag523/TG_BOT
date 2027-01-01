@@ -8,6 +8,7 @@ from tests.base import A, B, OWNER
 from database.models import Plan
 from database.procurement_credit import record_manual_credit
 from modules.yupay_manual_purchase import Checkout, ManualPurchase
+from modules.procurement_quote import PriceEvidence, FXEvidence, Charges
 from plugins.yupay_merchant_transport import YuPayMerchantTransport
 from tests.test_yupay_live_contract import ORDER, CREATE, READ, CODE
 from tests.test_yupay_merchant_transport import PROFILE
@@ -26,7 +27,11 @@ class TestManual(ServiceBase):
         self.stock=None; self.charge="0.80"; self.accepted_before_timeout=False; self.revoke_on_profile=False
         self.transport=lambda key:YuPayMerchantTransport(key,transport=httpx.MockTransport(self.handle))
         self.service=ManualPurchase(self.perms,self.secrets,transport_factory=self.transport)
-        self.prepared=self.service.prepare(A,self.i)
+        now=int(self.now.timestamp())
+        self.price=PriceEvidence("yupay_reseller",ORDER.sku,"0.80","USD","provider_quote",now-1,now+300,True,True,"fixture-price")
+        self.fx=FXEvidence("USD","100","verified_funding",now-1,now+300,"fixture-fx")
+        self.charges=Charges(0,0,0,True,0,0,"verified_policy",now-1,now+300,"fixture-fees")
+        self.prepared=self.service.prepare(A,self.i,price=self.price,fx=self.fx,charges=self.charges)
         self.oid=self.prepared["order_id"]
         self.assertNotEqual(self.oid,ORDER.operation)
         self.assertEqual(self.calls,[])
@@ -129,15 +134,14 @@ class TestManual(ServiceBase):
         self.assertEqual(self.calls,[])
         self.assertEqual(self.scope(A).procurement_balance()["reserved_minor"],0)
 
-    def test_lower_actual_charge_stays_held_not_overcaptured(self):
+    def test_lower_actual_charge_captures_exact_and_returns_unused_reserve(self):
         self.charge="0.77"
         consent=self.review()
         self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"UNKNOWN")
-        self.assertEqual(self.service.reconcile(A,self.oid),"UNKNOWN")
-        self.assertEqual(self.scope(A).procurement_balance()["reserved_minor"],8000)
-        self.assertEqual(self.scope(A).procurement_balance()["spent_minor"],0)
-        with self.assertRaises(ValueError):
-            self.service.retrieve_code(A,self.oid)
+        self.assertEqual(self.service.reconcile(A,self.oid),"SUCCESS")
+        balance=self.scope(A).procurement_balance()
+        self.assertEqual((balance["available_minor"],balance["reserved_minor"],balance["spent_minor"]),(7300,0,7700))
+        self.assertEqual(self.service.retrieve_code(A,self.oid),CODE)
 
     def test_lost_post_ack_reconciles_exact_order_by_get_after_restart(self):
         self.failure=True;self.accepted_before_timeout=True
@@ -158,3 +162,14 @@ class TestManual(ServiceBase):
             self.service.submit(A,self.oid,consent_digest=consent)
         self.assertFalse(any(m=="POST" for m,p in self.calls))
         self.assertEqual(self.scope(A).procurement_balance()["reserved_minor"],0)
+
+    def test_unverified_quote_or_mismatched_rub_total_rejected_before_io(self):
+        for proposal,price,fx,charges in (
+            (replace(self.i,total_minor=1),self.price,self.fx,self.charges),
+            (self.i,replace(self.price,source="reference"),self.fx,self.charges),
+            (self.i,self.price,replace(self.fx,source="manual_estimate"),self.charges),
+            (self.i,self.price,self.fx,replace(self.charges,funding_minor=100)),
+        ):
+            with self.assertRaises(ValueError):
+                self.service.prepare(A,proposal,price=price,fx=fx,charges=charges)
+        self.assertEqual(self.calls,[])

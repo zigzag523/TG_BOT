@@ -43,9 +43,11 @@ CREATE TABLE yupay_live_manual_orders (
     state TEXT NOT NULL DEFAULT 'unknown' CHECK(state IN ('unknown','pending','delivered','refunded','declined')),
     artifact_ref TEXT,
     artifact_digest TEXT,
+    actual_minor INTEGER CHECK(actual_minor IS NULL OR (typeof(actual_minor)='integer' AND actual_minor>0 AND actual_minor<=9007199254740991)),
     UNIQUE(merchant_id,remote_ref),
     CHECK((artifact_ref IS NULL) = (artifact_digest IS NULL)),
-    CHECK(artifact_ref IS NULL OR state='delivered')
+    CHECK(artifact_ref IS NULL OR state='delivered'),
+    CHECK((actual_minor IS NOT NULL)=(state='delivered'))
 );
 CREATE TRIGGER yupay_live_manual_identity BEFORE UPDATE OF order_id,user_id,fingerprint,merchant_id,claimed_at ON yupay_live_manual_orders
 BEGIN SELECT RAISE(ABORT,'immutable checkout'); END;
