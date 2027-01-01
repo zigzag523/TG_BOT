@@ -4,12 +4,81 @@
 """
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 
 from .support import iso
 
 class ScopeEventsMixin:
     """Идемпотентность событий и строк импорта Excel."""
+
+    def claim_fulfillment(self, binding, deal_id: str) -> int | None:
+        """Reserve once before lookup. A crash or uncertain outcome leaves a permanent hold."""
+        account = binding.playerok_account_id
+        if not account or not deal_id or binding.id != self.connection_id or binding.user_id != self.user_id:
+            return None
+        # Independent of connection row/relogin. JSON prevents delimiter collisions
+        # and avoids the numeric prefix rewritten on account reconnection.
+        key = json.dumps(["playerok", account, deal_id], separators=(",", ":"))
+        with self._db.tx() as c:  # BEGIN IMMEDIATE serializes all three states across workers.
+            if not self._fulfillment_source(c, binding):
+                return None
+            if c.execute("SELECT 1 FROM processed_events WHERE user_id=? AND event_id=? "
+                         "AND event_type IN ('fulfillment_hold','fulfillment_local','fulfillment_kosell')",
+                         (self.user_id, key)).fetchone():
+                return None
+            return c.execute("INSERT INTO processed_events(user_id,event_id,event_type,processed_at) "
+                             "VALUES(?,?,'fulfillment_hold',?)", (self.user_id, key, self._now())).lastrowid
+
+    def _fulfillment_source(self, c, binding):
+        return c.execute(
+            "SELECT 1 FROM playerok_connections WHERE user_id=? AND id=? AND connection_status='active' "
+            "AND playerok_account_id=? AND encrypted_credentials_reference=?",
+            (self.user_id, self.connection_id, binding.playerok_account_id, binding.credentials_ref),
+        ).fetchone()
+
+    def decide_fulfillment(self, claim: int, binding, deal_id: str, item_id: str, status: str, mapped: bool) -> str:
+        """Only the winner may change its hold to one dispatch, never to a receipt."""
+        key = json.dumps(["playerok", binding.playerok_account_id, deal_id], separators=(",", ":"))
+        args = (self.user_id, self.connection_id, deal_id)
+        with self._db.tx() as c:
+            if not self._fulfillment_source(c, binding):
+                return "hold"
+            paid = c.execute("SELECT status,item_id,paid_at_verified,paid_at FROM deals "
+                             "WHERE user_id=? AND connection_id=? AND playerok_deal_id=?", args).fetchone()
+            if not paid or paid["status"] != status or paid["item_id"] != item_id:
+                return "hold"
+            # Pre-upgrade attempts already belong to a handler. Do not revive
+            # uncertain provider work, or fall through to a newly selected route.
+            if c.execute("SELECT 1 FROM kosell_fulfillments WHERE user_id=? AND connection_id=? AND playerok_deal_id=? "
+                         "UNION ALL SELECT 1 FROM kosell_offline_fulfillments WHERE user_id=? AND connection_id=? "
+                         "AND playerok_deal_id=?", args + args).fetchone():
+                return "hold"
+            prior = c.execute("SELECT status FROM customer_deliveries WHERE user_id=? AND connection_id=? "
+                              "AND playerok_deal_id=?", args).fetchone()
+            if prior:
+                return "review" if prior["status"] == "sent" and mapped is False else "hold"
+            mappings = c.execute(
+                "SELECT updated_at FROM kosell_listing_mappings WHERE user_id=? AND connection_id=? "
+                "AND playerok_item_id=? AND enabled=1 UNION ALL "
+                "SELECT updated_at FROM kosell_offline_listing_mappings WHERE user_id=? AND connection_id=? "
+                "AND playerok_item_id=? AND enabled=1", (self.user_id, self.connection_id, item_id) * 2,
+            ).fetchall()
+            if mappings:
+                if not paid["paid_at_verified"] or not paid["paid_at"]:
+                    return "hold"
+                if mapped != any(row["updated_at"] <= paid["paid_at"] for row in mappings):
+                    return "hold"
+            if mapped is True and status == "PAID" and mappings:
+                route = "kosell"
+            elif mapped is False:
+                route = "local"
+            else:
+                return "hold"
+            changed = c.execute("UPDATE processed_events SET event_type=? WHERE id=? AND user_id=? "
+                                "AND event_id=? AND event_type='fulfillment_hold'",
+                                ("fulfillment_" + route, claim, self.user_id, key))
+            return route if changed.rowcount == 1 else "hold"
 
     def claim_event(self, event_type: str, event_id: str) -> bool:
         """True — событие обработать должен этот вызов; False — оно уже обработано.

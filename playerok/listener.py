@@ -683,6 +683,55 @@ class ListenerManager:
         await self._authorize_event(ctx, client, connection_id, Feature.AUTO_DELIVERY, audit=False)
         return plugin_ctx
 
+    async def _dispatch_fulfillment(self, ctx, client, connection_id, deal) -> tuple[bool, bool]:
+        """Return (local receipt to verify, external/manual review required). Never retry a claim."""
+        deal_id = str(deal.get("id") or "").strip()
+        item_id = str(deal.get("item_id") or "").strip()
+        if (not deal_id or not item_id or not str(deal.get("chat_id") or "").strip()
+                or deal_id != str(deal["id"]) or item_id != str(deal["item_id"])):
+            return False, False  # No complete dispatch identity yet.
+        try:
+            binding = await asyncio.to_thread(ctx.scope.get_connection, connection_id)
+            if self.connections.verified_cached_client(ctx, binding) is not client:
+                return False, True
+            claim = await asyncio.to_thread(ctx.scope.claim_fulfillment, binding, deal_id)
+            if claim is None:
+                return False, False
+            # The two handlers accept different aliases. Never let them act on
+            # an identity different from the one claimed above.
+            if any(deal.get(k) and str(deal[k]) != deal_id for k in ("playerok_deal_id", "deal_id")):
+                return False, True
+            if deal.get("itemId") and str(deal["itemId"]) != item_id:
+                return False, True
+            mapped = await self.plugin_manager.is_kosell_mapped(ctx, deal) if self.plugin_manager else False
+            if mapped is True and deal["status"] == "PAID":
+                authorized = await self._authorize_fulfillment(ctx, client, connection_id)
+            elif mapped is False and self.customer_delivery is not None:
+                authorized = await self._authorize_event(ctx, client, connection_id, Feature.AUTO_DELIVERY)
+            else:
+                return False, True
+            route = await asyncio.to_thread(ctx.scope.decide_fulfillment, claim, binding,
+                                            deal_id, item_id, deal["status"], mapped)
+            if self.connections.verified_cached_client(authorized, binding) is not client:
+                return False, True
+            if route == "review":
+                return True, False  # The caller independently checks the existing receipt.
+            if route == "local":
+                result = await self.customer_delivery.handle(authorized, client, deal)
+                return result == "sent", False
+            if route == "kosell":
+                await asyncio.to_thread(ctx.scope.claim_event, "auto_confirm_external_required", deal_id)
+                authorized = await self._authorize_fulfillment(ctx, client, connection_id)
+                if self.connections.verified_cached_client(authorized, binding) is client:
+                    await self.plugin_manager.kosell_auto_fulfill(authorized, client, deal)
+            return False, True
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # A read failure or a lost acknowledgement requires reconciliation.
+            log.warning("Fulfillment held user_id=%s connection_id=%s exception=%s",
+                        ctx.user_id, connection_id, type(error).__name__)
+            return False, True
+
     async def _sync_review(self, ctx: UserContext, client, deal_id: str, item_id: str, *, paid: bool) -> bool:
         """Read back one observed confirmation without trusting an earlier callback."""
         cid = ctx.scope.connection_id
@@ -945,53 +994,15 @@ class ListenerManager:
                             raise
                         except Exception as error:   # noqa: BLE001
                             log.error("delivery: %s", type(error).__name__)
-                    kosell_mapping_active = False
-                    if self.plugin_manager is not None and deal.get("status") in ("PAID", "SENT"):
-                        try:
-                            # Сначала обнаруживаем привязку независимо от текущего тарифа.
-                            # Если плагин временно недоступен по правам, сделку всё равно удерживаем.
-                            kosell_mapping_active = await self.plugin_manager.is_kosell_mapped(ctx, deal)
-                            if kosell_mapping_active and deal.get("id"):
-                                await asyncio.to_thread(ctx.scope.claim_event,
-                                                        "auto_confirm_external_required", str(deal.get("id")))
-                        except Exception:
-                            kosell_mapping_active = False
-                    if self.customer_delivery is not None and not kosell_mapping_active and deal.get("status") in ("PAID", "SENT"):
-                        try:
-                            delivery_ctx = await self._authorize_event(ctx, client, connection_id, Feature.AUTO_DELIVERY)
-                        except Exception:
-                            delivery_ctx = None
-                        if delivery_ctx is not None:
-                            try:
-                                delivery_status = await self.customer_delivery.handle(delivery_ctx, client, deal)
-                                customer_sent = delivery_status == "sent"
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception as error:  # noqa: BLE001
-                                delivery_status = "error"
-                                log.error("customer delivery: %s", type(error).__name__)
-                    # External plugins act only on a fresh paid outgoing deal, with both feature flags re-authorized.
-                    plugin_ctx = None
-                    if self.plugin_manager is not None and deal.get("status") == "PAID":
-                        try:
-                            plugin_ctx = await self._authorize_fulfillment(ctx, client, connection_id)
-                        except Exception:
-                            pass
-                    if plugin_ctx is not None:
-                        try:
-                            plugin_result = await self.plugin_manager.kosell_auto_fulfill(plugin_ctx, client, deal)
-                            if plugin_result.get("status") not in {"not_mapped", "skipped", "duplicate"}:
-                                log.info("KOSell fulfillment user_id=%s connection_id=%s status=%s",
-                                         ctx.user_id, connection_id, plugin_result.get("status", "unknown"))
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as error:  # noqa: BLE001 — provider error is isolated from Playerok listener
-                            log.warning("KOSell fulfillment user_id=%s connection_id=%s exception=%s",
-                                        ctx.user_id, connection_id, type(error).__name__)
+                    external_required = False
+                    if (deal.get("direction") == "OUT" and deal.get("status") in ("PAID", "SENT")
+                            and (self.customer_delivery is not None or self.plugin_manager is not None)):
+                        customer_sent, external_required = await self._dispatch_fulfillment(
+                            ctx, client, connection_id, deal
+                        )
 
                     # Never mint a generic success marker. A customer callback
                     # is only a hint to recheck the durable store-specific proof.
-                    external_required = kosell_mapping_active
                     if self.auto_confirm is not None and deal.get("status") in ("PAID", "SENT"):
                         try:
                             confirm_probe_ctx = await self._authorize_event(
