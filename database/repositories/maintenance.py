@@ -56,6 +56,7 @@ class RepositoryMaintenanceMixin:
                 " SELECT id FROM processed_events WHERE processed_at < ? AND event_type NOT IN ("
                 "'excel_import_row','buyer_confirm','buyer_refund','auto_confirm_unknown',"
                 "'auto_confirm_delivery_verified','auto_confirm_external_required',"
+                "'fulfillment_hold','fulfillment_local','fulfillment_kosell',"
                 "'miniapp_promotion_purchase','miniapp_bulk_promotion','miniapp_deal_problem',"
                 "'paid_reply','deal_event_reply','review_auto_reply',"
                 "'event_workflow_step_done','event_workflow_step_pending','event_workflow_step_schedule_pending',"
