@@ -40,6 +40,23 @@ export function fundingRequest(profile, input, now = Math.floor(Date.now() / 100
     profile_observed_at: profile.observed_at, profile_revision: profile.profile_revision });
 }
 
+export function fundingStatus(profile) {
+  const labels = {
+    not_configured:"Себестоимость ещё не подтверждена.",
+    operator_changed:"Подключение сменилось. Подтвердите новый остаток.",
+    expired:"Подтверждение себестоимости истекло.",
+    order_unresolved:"Есть заказ с неподтверждённым исходом. Сначала завершите сверку.",
+    balance_unreconciled:"Остаток не совпадает с журналом. Сверьте внешние операции.",
+  };
+  const policy = profile?.funding_policy;
+  if (profile?.funding_status === "owner_attested" && typeof policy?.fx_rub_per_usd === "string"
+      && /^\d{1,14}(?:\.\d{1,10})?$/.test(policy.fx_rub_per_usd)
+      && Number.isSafeInteger(policy.expires_at) && policy.expires_at > profile.observed_at) {
+    return `Себестоимость по подтверждённому владельцем чеку: ${policy.fx_rub_per_usd} ₽/USD, срок до ${new Date(policy.expires_at * 1000).toLocaleString("ru-RU")}.`;
+  }
+  return labels[profile?.funding_status] || "Себестоимость не подтверждена.";
+}
+
 const form = () => `<p class="muted">Внесите данные уже состоявшегося внешнего пополнения. Это фиксирует себестоимость USD, не переводит деньги и не пополняет счёт продавца.</p>
   <label>Номер чека (без банковских реквизитов)<input class="field" name="receipt" autocomplete="off" spellcheck="false"></label>
   <label>Получено, USD<input class="field" name="funded" inputmode="decimal" placeholder="0.00"></label>
@@ -77,7 +94,7 @@ export function mountOperatorFunding(panel = document.getElementById("yupay-oper
       if (!validOperatorProfile(result)) throw new Error("profile_invalid");
       profile = result;
       output.innerHTML = `<dl><dt>Аккаунт YuPay</dt><dd>${esc(profile.merchant_id)}</dd>
-        <dt>Подтверждённый остаток</dt><dd>${esc(profile.balance_usd)} USD</dd></dl><small>Подтверждение действует 5 минут.</small>`;
+        <dt>Подтверждённый остаток</dt><dd>${esc(profile.balance_usd)} USD</dd></dl><p>${esc(fundingStatus(profile))}</p><small>Подтверждение действует 5 минут.</small>`;
       box.innerHTML = form();
       const confirmation = box.querySelector("[data-attest-confirm]"), attest = box.querySelector("[data-attest]");
       confirmation.onchange = () => { attest.disabled = !confirmation.checked || busy; };

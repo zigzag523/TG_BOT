@@ -80,6 +80,13 @@ class OperatorHTTP(ServiceBase, unittest.IsolatedAsyncioTestCase):
         self.balance = "6"
         data = await self.post("funding-attest",terms)
         self.assertFalse(data["can_submit"])
+        current=await self.post("operator-profile",PROFILE)
+        self.assertEqual(current["funding_status"],"owner_attested")
+        self.assertEqual(current["funding_policy"]["fx_rub_per_usd"],"100.0000000000")
+        self.balance="5"
+        mismatch=await self.post("operator-profile",PROFILE)
+        self.assertEqual((mismatch["funding_status"],mismatch["funding_policy"]),("balance_unreconciled",None))
+        self.balance="6"
         self.assertEqual(data["fx_rub_per_usd"],"100.0000000000")
         self.assertEqual(await self.post("funding-attest",terms),data)
         await self.post("funding-attest",dict(terms,paid_rub_minor=True),status=400)

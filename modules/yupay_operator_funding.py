@@ -77,12 +77,30 @@ class OperatorFunding:
         """Explicit owner-only read of saved V2 merchant and USD deposit."""
         owner,ref=self._owner(actor)
         profile=self._profile(owner,ref)
+        observed_at=int(self.repo.clock().timestamp())
+        status,details="not_configured",None
         with self.repo.db.tx(write=False) as c:
             self._current(c,owner,ref)
-        observed_at=int(self.repo.clock().timestamp())
+            row=c.execute("SELECT * FROM yupay_operator_funding_policies WHERE owner_user_id=? "
+                          "ORDER BY observed_at DESC,rowid DESC LIMIT 1",(owner.id,)).fetchone()
+            if row:
+                if row["operator_key_ref"]!=ref or row["merchant_id"]!=profile["merchant_id"]:
+                    status="operator_changed"
+                elif observed_at>=row["expires_at"]:
+                    status="expired"
+                else:
+                    try:
+                        self.verify_deposit(c,row,profile["balance_usd"])
+                        status="owner_attested"
+                        details={k:row[k] for k in ("fx_rub_per_usd","supplier_minor","supplier_bps",
+                                                   "markup_minor","markup_bps","expires_at")}
+                    except ValueError as error:
+                        status=("order_unresolved" if str(error)=="merchant_order_unresolved"
+                                else "balance_unreconciled")
         return dict(profile, currency="USD", observed_at=observed_at,
                     profile_revision=self._profile_revision(owner,ref,profile,observed_at),
-                    scope="owner_saved_connection",can_submit=False)
+                    scope="owner_saved_connection",can_submit=False,
+                    funding_status=status,funding_policy=details)
 
     @staticmethod
     def _checkpoint(c):
