@@ -9,7 +9,7 @@ import { mountSteamGifts } from "./steam_gifts.js?v=266";
 import { mountProcurementTest } from "./procurement_test.js?v=266";
 import { bindPriceRefresh } from "./refresh_prices.js?v=270";
 import { initRoster } from "./partner_controls.js?v=304";
-import { mountProductCatalogue } from "./product_catalogue.js?v=318";
+import { mountProductCatalogue } from "./product_catalogue.js?v=321";
 import { yuPayCheckMarkup, mountYuPayCheck } from "./yupay_check.js?v=270";
 import { partnerFees } from "./supplier_cost.js?v=266";
 import { partnerFeeFields } from "./supplier_fee_fields.js?v=276";
@@ -144,7 +144,8 @@ export async function renderPlugins() {
     kosellCanAccess = !pluginAccessError;
     kosellIsConnected = Boolean(kosell && kosell.connected);
     const yupay = (data.plugins || []).find((plugin) => plugin.key === "yupay_reseller");
-    if (!pluginAccessError) mountProductCatalogue(document.getElementById("product-first-catalogue"), Boolean(yupay?.connected), () => selectSupplierTab(false));
+    if (!pluginAccessError) mountProductCatalogue(document.getElementById("product-first-catalogue"), Boolean(yupay?.connected), () => selectSupplierTab(false),
+      (data.partner_management || []).some(plugin=>plugin.key==="gtd" && plugin.connected===true && plugin.status==="active"));
     const foxreload = (data.plugins || []).find((plugin) => plugin.key === "foxreload_rest");
     const resellcodes = (data.plugins || []).find((plugin) => plugin.key === "resellcodes_rest");
     const g2bulk = (data.plugins || []).find((plugin) => plugin.key === "g2bulk_public");
