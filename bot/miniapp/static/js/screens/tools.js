@@ -2,13 +2,13 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, esc, number, pageHeader, state, view } from "../core.js?v=265";
-import { loadDealDeadlines, loadSellerReviews } from "./wallet.js?v=265";
-import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=265";
-import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=265";
-import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=265";
-import { bindEventCalendar, eventCalendarMarkup } from "../event-calendar.js?v=265";
-import { bindSkuJournal, skuJournalMarkup } from "../sku-review-journal.js?v=265";
+import { api, beginRead, esc, number, pageHeader, state, view } from "../core.js?v=266";
+import { loadDealDeadlines, loadSellerReviews } from "./wallet.js?v=266";
+import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=266";
+import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=266";
+import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=266";
+import { bindEventCalendar, eventCalendarMarkup } from "../event-calendar.js?v=266";
+import { bindSkuJournal, skuJournalMarkup } from "../sku-review-journal.js?v=266";
 
 function reviewDate(text) {
   if (typeof text !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(text)) return null;

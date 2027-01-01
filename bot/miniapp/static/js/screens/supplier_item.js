@@ -1,7 +1,7 @@
 /** Explicit, device-local links. Preview routes are separately opted in on the server. */
-import { offerDescription, supplierRouteLabel } from "./supplier_route_label.js?v=265";
-import { priceChangeLabel } from "./supplier_price_history.js?v=265";
-import { api, esc, state } from "../core.js?v=265";
+import { offerDescription, supplierRouteLabel } from "./supplier_route_label.js?v=266";
+import { priceChangeLabel } from "./supplier_price_history.js?v=266";
+import { api, esc, state } from "../core.js?v=266";
 
 const sessions = new WeakMap();
 const windowMs = 10 * 60 * 1000;
@@ -139,6 +139,7 @@ function rulePreview(item, routes, data, now) {
   const estimate = best && itemEstimate(item, best, now);
   return `<div class="workflow-step" role="status"><strong>Предпросмотр закупки · доступно ${compatible ? ready.length : 0} из ${routes.length}</strong>
     ${best ? `<p>${ready.length > 1 ? "Минимальная цена" : "Единственный вариант"} · ${esc(best.provider)} · ${esc(supplierRouteLabel(best, "SKU "))} · ${esc(best.title)}</p>
+      <div class="preview-conditions">${esc(offerDescription(best))}</div>
       <div class="preview-total"><span>Товар и расходы</span><strong>${rub(best.comparablePrice)}</strong></div>
       <div class="muted">Товар ${rub(best.priceRub)} + расходы ${rub(best.feeRub)}</div>
       <div class="preview-total"><span>С комиссией продажи и выводом</span><strong>${rub(estimate.full)}</strong></div>
@@ -209,7 +210,7 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
           ${offer.priceChange ? `<div class="muted">${esc(priceChangeLabel(offer.priceChange))}</div>` : ""}` : ""}
         ${estimate.issue ? `<p class="muted">Нужно проверить · ${esc(offer?.rateIssue || estimate.issue)}</p>`
           : `<div>Закупка с расходами ${rub(offer.comparablePrice)} · Полная себестоимость ${rub(estimate.full)}</div>
-            <strong>Оценочная маржа ${rub(estimate.margin)} (${estimate.percent.toFixed(2)}%)</strong>
+            <strong class="estimate-margin">Оценочная маржа ${rub(estimate.margin)} (${estimate.percent.toFixed(2)}%)</strong>
             <div>Безубыточность от ${rub(estimate.breakEven)} за товар</div>`}
         ${offer && (data.stats[offer.provider]?.connected || data.stats[offer.provider]?.available) ? `<button class="btn btn-quiet" data-refresh="${i}">Обновить этот каталог</button>` : ""}
         ${permitted ? `<button class="btn btn-quiet" data-route="${i}">Исключить из расчёта</button>`

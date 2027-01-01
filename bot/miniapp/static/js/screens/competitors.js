@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, esc, metric, money, number, pageHeader, pollJob, state, timestamp, toast, view } from "../core.js?v=265";
-import { bindPeerPrices } from "../peer-prices.js?v=265";
+import { api, beginRead, date, esc, metric, money, number, pageHeader, pollJob, state, timestamp, toast, view } from "../core.js?v=266";
+import { bindPeerPrices } from "../peer-prices.js?v=266";
 
 export function renderCompetitors() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -67,7 +67,9 @@ export async function loadCompetitors() {
       const rule = item.rule;
       return `<article class="panel section-spaced competitor-compact">
         <div class="delivery-template-head"><div><div class="delivery-template-title">${esc(item.label || item.item_id)}</div><div class="muted">${esc(item.item_id)}</div></div><span class="tag ${item.enabled ? "good" : "warn"}">${item.enabled ? "Работает" : "На паузе"}</span></div>
-        <div class="kpi-grid">${metric("Текущая цена", money(item.last_price))}${metric("Базовая цена", money(item.baseline_price))}</div>
+        <div class="kpi-grid watch-prices">${metric("Текущая цена", money(item.last_price))}${metric("Базовая цена", money(item.baseline_price))}</div>
+        ${[item.last_price, item.baseline_price].every(value => (typeof value === "number" || (typeof value === "string" && value.trim())) && Number.isFinite(Number(value)))
+          ? `<div class="watch-difference">К базовой цене <strong>${Number(item.last_price) > Number(item.baseline_price) ? "+" : ""}${money(Number(item.last_price) - Number(item.baseline_price))}</strong></div>` : ""}
         <div class="muted">Последняя проверка: ${esc(timestamp(item.last_checked_at))} · порог ${number(item.threshold_percent)}%</div>
         <details class="studio-card-details"><summary>История изменений цены</summary><div class="price-history-points">${points || "Истории изменений пока нет."}</div></details>
         ${rule ? `<div class="metric-row"><span class="metric-name">Связанный товар</span><strong>${esc(rule.own_item_name || rule.own_item_id || "—")}</strong></div><div class="muted">Автоснижение: ${rule.auto_apply ? "включено" : "выключено"}</div>` : '<div class="muted">Свой товар ещё не привязан.</div>'}

@@ -2,10 +2,10 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { bindCostPackage, costPackageCard } from "../cost-package.js?v=265";
-import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js?v=265";
+import { bindCostPackage, costPackageCard } from "../cost-package.js?v=266";
+import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js?v=266";
 
-import { bindLowDataToggle } from "../display-prefs.js?v=265";
+import { bindLowDataToggle } from "../display-prefs.js?v=266";
 
 // The server returns this owner-only projection from the signed bootstrap.
 function onboardingChecklist(data) {
@@ -199,7 +199,7 @@ export function renderAccount() {
       <div class="eyebrow">Профиль Telegram</div><div class="hero-greeting">${esc([user.first_name, user.last_name].filter(Boolean).join(" ") || "Пользователь")}</div><div class="muted">${user.username ? `@${esc(user.username)}` : "Telegram-профиль подтверждён"}</div>
       <div class="metric-row" style="margin-top:12px"><div class="metric-name">Тариф</div><div class="metric-value">${esc(data.plan || "Нет подписки")}</div></div>
       <div class="metric-row"><div class="metric-name">Подписка до</div><div class="metric-value">${date(data.subscription_expires_at)}</div></div>
-      <div class="metric-row"><div class="metric-name">Часовой пояс</div><div class="metric-value">${esc(data.stats_timezone)}</div></div>
+      <div class="metric-row"><div class="metric-name">Часовой пояс</div><div class="metric-value">${esc(data.stats_timezone || "Не указан")}</div></div>
       <div class="metric-row"><div class="metric-name">Отчёты</div><div class="metric-value">${data.stats_visible ? "Включены" : "Отключены"}</div></div>
     </section>
     ${subscriptionTimeline(data)}

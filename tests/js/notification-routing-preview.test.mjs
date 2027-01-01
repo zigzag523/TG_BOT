@@ -62,8 +62,8 @@ globalThis.fetch=(path,opts)=>{
   if(path==="/api/notifications") return new Promise(resolve=>pending.push({path,opts,resolve}));
   return Promise.resolve({ok:false,status:403,json:async()=>({message:"fixture denied"})});
 };
-const core=await import("../../bot/miniapp/static/js/core.js?v=265");
-const {renderAccount,effectiveDeadlineRouting}=await import("../../bot/miniapp/static/js/screens/account.js?v=265");
+const core=await import("../../bot/miniapp/static/js/core.js?v=266");
+const {renderAccount,effectiveDeadlineRouting}=await import("../../bot/miniapp/static/js/screens/account.js?v=266");
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const account=cid=>({user:{first_name:"Fixture"},dashboard:{
   features:["new_sales","new_messages"],connections:[{id:cid,active:true,status:"active"}],

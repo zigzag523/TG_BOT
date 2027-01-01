@@ -13,7 +13,7 @@ globalThis.document={getElementById:el,body:new Element("body"),documentElement:
   querySelector:()=>null,addEventListener(){}};
 globalThis.window={Telegram:{WebApp:{initData:"fixture",ready(){},expand(){}}},localStorage:{getItem(){return null;}},
   setTimeout,clearTimeout};
-const {loadAutomations}=await import("../../bot/miniapp/static/js/screens/operations.js?v=265");
+const {loadAutomations}=await import("../../bot/miniapp/static/js/screens/operations.js?v=266");
 const res=data=>({ok:true,status:200,json:async()=>data});
 globalThis.fetch=async(path,opts)=>{
   payload.push({path,method:opts.method,body:opts.body?JSON.parse(opts.body):undefined});

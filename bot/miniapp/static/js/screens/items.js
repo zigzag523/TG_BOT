@@ -2,12 +2,12 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, downloadListingTemplate, esc, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, timestamp, toast, uploadListingWorkbook, view } from "../core.js?v=265";
+import { api, beginRead, date, downloadListingTemplate, esc, metric, money, number, pageHeader, pollJob, showError, state, statusClass, statusName, timestamp, toast, uploadListingWorkbook, view } from "../core.js?v=266";
 
-import { isLowData } from "../display-prefs.js?v=265";
-import { catalogViewStore, renderCatalogViews } from "../catalog-views.js?v=265";
+import { isLowData } from "../display-prefs.js?v=266";
+import { catalogViewStore, renderCatalogViews } from "../catalog-views.js?v=266";
 
-import { productPhotoUrl, productPhoto, watchPhoto, productMark as photoMark } from "./item-photo.js?v=265";
+import { productPhotoUrl, productPhoto, watchPhoto, productMark as photoMark } from "./item-photo.js?v=266";
 
 export function productMark(item) { return photoMark(item); }
 
@@ -75,7 +75,7 @@ export function renderItems() {
   const listingModes = `${features.has("excel_import_listing") ? `<option value="create">Шаблон новых карточек</option>` : ""}${features.has("recreate_items") ? `<option value="recreate">Шаблон замены карточек</option>` : ""}`;
   view.innerHTML = `
     ${pageHeader("Каталог", "Мои товары", "Поиск, цены и управление карточками.")}
-    <div class="toolbar studio-items-toolbar" role="search" aria-label="Поиск по карточкам"><input id="item-search" class="field" type="search" placeholder="Поиск на текущей странице…" value="${esc(state.itemQuery)}" aria-label="Поиск по карточкам"><select id="item-status" class="field select-field" aria-label="Фильтр статуса"><option value="ALL">Все статусы</option><option value="APPROVED">Активные</option><option value="DRAFT">Черновики</option><option value="EXPIRED">Истёкшие</option><option value="SOLD">Проданные</option><option value="PENDING_APPROVAL">На проверке</option><option value="PENDING_MODERATION">Модерация</option><option value="DECLINED">Отклонённые</option><option value="BLOCKED">Заблокированные</option></select><select id="item-folder-filter" class="field select-field" aria-label="Фильтр папки"><option value="">Все папки</option></select><label class="muted" style="display:flex;align-items:center;gap:7px;white-space:nowrap"><input id="item-favorites-only" type="checkbox" ${state.itemFavoritesOnly ? "checked" : ""}> Избранное</label></div>
+    <div class="toolbar studio-items-toolbar" role="search" aria-label="Поиск по карточкам"><input id="item-search" class="field" type="search" placeholder="Название, ID или метка на странице" value="${esc(state.itemQuery)}" aria-label="Поиск по карточкам"><select id="item-status" class="field select-field" aria-label="Фильтр статуса"><option value="ALL">Все статусы</option><option value="APPROVED">Активные</option><option value="DRAFT">Черновики</option><option value="EXPIRED">Истёкшие</option><option value="SOLD">Проданные</option><option value="PENDING_APPROVAL">На проверке</option><option value="PENDING_MODERATION">Модерация</option><option value="DECLINED">Отклонённые</option><option value="BLOCKED">Заблокированные</option></select><select id="item-folder-filter" class="field select-field" aria-label="Фильтр папки"><option value="">Все папки</option></select><label class="muted" style="display:flex;align-items:center;gap:7px;white-space:nowrap"><input id="item-favorites-only" type="checkbox" ${state.itemFavoritesOnly ? "checked" : ""}> Избранное</label></div>
     <details class="panel section-spaced studio-other-actions" id="cached-search"><summary class="section-title">Поиск по всему сохранённому каталогу</summary><p class="muted">Поиск сохранённых названий и ID по всему локальному кэшу, без обращения к Playerok. Текущая страница и выбор карточек не меняются.</p><form id="cached-search-form" class="toolbar"><input id="cached-search-query" class="field" type="search" minlength="2" maxlength="128" required placeholder="Название или точный ID" aria-label="Поиск по синхронизированным товарам"><button class="btn btn-quiet" type="submit">Найти</button></form><div id="cached-search-results" aria-live="polite"></div></details>
     <details class="studio-card-details" id="catalog-items-list" open><summary id="catalog-list-summary" class="section-title">Свернуть список товаров</summary><div id="items-results"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем каталог</div></section></div></details>
     ${catalogViewStore() ? '<details class="panel studio-other-actions" id="catalog-extra-views"><summary class="section-title">Дополнительные фильтры</summary><p class="muted">Ранее сохранённые статус и избранное. Только просмотр первой страницы, без управления товарами.</p><button id="catalog-views-open" class="btn btn-quiet" type="button">Сохранённые виды</button></details>' : ""}
@@ -335,10 +335,10 @@ export function paintItems() {
   const canSelect = canBulk || canPromote || canCost;
   const cards = items.map((item) => `
     <article class="product-card">
-      ${canSelect ? `<label class="item-select"><input type="checkbox" data-select-item="${esc(item.id)}" ${state.selectedItemIds.has(item.id) ? "checked" : ""} ${!state.selectedItemIds.has(item.id) && state.selectedItemIds.size >= 50 ? "disabled" : ""}> Выбрать для массового действия</label>` : ""}
-      <div class="product-title-row">${productMark(item)}<div class="product-title">${esc(item.name)}</div><div class="product-price">${money(item.price)}</div></div>
+      ${canSelect ? `<label class="item-select"><input aria-label="Выбрать ${esc(item.name)} для массового действия" type="checkbox" data-select-item="${esc(item.id)}" ${state.selectedItemIds.has(item.id) ? "checked" : ""} ${!state.selectedItemIds.has(item.id) && state.selectedItemIds.size >= 50 ? "disabled" : ""}><span class="sr-only">Выбрать для массового действия</span></label>` : ""}
+      <div class="product-title-row">${productMark(item)}<div class="product-title">${esc(item.name)}<small>${esc(item.id)}${item.folder ? " · " + esc(item.folder) : ""}</small></div><div class="product-price">${money(item.price)}</div></div>
       ${isLowData() && productPhotoUrl(item) ? `<div><button type="button" class="btn btn-quiet" data-show-item-photo="${esc(item.id)}">Показать фото</button></div>` : ""}
-      <div class="product-meta"><span class="tag ${statusClass(item.status)}">${esc(statusName(item.status))}</span><span>◉ ${item.views == null ? "Просмотры: нет данных" : `${number(item.views)} просмотров`}</span><span>↗ ${item.deals == null ? "Сделки: нет данных" : `${number(item.deals)} сделок`}</span>${item.favorite ? "<span class='tag good'>Избранное</span>" : ""}</div>
+      <div class="product-meta"><span class="tag ${statusClass(item.status)}">${esc(statusName(item.status))}</span><span>Просмотры · ${item.views == null ? "нет данных" : number(item.views)}</span><span>Сделки · ${item.deals == null ? "нет данных" : number(item.deals)}</span>${item.favorite ? "<span class='tag'>Избранное</span>" : ""}</div>
       <details class="studio-card-details"><summary>Детали и управление товаром</summary><div class="product-foot"><span>ID: ${esc(item.id)}</span><span>Создан: ${date(item.created_at)}</span></div>
       <div class="product-foot"><span>Опубликован: ${date(item.published_at)}</span><span>${esc(item.folder || "Без папки")}</span></div>
       ${item.tags?.length ? `<div class="product-foot">${item.tags.map((tag) => `<span class="tag">${esc(tag)}</span>`).join(" ")}</div>` : ""}

@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, apiUpload, makeRequestId, date, esc, isTransientHttpError, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js?v=265";
-import { bindMultiStoreInbox, multiStoreInboxCard } from "../multi-store-inbox.js?v=265";
+import { api, beginRead, apiUpload, makeRequestId, date, esc, isTransientHttpError, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js?v=266";
+import { bindMultiStoreInbox, multiStoreInboxCard } from "../multi-store-inbox.js?v=266";
 
 export function renderCrm() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -555,7 +555,7 @@ export async function loadChatInbox(cursor = null, append = false) {
     const rows = state.chats.map((chat) => {
       const participantText = chatDisplayTitle(chat);
       const dealCount = (chat.deal_ids || []).length;
-      return `<div class="chat-row"><div><div class="crm-id">${esc(participantText)}</div><div class="muted">Диалог · Сделок: ${number(dealCount)}</div></div><div style="display:grid;gap:6px;justify-items:end"><span class="tag ${chat.unread ? "warn" : ""}">Непрочитано: ${number(chat.unread)}</span><button class="btn btn-quiet" data-chat-open="${esc(chat.id)}">Открыть</button></div></div>`;
+      return `<div class="chat-row" data-unread="${Number(chat.unread) > 0}"><span class="studio-contact-avatar" aria-hidden="true">${esc(Array.from(participantText)[0] || "·")}</span><div><div class="crm-id">${esc(participantText)}</div><div class="muted">Диалог · Сделок: ${number(dealCount)}</div></div><div class="chat-actions">${chat.unread ? `<span class="studio-count"><span class="sr-only">Непрочитано: </span>${number(chat.unread)}</span>` : ""}<button class="btn btn-quiet" aria-label="Открыть чат · ${esc(participantText)}" data-chat-open="${esc(chat.id)}">Открыть</button></div></div>`;
     }).join("");
     box.innerHTML = `<div class="chat-layout"><section class="panel"><div class="section-head"><div><div class="section-title">Входящие чаты</div><div class="section-note">Непрочитанных чатов: ${number(data.unread_chats)}</div></div><button id="chat-refresh" class="btn btn-quiet" type="button" aria-label="Обновить список чатов">↻</button></div>${data.unread_chats !== 0 ? `<button id="chat-mark-all-read" class="btn btn-quiet">Отметить все прочитанными</button>` : ""}${rows || `<div class="empty-state">Playerok не вернул чаты для текущего аккаунта.</div>`}${state.chatHasNext ? `<button id="chat-more" class="btn btn-quiet">Загрузить ещё</button>` : ""}</section><section class="panel" id="chat-detail-panel" aria-label="Переписка"><div id="chat-back-row" hidden><button id="chat-back" class="btn btn-quiet" type="button" style="margin-bottom:10px">К списку чатов</button></div><div id="chat-detail"><div class="empty-state">Выберите чат в списке, чтобы открыть переписку.</div></div></section></div>`;
     document.getElementById("chat-refresh").addEventListener("click", () => { state.selectedChat = ""; loadChatInbox(); });

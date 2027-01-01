@@ -1,6 +1,6 @@
 /** Browse reference/standalone prices without making them eligible for ranking. */
-import { topupGameCode, topupRouteLabel } from "./supplier_route_label.js?v=265";
-import { esc, number } from "../core.js?v=265";
+import { topupGameCode, topupRouteLabel } from "./supplier_route_label.js?v=266";
+import { esc, number } from "../core.js?v=266";
 
 const topupFieldLabels = new Map([
   ["userid", "ID игрока"], ["serverid", "ID сервера"], ["charname", "имя персонажа"]
@@ -69,7 +69,7 @@ export function renderReferenceOffers(data, filters, labels) {
   };
   const html = groups.filter(group => group.matches.length)
     .map(({ provider, loaded, total, matches, visible }) => {
-      const count = narrowed ? `${number(matches.length)} совпадений из ${number(loaded)}` : number(total);
+      const count = narrowed ? `найдено ${number(matches.length)} из ${number(loaded)}` : number(total);
       const coverage = visible.length < matches.length || loaded < total
         ? `<p class="muted">Показано ${number(visible.length)} из ${number(matches.length)} совпадений в загруженной части. Всего без пары: ${number(total)}. Уточните поиск.</p>` : "";
       return `<details class="comparison-diagnostics" open><summary>${esc(provider)} · справочно (${count})</summary>${coverage}<div class="comparison-reference-list">${visible.map(row => {

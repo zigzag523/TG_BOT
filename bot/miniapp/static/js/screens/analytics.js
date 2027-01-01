@@ -2,9 +2,9 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, esc, metric, money, number, pageHeader, showError, state, statusName, timestamp, view } from "../core.js?v=265";
-import { enhancePeriodSelect } from "../studio.js?v=265";
-import { downloadFinanceCsv } from "./operations.js?v=265";
+import { api, beginRead, date, esc, metric, money, number, pageHeader, showError, state, statusName, timestamp, view } from "../core.js?v=266";
+import { enhancePeriodSelect } from "../studio.js?v=266";
+import { downloadFinanceCsv } from "./operations.js?v=266";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 const failedNote = "Неудачные сделки (FAILED) учитываются отдельно от возвратов. Их стоимость не входит в выручку. Если даты завершения нет, для истории используется дата обновления сделки.";
@@ -328,6 +328,30 @@ export async function loadSkuEconomics(days, compare = false) {
   }
 }
 
+// Only two aggregates are available. Never interpolate a time series or infer missing costs.
+export function financeScale(data) {
+  const revenue = data?.revenue_for_net;
+  const profit = data?.net_profit;
+  if (!Number.isSafeInteger(data?.net_count) || data.net_count < 1) return "";
+  const amounts = [revenue, profit];
+  if (!amounts.every(value => typeof value === "number" && Number.isFinite(value))) return "";
+  const limit = Math.max(...amounts.map(Math.abs));
+  if (!limit) return "";
+  const negative = amounts.some(value => value < 0);
+  const origin = negative ? 50 : 0;
+  const ticks = negative ? [-limit, 0, limit] : [0, limit / 2, limit];
+  const rows = amounts.map((amount, i) => {
+    const width = Math.abs(amount) / limit * (100 - origin);
+    const left = amount < 0 ? origin - width : origin;
+    return `<div class="finance-line"><span>${i ? "Прибыль" : "Выручка"} <strong>${money(amount)}</strong></span>
+      <div class="finance-track"><i style="left:${left}%;width:${width}%"></i></div></div>`;
+  });
+  return `<div class="finance-scale"><div class="finance-caption">Сравнение по учтённым продажам · ${number(data.net_count)}</div>
+    ${rows.join("")}
+    <div class="finance-ticks" aria-hidden="true">${ticks.map(value => `<span>${money(value)}</span>`).join("")}</div>
+  </div>`;
+}
+
 export async function loadFinancials(days) {
   const container = document.getElementById("finance-content");
   if (!container) return;
@@ -343,13 +367,17 @@ export async function loadFinancials(days) {
       return;
     }
     // Keep the two amounts sellers compare together, including unknown coverage.
-    const knownProfit = profit && Number(profit.net_count) > 0 && profit.net_profit != null && profit.net_profit !== "" && Number.isFinite(Number(profit.net_profit));
+    const validAmount = value => (typeof value === "number" || (typeof value === "string" && value.trim())) && Number.isFinite(Number(value));
+    const knownProfit = Number(profit?.net_count) > 0 && validAmount(profit?.net_profit);
+    const revenue = validAmount(sales?.revenue) ? Number(sales.revenue) : null;
+    const period = `<p class="finance-period">${date(data.start_at)} — ${date(data.end_at)} · ${esc(data.timezone || "UTC")}</p>`;
     const headlineMetric = (label, value, tone = "") => metric(label, value,
       `${tone} ${value.length > 12 ? "finance-kpi-long" : ""}`.trim());
     const summary = `<div class="kpi-grid finance-headline">
-      ${headlineMetric("Выручка до возвратов", sales ? money(sales.revenue) : "—", "kpi-cyan")}
+      ${headlineMetric("Выручка до возвратов", money(revenue), "kpi-cyan")}
       ${headlineMetric("Прибыль до вывода", knownProfit ? money(profit.net_profit) : "—")}
     </div>
+    ${financeScale(profit)}
     <p class="muted finance-coverage">${profit ? (knownProfit ? `Прибыль по ${number(profit.net_count)} продажам с известными зачислением и себестоимостью, до возвратов.` : "Прибыль пока не рассчитана: нужна подтверждённая себестоимость и зачисление.") : "Учёт прибыли недоступен на текущем тарифе."}</p>`;
     const countAndAmount = (count, amount) => {
       if (count == null && amount == null) return "Нет данных";
@@ -366,8 +394,8 @@ export async function loadFinancials(days) {
       ${sales.missing_price_count ? `<div class="muted">Продаж без цены: ${number(sales.missing_price_count)}</div>` : ""}
     ` : '<div class="muted">Статистика сделок недоступна.</div>';
     const profitHtml = profit ? `<details class="studio-card-details"><summary>Как рассчитана прибыль</summary>${renderProfitBreakdown(profit)}</details>` : "";
-    container.innerHTML = `${summary}${salesHtml}${profitHtml}
-      <p class="muted finance-coverage">Период: ${date(data.start_at)} — ${date(data.end_at)} · ${esc(data.timezone || "UTC")}. Возвраты не вычитаются автоматически.</p>
+    container.innerHTML = `${period}${summary}${salesHtml}${profitHtml}
+      <p class="muted finance-coverage">Возвраты не вычитаются автоматически.</p>
       <details class="studio-card-details"><summary>Источники и ограничения расчёта</summary><p class="muted">${failedNote}</p><p class="muted">${refundNote} Вывод средств учитывается только как оценка по вашей настройке.</p></details>`;
   } catch (error) {
     if (!current()) return;

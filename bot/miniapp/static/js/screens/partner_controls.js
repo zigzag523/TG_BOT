@@ -1,5 +1,5 @@
 /** Read-only partner catalog controls; the comparison screen owns data refresh. */
-import { api, esc, state } from "../core.js?v=265";
+import { api, esc, state } from "../core.js?v=266";
 
 const documentation = {
   ogpixelpay: "https://ogpixelpay.com/partners/wholesale/docs",

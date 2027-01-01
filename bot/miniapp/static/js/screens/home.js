@@ -4,8 +4,8 @@
  * Сводка из dashboard; распределение продаж из существующего read-only heatmap.
  * Ни одного нового серверного API или торговой операции.
  */
-import { api, bindQuickNav, connectionStatus, esc, money, number, runAppAction, state, timestamp, view } from "../core.js?v=265";
-import { enhancePeriodSelect, studioIcon } from "../studio.js?v=265";
+import { api, bindQuickNav, connectionStatus, esc, money, number, runAppAction, state, timestamp, view } from "../core.js?v=266";
+import { enhancePeriodSelect, studioIcon } from "../studio.js?v=266";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 
@@ -182,11 +182,12 @@ export function renderHomeWeekdays(data) {
   const fullDays = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
   return `<div class="studio-plot-summary">Подтверждений с датой: <strong>${number(total)}</strong></div>
     <div class="studio-plot" role="group" aria-label="Подтверждения по дням недели">
-      ${rows.map(({ sales }, i) => `<button type="button" class="studio-plot-point" data-plot-index="${i}" data-plot-value="${sales}" data-plot-label="${fullDays[i]}" aria-label="${labels[i]}: ${number(sales)} подтверждений" aria-pressed="false">
+      ${rows.map(({ sales }, i) => `<button type="button" class="studio-plot-point" data-peak="${sales === max}" data-plot-index="${i}" data-plot-value="${sales}" data-plot-label="${fullDays[i]}" aria-label="${labels[i]}: ${number(sales)} подтверждений" aria-pressed="false">
+        <span class="weekday-count" aria-hidden="true">${number(sales)}</span>
         <span class="weekday-track" aria-hidden="true"><span class="weekday-bar" style="height:${100 * sales / max}%"></span></span>
         <span class="studio-plot-day">${labels[i]}</span></button>`).join("")}
     </div>
-    <div class="studio-plot-detail" data-plot-caption aria-live="polite">Выберите день для просмотра числа продаж.</div><p class="studio-plot-note">Сделки без даты не входят в график.</p>`;
+    <div class="studio-plot-detail" data-plot-caption aria-live="polite">Выберите столбец, чтобы выделить день.</div><p class="studio-plot-note">Сделки без даты не входят в график.</p>`;
 }
 
 export function bindHomeWeekdays(container) {
@@ -264,13 +265,13 @@ export function renderHome() {
       <div class="studio-home-main">
         <section class="panel studio-hero">
           <div class="studio-hero-label">Выручка за всё время · до возвратов</div>
-          <div class="studio-hero-amount${revenue.length > 11 ? " long-amount" : ""}">${esc(revenue)}</div>
-          <div class="studio-hero-note">${sales ? (incomplete ? "По сохранённой истории · возможны неполные данные" : "Из истории подтверждённых продаж") : data.stats_visible === false ? "Показ статистики отключён в настройках" : "Статистика недоступна для текущего аккаунта"}</div>
+          <div class="studio-hero-amount${revenue.length > 14 ? " long-amount" : ""}">${esc(revenue)}</div>
+          <div class="studio-hero-note">${sales ? (incomplete ? "По сохранённой истории · возможны неполные данные" : "По подтверждённым продажам") : data.stats_visible === false ? "Показ статистики отключён в настройках" : "Статистика недоступна для текущего аккаунта"}</div>
           <button class="btn btn-quiet btn-small" type="button" data-go="analytics">Продажи и прибыль ${studioIcon("right")}</button>
         </section>
         ${sales ? `<div class="studio-summary${money(sales.frozen_balance).length > 11 ? " wide-balance" : ""}">
           ${homeMetric("Продажи", sales.confirmed_count != null ? number(sales.confirmed_count) : unavailable)}
-          ${homeMetric("Ждут подтверждения", sales.waiting_count != null ? number(sales.waiting_count) : unavailable)}
+          ${homeMetric("В ожидании", sales.waiting_count != null ? number(sales.waiting_count) : unavailable)}
           ${homeMetric("В заморозке", sales.frozen_balance != null ? money(sales.frozen_balance) : unavailable, "frozen")}
         </div>` : ""}
         ${chartAllowed ? `<details class="panel studio-other-actions" id="home-chart-details" open><summary class="section-title">Продажи по дням недели</summary><div class="studio-plot-head"><select id="studio-home-period" class="field select-field" aria-label="Период продаж"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option><option value="all">Всё время</option></select></div><div id="studio-home-chart" class="studio-chart" aria-busy="false"><div class="studio-chart-empty">Загружаем график…</div></div></details>` : ""}
@@ -278,7 +279,7 @@ export function renderHome() {
       <aside class="studio-home-aside" aria-label="Действия и события">
         <div class="quick-grid home-quick studio-shortcuts" id="daily-shortcuts">${renderQuickActions(data)}</div>
         ${attention.length ? `<section class="panel home-events-panel studio-events" id="home-attention">
-          <div class="home-panel-head"><div class="section-title">Требует внимания <span class="studio-count">${attention.length}</span></div></div>
+          <div class="home-panel-head${attention.length === 1 ? " single-event" : ""}"><div class="section-title">Требует внимания <span class="studio-count">${attention.length}</span></div></div>
           <div class="event-feed">${attention.map(renderEvent).join("")}</div>
         </section>` : ""}
         <details class="panel studio-other-actions"><summary class="section-title">Другие инструменты</summary><div class="quick-grid studio-shortcuts">${renderQuickActions(data, false)}</div></details>

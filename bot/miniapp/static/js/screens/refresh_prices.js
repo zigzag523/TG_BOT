@@ -1,5 +1,5 @@
 /** One manual run, scoped to the current comparison. Leave filters and fee inputs mounted. */
-import { api, esc, state } from "../core.js?v=265";
+import { api, esc, state } from "../core.js?v=266";
 
 const labels = {
   updated: "Обновлено", cached: "Кэш свеж", limited: "Лимит API, повторите позже",

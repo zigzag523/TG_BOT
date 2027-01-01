@@ -1,6 +1,6 @@
 # UI-стиль Playerok Assistant
 
-Правила для одной системы: Telegram-меню и сообщения плюс Mini App. Документ фиксирует, что можно менять в UI-слое и как именно, чтобы интерфейс оставался честным, единым и предсказуемым. Термины — в [`GLOSSARY.md`](GLOSSARY.md), архитектурные решения — [ADR-0001](adr/0001-ui-baseline.md) и [ADR-0002](adr/0002-studio-miniapp-themes.md), оформление и навигация в [ADR-0003](adr/0003-electric-dashboard.md).
+Правила для одной системы: Telegram-меню и сообщения плюс Mini App. Документ фиксирует, что можно менять в UI-слое и как именно, чтобы интерфейс оставался честным, единым и предсказуемым. Термины — в [`GLOSSARY.md`](GLOSSARY.md), архитектурные решения — [ADR-0001](adr/0001-ui-baseline.md) и [ADR-0002](adr/0002-studio-miniapp-themes.md), оформление и навигация в [ADR-0003](adr/0003-electric-dashboard.md) и [ADR-0004](adr/0004-electric-fintech-v2.md).
 
 ## 1. Границы и приоритеты
 

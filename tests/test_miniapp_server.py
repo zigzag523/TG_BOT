@@ -432,9 +432,9 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="delivery"', body)
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
-        self.assertIn("styles.css?v=265", body)
-        self.assertIn('type="module" src="/static/app.js?v=265"', body)
-        self.assertIn("app.js?v=265", body)
+        self.assertIn("styles.css?v=266", body)
+        self.assertIn('type="module" src="/static/app.js?v=266"', body)
+        self.assertIn("app.js?v=266", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
 
@@ -449,8 +449,8 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn("export const state", body)
         entry = await (await self.client.get("/static/app.js")).text()
         operations = await (await self.client.get("/static/js/screens/operations.js")).text()
-        self.assertIn("screens/operations.js?v=265", entry)
-        self.assertIn("workflow-preview.js?v=265", operations)
+        self.assertIn("screens/operations.js?v=266", entry)
+        self.assertIn("workflow-preview.js?v=266", operations)
 
     async def test_workspace_navigation_covers_every_rendered_section(self):
         static_dir = Path(__file__).resolve().parents[1] / "bot" / "miniapp" / "static"

@@ -2,22 +2,22 @@
  *
  * Раньше весь код лежал в этом файле; теперь экраны — ES-модули в `js/` (P1-05).
  */
-import { renderAccount } from "./js/screens/account.js?v=265";
-import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=265";
-import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?v=265";
-import { api, applyBootstrap, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, updateWorkspaceChrome, view } from "./js/core.js?v=265";
-import { renderCrm } from "./js/screens/crm.js?v=265";
-import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=265";
-import { renderHome } from "./js/screens/home.js?v=265";
-import { loadItems, renderItems } from "./js/screens/items.js?v=265";
-import { renderOperations } from "./js/screens/operations.js?v=265";
-import { renderPlugins } from "./js/screens/plugins.js?v=265";
-import { renderTools } from "./js/screens/tools.js?v=265";
-import { renderWallet } from "./js/screens/wallet.js?v=265";
+import { renderAccount } from "./js/screens/account.js?v=266";
+import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=266";
+import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?v=266";
+import { api, applyBootstrap, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, updateWorkspaceChrome, view } from "./js/core.js?v=266";
+import { renderCrm } from "./js/screens/crm.js?v=266";
+import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=266";
+import { renderHome } from "./js/screens/home.js?v=266";
+import { loadItems, renderItems } from "./js/screens/items.js?v=266";
+import { renderOperations } from "./js/screens/operations.js?v=266";
+import { renderPlugins } from "./js/screens/plugins.js?v=266";
+import { renderTools } from "./js/screens/tools.js?v=266";
+import { renderWallet } from "./js/screens/wallet.js?v=266";
 
-import { bindMoreMenu } from "./js/more-menu.js?v=265";
-import { takeNotificationRef, loadNotificationTarget } from "./js/notification-target.js?v=265";
-import { initStudioSelects, initStudioTheme } from "./js/studio.js?v=265";
+import { bindMoreMenu } from "./js/more-menu.js?v=266";
+import { takeNotificationRef, loadNotificationTarget } from "./js/notification-target.js?v=266";
+import { initStudioSelects, initStudioTheme } from "./js/studio.js?v=266";
 
 const dismissMoreMenu = bindMoreMenu();
 let navigationRevision = 0;

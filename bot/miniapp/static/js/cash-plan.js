@@ -1,5 +1,5 @@
 /** Client-only cash plan. All inputs are seller assumptions; no wallet calls. */
-import { esc, money } from "./core.js?v=265";
+import { esc, money } from "./core.js?v=266";
 
 const HORIZONS = new Set([7, 14, 30]);
 const MAX_ROWS = 30;

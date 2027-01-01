@@ -11,11 +11,11 @@ globalThis.document={body:new Element(),documentElement:new Element(),getElement
 globalThis.window={Telegram:{WebApp:{initData:"test",ready(){},expand(){},setHeaderColor(){},setBackgroundColor(){}}},localStorage:{getItem(){return null;},setItem(){}},matchMedia:()=>({matches:false}),setTimeout:(fn,ms)=>ms===1800?setTimeout(fn,0):setTimeout(fn,ms),clearTimeout,scrollTo(){}};
 let pending=[];
 globalThis.fetch=(path,opts)=>new Promise(resolve=>pending.push({path,opts,resolve}));
-const core=await import("../../bot/miniapp/static/js/core.js?v=265");
-const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=265");
-const items=await import("../../bot/miniapp/static/js/screens/items.js?v=265");
-const wallet=await import("../../bot/miniapp/static/js/screens/wallet.js?v=265");
-const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=265");
+const core=await import("../../bot/miniapp/static/js/core.js?v=266");
+const analytics=await import("../../bot/miniapp/static/js/screens/analytics.js?v=266");
+const items=await import("../../bot/miniapp/static/js/screens/items.js?v=266");
+const wallet=await import("../../bot/miniapp/static/js/screens/wallet.js?v=266");
+const crm=await import("../../bot/miniapp/static/js/screens/crm.js?v=266");
 const response=data=>({ok:true,status:200,json:async()=>data});
 function resolve(path,data) {const i=pending.findIndex(x=>x.path===path);assert.notEqual(i,-1,"Missing "+path);pending.splice(i,1)[0].resolve(response(data));}
 function setup(){pending=[];core.state.bootstrap={dashboard:{features:[],connections:[{id:1,active:true}]}};core.state.selectedItemIds.clear();core.state.items=[];core.state.itemPage=1;core.state.itemStatus="ALL";core.state.itemQuery="";core.state.itemFolders=[];core.state.itemFavoritesOnly=false;core.state.itemFolderFilter="";nodes.clear();}
@@ -107,7 +107,7 @@ test("malformed successful response is not accepted as a completed write",async(
 });
 
 test("competitor recommendations failure does not hide existing watch list",async()=>{
- setup();const competitors=await import("../../bot/miniapp/static/js/screens/competitors.js?v=265");
+ setup();const competitors=await import("../../bot/miniapp/static/js/screens/competitors.js?v=266");
  const request=competitors.loadCompetitors();
  resolve("/api/competitors",{items:[{id:42,title:"Existing competitor",enabled:true,history:[]}]});
  await new Promise(r=>setTimeout(r,0));
@@ -211,7 +211,7 @@ test("listing wizard discards old category responses and downloads without askin
  assert.equal(byId("listing-template").disabled,false);
 });
 
-const displayPrefs = await import("../../bot/miniapp/static/js/display-prefs.js?v=265");
+const displayPrefs = await import("../../bot/miniapp/static/js/display-prefs.js?v=266");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function walletSetup() {
   setup();
@@ -330,7 +330,7 @@ test("cached search is read-only, local-only and escapes cached names",async()=>
  assert.deepEqual([...core.state.selectedItemIds],["live"]);
 });
 
-const operationsScreen=await import("../../bot/miniapp/static/js/screens/operations.js?v=265");
+const operationsScreen=await import("../../bot/miniapp/static/js/screens/operations.js?v=266");
 test("operation diagnostics presents actionable problems and defers raw counters",()=>{
   setup();const box=byId("control-center-state");
   operationsScreen.renderControlCenter(box,{snapshot_available:true,snapshot:{connection_status:"🟢 активно",delivery_attention:2,price_failed:1},incidents:[],warnings:[]});
@@ -379,8 +379,8 @@ test("automation tab exposes existing rules first; history and legacy rules load
   assert.match(legacyRows,/data-listing-delete="12"/);
 });
 
-const toolsScreen=await import("../../bot/miniapp/static/js/screens/tools.js?v=265");
-const worklist=await import("../../bot/miniapp/static/js/deal-worklist.js?v=265");
+const toolsScreen=await import("../../bot/miniapp/static/js/screens/tools.js?v=266");
+const worklist=await import("../../bot/miniapp/static/js/deal-worklist.js?v=266");
 const worklistDashboard=cid=>({dashboard:{features:["sales_stats"],deal_worklist_available:true,connections:[{id:cid,active:true,status:"active"}]}});
 const worklistPage=(cid,name)=>({version:1,connection_id:cid,read_only:true,as_of:"2026-12-01T12:00:00Z",coverage:"local_history_unknown",
   deadline:"unknown",payment_time:"unknown",order:"local_insert",groups:[
@@ -474,7 +474,7 @@ test("late buyer conversation cannot overwrite a new conversation", async () => 
 });
 
 test("SKU economics is rendered as an explicitly incomplete covered subtotal", async () => {
-  const mod = await import("../../bot/miniapp/static/js/screens/analytics.js?v=265");
+  const mod = await import("../../bot/miniapp/static/js/screens/analytics.js?v=266");
   const html = mod.renderSkuEconomics({available:true,total_items:1,items:[{
     item_id:"i",name:"<script>name</script>",sales:3,refunds:1,known_contribution:100,
     covered_count:2,gross:null,fee:null,credit:null,cost:null,gross_count:1,
@@ -489,7 +489,7 @@ test("SKU economics is rendered as an explicitly incomplete covered subtotal", a
 
 test("SKU read uses exact selected store and ignores stale reads", async () => {
   setup();
-  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=265");
+  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=266");
   const old=mod.loadSkuEconomics(7), next=mod.loadSkuEconomics(30);
   resolve("/api/finance/sku?days=30&connection_id=1",{connection_id:1,period_days:30,
     available:true,total_items:1,items:[{name:"new",item_id:"i",sales:1}]});
@@ -503,7 +503,7 @@ test("SKU read uses exact selected store and ignores stale reads", async () => {
 
 test("support snapshot checks current scope, previews exact text and only copies on click", async () => {
   setup();
-  const account=await import("../../bot/miniapp/static/js/screens/account.js?v=265");
+  const account=await import("../../bot/miniapp/static/js/screens/account.js?v=266");
   const container=new Element(), els=new Map();
   container.querySelector=key=>{ if(!els.has(key)) els.set(key,new Element()); return els.get(key); };
   const clipboard=[];
@@ -525,7 +525,7 @@ test("support snapshot checks current scope, previews exact text and only copies
 
 test("SKU previous-period comparison is explicit and does not invent unmatched zero", async () => {
   setup();
-  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=265");
+  const mod=await import("../../bot/miniapp/static/js/screens/analytics.js?v=266");
   const promise=mod.loadSkuEconomics(30,true);
   resolve("/api/finance/sku?days=30&connection_id=1&compare=1",{
     connection_id:1,period_days:30,available:true,total_items:1,
@@ -540,7 +540,7 @@ test("SKU previous-period comparison is explicit and does not invent unmatched z
 test("deal evidence is explicit, exact-store and copies only after owner click", async () => {
   setup();
   core.state.bootstrap=worklistDashboard(1);
-  const mod=await import("../../bot/miniapp/static/js/deal-worklist.js?v=265");
+  const mod=await import("../../bot/miniapp/static/js/deal-worklist.js?v=266");
   const box=byId("deal-evidence-result"), controls=new Map();
   box.querySelector=key=>{if(!controls.has(key))controls.set(key,new Element());return controls.get(key);};
   const copied=[];
@@ -563,7 +563,7 @@ test("deal evidence is explicit, exact-store and copies only after owner click",
 
 test("owner portfolio renders observed coverage, unknown stores and nothing actionable", async () => {
   setup();
-  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=265");
+  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=266");
   core.state.bootstrap.dashboard.portfolio_coverage_available=true;
   const result=screen.loadAccountsAnalytics(30);
   const request=pending[0];
@@ -591,7 +591,7 @@ test("owner portfolio renders observed coverage, unknown stores and nothing acti
 
 test("owner portfolio stale period is discarded, team route is unchanged",async()=>{
   setup();
-  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=265");
+  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=266");
   core.state.bootstrap.dashboard.portfolio_coverage_available=true;
   const old=screen.loadAccountsAnalytics(7),current=screen.loadAccountsAnalytics(30);
   const payload={version:1,source:"local_deals",coverage:"observed_only",currency:"RUB",
@@ -612,7 +612,7 @@ test("owner portfolio stale period is discarded, team route is unchanged",async(
 
 test("local finance and portfolio are accessible before opt-in catalog job finishes or fails",async()=>{
   setup();
-  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=265");
+  const screen=await import("../../bot/miniapp/static/js/screens/analytics.js?v=266");
   core.state.bootstrap.dashboard.portfolio_coverage_available=true;
   core.state.bootstrap.dashboard.connections.push({id:2,status:"pending"});
   screen.renderAnalytics();
@@ -646,7 +646,7 @@ test("local finance and portfolio are accessible before opt-in catalog job finis
 
 test("manual checklist reuses exact read, requires unchanged observed PAID/SENT, and has no action API", async () => {
   setup(); core.state.bootstrap=worklistDashboard(1);
-  const mod=await import("../../bot/miniapp/static/js/deal-worklist.js?v=265");
+  const mod=await import("../../bot/miniapp/static/js/deal-worklist.js?v=266");
   const box=byId("manual-checklist-result");
   let fields=Array.from({length:5},()=>new Element()), progress=new Element();
   box.querySelectorAll=key=>key==="[data-manual-step]"?fields:[];
@@ -673,7 +673,7 @@ test("manual checklist reuses exact read, requires unchanged observed PAID/SENT,
 
 test("manual checklist drops stale read on store switch/refresh and never uses wrong record", async () => {
   setup(); core.state.bootstrap=worklistDashboard(1);
-  const mod=await import("../../bot/miniapp/static/js/deal-worklist.js?v=265");
+  const mod=await import("../../bot/miniapp/static/js/deal-worklist.js?v=266");
   const box=byId("manual-checklist-result");
   const data=(cid,deal,observed_status="SENT")=>({version:1,connection_id:cid,deal_id:deal,read_only:true,observed_status});
   const older=mod.loadManualChecklist("d1","SENT");
@@ -701,7 +701,7 @@ test("manual checklist drops stale read on store switch/refresh and never uses w
 });
 
 test("manual key expiry distinguishes unknown and past date without remote validity claims", async () => {
-  const account=await import("../../bot/miniapp/static/js/screens/account.js?v=265");
+  const account=await import("../../bot/miniapp/static/js/screens/account.js?v=266");
   assert.match(account.keyLifecycleNote({mode:"unknown"}), /неизвестен/);
   assert.match(account.keyLifecycleNote({mode:"no_expiry"}), /бессрочный.*не подтверждал/);
   assert.match(account.keyLifecycleNote({mode:"date",days_remaining:-1}), /дата уже прошла/);
@@ -709,7 +709,7 @@ test("manual key expiry distinguishes unknown and past date without remote valid
 });
 
 test("key lifecycle fetch is read only and saving exact manual metadata requires a click", async () => {
-  setup();const mod=await import("../../bot/miniapp/static/js/screens/account.js?v=265");
+  setup();const mod=await import("../../bot/miniapp/static/js/screens/account.js?v=266");
   const box=new Element(), nodesLocal=new Map();
   box.querySelector=key=>{if(!nodesLocal.has(key))nodesLocal.set(key,new Element());return nodesLocal.get(key);};
   const token="a".repeat(64);
@@ -731,7 +731,7 @@ test("key lifecycle fetch is read only and saving exact manual metadata requires
 });
 
 test("promotion manual review never treats unknown, excluded or old events as eligible", async () => {
-  const tools=await import("../../bot/miniapp/static/js/screens/tools.js?v=265");
+  const tools=await import("../../bot/miniapp/static/js/screens/tools.js?v=266");
   const review=tools.promotionRefundReview;
   assert.deepEqual(review("admin_block","2026-12-01","no","confirmed","2026-12-10"),
     {status:"manual_review",review_by:"2026-12-30",elapsed_days:9});
@@ -765,7 +765,7 @@ test("exact cached card comparison shows observed records, no currency or curren
   assert.doesNotMatch(items.renderCachedSearch(data),/Сравнить две/);
 });
 
-const plan=await import("../../bot/miniapp/static/js/cash-plan.js?v=265");
+const plan=await import("../../bot/miniapp/static/js/cash-plan.js?v=266");
 test("cash plan sums exact cents and compares planned receipts with none", () => {
   const result=plan.cashPlan({horizon:7,opening:"1000",reserve:"200",flows:[
     {day:2,kind:"expense",amount:"850,01"},
@@ -805,7 +805,7 @@ test("cash plan is local, deterministic and adds same-day expenses without doubl
   assert.equal(pending.length,0);
 });
 
-const peerPrices=await import("../../bot/miniapp/static/js/peer-prices.js?v=265");
+const peerPrices=await import("../../bot/miniapp/static/js/peer-prices.js?v=266");
 test("peer comparison uses distinct manually confirmed same-card stored observations and configured floors", () => {
   const row=(peer,amount,own="mine",at="2026-12-31T01:00:00Z",enabled=true,floor=100)=>({
     item_id:peer,label:"<peer>",last_price:amount,last_checked_at:at,enabled,
@@ -839,7 +839,7 @@ test("price comparison fails closed on unknown dates, malformed prices, missing 
 });
 
 test("recorded-sales scenario displays coverage and rolling error without confidence or actual revenue claim", async () => {
-  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=265");
+  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=266");
   const html = screen.renderRecordedScenario({available:true, coverage:"observed_only", source:"local_success_records",
     sales_next_7_days:7, revenue_next_7_days:null, last_7_sales:7, previous_7_sales:3, change_percent:133.3,
     observed_days:10, history_days:28, confidence:"high", history_start:"2026-11-01", history_end:"2026-11-28",
@@ -855,7 +855,7 @@ test("recorded-sales scenario displays coverage and rolling error without confid
 
 test("seller intelligence request is pinned to the selected shop and rejects mismatched result", async () => {
   setup();
-  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=265");
+  const screen = await import("../../bot/miniapp/static/js/screens/analytics.js?v=266");
   const request = screen.loadSellerIntelligence();
   assert.equal(pending.length,1);
   assert.equal(pending[0].path,"/api/seller-intelligence?connection_id=1");
@@ -868,7 +868,7 @@ test("seller intelligence request is pinned to the selected shop and rejects mis
   assert.equal(pending.length,0);
 });
 
-const costPackage=await import("../../bot/miniapp/static/js/cost-package.js?v=265");
+const costPackage=await import("../../bot/miniapp/static/js/cost-package.js?v=266");
 test("cost portability UI only for active owner feature and renders preview inertly",()=>{
   const data={support_snapshot_available:true,features:["profit"],connections:[{active:true,status:"active",id:1}]};
   assert.match(costPackage.costPackageCard(data),/Перенос себестоимости/);
@@ -901,7 +901,7 @@ test("cost package clipboard never writes from stale store or detached field",as
   assert.equal(copied.length,1);
 });
 
-const multiInbox=await import("../../bot/miniapp/static/js/multi-store-inbox.js?v=265");
+const multiInbox=await import("../../bot/miniapp/static/js/multi-store-inbox.js?v=266");
 test("multi store inbox displays same chat ID separately, unknown counts and partial errors",()=>{
   const id="00000000-0000-0000-0000-000000000001";
   const labels=new Map([[1,"<Аккаунт 1>"],[2,"Аккаунт 2"],[3,"Аккаунт 3"]]);
@@ -1095,7 +1095,7 @@ test("promotion estimate never renders purchase control even for a stale ready r
 
 
 test("shop team account controls never expose owner switch or credential form", async () => {
-  const mod = await import("../../bot/miniapp/static/js/screens/account.js?v=265");
+  const mod = await import("../../bot/miniapp/static/js/screens/account.js?v=266");
   const rows = [{id:1,label:"Активный",status:"active",active:true},{id:2,label:"Другой",status:"active",active:false}];
   const deny = mod.accountConnectionControls({connections:rows,active_connection_status:"active",can_manage_connections:false});
   assert.doesNotMatch(deny,/data-connection-switch|id="playerok-key"|id="save-key"/);
