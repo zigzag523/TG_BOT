@@ -1000,7 +1000,9 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         "G2Bulk": "g2bulk_public",
     }
 
-    cached = ctx.scope.get_provider_catalog_cache("resellcodes_rest") or {}
+    rsc_before = ctx.scope.get_plugin_connection("resellcodes_rest") or {}
+    rsc_cache = ctx.scope.get_provider_catalog_cache("resellcodes_rest") or {}
+    cached = rsc_cache if rsc_cache.get("credential_verified") is True else {}
     payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
     diag = diagnostics["ReSellCodes"]
     categories_map = payload.get("categories_by_game") if isinstance(payload.get("categories_by_game"), dict) else {}
@@ -1084,7 +1086,9 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                        category_text=category.get("name") or category.get("category_id"),
                        cache_loaded_at=cached.get("last_success_at"))
 
-    cached = ctx.scope.get_provider_catalog_cache("foxreload_rest") or {}
+    fox_before = ctx.scope.get_plugin_connection("foxreload_rest") or {}
+    fox_cache = ctx.scope.get_provider_catalog_cache("foxreload_rest") or {}
+    cached = fox_cache if fox_cache.get("credential_verified") is True else {}
     payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
     diag = diagnostics["FoxReload"]
     categories_map = payload.get("categories_by_game") if isinstance(payload.get("categories_by_game"), dict) else {}
@@ -1434,16 +1438,30 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         provider_cache_keys[name] = scoped_key(ctx.scope, key)
         diagnostics[name] = {field: 0 for field in diagnostic_fields}
 
+    partner_revisions = {}
     for provider, cache_key in provider_cache_keys.items():
         if provider in PARTNERS.values():
             if selected_game in BRANDS and ctx.team_role is not None:
                 connection, cache = None, {}
             else:
                 connection, cache = snapshot(ctx.scope, cache_key, selected_game)
+                if connection:
+                    partner_revisions[cache_key] = connection
                 _partner_offers(candidates, diagnostics[provider], provider, cache, selected_game)
         else:
             cache = yupay_cache if provider == "YuPay" else (ctx.scope.get_provider_catalog_cache(cache_key) or {})
             connection = ctx.scope.get_plugin_connection(cache_key) if cache_key != "g2bulk_public" else None
+        if provider == "ReSellCodes":
+            # The connection can rotate between extraction and the stats read.
+            verified = (rsc_cache.get("credential_verified") is True and cache == rsc_cache
+                        and rsc_before.get("status") == "active" and rsc_before == connection)
+            if not verified:
+                candidates = [offer for offer in candidates if offer["provider"] != provider]
+        if provider == "FoxReload":
+            verified = (fox_cache.get("credential_verified") is True and cache == fox_cache
+                        and fox_before.get("status") == "active" and fox_before == connection)
+            if not verified:
+                candidates = [offer for offer in candidates if offer["provider"] != provider]
         if provider == "YuPay":
             connection = connection or {}
             revision_changed = (
@@ -1462,6 +1480,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                         offer.update(preview=True, cache_fresh=False, credential_unverified=True)
         stats[provider] = {
             **diagnostics[provider],
+            **({"credential_verified": verified} if provider in {"ReSellCodes", "FoxReload"} else {}),
             "loaded": bool(cache.get("last_success_at")),
             "connected": bool(connection and connection.get("status") == "active"),
             "available": provider == "G2Bulk",
@@ -1469,7 +1488,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
             "sync_status": cache.get("sync_status", "never"),
             "last_error_code": cache.get("last_error_code"),
             **({"snapshot_game": (cache.get("payload") or {}).get("game"),
-                "last_attempt_at": cache.get("last_attempt_at")}
+                "last_attempt_at": cache.get("last_attempt_at"),
+                "credential_verified": bool(connection and cache.get("last_success_at"))}
                if provider in PARTNERS.values() else {}),
             **({"activation_country": (cache.get("payload") or {}).get("activation_country")}
                if provider == PARTNERS["gamesdrop"] else {}),
@@ -1581,6 +1601,15 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         "last_error_code": kosell_cache.get("last_error_code"),
         "excluded_reason": "Аренда по времени не сравнивается с UC/кристаллами/кодами. Для неё нужен отдельный раздел сравнения аренды.",
     }
+    if (stats["ReSellCodes"]["credential_verified"]
+            and ctx.scope.get_plugin_connection("resellcodes_rest") != rsc_before):
+        # Never serialize an already-built price or link under a different account.
+        raise ValueError("Подключение ReSellCodes изменилось. Обновите сравнение.")
+    if (stats["FoxReload"]["credential_verified"]
+            and ctx.scope.get_plugin_connection("foxreload_rest") != fox_before):
+        raise ValueError("Подключение FoxReload изменилось. Обновите сравнение.")
+    if any(ctx.scope.get_plugin_connection(key) != revision for key, revision in partner_revisions.items()):
+        raise ValueError("Подключение поставщика изменилось. Обновите сравнение.")
     return {
         "vouchers": selected_game in BRANDS,
         "gamesdrop_country_supported": ctx.team_role is None and selected_game in MOBILE_GAMES,

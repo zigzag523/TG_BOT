@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock
 from core.permissions import Feature
 from modules.provider_comparison import compare_cached_provider_catalogs
 from modules.supplier_item import _refresh
+from tests.resellcodes_fixture import save_rsc
+from tests.foxreload_fixture import save_fox
 from tests.base import Base, OWNER
 
 
@@ -28,7 +30,7 @@ class G2BulkRoutes(Base):
         return compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")
 
     def peer(self):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"topups:PUBG Mobile": {"categories": [
                 dict(category_id="pubg", game="PUBG Mobile", name="PUBG Mobile Global Auto",
                      region="GLOBAL", variant="Auto", fulfillment_type="direct_topup")]}},
@@ -61,8 +63,8 @@ class G2BulkRoutes(Base):
         self.peer()
         for peer in ("ReSellCodes", "FoxReload"):
             if peer == "FoxReload":
-                self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {})
-                self.ctx.scope.save_provider_catalog_cache("foxreload_rest", {
+                save_rsc(self.ctx.scope, {})
+                save_fox(self.ctx.scope, {
                     "categories_by_game": {"PUBG Mobile": {"categories": [
                         dict(id="fox", game="PUBG Mobile", name="PUBG Mobile Global Auto")]}},
                     "products_by_category": {"fox": {"data": dict(game="PUBG Mobile", currency="USD",
@@ -107,7 +109,7 @@ class G2BulkRoutes(Base):
         result = self.compare(game)
         self.assertFalse(any(g["identity_confirmed"] for g in result["groups"]))
         self.assertEqual(len(result["unmatched"]["G2Bulk"]), 2)
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {})
+        save_rsc(self.ctx.scope, {})
         for entries in [(self.game("pubg"), self.game("pubg", amount="0.76")), (self.game(None),)]:
             self.assertFalse(self.compare(*entries)["standalone_offers"])
 

@@ -9,6 +9,7 @@ from bot.services.plugin_ops import PluginOpsMixin
 from core.permissions import Feature
 from modules.plugin_manager import G2BulkPublicProviderPlugin, PluginManager
 from modules.provider_comparison import compare_cached_provider_catalogs
+from tests.resellcodes_fixture import save_rsc
 from tests.base import Base, OWNER
 
 
@@ -71,7 +72,7 @@ class G2BulkFieldsTests(Base):
         self.assertTrue(all(row["region"] is None for row in rows))
 
     def test_identity_requires_unambiguous_region(self):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"topups:PUBG Mobile": {"categories": [
                 dict(category_id="pubg", game="PUBG Mobile", name="PUBG Mobile Global Auto",
                      region="GLOBAL", variant="Auto", fulfillment_type="direct_topup")]}},

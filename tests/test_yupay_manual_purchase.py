@@ -25,7 +25,7 @@ class TestManual(ServiceBase):
         record_manual_credit(self.perms,OWNER,dict(seller_telegram_id=A,amount_minor=15000,currency='RUB',payment_id='TEST-A',attestation='external_payment_received_and_checked'))
         self.i=Checkout(ORDER,self.scope(A).user_id,'seller-shop',cid,'operator-1','roblox','us','50 Robux',8000,int(self.now.timestamp())+300)
         self.calls=[];self.failure=False;self.decline=False;self.refund=False
-        self.stock=None; self.charge="0.80"; self.deposit=PROFILE["balance_usd"]; self.accepted_before_timeout=False; self.revoke_on_profile=False
+        self.stock=None; self.charge="0.80"; self.offer_price="0.80"; self.deposit=PROFILE["balance_usd"]; self.accepted_before_timeout=False; self.revoke_on_profile=False
         self.transport=lambda key:YuPayMerchantTransport(key,transport=httpx.MockTransport(self.handle))
         self.service=ManualPurchase(self.perms,self.secrets,transport_factory=self.transport)
         now=int(self.now.timestamp())
@@ -48,7 +48,7 @@ class TestManual(ServiceBase):
             if self.revoke_on_profile:
                 self.service.perms.config=replace(self.config,disabled_features=frozenset({'plugins'}))
             return httpx.Response(200,json=PROFILE|{"balance_usd":self.deposit})
-        if r.url.path.endswith('/vouchers/roblox'):return httpx.Response(200,json={'brand':{'slug':'roblox','region':'us'},'skus':[{'sku_id':ORDER.sku,'name':'50 Robux','price_usd':'0.80','in_stock':True,'stock':self.stock,'fields':None}]})
+        if r.url.path.endswith('/vouchers/roblox'):return httpx.Response(200,json={'brand':{'slug':'roblox','region':'us'},'skus':[{'sku_id':ORDER.sku,'name':'50 Robux','price_usd':self.offer_price,'in_stock':True,'stock':self.stock,'fields':None}]})
         stamp=self.now.isoformat(); delivered=(self.now+timedelta(seconds=1)).isoformat()
         if r.method=='POST':
             balance=self.scope(A).procurement_balance()
@@ -250,3 +250,142 @@ class TestManual(ServiceBase):
         self.deposit=PROFILE["balance_usd"]
         with self.assertRaisesRegex(ValueError,"deposit_provenance"):
             self.service.prepare_from_operator(A,selection,request_key="replenished-deposit")
+
+    def test_exact_catalogue_guard_before_and_after_io_and_under_intent_write(self):
+        selection=VoucherSelection(self.i.connection_id,self.i.account_id,self.i.brand,self.i.region,self.i.denomination,
+                                   ORDER.sku,"a"*64)
+        with self.assertRaisesRegex(ValueError,"catalogue_guard"):
+            self.service.prepare_from_operator(A,selection,request_key="no-cache-guard-1")
+        def after_read():
+            if any(path.endswith("/vouchers/roblox") for _,path in self.calls):
+                raise ValueError("snapshot_changed")
+        with self.assertRaisesRegex(ValueError,"snapshot_changed"):
+            self.service.prepare_from_operator(A,selection,request_key="changed-cache-guard",selection_guard=after_read)
+        checks=[]
+        def inside_tx():
+            checks.append(True)
+            if len(checks)==5:
+                raise ValueError("snapshot_changed")
+        with self.assertRaisesRegex(ValueError,"snapshot_changed"):
+            self.service.prepare_from_operator(A,selection,request_key="changed-cache-guard",selection_guard=inside_tx)
+        self.assertEqual(len(checks),5)
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_live_manual_intents").fetchone()[0],1)
+        self.assertFalse(any(m=="POST" for m,_ in self.calls))
+        result=self.service.prepare_from_operator(A,selection,request_key="changed-cache-guard",selection_guard=lambda:None)
+        self.calls.clear()
+        self.assertEqual(self.service.prepare_from_operator(A,selection,request_key="changed-cache-guard",selection_guard=lambda:None),result)
+        self.assertEqual(self.calls,[])
+        with self.assertRaisesRegex(ValueError,"intent_request_conflict"):
+            self.service.prepare_from_operator(A,replace(selection,catalogue_revision="b"*64),
+                request_key="changed-cache-guard",selection_guard=lambda:None)
+
+    def test_acknowledged_exact_preview_cannot_silently_change_terms(self):
+        from modules.yupay_checkout_preview import PreviewCache
+        now=int(self.now.timestamp())
+        selection=VoucherSelection(self.i.connection_id,self.i.account_id,self.i.brand,self.i.region,self.i.denomination,
+                                   ORDER.sku,"a"*64,now+300)
+        guard=lambda:None
+        quote,_,_,_,cost=self.service.quote_from_operator(A,selection,selection_guard=guard)
+        cache=PreviewCache()
+        view=dict(preview_id="b"*32,sku_id=ORDER.sku,provider_price_usd=quote.request.cap,
+                  base_minor=cost.base_minor,fee_minor=cost.fee_minor,markup_minor=cost.markup_minor,
+                  total_minor=cost.total_minor,expires_at=quote.expires_at,currency="RUB",can_submit=False)
+        cache.put((quote.user_id,"preview-request-key"),selection.catalogue_revision,view,quote.funding_policy_id,now)
+        args=dict(user_id=quote.user_id,preview_request_key="preview-request-key",revision=selection.catalogue_revision,
+                  preview_id=view["preview_id"],expected_total_minor=view["total_minor"],confirm=True,now=now)
+        for change in ({"confirm":False},{"expected_total_minor":1},{"expected_total_minor":True},
+                       {"user_id":self.scope(B).user_id},{"preview_id":"c"*32},{"now":quote.expires_at}):
+            with self.assertRaises(ValueError):
+                cache.acknowledge(**(args|change))
+        consent=cache.acknowledge(**args)
+        self.offer_price="0.81"
+        with self.assertRaisesRegex(ValueError,"preview_quote_changed"):
+            self.service.prepare_from_consented_preview(A,selection,request_key="consented-request-key",
+                                                         consent=consent,selection_guard=guard)
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_live_manual_intents").fetchone()[0],1)
+        self.offer_price="0.80"
+        result=self.service.prepare_from_consented_preview(A,selection,request_key="consented-request-key",
+                                                           consent=consent,selection_guard=guard)
+        checkout,_=self.service._load(A,result["order_id"])
+        self.assertEqual((checkout.preview_id,checkout.preview_consent_digest,checkout.total_minor),
+                         (consent.preview_id,consent.fingerprint(),8000))
+        self.assertFalse(any(m=="POST" for m,_ in self.calls))
+        self.assertEqual(self.scope(A).procurement_balance()["reserved_minor"],0)
+        self.calls.clear()
+        self.assertEqual(self.service.prepare_from_consented_preview(A,selection,request_key="consented-request-key",
+            consent=consent,selection_guard=guard),result)
+        self.assertEqual(self.calls,[])
+        with self.assertRaisesRegex(ValueError,"intent_request_conflict"):
+            self.service.prepare_from_consented_preview(A,selection,request_key="consented-request-key",
+                consent=replace(consent,preview_id="c"*32),selection_guard=guard)
+        with self.assertRaises(ValueError):
+            self.service.prepare_from_consented_preview(B,selection,request_key="consented-request-key",
+                consent=consent,selection_guard=guard)
+
+    def test_voucher_reveal_is_durable_exclusive_and_idempotent(self):
+        import sqlite3
+        from concurrent.futures import ThreadPoolExecutor
+        consent=self.review()
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"UNKNOWN")
+        with self.assertRaisesRegex(ValueError,"not_delivered"):
+            self.service.retrieve_code(A,self.oid)
+        self.assertEqual(self.service.reconcile(A,self.oid),"SUCCESS")
+        def read(_):
+            return ManualPurchase(self.perms,self.secrets,transport_factory=self.transport).retrieve_code(A,self.oid)
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            self.assertEqual(list(workers.map(read,range(4))),[CODE]*4)
+        with self.db.tx(write=False) as c:
+            row=c.execute("SELECT * FROM yupay_artifact_dispositions").fetchone()
+            self.assertEqual((row["order_id"],row["user_id"],row["kind"]),(self.oid,self.scope(A).user_id,"manual_reveal"))
+            self.assertNotIn(CODE,str(tuple(row)))
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_artifact_dispositions").fetchone()[0],1)
+        for sql in (
+            "UPDATE yupay_artifact_dispositions SET kind='delivery_claim'",
+            "DELETE FROM yupay_artifact_dispositions",
+            "INSERT OR REPLACE INTO yupay_artifact_dispositions(order_id,user_id,fingerprint,artifact_digest,kind,target_digest) "
+            "SELECT order_id,user_id,fingerprint,artifact_digest,'delivery_claim',target_digest FROM yupay_artifact_dispositions"):
+            with self.assertRaises(sqlite3.IntegrityError),self.db.tx() as c:
+                c.execute(sql)
+        with self.assertRaises(ValueError):
+            self.service.retrieve_code(B,self.oid)
+
+    def test_other_disposition_and_invalid_artifact_never_reveal(self):
+        from unittest.mock import patch
+        consent=self.review()
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"UNKNOWN")
+        self.assertEqual(self.service.reconcile(A,self.oid),"SUCCESS")
+        with self.db.tx(write=False) as c:
+            row=c.execute("SELECT artifact_ref,artifact_digest,fingerprint,user_id FROM yupay_live_manual_orders "
+                          "WHERE order_id=?",(self.oid,)).fetchone()
+        original=self.secrets.get
+        with patch.object(self.secrets,"get",side_effect=lambda ref,uid:
+                          "SYNTHETIC-INVALID" if ref==row["artifact_ref"] else original(ref,uid)):
+            with self.assertRaisesRegex(ValueError,"artifact_mismatch"):
+                self.service.retrieve_code(A,self.oid)
+        with self.db.tx(durable=True) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_artifact_dispositions").fetchone()[0],0)
+            # Synthetic future disposition claim only: no provider/chat call.
+            c.execute("INSERT INTO yupay_artifact_dispositions(order_id,user_id,fingerprint,artifact_digest,kind,target_digest) "
+                      "VALUES(?,?,?,?,?,?)",(self.oid,row["user_id"],row["fingerprint"],row["artifact_digest"],"delivery_claim","a"*64))
+        with self.assertRaisesRegex(ValueError,"artifact_already_assigned"):
+            self.service.retrieve_code(A,self.oid)
+
+    def test_refund_and_unverified_capture_cannot_claim_artifact(self):
+        import sqlite3
+        from database.procurement_settlement import PurchaseLedger, VerifiedProof, Outcome
+        consent=self.review()
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"UNKNOWN")
+        with self.assertRaises(sqlite3.IntegrityError),self.db.tx(durable=True) as c:
+            c.execute("INSERT INTO yupay_artifact_dispositions(order_id,user_id,fingerprint,artifact_digest,kind,target_digest) "
+                      "VALUES(?,?,?,?,?,?)",(self.oid,self.scope(A).user_id,consent,"a"*64,"delivery_claim","b"*64))
+        self.assertEqual(self.service.reconcile(A,self.oid),"SUCCESS")
+        i,_=self.service._load(A,self.oid)
+        p=i.purchase()
+        ledger=PurchaseLedger(self.db,lambda c,ref:VerifiedProof(p,ref,Outcome.REFUNDED,8000))
+        self.assertEqual(ledger.reconcile(p,"synthetic-refund").status,"REFUNDED")
+        with self.assertRaisesRegex(ValueError,"not_delivered"):
+            self.service.retrieve_code(A,self.oid)
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_artifact_dispositions").fetchone()[0],0)

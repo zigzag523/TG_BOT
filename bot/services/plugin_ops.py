@@ -134,8 +134,25 @@ class PluginOpsMixin:
         if (current.user_id, current.team_role, current.scope.connection_id) != (ctx.user_id, ctx.team_role, ctx.scope.connection_id):
             raise PluginError("connection_changed", "Контекст магазина изменился; откройте каталог повторно.")
         return result
+    async def miniapp_plugin_yupay_estimate(self, telegram_id: int, body: dict) -> dict:
+        """Cached product estimate. No refresh, payment, credentials or writes."""
+        from modules.catalogue_estimate import estimate_catalogue_product
+        from core.permissions import AccessDenied
+
+        def authorize_estimate():
+            ctx = self._plugin_ctx(telegram_id)
+            profit = self.perms.authorize(telegram_id, Feature.PROFIT, audit=False)
+            if (ctx.user_id, ctx.team_role, ctx.scope.connection_id) != (
+                    profit.user_id, profit.team_role, profit.scope.connection_id):
+                raise AccessDenied("comparison_access", "Проверьте доступ к прибыли и магазину.")
+            return ctx
+
+        return await asyncio.to_thread(estimate_catalogue_product, authorize_estimate(), body,
+                                       reauthorize=authorize_estimate)
+
     async def miniapp_plugin_foxreload_connect(self, telegram_id: int, api_key: str) -> dict:
-        return await self.plugin_manager.connect_foxreload(self._plugin_ctx(telegram_id), api_key)
+        return await self.plugin_manager.connect_foxreload(self._plugin_ctx(telegram_id), api_key,
+            reauthorize=lambda: self.perms.authorize(telegram_id, Feature.PLUGINS, audit=False))
     async def miniapp_plugin_foxreload_me(self, telegram_id: int) -> dict:
         return await self.plugin_manager.foxreload_me(self._plugin_ctx(telegram_id))
     async def miniapp_plugin_foxreload_catalog(self, telegram_id: int, *, game: str | None = None,
@@ -147,7 +164,8 @@ class PluginOpsMixin:
         return await self.plugin_manager.foxreload_category_products(
             self._plugin_ctx(telegram_id), category_id, force_refresh=force_refresh)
     async def miniapp_plugin_resellcodes_connect(self, telegram_id: int, api_key: str) -> dict:
-        return await self.plugin_manager.connect_resellcodes(self._plugin_ctx(telegram_id), api_key)
+        return await self.plugin_manager.connect_resellcodes(self._plugin_ctx(telegram_id), api_key,
+            reauthorize=lambda: self.perms.authorize(telegram_id, Feature.PLUGINS, audit=False))
     async def miniapp_plugin_resellcodes_me(self, telegram_id: int) -> dict:
         return await self.plugin_manager.resellcodes_me(self._plugin_ctx(telegram_id))
     async def miniapp_plugin_resellcodes_catalog(self, telegram_id: int, *, game: str | None = None,
@@ -194,7 +212,8 @@ class PluginOpsMixin:
             raise ValueError("Магазин изменился. Обновите сравнение.")
         return await manage_catalog(ctx, self.plugin_manager.secrets, body.get("provider"),
                                     body.get("game"), body.get("action"), body.get("token", ""),
-                                    body.get("api_secret", ""), body.get("country_code"))
+                                    body.get("api_secret", ""), body.get("country_code"),
+                                    reauthorize=lambda: self.perms.authorize(telegram_id, Feature.PLUGINS, audit=False))
 
     async def miniapp_refresh_prices(self, telegram_id: int, body: dict) -> dict:
         return await refresh_prices(self, telegram_id, body)
@@ -511,4 +530,7 @@ class PluginOpsMixin:
         ctx = self._plugin_ctx(telegram_id)
         if plugin_key not in {"kosell_rentals", "yupay_reseller", "foxreload_rest", "resellcodes_rest"}:
             raise ValueError("Неизвестный плагин.")
+        if plugin_key in {"resellcodes_rest", "foxreload_rest"}:
+            return {"disconnected": self.plugin_manager.disconnect(ctx, plugin_key,
+                reauthorize=lambda: self.perms.authorize(telegram_id, Feature.PLUGINS, audit=False))}
         return {"disconnected": self.plugin_manager.disconnect(ctx, plugin_key)}

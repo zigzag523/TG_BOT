@@ -1997,6 +1997,14 @@ def create_app(config: Config, service) -> web.Application:
         return web.json_response(await service.miniapp_plugin_yupay_catalog(
             current.telegram_id, force_refresh=force_refresh, **({"game": game} if game else {})))
 
+    async def plugin_yupay_estimate(request: web.Request) -> web.Response:
+        current = identity(request)
+        check_write_origin(request)
+        if request.query:
+            raise ValueError("unexpected_query")
+        body = await json_body(request, max_bytes=2048, unique_fields=True)
+        return web.json_response(await service.miniapp_plugin_yupay_estimate(current.telegram_id, body))
+
     async def plugin_foxreload_connect(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
@@ -2941,6 +2949,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/plugins/yupay/disconnect", plugin_yupay_disconnect)
     app.router.add_get("/api/plugins/yupay/me", plugin_yupay_me)
     app.router.add_get("/api/plugins/yupay/catalog", plugin_yupay_catalog)
+    app.router.add_post("/api/plugins/yupay/catalog/estimate", plugin_yupay_estimate)
     app.router.add_post("/api/plugins/foxreload/connect", plugin_foxreload_connect)
     app.router.add_post("/api/plugins/foxreload/disconnect", plugin_foxreload_disconnect)
     app.router.add_get("/api/plugins/foxreload/me", plugin_foxreload_me)
@@ -2962,6 +2971,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/plugins/comparison/refresh", plugin_refresh_prices)
     app.router.add_post("/api/plugins/comparison/catalog", plugin_comparison_catalog)
     app.router.add_get("/api/plugins/comparison", plugin_provider_comparison)
+    from .connected_catalogue import register_connected_catalogue
+    register_connected_catalogue(app, service, identity)
     app.router.add_post("/api/plugins/kosell/disconnect", plugin_kosell_disconnect)
     app.router.add_get("/api/plugins/operations", plugin_operations)
     app.router.add_post("/api/plugins/operations/{operation_key}/retry", plugin_operation_retry)
@@ -3027,6 +3038,8 @@ def create_app(config: Config, service) -> web.Application:
         register_procurement_balance(app, service, identity)
         from .procurement_operator import register_operator_funding
         register_operator_funding(app, config, service, identity, check_write_origin, json_body)
+        from .procurement_preview import register_checkout_preview
+        register_checkout_preview(app, config, service, identity, check_write_origin, json_body)
         if credit_enabled:
             from .procurement_credit import register_manual_credit
             register_manual_credit(app, config, service, identity, check_write_origin, json_body)

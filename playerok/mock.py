@@ -423,6 +423,11 @@ class MockPlayerokClient(PlayerokReadPort):
         return [{"id": "mock-account", "label": "ID аккаунта", "type": "ITEM_DATA",
                  "input_type": "INPUT", "copyable": True, "hidden": False, "required": True}]
 
+    async def get_procurement_listing_observation(self, item_id: str, *, expected_account: str):
+        # Demo data can never create authenticated production listing evidence.
+        self._check()
+        raise ValueError("listing_connection_unverified")
+
     async def get_item_structure(self, item_id: str) -> dict[str, Any]:
         self._check()
         return {"category_id": "mock-category", "obtaining_id": "mock-obtaining", "attributes": {"options": []}}

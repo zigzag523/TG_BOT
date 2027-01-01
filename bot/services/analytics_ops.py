@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -19,6 +21,12 @@ from modules.statistics import build_report
 from modules.item_sync import enrich_missing_metric_pairs
 
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
+
+
+_ACCOUNT_READ_TIMEOUT = 8.0
+_ACCOUNT_WORKERS = 2
+_ACCOUNT_READ_POOL = ThreadPoolExecutor(max_workers=_ACCOUNT_WORKERS, thread_name_prefix="account-analytics")
+_ACCOUNT_READ_SLOTS = threading.BoundedSemaphore(_ACCOUNT_WORKERS)
 
 
 class AnalyticsOpsMixin:
@@ -646,29 +654,80 @@ class AnalyticsOpsMixin:
         if isinstance(period_days, bool) or int(period_days) not in {7, 30, 90}:
             raise ValueError("unsupported_period")
         days = int(period_days)
-        base = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)
+        # SQLite's busy timeout may outlive the HTTP request. No unbounded
+        # executor queue, and a cancelled waiter cannot recycle a running slot.
+        slots = _ACCOUNT_READ_SLOTS
+        if not slots.acquire(blocking=False):
+            raise TimeoutError
+        stopped = threading.Event()
+        try:
+            future = _ACCOUNT_READ_POOL.submit(self._read_accounts, telegram_id, days, stopped)
+        except BaseException:
+            slots.release()
+            raise
+        future.add_done_callback(lambda _: slots.release())
+        try:
+            async with asyncio.timeout(_ACCOUNT_READ_TIMEOUT):
+                return await asyncio.wrap_future(future)
+        finally:
+            stopped.set()
+
+    def _accounts_binding(self, telegram_id: int, checkpoint):
+        checkpoint()
+        base = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
+        if base.telegram_id != telegram_id or base.scope.user_id != base.user_id:
+            raise AccessDenied("accounts_scope_changed", "Откройте отчёт заново.")
+        membership = None
+        if base.team_role is not None:
+            membership = next((row for row in base.scope.team_members_list()
+                               if row["member_telegram_id"] == telegram_id and row["consent_status"] == "accepted"
+                               and row["role"] == base.team_role), None)
+            if not membership:
+                raise AccessDenied("accounts_scope_changed", "Права доступа изменились.")
+        connections = base.scope.list_connections()
+        settings = {}
+        for store in connections:
+            checkpoint()
+            settings[store.id] = base.for_connection(store.id).scope.get_settings()
+        checkpoint()
+        # Connection snapshots include status, verified account and credential reference.
+        # Preserve the existing multi-store scope, including hidden rows with null totals.
+        revision = (base.user_id, base.telegram_id, base.team_role, base.is_owner, base.plan,
+                    base.enabled_features, base.scope.connection_id, membership,
+                    base.scope.current_subscription(), connections,
+                    tuple(row.get("stats_visible", True) is not False for row in settings.values()))
+        return base, connections, settings, revision
+
+    def _read_accounts(self, telegram_id: int, days: int, stopped: threading.Event) -> dict:
+        def checkpoint():
+            if stopped.is_set():
+                raise TimeoutError
+
+        base, connections, by_store, original = self._accounts_binding(telegram_id, checkpoint)
         now = self.repo.clock().astimezone(timezone.utc)
         start = iso(now - timedelta(days=days))
         end = iso(now + timedelta(seconds=1))
-        connections = await asyncio.to_thread(base.scope.list_connections)
         rows: list[dict] = []
         for index, connection in enumerate(connections, 1):
+            checkpoint()
             scoped = base.for_connection(connection.id)
-            settings = await asyncio.to_thread(scoped.scope.get_settings)
+            settings = by_store[connection.id]
             if settings.get("stats_visible", True) is False:
                 rows.append({"connection_id": connection.id, "label": f"Аккаунт {index}", "visible": False,
                              "sales_count": None, "revenue": None, "refund_count": None, "refund_amount": None,
                              "profit": None})
                 continue
-            sales_count, revenue, missing = await asyncio.to_thread(
-                scoped.scope.period_summary, "success_at", start, end)
-            refund_count, refund_amount, _ = await asyncio.to_thread(
-                scoped.scope.period_summary, "refund_at", start, end)
+            sales_count, revenue, missing = scoped.scope.period_summary("success_at", start, end)
+            checkpoint()
+            refund_count, refund_amount, _ = scoped.scope.period_summary("refund_at", start, end)
             profit = None
             if Feature.PROFIT in base.enabled_features:
-                summary = await asyncio.to_thread(scoped.scope.period_profit_summary, start, end)
-                profit_rows = await asyncio.to_thread(scoped.scope.period_profit_rows, start, end)
+                checkpoint()
+                summary = scoped.scope.period_profit_summary(start, end)
+                checkpoint()
+                profit_rows = scoped.scope.period_profit_rows(start, end)
                 from modules.profit import net_summary
+                checkpoint()
                 net = net_summary(profit_rows, settings)
                 # The portfolio shows total profit, not a partial costed subset.
                 if net["net_count"] and net["net_count"] == summary["sales_count"]:
@@ -686,11 +745,15 @@ class AnalyticsOpsMixin:
             "profit": (round(sum(row["profit"] or 0 for row in visible), 2)
                        if visible and all(row["profit"] is not None for row in visible) else None),
         }
+        _, _, _, latest = self._accounts_binding(telegram_id, checkpoint)
+        if latest != original:
+            raise AccessDenied("accounts_scope_changed", "Права или аккаунты изменились. Откройте отчёт заново.")
         return {"period_days": days, "start_at": start, "end_at": end, "accounts": rows,
                 "aggregate": aggregate,
                 "note": ("Данные только из локальной истории сделок подключений. Отсутствующие и не синхронизированные сделки "
                          "не учитываются. Итоговая прибыль доступна только при расчёте по всем продажам видимых аккаунтов; "
                          "себестоимость при просмотре не проставляется.")}
+
     async def miniapp_seller_account(self, telegram_id: int) -> dict:
         """Свежий профиль собственного аккаунта и доступный баланс."""
         self._ctx(telegram_id)

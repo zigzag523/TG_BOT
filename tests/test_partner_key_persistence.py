@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from cryptography.fernet import Fernet
+from core.permissions import Feature
 from core.secret_store import EncryptedFileSecretStore
 from database.engine import Database
 from database.repository import Repository
@@ -21,7 +22,8 @@ class TestPartnerKeyPersistence(Base):
                     "reloadly": ("fixture-client-id", "fixture-client-secret")}
         refs = {}
         for provider, (token, secret) in fixtures.items():
-            asyncio.run(manage_catalog(ctx, store, provider, "Roblox", "connect", token, secret))
+            asyncio.run(manage_catalog(ctx, store, provider, "Roblox", "connect", token, secret,
+                reauthorize=lambda: self.perms.authorize(OWNER, Feature.PLUGINS, audit=False)))
             row = ctx.scope.get_plugin_connection(scoped_key(ctx.scope, provider))
             refs[provider] = (row["secret_ref"], store.get(row["secret_ref"], ctx.user_id))
             with patch.dict("modules.partner_catalogs._READERS", {provider: AsyncMock(side_effect=ValueError("fixture unavailable"))}):

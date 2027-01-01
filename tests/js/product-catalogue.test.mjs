@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 globalThis.window = {Telegram:{WebApp:{initData:"signed"}},localStorage:{getItem(){return null;}}};
 globalThis.document = {getElementById(){return null;}};
-const {catalogueRows} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=277");
+const {catalogueRows} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=302");
 const now=Date.parse("2027-01-01T00:10:00Z");
 const brand=(name, extra={}, skus=[])=>({name,section:"topups",region:null,loaded_at:"2027-01-01T00:09:30Z",products:[{skus}],...extra});
 const sku=(id,stock,in_stock=true)=>({sku_id:id,name:"Exact SKU",price_usd:"1.25",stock,in_stock});
@@ -25,7 +25,7 @@ test("an errored snapshot cannot assert availability; non-V2 data not promoted",
 });
 
 test("mounted product view uses authenticated GET and only shows confirmed availability by default", async()=>{
-  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=277");
+  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=302");
   class Node extends EventTarget {
     constructor(){super();this.isConnected=true;this.value="";this.innerHTML="";this.textContent="";}
     querySelector(){return null;}
@@ -48,12 +48,14 @@ test("mounted product view uses authenticated GET and only shows confirmed avail
   assert.deepEqual(calls,[["/api/plugins/yupay/catalog?game=catalogue","GET","tma signed"]]);
   assert.match(nodes.result.innerHTML,/Available product/);
   assert.match(nodes.result.innerHTML,/data-catalogue-draft="good"/);
+  assert.match(nodes.result.innerHTML,/data-catalogue-estimate="good"/);
   assert.match(nodes.result.innerHTML,/data-catalogue-preview="01a042ce-7bf4-7880-83bc-d9688237c93c"/);
   assert.doesNotMatch(nodes.result.innerHTML,/data-catalogue-preview="good"/);
   assert.doesNotMatch(nodes.result.innerHTML,/Out of stock product/);
   nodes.status.value="out"; nodes.status.dispatchEvent(new Event("change"));
   assert.match(nodes.result.innerHTML,/Out of stock product/);
   assert.doesNotMatch(nodes.result.innerHTML,/data-catalogue-draft="bad"/);
+  assert.doesNotMatch(nodes.result.innerHTML,/data-catalogue-estimate="bad"/);
   // Replacing the view prevents late asynchronous redraw.
   host.isConnected=false;
   // Clear the expiry timer via an explicit refresh; late response is then ignored.
@@ -62,7 +64,7 @@ test("mounted product view uses authenticated GET and only shows confirmed avail
 });
 
 test("late response does not replace current catalogue state and incomplete/stale prices are explicit", async()=>{
-  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=277");
+  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=302");
   class Node extends EventTarget {
     constructor(){super();this.isConnected=true;this.value="";this.innerHTML="";this.textContent="";}
     querySelector(){return null;}

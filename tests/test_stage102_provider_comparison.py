@@ -16,6 +16,8 @@ from modules.provider_comparison import (
     _infer_yupay_delivery,
     _stock,
 )
+from tests.resellcodes_fixture import save_rsc
+from tests.foxreload_fixture import save_fox
 from tests.base import Base, OWNER
 
 
@@ -27,7 +29,7 @@ class ProviderComparisonStage102Tests(Base):
         self.ctx = self.perms.authorize(OWNER, Feature.PLUGINS)
 
     def _save_re_sell(self, region: str = "GLOBAL"):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {
                 "topups:PUBG Mobile": {"categories": [{
                     "category_id": "pubg_mobile_auto", "game": "PUBG Mobile",
@@ -44,7 +46,7 @@ class ProviderComparisonStage102Tests(Base):
         })
 
     def _save_fox(self, region: str = "GLOBAL"):
-        self.ctx.scope.save_provider_catalog_cache("foxreload_rest", {
+        save_fox(self.ctx.scope, {
             "categories_by_game": {
                 "PUBG Mobile": {"categories": [{
                     "id": "fox-pubg-auto", "game": "PUBG Mobile",
@@ -82,12 +84,13 @@ class ProviderComparisonStage102Tests(Base):
         cache = self.ctx.scope.get_provider_catalog_cache("foxreload_rest")["payload"]
         product = cache["products_by_category"]["fox-pubg-auto"]["data"]["products"][0]
         product["platform"] = "Mobile"
-        self.ctx.scope.save_provider_catalog_cache("foxreload_rest", cache)
+        save_fox(self.ctx.scope, cache)
         item_id = "12345678-1234-1234-1234-123456789012"
         item = dict(id=item_id, name="PUBG Mobile 60 UC", price=150, status="APPROVED")
         self.ctx.scope.update_settings({"commission_by_item": {item_id: 20}, "withdraw_fee_percent": 5})
         for provider in ("resellcodes_rest", "foxreload_rest"):
-            self.ctx.scope.save_plugin_connection(provider, "a" * 32)
+            if not self.ctx.scope.get_plugin_connection(provider):
+                self.ctx.scope.save_plugin_connection(provider, "a" * 32)
         client = SimpleNamespace(get_item=AsyncMock(return_value=item), verified_account_id=lambda: "store-A")
         manager = SimpleNamespace(foxreload_category_products=AsyncMock(return_value={}))
         service = PluginOpsMixin()
@@ -117,7 +120,7 @@ class ProviderComparisonStage102Tests(Base):
         self.assertEqual(manager.foxreload_category_products.await_args.args[0].scope.connection_id, connection)
         cache = self.ctx.scope.get_provider_catalog_cache("foxreload_rest")["payload"]
         cache["products_by_category"]["fox-pubg-auto"]["data"]["products"][0]["price"] = "80"
-        self.ctx.scope.save_provider_catalog_cache("foxreload_rest", cache)
+        save_fox(self.ctx.scope, cache)
         updated = service.miniapp_plugin_provider_comparison(OWNER, game)
         self.assertIn(fox["link_ref"], [o["link_ref"] for o in updated["groups"][0]["offers"]])
         self._save_fox("Europe")
@@ -156,7 +159,7 @@ class ProviderComparisonStage102Tests(Base):
         self._save_fox()
         cache = self.ctx.scope.get_provider_catalog_cache("foxreload_rest")["payload"]
         cache["products_by_category"]["fox-pubg-auto"]["data"]["products"][0]["name"] = "60 UC x2"
-        self.ctx.scope.save_provider_catalog_cache("foxreload_rest", cache)
+        save_fox(self.ctx.scope, cache)
         result = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")
         self.assertFalse(result["groups"])
         self.assertEqual(result["stats"]["FoxReload"]["unparsed_denomination"], 1)
@@ -220,14 +223,14 @@ class ProviderComparisonStage102Tests(Base):
         cache = self.ctx.scope.get_provider_catalog_cache("resellcodes_rest")
         offer = cache["payload"]["offers_by_category"]["topups:pubg_mobile_auto"]["data"]["offers"][0]
         offer.pop("stock")
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", cache["payload"])
+        save_rsc(self.ctx.scope, cache["payload"])
         result = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")
         self.assertEqual(len(result["groups"]), 1)
         self.assertFalse(result["groups"][0]["confirmed"])
         self.assertTrue(any("остаток" in reason for reason in result["groups"][0]["reasons"]))
 
     def test_comparison_supports_legacy_flat_catalog_snapshots(self):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "currency": "USD",
             "categories": [{"category_id": "old-resell-pubg", "game": "PUBG Mobile",
                             "name": "PUBG Mobile GLOBAL Auto", "region": "GLOBAL",
@@ -236,7 +239,7 @@ class ProviderComparisonStage102Tests(Base):
                         "name": "60 UC", "price_usd": "0.91", "stock": 5,
                         "region": "GLOBAL", "variant": "Auto", "fulfillment_type": "direct_topup"}],
         })
-        self.ctx.scope.save_provider_catalog_cache("foxreload_rest", {
+        save_fox(self.ctx.scope, {
             "currency": "RUB",
             "matched_categories": [{"id": "old-fox-pubg", "game": "PUBG Mobile",
                                      "name": "PUBG Mobile GLOBAL Auto"}],
@@ -289,7 +292,7 @@ class ProviderComparisonStage102Tests(Base):
 
 
     def test_resellcodes_catalog_with_short_pubg_brand_keeps_uc_offers(self):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"topups:PUBG": {"categories": [{
                 "category_id": "pubg-uc-global", "game": "PUBG",
                 "name": "PUBG Global UC Auto", "region": "GLOBAL",
@@ -393,7 +396,7 @@ class ProviderComparisonStage102Tests(Base):
 
 
     def test_uc_wow_coins_and_elite_pass_are_never_cross_matched(self):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"topups:PUBG Mobile": {"categories": [
                 {"category_id": "uc-100", "game": "PUBG Mobile", "name": "PUBG Mobile Global UC",
                  "region": "GLOBAL", "fulfillment_type": "direct_topup"}
@@ -485,7 +488,7 @@ class ProviderComparisonStage102Tests(Base):
         # Mirrors the user's live result: ReSellCodes Global/Auto direct top-up;
         # YuPay fixed-price SKU whose required_fields describe player-ID top-up,
         # but YuPay does not expose a region or Auto/Fast mode for this SKU.
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"topups:PUBG Mobile": {"categories": [{
                 "category_id": "pubg_mobile_auto", "game": "PUBG Mobile",
                 "name": "PUBG Mobile (Auto)", "note": None,
@@ -578,7 +581,7 @@ class ProviderComparisonStage102Tests(Base):
 
 
     def test_resell_slug_can_identify_auto_but_does_not_invent_other_metadata(self):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"topups:PUBG Mobile": {"categories": [{
                 "category_id": "pubg_mobile_auto", "game": "PUBG Mobile",
                 "name": "PUBG Mobile", "region": None, "variant": None,
@@ -604,7 +607,7 @@ class ProviderComparisonStage102Tests(Base):
         self.assertFalse(group["identity_confirmed"])
 
     def test_yupay_category_slug_maps_delivery_but_never_infers_region(self):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"topups:PUBG Mobile": {"categories": [{
                 "category_id": "pubg_mobile_auto", "game": "PUBG Mobile",
                 "name": "PUBG Mobile (Auto)", "region": None, "variant": None,
@@ -639,7 +642,7 @@ class ProviderComparisonStage102Tests(Base):
             "name": "Roblox", "category_slug": "gift-cards", "products": [{"name": "Roblox Gift Card",
                 "skus": [{"name": "10 USD", "sku_code": "rbx-10", "kind": "fixed", "price_usd": "10.0"}]}]
         }]})
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"gift_cards:Roblox": {"categories": [{
                 "category_id": "roblox-usd", "game": "Roblox", "name": "Roblox USD",
                 "region": "GLOBAL", "fulfillment_type": "gift_card_code",
@@ -682,7 +685,7 @@ class ProviderComparisonStage102Tests(Base):
         products = cache["products_by_category"]["fox-pubg-auto"]["data"]["products"]
         products.append({**products[0], "id": "cheap-unknown", "name": "60 UC",
                          "price": "30", "platform": None})
-        self.ctx.scope.save_provider_catalog_cache("foxreload_rest", cache)
+        save_fox(self.ctx.scope, cache)
         result = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")
         group, = result["groups"]
         self.assertTrue(group["confirmed"])
@@ -691,7 +694,7 @@ class ProviderComparisonStage102Tests(Base):
                          ("fox-60-uc", "75.00", "mobile"))
         self.assertEqual(result["unmatched"]["FoxReload"][0]["source_id"], "cheap-unknown")
         products[:] = [products[-1]]
-        self.ctx.scope.save_provider_catalog_cache("foxreload_rest", cache)
+        save_fox(self.ctx.scope, cache)
         group, = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")["groups"]
         self.assertFalse(group["confirmed"])
         self.assertFalse(group["identity_confirmed"])

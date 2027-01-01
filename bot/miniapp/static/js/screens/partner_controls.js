@@ -13,6 +13,59 @@ const documentation = {
   reloadly: "https://docs.reloadly.com/gift-cards",
 };
 
+// Only these documented, fixed catalog-read outcomes are rendered. Never
+// interpolate an arbitrary stored code or error body (it may carry private data).
+const refreshGuidance = new Map([
+  ["provider_auth", "Доступ отклонён. Проверьте действительность ключа и права чтения каталога в кабинете поставщика."],
+  ["auth_failed", "Доступ отклонён. Проверьте статус ключа и разрешения аккаунта у поставщика."],
+  ["access_denied", "Доступ отклонён. Проверьте разрешения чтения каталога у поставщика."],
+  ["provider_forbidden", "Доступ отклонён. Проверьте права чтения и ограничения аккаунта поставщика."],
+  ["topix_forbidden", "Topix отклонил доступ. Проверьте Allowed origins, разрешённый IP сервера и статус аккаунта Topix."],
+  ["provider_rate_limited", "Лимит запросов. Подождите перед следующим обновлением."],
+  ["rate_limited", "Лимит запросов. Подождите перед следующим обновлением."],
+  ["provider_not_found", "Игра или каталог не найдены. Проверьте доступные категории у поставщика."],
+  ["game_mismatch", "Категория не соответствует выбранной игре. Выберите другую категорию."],
+  ["provider_rejected", "Запрос отклонён. Проверьте выбранную игру и категорию."],
+  ["request_rejected", "Запрос отклонён. Проверьте выбранную игру и категорию, затем повторите."],
+  ["provider_unavailable", "Сервис поставщика временно не отвечает. Повторите обновление позже."],
+  ["upstream_error", "Сервис поставщика вернул ошибку. Повторите обновление позже."],
+  ["upstream_unavailable", "Сервис поставщика временно недоступен. Повторите обновление позже."],
+  ["provider_timeout", "Ответ не получен вовремя. Повторите обновление позже."],
+  ["provider_network", "Не удалось установить соединение. Повторите обновление позже."],
+  ["network_error", "Не удалось получить ответ. Повторите обновление позже."],
+  ["provider_schema", "Формат каталога не распознан. Если ошибка повторится, сообщите в поддержку TG_BOT."],
+  ["invalid_response", "Формат ответа не распознан. Если ошибка повторится, сообщите в поддержку TG_BOT."],
+  ["invalid_catalog", "Каталог не распознан. Если ошибка повторится, сообщите в поддержку TG_BOT."],
+  ["invalid_catalogue", "Каталог не распознан. Если ошибка повторится, сообщите в поддержку TG_BOT."],
+  ["invalid_categories", "Список категорий не распознан. Если ошибка повторится, сообщите в поддержку TG_BOT."],
+  ["invalid_games", "Список игр не распознан. Если ошибка повторится, сообщите в поддержку TG_BOT."],
+  ["invalid_products", "Список товаров не распознан. Если ошибка повторится, сообщите в поддержку TG_BOT."],
+  ["invalid_pagination", "Некорректная пагинация каталога. Повторите позже; при повторении обратитесь в поддержку TG_BOT."],
+  ["pagination_limit", "Каталог превышает предел загрузки. Выберите более узкую категорию, если доступно."],
+  ["response_too_large", "Ответ превышает допустимый размер. Выберите более узкую категорию, если доступно."],
+  ["response_limit", "Ответ превышает допустимый размер. Выберите более узкую категорию, если доступно."],
+  ["catalog_too_large", "Каталог превышает предел загрузки. Выберите более узкую категорию, если доступно."],
+  ["currency_conflict", "Валюта цены не подтверждена. Сверьте каталог; такую цену нельзя считать точной."],
+  ["unexpected_redirect", "Неожиданный ответ поставщика. Повторите позже; при повторении обратитесь в поддержку TG_BOT."],
+  ["provider_secret_unavailable", "Сохранённый ключ не удалось прочитать. Не удаляйте подключение; обратитесь в поддержку TG_BOT."],
+  ["secret_unavailable", "Сохранённый ключ не удалось прочитать. Не удаляйте подключение; обратитесь в поддержку TG_BOT."],
+  ["connection_changed", "Подключение изменилось. Откройте раздел заново."],
+  ["not_connected", "Сохранённое подключение не найдено. Проверьте подключение в разделе поставщика."],
+  ["account_inactive", "Поставщик не подтвердил активный аккаунт. Проверьте его статус в кабинете."],
+  ["refresh_cancelled", "Проверка прервана. Повторите обновление каталога."],
+  ["refresh_pending", "Проверка ещё не завершена. Дождитесь результата или повторите обновление позже."],
+]);
+
+export function providerRefreshGuidance(code) {
+  return refreshGuidance.get(code) || "Причина не подтверждена. Повторите обновление позже; если ошибка останется, обратитесь в поддержку TG_BOT.";
+}
+
+function currentSnapshot(stats, game, now) {
+  const stamp = Date.parse(stats?.last_success_at);
+  return stats?.connected === true && stats.loaded === true && stats.sync_status === "ok"
+    && stats.snapshot_game === game && Number.isFinite(stamp) && stamp <= now && now - stamp <= 1800000;
+}
+
 export function partnerSetupStatus(stats, game, now = Date.now()) {
   if (!stats?.connected) return "Не подключён";
   if (stats.last_error_code === "refresh_pending") {
@@ -68,12 +121,13 @@ export function partnerControls(data) {
           ? `<label class="field-label">Origin (разрешённый домен Topix)<input class="field" data-secret type="url" autocomplete="off" maxlength="512" placeholder="https://example.org" value="${esc(suggestedOrigin)}"><small class="muted">Добавьте этот же домен в Topix → Config → Allowed origins. Не используйте /app, webhook или адрес api.topix.one.</small></label>`
           : `<input class="field" data-secret type="password" autocomplete="off" maxlength="512" placeholder="${esc(second[key])}">` : ""}${country}<button class="btn" data-action="connect">Сохранить и проверить каталог</button>`;
     return `<details class="supplier-partner-card" data-partner="${esc(key)}"><summary><span><strong>${esc(name)}</strong>
-      <small>${esc(partnerSetupStatus(stats, game))}</small></span><span class="tag ${connected && stats?.sync_status === "ok" && stats?.snapshot_game === game && stats?.loaded ? "good" : ""}">${connected ? "Ключ сохранён" : "Подключить"}</span></summary><div class="supplier-partner-body">
+      <small>${esc(partnerSetupStatus(stats, game))}</small></span><span class="tag ${currentSnapshot(stats, game, Date.now()) ? "good" : ""}">${connected ? "Ключ сохранён" : "Подключить"}</span></summary><div class="supplier-partner-body">
       ${documentation[key] ? `<a class="muted" href="${esc(documentation[key])}" target="_blank" rel="noopener noreferrer">Где взять API-ключ</a>` : ""}
       <small>Проверка каталога · ${esc(game)}</small>
+      ${connected && stats?.sync_status === "error" ? `<small class="muted">${esc(providerRefreshGuidance(stats.last_error_code))}</small>` : ""}
       ${controls}<span role="status"></span></div></details>`;
   });
-  return `<p class="muted">Ключи действуют в текущем магазине. Проверка читает каталог без покупок.</p>
+  return `<p class="muted">Ключи действуют в текущем магазине. Сохранённый ключ не подтверждает цену, наличие или баланс. Проверка читает каталог без покупок.</p>
     <div class="supplier-partner-list">${rows.join("") || '<div class="empty-state">Нет доступных партнёров.</div>'}</div>
     <details class="comparison-diagnostics"><summary>Условия подключения</summary><p class="muted">Ключ сохраняется для текущего магазина. Снимки цен каждой игры сохраняются отдельно. Интервал для Digiflazz — 15 минут, для остальных — минута. Для Topix нужны зарегистрированный Origin и разрешённый IP сервера. Кроме OGPixelPay, каждый каталог показывает до 10 позиций. Справочные цены можно пересчитать в рубли без участия в рейтинге. Ключи с правом записи ограничивайте в кабинете поставщика.</p></details>`;
 }
@@ -209,10 +263,11 @@ export function bindPartners(box, data, reloadComparison) {
         const panel = [...box.querySelectorAll("[data-partner]")].find(candidate => candidate.dataset.partner === body.provider);
         if (panel) panel.open = true;
       } catch (error) {
-        status.textContent = saved ? "Ключ сохранён. Не удалось проверить каталог." : error.message;
+        status.textContent = saved ? "Ключ сохранён. Не удалось проверить каталог."
+          : action === "refresh" ? "Обновление не удалось. Смотрите состояние сохранённого каталога." : error.message;
         const active = currentRow();
         if (active) active.querySelector("[role=status]").textContent = status.textContent;
-        if (saved && sameShop()) {
+        if ((saved || action === "refresh") && sameShop()) {
           await reloadComparison(true);
           const panel = sameShop() && [...box.querySelectorAll("[data-partner]")].find(candidate => candidate.dataset.partner === body.provider);
           if (panel) panel.open = true;
