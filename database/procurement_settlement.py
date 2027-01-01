@@ -6,6 +6,7 @@ from sqlite3 import Connection
 from typing import Callable
 
 from database.engine import Database
+from database.fulfillment_fence import existing_claims, fulfillment_key, legacy_delivery_exists
 from database.repositories.scope_procurement import MAX_MINOR, seller_balance
 
 
@@ -131,9 +132,17 @@ class PurchaseLedger:
             events = _events(c, p)
             return None if events is None else _result(p, events)
 
-    def reserve(self, p: Purchase, *, guard=None) -> tuple[Result, bool]:
-        """Return current state and whether THIS transaction created the hold."""
+    def reserve(self, p: Purchase, *, guard=None, fulfillment_claim: int | None = None) -> tuple[Result, bool]:
+        """Atomically hold funds and fence the exact paid-sale route.
+
+        Manual and offline intent namespaces stay independent. A future verified
+        paid executor can convert its own provisional listener claim in the same
+        durable transaction. This primitive does not authorize or submit orders.
+        """
         p.validate()
+        paid_route = not p.deal_id.startswith(("manual:", "intent:"))
+        if fulfillment_claim is not None and (not paid_route or type(fulfillment_claim) is not int or fulfillment_claim <= 0):
+            raise ValueError("invalid fulfillment claim")
         with self.db.tx(durable=True) as c:
             events = _events(c, p)
             if events is not None:
@@ -143,6 +152,15 @@ class PurchaseLedger:
                 "WHERE pc.user_id=? AND pc.playerok_account_id=? AND pc.connection_status='active' "
                 "AND u.status='active'", (p.user_id, p.account_id)).fetchone():
                 raise PermissionError("inactive shop")
+            if paid_route:
+                claims = existing_claims(c, p.user_id, p.account_id, p.deal_id)
+                if legacy_delivery_exists(c, p.user_id, p.account_id, p.deal_id):
+                    raise Conflict
+                if fulfillment_claim is None:
+                    if claims:
+                        raise Conflict
+                elif len(claims) != 1 or tuple(claims[0]) != (fulfillment_claim, "fulfillment_hold"):
+                    raise Conflict
             balance = seller_balance(c, p.user_id)
             if balance["status"] == "unknown":
                 raise Conflict
@@ -152,6 +170,16 @@ class PurchaseLedger:
                 raise Conflict
             if guard is not None:
                 guard(c)
+            if paid_route:
+                key = fulfillment_key(p.account_id, p.deal_id)
+                if fulfillment_claim is None:
+                    c.execute("INSERT INTO processed_events(user_id,event_id,event_type,processed_at) "
+                              "VALUES(?,?,'fulfillment_procurement',strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+                              (p.user_id, key))
+                elif c.execute("UPDATE processed_events SET event_type='fulfillment_procurement' "
+                               "WHERE id=? AND user_id=? AND event_id=? AND event_type='fulfillment_hold'",
+                               (fulfillment_claim, p.user_id, key)).rowcount != 1:
+                    raise Conflict
             hold = _post(c, p, "hold")
             c.execute("INSERT INTO procurement_purchases(purchase_id,user_id,account_id,deal_id,fingerprint,"
                       "amount_minor,currency,hold_id) VALUES(?,?,?,?,?,?,?,?)", (*astuple(p), hold))

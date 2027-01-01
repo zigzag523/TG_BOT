@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from ..models import Plan
+from ..fulfillment_fence import procurement_exists_for_connection
 
 from .delivery_proof import BINDING_PROVEN, CLAIMABLE, SOURCE_PROVEN
 from .support import (
@@ -30,6 +31,8 @@ class RepositoryDeliveryMixin:
             # BEGIN IMMEDIATE prevents changes while the read-only permission
             # service checks the same database and we reserve the exact source.
             if guard is not None and not guard():
+                raise DeliveryBindingChanged
+            if procurement_exists_for_connection(c,user_id,connection_id,str(deal_id)):
                 raise DeliveryBindingChanged
             row = c.execute(
                 "SELECT id FROM customer_deliveries WHERE user_id=? AND playerok_deal_id=? "
@@ -272,7 +275,11 @@ class RepositoryDeliveryMixin:
     def begin_delivery(self, deal_id: str, item_id: str, buyer_id: str | None, chat_id: str, code_hash: str, hint: str,
                        plan: Plan, days: int, code_ref: str) -> tuple[int, bool]:
         """Атомарно создаёт лицензию и запись о выдаче. Повторная сделка -> (id, False) без новой лицензии."""
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
+            # This legacy system-owner journal lacks account scope. A matching
+            # immutable exact marketplace purchase must not issue another code.
+            if c.execute("SELECT 1 FROM procurement_purchases WHERE deal_id=?",(deal_id,)).fetchone():
+                raise DeliveryBindingChanged
             r = c.execute("SELECT id FROM license_deliveries WHERE deal_id = ?", (deal_id,)).fetchone()
             if r:
                 return r["id"], False
