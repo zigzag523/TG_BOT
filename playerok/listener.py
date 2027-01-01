@@ -333,11 +333,11 @@ class ListenerManager:
             next_cursor = page.get("end_cursor")
             # Fallback can only establish partial coverage, including when
             # subsequent pages come from deal list or after reconnect.
-            coverage_unknown = coverage_unknown or page.get("history_source") == "chats"
+            page_coverage_unknown = coverage_unknown or page.get("history_source") == "chats"
             if not has_next:
                 await self._sync_mark(ctx, cursor=None, scanned=None,
-                                      state="partial" if coverage_unknown else "done",
-                                      coverage_unknown=coverage_unknown,
+                                      state="partial" if page_coverage_unknown else "done",
+                                      coverage_unknown=page_coverage_unknown,
                                       pages=pages, changed=changed, processed=processed,
                                       at=self.repo.now_iso())
                 break
@@ -345,11 +345,12 @@ class ListenerManager:
                 # Retain prior confirmed cursor/count; safely replay this page.
                 prior_scanned = scanned - page_count if scanned is not None else None
                 await self._sync_mark(ctx, cursor=cursor, scanned=prior_scanned,
-                                      state="partial", coverage_unknown=True,
+                                      state="partial", coverage_unknown=coverage_unknown,
                                       pages=pages, changed=changed, processed=processed)
                 raise ClientTransientError("Playerok не продвинул курсор истории сделок.")
 
             # Save only after successful ingestion of every row in this page.
+            coverage_unknown = page_coverage_unknown
             await self._sync_mark(ctx, cursor=next_cursor, scanned=scanned,
                                   state="partial", coverage_unknown=coverage_unknown,
                                   pages=pages, changed=changed, processed=processed)
