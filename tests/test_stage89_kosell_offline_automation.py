@@ -25,6 +25,7 @@ class TestKOSellOfflineAutomationStage89(Base):
             EncryptedFileSecretStore(Path(self.tmp.name) / "secrets", Fernet.generate_key()),
         )
         self.repo.save_kosell_offline_mapping(self.ctx.user_id, self.connection_id, "offline-listing", 77)
+        self.ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
         self.ctx.scope.record_deal(
             "offline-deal", "PAID", "Offline account", 100, item_id="offline-listing",
             paid_at="2026-12-01T12:00:00Z", buyer_id="buyer-private-1",
@@ -34,8 +35,141 @@ class TestKOSellOfflineAutomationStage89(Base):
             "playerok_deal_id": "offline-deal", "chat_id": "chat-77", "buyer_id": "buyer-private-1",
         }
 
+    class Playerok:
+        def verified_account_id(self):
+            return "kosell-offline-stage89"
+
+        async def get_deal(self, deal_id):
+            return dict(self.event, id=deal_id)
+
+    def _destination_fakes(self):
+        from unittest.mock import AsyncMock, Mock
+
+        client = Mock()
+        client.verified_account_id.return_value = "kosell-offline-stage89"
+        client.get_deal = AsyncMock(return_value=dict(self.deal))
+        client.send_message = AsyncMock()
+        provider = AsyncMock()
+        provider.offline_issue.return_value = {"committed": True, "issue_id": 901}
+        provider.offline_issue_details.return_value = {"login": "fake", "password": "fake"}
+        provider.rent.return_value = {"rental_uid": "r-1"}
+        provider.delivery.return_value = {"ready": True}
+        provider.credentials.return_value = {"login": "fake", "password": "fake"}
+        self.plugins._kosell = lambda ctx, **kwargs: provider
+        return client, provider
+
+    def test_current_identity_required_before_either_provider_write(self):
+        client, provider = self._destination_fakes()
+        for rental in (False, True):
+            if rental:
+                self.repo.save_kosell_mapping(self.ctx.user_id, self.connection_id, "offline-listing", 123, 24, "RUB")
+            for key in ("playerok_deal_id", "item_id", "buyer_id", "chat_id", "status", "direction"):
+                for value in (None, "different"):
+                    with self.subTest(key=key, value=value, rental=rental):
+                        fresh = dict(self.deal)
+                        if value is None:
+                            del fresh[key]
+                        else:
+                            fresh[key] = value
+                        client.get_deal.return_value = fresh
+                        result = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, client, self.deal))
+                        self.assertEqual(result["status"], "needs_review")
+            for extra in ({"id": "conflict"}, {"account_id": "wrong"}, {"quantity": {}}):
+                client.get_deal.return_value = dict(self.deal, **extra)
+                result = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, client, self.deal))
+                self.assertEqual(result["status"], "needs_review")
+            client.get_deal.return_value = dict(self.deal)
+            client.verified_account_id.return_value = "other-store"
+            result = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, client, self.deal))
+            self.assertEqual(result["status"], "needs_review")
+            client.verified_account_id.return_value = "kosell-offline-stage89"
+        provider.offline_issue.assert_not_awaited()
+        provider.rent.assert_not_awaited()
+        client.send_message.assert_not_awaited()
+
+    def _assert_manual(self, client, provider, rental=False):
+        result = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, client, self.deal))
+        self.assertEqual(result["status"], "unknown")
+        get = self.repo.get_kosell_fulfillment if rental else self.repo.get_kosell_offline_fulfillment
+        row = get(self.ctx.user_id, self.connection_id, "offline-deal")
+        self.assertEqual(row["status"], "unknown")
+        self.assertEqual(row["error_code"], "destination_unverified")
+        self.assertEqual(row["rental_uid"] if rental else row["issue_id"], "r-1" if rental else 901)
+        client.get_deal.return_value = dict(self.deal)
+        asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, client, self.deal))
+        if not rental:
+            asyncio.run(self.plugins.kosell_offline_resume_fulfillment(self.ctx, client, "offline-deal"))
+        (provider.rent if rental else provider.offline_issue).assert_awaited_once()
+        client.send_message.assert_not_awaited()
+
+    def test_changed_chat_after_issue_keeps_receipt_without_loading_credentials(self):
+        client, provider = self._destination_fakes()
+
+        async def issue(*args):
+            client.get_deal.return_value = dict(self.deal, chat_id="moved")
+            return {"committed": True, "issue_id": 901}
+
+        provider.offline_issue.side_effect = issue
+        self._assert_manual(client, provider)
+        provider.offline_issue_details.assert_not_awaited()
+
+    def test_changed_buyer_during_rental_credentials_blocks_final_send(self):
+        self.repo.save_kosell_mapping(self.ctx.user_id, self.connection_id, "offline-listing", 123, 24, "RUB")
+        client, provider = self._destination_fakes()
+
+        async def credentials(uid):
+            client.get_deal.return_value = dict(self.deal, buyer_id="another")
+            return {"login": "fake", "password": "fake"}
+
+        provider.credentials.side_effect = credentials
+        self._assert_manual(client, provider, rental=True)
+
+    def test_unavailable_fresh_deal_before_send_holds_receipt(self):
+        client, provider = self._destination_fakes()
+
+        async def details(*args):
+            client.get_deal.side_effect = TimeoutError()
+            return {"login": "fake", "password": "fake"}
+
+        provider.offline_issue_details.side_effect = details
+        self._assert_manual(client, provider)
+
+    def test_blocked_seller_after_issue_holds_receipt(self):
+        client, provider = self._destination_fakes()
+
+        async def issue(*args):
+            self.repo.set_user_status(self.ctx.user_id, "blocked")
+            return {"committed": True, "issue_id": 901}
+
+        provider.offline_issue.side_effect = issue
+        self._assert_manual(client, provider)
+
+    def test_key_rotation_during_issue_holds_receipt(self):
+        client, provider = self._destination_fakes()
+
+        async def issue(*args):
+            self.ctx.scope.save_plugin_connection("kosell_rentals", "b" * 32)
+            return {"committed": True, "issue_id": 901}
+
+        provider.offline_issue.side_effect = issue
+        self._assert_manual(client, provider)
+
+    def test_recovery_rechecks_mapping_and_never_reissues(self):
+        client, provider = self._destination_fakes()
+        provider.offline_issue_details.side_effect = PluginError("network_unknown")
+        provider.offline_account.side_effect = PluginError("network_unknown")
+        result = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, client, self.deal))
+        self.assertEqual(result["status"], "waiting")
+        self.repo.save_kosell_offline_mapping(self.ctx.user_id, self.connection_id, "offline-listing", 78)
+        result = asyncio.run(self.plugins.kosell_offline_resume_fulfillment(self.ctx, client, "offline-deal"))
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(result["issue_id"], 901)
+        provider.offline_issue.assert_awaited_once()
+        provider.offline_issue_details.assert_awaited_once()
+        client.send_message.assert_not_awaited()
+
     def test_quantity_blocks_offline_recovery_and_rental(self):
-        class Playerok:
+        class Playerok(self.Playerok):
             async def get_deal(self, deal_id):
                 return {"id": deal_id, "direction": "OUT", "status": "PAID", "quantity": 0}
 
@@ -74,9 +208,8 @@ class TestKOSellOfflineAutomationStage89(Base):
             async def offline_issue_details(self, issue_id, buyer_ref):
                 return {"account": {"login": "private-login", "password": "private-password"}}
 
-        class Playerok:
-            async def get_deal(self, deal_id):
-                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+        class Playerok(self.Playerok):
+            event = self.deal
 
             sent = []
 
@@ -84,7 +217,7 @@ class TestKOSellOfflineAutomationStage89(Base):
                 self.sent.append((chat_id, message))
 
         provider, playerok = Provider(), Playerok()
-        self.plugins._kosell = lambda _ctx: provider
+        self.plugins._kosell = lambda _ctx, **kwargs: provider
         first = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, playerok, self.deal))
         replay = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, playerok, self.deal))
 
@@ -121,9 +254,8 @@ class TestKOSellOfflineAutomationStage89(Base):
             async def offline_issue_details(self, issue_id, buyer_ref):
                 return {"data": {"credentials": {"username": "login-2", "password": "pass-2"}}}
 
-        class Playerok:
-            async def get_deal(self, deal_id):
-                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+        class Playerok(self.Playerok):
+            event = self.deal
 
             sent = []
 
@@ -131,7 +263,7 @@ class TestKOSellOfflineAutomationStage89(Base):
                 self.sent.append(message)
 
         provider, playerok = Provider(), Playerok()
-        self.plugins._kosell = lambda _ctx: provider
+        self.plugins._kosell = lambda _ctx, **kwargs: provider
         first = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, playerok, self.deal))
         second = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, playerok, self.deal))
 
@@ -152,9 +284,8 @@ class TestKOSellOfflineAutomationStage89(Base):
             async def offline_issue_details(self, issue_id, buyer_ref):
                 return {"login": "login-3", "password": "pass-3"}
 
-        class Playerok:
-            async def get_deal(self, deal_id):
-                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+        class Playerok(self.Playerok):
+            event = self.deal
 
             calls = 0
 
@@ -163,7 +294,7 @@ class TestKOSellOfflineAutomationStage89(Base):
                 raise RuntimeError("response dropped")
 
         provider, playerok = Provider(), Playerok()
-        self.plugins._kosell = lambda _ctx: provider
+        self.plugins._kosell = lambda _ctx, **kwargs: provider
         first = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, playerok, self.deal))
         second = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, playerok, self.deal))
 
@@ -183,9 +314,8 @@ class TestKOSellOfflineAutomationStage89(Base):
             async def offline_account(self, product_id, buyer_ref):
                 return {"data": {"issue_id": 904, "account": {"email": "fallback-login", "password": "fallback-pass"}}}
 
-        class Playerok:
-            async def get_deal(self, deal_id):
-                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+        class Playerok(self.Playerok):
+            event = self.deal
 
             sent = []
 
@@ -193,7 +323,7 @@ class TestKOSellOfflineAutomationStage89(Base):
                 self.sent.append(message)
 
         provider, playerok = Provider(), Playerok()
-        self.plugins._kosell = lambda _ctx: provider
+        self.plugins._kosell = lambda _ctx, **kwargs: provider
         result = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, playerok, self.deal))
         self.assertEqual(result["status"], "sent")
         self.assertIn("fallback-login", playerok.sent[0])
@@ -214,9 +344,8 @@ class TestKOSellOfflineAutomationStage89(Base):
             async def offline_issue_details(self, issue_id, buyer_ref):
                 return {"account": {"login": "login-5", "password": "pass-5"}}
 
-        class Playerok:
-            async def get_deal(self, deal_id):
-                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+        class Playerok(self.Playerok):
+            event = self.deal
 
             sent = []
 
@@ -224,7 +353,7 @@ class TestKOSellOfflineAutomationStage89(Base):
                 self.sent.append(message)
 
         provider, playerok = Provider(), Playerok()
-        self.plugins._kosell = lambda _ctx: provider
+        self.plugins._kosell = lambda _ctx, **kwargs: provider
         result = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, playerok, self.deal))
         self.assertEqual(result["status"], "sent")
         self.assertEqual(provider.assert_product, 77)
@@ -250,7 +379,7 @@ class TestKOSellOfflineAutomationStage89(Base):
                 return {"buyers": [{"buyer_ref": "po_opaque", "issues_count": 2}], "cursor": None, **kwargs}
 
         provider = Provider()
-        self.plugins._kosell = lambda _ctx: provider
+        self.plugins._kosell = lambda _ctx, **kwargs: provider
         result = asyncio.run(self.plugins.kosell_offline_buyers(self.ctx, search="po_", limit=25))
         self.assertEqual(result["buyers"][0]["buyer_ref"], "po_opaque")
         self.assertEqual(result["search"], "po_")
