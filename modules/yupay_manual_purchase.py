@@ -168,7 +168,8 @@ class ManualPurchase:
         require(owner.id==policy["owner_user_id"] and row["secret_ref"]==policy["operator_key_ref"],"operator_changed")
         with self.transport_factory(key) as transport:
             balance=transport._profile(policy["merchant_id"])
-            require(balance<=usd(policy["funded_usd"],cents=False),"deposit_provenance")
+            with self.repo.db.tx(write=False) as c:
+                funding.verify_deposit(c,policy,format(balance,"f"))
             data=transport.brand("vouchers",selection.brand)
             require(data["brand"].get("region")==selection.region,"region")
             matches=[r for r in data["skus"] if r.get("sku_id")==selection.sku]
@@ -364,7 +365,7 @@ class ManualPurchase:
                     self._actor(actor,i,write=True,audit=False)
                     self._intent_current(c,i,intent)
                     policy=self._policy_current(c,i,owner.id,intent["operator_key_ref"])
-                    require(usd(balance,allow_zero=True,cents=False)<=usd(policy["funded_usd"],cents=False),"deposit_provenance")
+                    OperatorFunding.verify_deposit(c,policy,balance)
                     require(self._reviewed(c,p,intent), "review")
                     require(c.execute("SELECT 1 FROM users WHERE id=? AND telegram_id=? AND status='active'", (i.user_id,actor)).fetchone(), "seller_changed")
                     c.execute("INSERT INTO yupay_live_manual_orders(order_id,user_id,fingerprint,merchant_id,claimed_at) VALUES(?,?,?,?,?)", (p.purchase_id,i.user_id,p.fingerprint,i.merchant_id,int(self.repo.clock().timestamp())))

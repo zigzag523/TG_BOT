@@ -25,7 +25,7 @@ class TestManual(ServiceBase):
         record_manual_credit(self.perms,OWNER,dict(seller_telegram_id=A,amount_minor=15000,currency='RUB',payment_id='TEST-A',attestation='external_payment_received_and_checked'))
         self.i=Checkout(ORDER,self.scope(A).user_id,'seller-shop',cid,'operator-1','roblox','us','50 Robux',8000,int(self.now.timestamp())+300)
         self.calls=[];self.failure=False;self.decline=False;self.refund=False
-        self.stock=None; self.charge="0.80"; self.accepted_before_timeout=False; self.revoke_on_profile=False
+        self.stock=None; self.charge="0.80"; self.deposit=PROFILE["balance_usd"]; self.accepted_before_timeout=False; self.revoke_on_profile=False
         self.transport=lambda key:YuPayMerchantTransport(key,transport=httpx.MockTransport(self.handle))
         self.service=ManualPurchase(self.perms,self.secrets,transport_factory=self.transport)
         now=int(self.now.timestamp())
@@ -47,7 +47,7 @@ class TestManual(ServiceBase):
         if r.url.path.endswith('/me'):
             if self.revoke_on_profile:
                 self.service.perms.config=replace(self.config,disabled_features=frozenset({'plugins'}))
-            return httpx.Response(200,json=PROFILE)
+            return httpx.Response(200,json=PROFILE|{"balance_usd":self.deposit})
         if r.url.path.endswith('/vouchers/roblox'):return httpx.Response(200,json={'brand':{'slug':'roblox','region':'us'},'skus':[{'sku_id':ORDER.sku,'name':'50 Robux','price_usd':'0.80','in_stock':True,'stock':self.stock,'fields':None}]})
         stamp=self.now.isoformat(); delivered=(self.now+timedelta(seconds=1)).isoformat()
         if r.method=='POST':
@@ -226,3 +226,27 @@ class TestManual(ServiceBase):
             self.service.review(OWNER,self.oid,provider_authorized=True,distribution_authorized=True,
                                 provider_authority_ref="different-reference",distribution_authority_ref="fixture-distribution-permission")
         self.assertEqual(self.calls,[])
+
+    def test_unexplained_deposit_and_unresolved_order_block_new_checkout(self):
+        selection=VoucherSelection(self.i.connection_id,self.i.account_id,self.i.brand,self.i.region,self.i.denomination,ORDER.sku)
+        self.deposit="9.00"
+        with self.assertRaisesRegex(ValueError,"deposit_provenance"):
+            self.service.prepare_from_operator(A,selection,request_key="unexplained-deposit")
+        consent=self.review()
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"NOT_STARTED")
+        self.assertFalse(any(m=="POST" for m,p in self.calls))
+        self.deposit=PROFILE["balance_usd"]
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"UNKNOWN")
+        with self.assertRaisesRegex(ValueError,"merchant_order_unresolved"):
+            self.service.prepare_from_operator(A,selection,request_key="unresolved-deposit")
+        with self.assertRaisesRegex(ValueError,"merchant_order_unresolved"):
+            self.funding.attest(OWNER,FundingAttestation("OTHER-RECEIPT","10.00",100000,0,0,0,0,
+                int(self.now.timestamp())+300,"external_funding_received_and_checked_full_deposit"))
+        self.assertEqual(self.service.reconcile(A,self.oid),"SUCCESS")
+        from decimal import Decimal
+        self.deposit=format(Decimal(PROFILE["balance_usd"])-Decimal("0.80"),"f")
+        result=self.service.prepare_from_operator(A,selection,request_key="reconciled-deposit")
+        self.assertEqual(result["total_minor"],8000)
+        self.deposit=PROFILE["balance_usd"]
+        with self.assertRaisesRegex(ValueError,"deposit_provenance"):
+            self.service.prepare_from_operator(A,selection,request_key="replenished-deposit")

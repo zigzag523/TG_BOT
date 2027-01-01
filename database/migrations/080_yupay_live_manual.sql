@@ -78,6 +78,8 @@ CREATE TABLE yupay_operator_funding_policies (
     operator_key_ref TEXT NOT NULL,
     receipt_id TEXT NOT NULL,
     funded_usd TEXT NOT NULL,
+    opening_balance_usd TEXT NOT NULL,
+    order_checkpoint INTEGER NOT NULL CHECK(order_checkpoint>=0),
     paid_rub_minor INTEGER NOT NULL CHECK(typeof(paid_rub_minor)='integer' AND paid_rub_minor>0 AND paid_rub_minor<=9007199254740991),
     fx_rub_per_usd TEXT NOT NULL,
     supplier_minor INTEGER NOT NULL CHECK(supplier_minor>=0),
