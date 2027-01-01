@@ -549,15 +549,14 @@ class ScopeDealsMixin:
                 "SELECT item_name, price, success_at FROM deals WHERE user_id = ? AND (? IS NULL OR connection_id = ?) AND success_at >= ? "
                 "AND success_at < ? ORDER BY success_at LIMIT ?", (self.user_id, *self._cxp, start, end, limit))]
 
-    def _period_profit_projection(self):
-        """Only immutable, exact shop/account/item allocation may replace recorded estimate.
-
-        Receipt uniqueness is enforced by (user_id, account_id, playerok_deal_id)
-        in migration 069. A same-account reconnect can move the deal; the old
-        receipt retains its original connection, which must still identify that
-        same disabled account. No receipt can be attributed to an unbound scope.
-        """
-        return """
+    # Both period report queries below deliberately use literal SQL, including
+    # the same receipt-proof CTE. Keep the exact evidence predicates in sync:
+    # one immutable (seller, account, deal) receipt, original account binding,
+    # exact listing, canonical prior send timestamp and valid RUB minor units.
+    def period_profit_summary(self, start: str, end: str) -> dict[str, int | float | None]:
+        """Read-only confirmed sales; local receipt cost supersedes estimate for reports only."""
+        with self._db.tx(write=False) as c:
+            r = c.execute("""
             WITH source AS (
                 SELECT d.*, p.cost_price AS manual_cost, p.profit AS manual_profit,
                     CASE WHEN r.currency='RUB' AND typeof(r.unit_cost_minor)='integer'
@@ -589,11 +588,6 @@ class ScopeDealsMixin:
                 FROM source
             )
         """
-
-    def period_profit_summary(self, start: str, end: str) -> dict[str, int | float | None]:
-        """Read-only confirmed sales; local receipt cost supersedes estimate for reports only."""
-        with self._db.tx(write=False) as c:
-            r = c.execute(self._period_profit_projection() +
                 "SELECT COUNT(*) AS sales_count, "
                 "CASE WHEN COUNT(*) = COUNT(CASE WHEN transaction_fee IS NOT NULL OR amount_basis='gross' "
                 "THEN price END) THEN COALESCE(SUM(price),0) END AS revenue, "
@@ -624,7 +618,38 @@ class ScopeDealsMixin:
     def period_profit_rows(self, start: str, end: str) -> list[dict]:
         """Effective report cost with evidence; recorded historical cost is never overwritten."""
         with self._db.tx(write=False) as c:
-            return [dict(r) for r in c.execute(self._period_profit_projection() +
+            return [dict(r) for r in c.execute("""
+            WITH source AS (
+                SELECT d.*, p.cost_price AS manual_cost, p.profit AS manual_profit,
+                    CASE WHEN r.currency='RUB' AND typeof(r.unit_cost_minor)='integer'
+                        AND r.unit_cost_minor BETWEEN 0 AND 9999999999
+                        AND r.item_id=d.item_id AND d.item_id<>'' AND r.attempt>0
+                        AND strftime('%Y-%m-%dT%H:%M:%SZ',r.sent_at)=r.sent_at
+                        AND r.sent_at<=d.success_at
+                        AND EXISTS (SELECT 1 FROM playerok_connections origin
+                            WHERE origin.id=r.original_connection_id AND origin.user_id=d.user_id
+                            AND origin.playerok_account_id=shop.playerok_account_id
+                            AND (origin.id=shop.id OR origin.connection_status='disabled'))
+                    THEN r.unit_cost_minor END AS receipt_minor
+                FROM deals d LEFT JOIN profit_records p ON p.user_id=d.user_id AND p.deal_id=d.id
+                LEFT JOIN playerok_connections shop ON shop.id=d.connection_id AND shop.user_id=d.user_id
+                    AND shop.id=? AND shop.connection_status='active' AND trim(shop.playerok_account_id)<>''
+                    AND shop.playerok_account_id=trim(shop.playerok_account_id)
+                    AND trim(shop.encrypted_credentials_reference)<>''
+                LEFT JOIN customer_stock_consumption_receipts r ON r.user_id=d.user_id
+                    AND r.account_id=shop.playerok_account_id AND r.playerok_deal_id=d.playerok_deal_id
+                WHERE d.user_id=? AND (? IS NULL OR d.connection_id=?) AND d.success_at>=? AND d.success_at<?
+            ), priced AS (
+                SELECT source.*,
+                    CASE WHEN receipt_minor IS NOT NULL THEN receipt_minor/100.0 ELSE manual_cost END AS cost_price,
+                    CASE WHEN receipt_minor IS NOT NULL THEN price-receipt_minor/100.0 ELSE manual_profit END AS profit,
+                    CASE WHEN receipt_minor IS NOT NULL THEN 'receipt'
+                        WHEN manual_cost IS NOT NULL THEN 'estimate' ELSE 'unknown' END AS cost_basis,
+                    CASE WHEN status='CONFIRMED' AND category='success'
+                        AND refund_at IS NULL AND cancel_at IS NULL THEN 1 ELSE 0 END AS intact_sale
+                FROM source
+            )
+        """
                 "SELECT item_id,price,cost_price,transaction_fee,amount_basis,cost_basis,receipt_minor,intact_sale "
                 "FROM priced WHERE price IS NOT NULL",
                 (self.connection_id, self.user_id, *self._cxp, start, end))]
