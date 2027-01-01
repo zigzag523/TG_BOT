@@ -227,7 +227,13 @@ The internal delivery handoff requires a trusted fresh payment observation,
 the same approved rule, authenticated seller client and exact deal/chat/amount
 and local PAID row. A FULL-synchronous one-time handoff claim is persisted before
 the voucher is read or sent; the capture and absence of reversal are checked
-again. An ambiguous send, crash or changed target is never automatically retried.
+again. The hold immutably pins the rule slot's monotonic STOP generation.
+Every explicit STOP or rule replacement advances it, even in the same second
+or with a regressing wall clock. The claim and final SDK dispatch require the
+same generation; the actual Playerok adapter rechecks after awaited write
+and rate admission, before invoking the chat SDK. A request already handed to
+the SDK cannot be recalled. An ambiguous send, crash or changed target is never
+automatically retried.
 No buyer or voucher plaintext is stored in the delivery journal. A successful
 chat send is not automatic Playerok deal confirmation; the marketplace status is
 not guessed or mutated by this handoff.

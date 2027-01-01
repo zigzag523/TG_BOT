@@ -167,7 +167,7 @@ class AutoRuleStore:
             slot=c.execute("SELECT current_rule_id FROM auto_procurement_rule_slots WHERE user_id=? AND account_id=? AND item_id=?",
                            (ctx.user_id,proof.account_id,proof.item_id)).fetchone()
             if slot:
-                c.execute("UPDATE auto_procurement_rule_slots SET current_rule_id=?,stopped=1,stopped_at=?,stopped_by=? "
+                c.execute("UPDATE auto_procurement_rule_slots SET current_rule_id=?,stopped=1,stopped_at=?,stopped_by=?,stop_generation=stop_generation+1 "
                           "WHERE user_id=? AND account_id=? AND item_id=?",
                           (rid,now,actor,ctx.user_id,proof.account_id,proof.item_id))
             else:
@@ -315,6 +315,6 @@ class AutoRuleStore:
             self._current(c,row)
             require(c.execute("SELECT 1 FROM users WHERE id=? AND telegram_id=? AND status='active'",
                               (ctx.user_id,actor)).fetchone(),"seller_changed")
-            c.execute("UPDATE auto_procurement_rule_slots SET stopped=1,stopped_at=?,stopped_by=? WHERE current_rule_id=?",
+            c.execute("UPDATE auto_procurement_rule_slots SET stopped=1,stopped_at=?,stopped_by=?,stop_generation=stop_generation+1 WHERE current_rule_id=?",
                       (self._now(),actor,rule_id))
             return self._public(row)

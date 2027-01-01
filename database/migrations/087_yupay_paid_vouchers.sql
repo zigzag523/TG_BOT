@@ -69,6 +69,7 @@ CREATE TRIGGER yupay_paid_delivery_exact BEFORE INSERT ON yupay_paid_voucher_del
 WHEN NEW.state<>'sending' OR EXISTS (SELECT 1 FROM yupay_paid_voucher_deliveries WHERE order_id=NEW.order_id)
  OR NOT EXISTS (SELECT 1 FROM yupay_paid_voucher_orders o
      JOIN procurement_paid_claims a ON a.purchase_id=o.order_id AND a.target_digest=NEW.target_digest
+     JOIN auto_procurement_rule_slots s ON s.current_rule_id=a.rule_id AND s.stop_generation=a.rule_stop_generation
      JOIN procurement_purchases p ON p.purchase_id=o.order_id AND p.user_id=o.user_id AND p.fingerprint=o.fingerprint
      JOIN procurement_proofs r ON r.purchase_id=p.purchase_id AND r.outcome='SUCCESS'
      JOIN procurement_entries e ON e.id=r.entry_id AND e.user_id=p.user_id AND e.currency='RUB'

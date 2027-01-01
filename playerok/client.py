@@ -717,7 +717,7 @@ class PlayerokClient:
         return delay
 
     async def _api_call(self, method, *args, retry_on_rate_limit: bool = True,
-                        _max_attempts: int | None = None, **kwargs):
+                        _max_attempts: int | None = None, _before_mutation: Callable[[], None] | None = None, **kwargs):
         """Единый retry/rate-limit слой; SDK retries отключены в фабрике.
 
         Повторяются только чтения: сетевой сбой, 5xx и один раз 429 после
@@ -726,6 +726,8 @@ class PlayerokClient:
         нельзя повторять автоматически. Read-слот удерживается только на одну
         попытку, чтобы ретраи чтений не блокировали мутации.
         """
+        if _before_mutation is not None and (retry_on_rate_limit or not callable(_before_mutation)):
+            raise ValueError("invalid mutation guard")
         configured_attempts = self._read_retry_attempts if retry_on_rate_limit else 1
         max_attempts = configured_attempts if _max_attempts is None else max(1, int(_max_attempts))
         attempt = 0
@@ -741,6 +743,11 @@ class PlayerokClient:
                         async with self._read_slots:
                             result = await method(*args, **kwargs)
                     else:
+                        # All awaited admission (write/read locks and rate gate)
+                        # is complete. Recheck revocable authorization here,
+                        # immediately before dispatch to the SDK.
+                        if _before_mutation is not None:
+                            _before_mutation()
                         result = await method(*args, **kwargs)
                 except asyncio.CancelledError:
                     raise
@@ -2571,10 +2578,14 @@ class PlayerokClient:
             left = -1
         return {"marked": marked, "failed": failed, "unread_left": left}
 
-    async def send_message(self, chat_id: str, text: str) -> None:
-        """Отправка сообщения через документированный chats.send."""
+    async def send_message(self, chat_id: str, text: str, *, before_send: Callable[[], None] | None = None) -> None:
+        """Отправка через chats.send; опциональная проверка после ожидания слота."""
         try:
-            await self._api_call(self._account.chats.send, chat_id, text, retry_on_rate_limit=False)
+            if before_send is None:
+                await self._api_call(self._account.chats.send, chat_id, text, retry_on_rate_limit=False)
+            else:
+                await self._api_call(self._account.chats.send, chat_id, text, retry_on_rate_limit=False,
+                                     _before_mutation=before_send)
         except Exception as error:   # noqa: BLE001
             raise _translate(error) from None
 

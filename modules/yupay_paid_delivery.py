@@ -85,9 +85,10 @@ class PaidVoucherDelivery:
                 return prior["state"].upper()
             require(self._client(actor,rule) is client and _paid_sale(rule,paid,self._now())
                     and self._local_paid(c,rule,paid),"paid_delivery_scope_changed")
-            slot=c.execute("SELECT current_rule_id,stopped_at FROM auto_procurement_rule_slots "
+            slot=c.execute("SELECT current_rule_id,stopped_at,stop_generation FROM auto_procurement_rule_slots "
                            "WHERE user_id=? AND account_id=? AND item_id=?",(p.user_id,p.account_id,rule.item_id)).fetchone()
-            require(slot and slot["current_rule_id"]==terms.claim.rule_id and slot["stopped_at"]<=row["claimed_at"],
+            require(slot and slot["current_rule_id"]==terms.claim.rule_id
+                    and slot["stop_generation"]==row["rule_stop_generation"] and slot["stopped_at"]<=row["claimed_at"],
                     "paid_delivery_rule_changed")
             artifact=c.execute("SELECT artifact_ref,artifact_digest,pin_json FROM yupay_paid_voucher_orders "
                                "WHERE order_id=? AND user_id=? AND fingerprint=? AND state='delivered'",
@@ -104,18 +105,26 @@ class PaidVoucherDelivery:
             require(type(code) is str and digest([pin.request_digest,pin.reference,code])==artifact["artifact_digest"],
                     "paid_artifact_mismatch")
         state="unknown"
+        def before_send():
+            # The caller and actual Playerok adapter both use this guard.
+            # In particular the latter calls it after awaited write/rate
+            # admission, not only when send_message first becomes queued.
+            require(self._client(actor,rule) is client and _paid_sale(rule,paid,self._now()),
+                    "paid_delivery_scope_changed")
+            require(self.rules.reviewed(actor,terms.claim.rule_id,listing_proof)==rule,
+                    "paid_delivery_rule_changed")
+            with self.repo.db.tx(write=False) as c:
+                current=self._local_paid(c,rule,paid)
+                exact=c.execute("SELECT 1 FROM auto_procurement_rule_slots WHERE user_id=? AND account_id=? "
+                                "AND item_id=? AND current_rule_id=? AND stopped_at<=? AND stop_generation=?",
+                                (p.user_id,p.account_id,rule.item_id,rule.rule_id,row["claimed_at"],row["rule_stop_generation"])).fetchone()
+                reversed_sale=c.execute("SELECT 1 FROM procurement_proofs WHERE purchase_id=? "
+                                        "AND outcome IN ('REFUNDED','BUYER_REVERSED','DECLINED')",(order_id,)).fetchone()
+                require(current and exact and not reversed_sale,"paid_delivery_rule_changed")
         try:
-            if self._client(actor,rule) is client:
-                with self.repo.db.tx(write=False) as c:
-                    current=self._local_paid(c,rule,paid)
-                    exact=c.execute("SELECT 1 FROM auto_procurement_rule_slots WHERE user_id=? AND account_id=? "
-                                    "AND item_id=? AND current_rule_id=? AND stopped_at<=?",
-                                    (p.user_id,p.account_id,rule.item_id,rule.rule_id,row["claimed_at"])).fetchone()
-                    reversed_sale=c.execute("SELECT 1 FROM procurement_proofs WHERE purchase_id=? "
-                                            "AND outcome IN ('REFUNDED','BUYER_REVERSED','DECLINED')",(order_id,)).fetchone()
-                if current and exact and not reversed_sale:
-                    await asyncio.wait_for(client.send_message(paid.current_deal["chat_id"],code),timeout=20)
-                    state="sent"
+            before_send()
+            await asyncio.wait_for(client.send_message(paid.current_deal["chat_id"],code,before_send=before_send),timeout=20)
+            state="sent"
         except Exception:
             # Do not log a provider error that may echo a voucher. Never retry
             # unknown outcomes, even after an explicit refusal or lost reply.

@@ -109,7 +109,7 @@ class PaidVoucherReceipts:
     def _load(self,c,actor,order_id):
         ctx=self.perms.authorize_basic(actor)
         require(ctx.team_role is None and token(order_id),"paid_voucher_scope")
-        row=c.execute("SELECT o.*,p.account_id,p.deal_id,p.amount_minor,a.rule_id,a.rule_revision,a.target_digest "
+        row=c.execute("SELECT o.*,p.account_id,p.deal_id,p.amount_minor,a.rule_id,a.rule_revision,a.target_digest,a.rule_stop_generation "
                       "FROM yupay_paid_voucher_orders o JOIN procurement_purchases p ON p.purchase_id=o.order_id "
                       "AND p.user_id=o.user_id AND p.fingerprint=o.fingerprint "
                       "JOIN procurement_paid_claims a ON a.purchase_id=p.purchase_id "

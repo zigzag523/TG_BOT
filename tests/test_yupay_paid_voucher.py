@@ -189,7 +189,8 @@ class TestPaidVoucher(ServiceBase):
     def test_voucher_delivery_claim_before_send_and_no_replay(self):
         import asyncio
         service,client,reader=self._delivery_fixture()
-        async def send(chat,code):
+        async def send(chat,code,*,before_send):
+            before_send()
             self.assertEqual((chat,code),("chat-a",CODE))
             with self.db.tx(write=False) as c:
                 self.assertEqual(c.execute("SELECT state FROM yupay_paid_voucher_deliveries").fetchone()[0],"sending")
@@ -237,7 +238,8 @@ class TestPaidVoucher(ServiceBase):
         async def run():
             gate=asyncio.Event()
             started=asyncio.Event()
-            async def send(*args):
+            async def send(*args,before_send):
+                before_send()
                 started.set()
                 await gate.wait()
             client.send_message.side_effect=send
@@ -248,3 +250,70 @@ class TestPaidVoucher(ServiceBase):
             self.assertEqual(await first,"SENT")
         asyncio.run(run())
         client.send_message.assert_awaited_once()
+
+    def test_same_second_explicit_stop_blocks_claim_and_send(self):
+        import asyncio
+        service,client,reader=self._delivery_fixture()
+        claimed=int(self.now.timestamp())
+        AutoRuleStore(self.perms).stop(A,self.rule.rule_id)
+        with self.db.tx(write=False) as c:
+            row=c.execute("SELECT stopped_at,stop_generation FROM auto_procurement_rule_slots").fetchone()
+            prior=c.execute("SELECT rule_stop_generation FROM procurement_paid_claims").fetchone()[0]
+            self.assertEqual(row["stopped_at"],claimed)
+            self.assertEqual(row["stop_generation"],prior+1)
+        with self.assertRaisesRegex(ValueError,"paid_delivery_rule_changed"):
+            asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader))
+        client.send_message.assert_not_awaited()
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM yupay_paid_voucher_deliveries").fetchone()[0],0)
+        with self.assertRaises(sqlite3.IntegrityError),self.db.tx() as c:
+            c.execute("UPDATE auto_procurement_rule_slots SET stop_generation=0")
+        with self.assertRaises(sqlite3.IntegrityError),self.db.tx() as c:
+            c.execute("INSERT INTO yupay_paid_voucher_deliveries(order_id,target_digest,artifact_digest,claimed_at) "
+                      "SELECT o.order_id,a.target_digest,o.artifact_digest,o.claimed_at FROM yupay_paid_voucher_orders o "
+                      "JOIN procurement_paid_claims a ON a.purchase_id=o.order_id")
+
+    def test_stop_generation_survives_clock_regression(self):
+        import asyncio
+        service,client,reader=self._delivery_fixture()
+        claimed=self.now
+        self.now-=timedelta(seconds=2)
+        AutoRuleStore(self.perms).stop(A,self.rule.rule_id)
+        self.now=claimed
+        with self.assertRaisesRegex(ValueError,"paid_delivery_rule_changed"):
+            asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader))
+        client.send_message.assert_not_awaited()
+
+    def test_same_second_stop_during_paid_read_blocks_claim(self):
+        import asyncio
+        service,client,reader=self._delivery_fixture()
+        paid=reader.return_value
+        async def stopped(*args):
+            AutoRuleStore(self.perms).stop(A,self.rule.rule_id)
+            return paid
+        reader.side_effect=stopped
+        with self.assertRaisesRegex(ValueError,"paid_delivery_rule_changed"):
+            asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader))
+        client.send_message.assert_not_awaited()
+
+    def test_same_second_stop_during_actual_playerok_rate_admission_blocks_sdk_send(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock,Mock
+        from core.permissions import Feature
+        from playerok.client import PlayerokClient
+        service,_,reader=self._delivery_fixture()
+        sdk_send=AsyncMock()
+        client=PlayerokClient(SimpleNamespace(chats=SimpleNamespace(send=sdk_send)),None)
+        client.verified_account_id=Mock(return_value=self.rule.account_id)
+        client.get_deal=AsyncMock(return_value=reader.return_value.current_deal)
+        self.cache_delivery_client(self.mgr,self.perms.authorize(A,Feature.AUTO_DELIVERY).for_connection(self.rule.connection_id),client)
+        async def stop_after_wait():
+            AutoRuleStore(self.perms).stop(A,self.rule.rule_id)
+        client._reserve_api_slot=AsyncMock(side_effect=stop_after_wait)
+        self.assertEqual(asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader)),"UNKNOWN")
+        client._reserve_api_slot.assert_awaited_once()
+        sdk_send.assert_not_awaited()
+        self.assertEqual(asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader)),"UNKNOWN")
+        sdk_send.assert_not_awaited()
+        self.assertEqual(self.balance(),(22300,0,7700))

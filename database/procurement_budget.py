@@ -117,5 +117,9 @@ def attribute(c,claim,purchase_id,checked_at):
                         "JOIN procurement_entries h ON h.id=p.hold_id WHERE p.purchase_id=?",(purchase_id,)).fetchone()
     if timestamp is None or type(timestamp[0]) is not int or timestamp[0]//86400!=checked_at//86400:
         raise BudgetUnavailable("budget_day_changed")
-    c.execute("INSERT INTO procurement_paid_claims(purchase_id,rule_id,rule_revision,target_digest,claimed_at) "
-              "VALUES(?,?,?,?,?)",(purchase_id,claim.rule_id,claim.rule_revision,claim.target_digest,timestamp[0]))
+    slot=c.execute("SELECT stop_generation FROM auto_procurement_rule_slots WHERE current_rule_id=?",
+                   (claim.rule_id,)).fetchone()
+    if slot is None or type(slot[0]) is not int or slot[0]<0:
+        raise BudgetUnavailable("rule_changed")
+    c.execute("INSERT INTO procurement_paid_claims(purchase_id,rule_id,rule_revision,target_digest,claimed_at,rule_stop_generation) "
+              "VALUES(?,?,?,?,?,?)",(purchase_id,claim.rule_id,claim.rule_revision,claim.target_digest,timestamp[0],slot[0]))
