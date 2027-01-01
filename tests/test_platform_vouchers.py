@@ -87,7 +87,7 @@ class PlatformVoucherTests(Base):
             return dict(name="Steam Gift Card US", product_id=str(index), required_fields=[], skus=[sku])
         brand["products"] = [product(0), product(1, region_code=None), product(2, region_code="GB"),
                              product(3, kind="unit", price_usd="0.1"), product(4, stock=None)]
-        ctx.scope.save_provider_catalog_cache("yupay_reseller", {"brands": [brand]})
+        ctx.scope.save_provider_catalog_cache("yupay_reseller", {"credential_bound": True, "brands": [brand]}, expected_ref="a" * 32)
         ctx.scope.save_provider_catalog_cache("g2bulk_public", {
             "catalog_schema_version": 2, "products_currency": "USD", "categories": [],
             "products": [dict(id="other", category_title="Steam Wallet US", title="10 USD",

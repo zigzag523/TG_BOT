@@ -3,14 +3,16 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { api, beginRead, esc, makeRequestId, number, pageHeader, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=266";
-import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=270";
+import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=277";
 
 import { mountSteamGifts } from "./steam_gifts.js?v=266";
 import { mountProcurementTest } from "./procurement_test.js?v=266";
 import { bindPriceRefresh } from "./refresh_prices.js?v=270";
 import { initRoster } from "./partner_controls.js?v=266";
+import { mountProductCatalogue } from "./product_catalogue.js?v=277";
 import { yuPayCheckMarkup, mountYuPayCheck } from "./yupay_check.js?v=270";
 import { partnerFees } from "./supplier_cost.js?v=266";
+import { partnerFeeFields } from "./supplier_fee_fields.js?v=276";
 
 function kosellMaxPrice(value) {
   const cap = String(value || "").trim().replace(",", ".");
@@ -19,14 +21,6 @@ function kosellMaxPrice(value) {
     return null;
   }
   return cap;
-}
-
-function partnerFeeFields() {
-  return Object.entries(partnerFees).map(([key, name]) =>
-    [["fee", "%", providerComparePrefs.fees, 1000], ["fixed", "₽", providerComparePrefs.fixed, 100000]]
-      .map(([kind, unit, values, max]) => `<label class="field-label">${esc(name)} · доп. расходы, ${unit}
-        <input id="provider-${key}-${kind}" class="field" type="number" min="0" max="${max}" step="0.01"
-          value="${esc(values[key] || 0)}"></label>`).join("")).join("");
 }
 
 export function selectSupplierTab(compare) {
@@ -64,6 +58,8 @@ export async function renderPlugins() {
     </div>
     <div id="provider-comparison-panel">
     <details id="procurement-test" class="comparison-diagnostics" hidden></details>
+    <div id="product-first-catalogue" class="section-spaced"></div>
+    <details class="comparison-diagnostics"><summary>Сравнение по играм и платформам</summary>
     <div class="procurement-game"><label class="field-label"><span class="sr-only">Игра или платформа</span><select id="provider-compare-game" class="field select-field"><option>PUBG Mobile</option><option>Mobile Legends</option><option>Free Fire</option><option>Roblox</option><option>Genshin Impact</option><option>Steam</option><option>PSN</option><option>Xbox</option><option>Nintendo eShop</option><option>Apple iTunes</option><option>Google Play</option></select></label><button id="provider-refresh-prices" class="btn btn-quiet">Обновить цены</button></div>
     <div class="comparison-filterbar procurement-search"><label class="field-label"><span class="sr-only">Поиск в каталоге</span><input type="search" id="provider-comparison-filter" enterkeyhint="search" class="field" maxlength="100" placeholder="Поиск по каталогу"></label><button id="provider-comparison-filter-apply" class="btn btn-quiet">Найти</button></div><div class="comparison-filterbar comparison-quick-filters"><label class="field-label">Номинал<select id="provider-comparison-quantity" class="field"><option value="all">Все номиналы</option></select></label><label class="field-label">Регион<select id="provider-comparison-region" class="field"><option value="all">Все регионы</option><option value="GLOBAL">Глобальный</option><option value="EUROPE">Европа</option><option value="TURKEY">Турция</option><option value="USA">США</option><option value="RUSSIA">Россия</option><option value="CIS">СНГ</option><option value="ASIA">Азия</option><option value="MENA">Ближний Восток</option><option value="unknown">Не указан</option></select></label></div><div class="comparison-options"><details class="comparison-diagnostics" id="provider-advanced-filters"><summary>Дополнительные фильтры</summary><div class="comparison-filterbar"><label class="field-label">Поставщик<select id="provider-comparison-provider" class="field"><option value="all">Все поставщики</option></select></label><label class="field-label">Наличие<select id="provider-comparison-stock" class="field"><option value="all">Любое наличие</option><option value="available">В наличии</option><option value="on_demand">По запросу</option><option value="out">Нет в наличии</option><option value="unknown">Неизвестно</option></select></label><label class="field-label">Тип результата<select id="provider-comparison-status" class="field"><option value="all">Все совпадения</option><option value="confirmed">Только подтверждённые</option><option value="preview">Только предварительные</option></select></label><label class="field-label">Тип товара<select id="provider-comparison-type" class="field"><option value="all">Все типы</option><option value="currency">Игровая валюта</option><option value="gift_card">Подарочные карты</option><option value="pass">Пропуски и подписки</option></select></label><label class="field-label">Способ выдачи<select id="provider-comparison-delivery" class="field"><option value="all">Все способы</option><option value="direct_topup">Прямое пополнение</option><option value="login_topup">По логину</option><option value="redeem_code">Код активации</option><option value="gift_card_code">Подарочная карта</option><option value="esim">eSIM-код</option><option value="banking_card">Банковская карта</option><option value="banking_card_topup">Пополнение банковской карты</option><option value="unknown">Не указан</option></select></label><label class="field-label">Разделять результаты<select id="provider-comparison-group" class="field"><option value="none">Без группировки</option><option value="type_region_delivery">Тип + регион + выдача</option><option value="region_delivery">Регион + выдача</option><option value="region">Регион</option><option value="delivery">Способ выдачи</option><option value="variant">Режим Auto/Fast</option></select></label></div><button id="provider-comparison-reset" class="btn btn-quiet">Сбросить фильтры</button></details>
     <div id="supplier-item-panel" class="operation-result"></div></div>
@@ -73,7 +69,7 @@ export async function renderPlugins() {
     <div class="supplier-nav-actions"><button id="provider-compare-run" class="btn btn-quiet">Из сохранённых цен</button><button id="provider-open-connections" class="btn btn-quiet">Подключения</button></div>
     <div id="supplier-rate-controls"></div>
     <details class="comparison-diagnostics" id="provider-extra-costs"><summary>Комиссии и расходы поставщиков</summary><div class="muted">Укажите только расходы сверх цены API и курса. Процент начисляется на цену после пересчёта, фиксированная сумма добавляется один раз за товар.</div><div class="workflow-grid provider-fee-grid"><div class="workflow-step"><strong>ReSellCodes · USD</strong><label class="field-label">Доп. расходы, %<input id="provider-resellcodes-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.resell)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-resellcodes-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.resell)}"></label></div><div class="workflow-step"><strong>FoxReload · RUB</strong><label class="field-label">Доп. расходы, %<input id="provider-foxreload-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.fox)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-foxreload-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.fox)}"></label></div><div class="workflow-step"><strong>YuPay · USD</strong><label class="field-label">Доп. расходы, %<input id="provider-yupay-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.yupay)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-yupay-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.yupay)}"></label></div><div class="workflow-step"><strong>G2Bulk · публичная цена</strong><label class="field-label">Валюта неуточнённых цен G2Bulk<select id="provider-g2bulk-currency" class="field"><option value="" ${providerComparePrefs.g2bulkCurrency ? "" : "selected"}>Не задана</option><option value="USD" ${providerComparePrefs.g2bulkCurrency === "USD" ? "selected" : ""}>USD</option><option value="RUB" ${providerComparePrefs.g2bulkCurrency === "RUB" ? "selected" : ""}>RUB</option></select></label><div class="muted">Ручной выбор применяется только к строкам без валюты. Такие цены останутся справочными.</div><label class="field-label">Доп. расходы, %<input id="provider-g2bulk-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.g2bulk)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-g2bulk-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.g2bulk)}"></label></div></div><details><summary>Дополнительные расходы партнёров</summary><div class="bulk-form">${partnerFeeFields()}</div></details></details>
-    </div></section>
+    </details></div></section>
     <div id="supplier-management" hidden>
     <section class="panel section-spaced"><div class="section-title">Общие поставщики TG_BOT</div>
       <p class="muted">Доступ к общим закупкам пока не подтверждён. Личные ключи остаются в вашем магазине.</p></section>
@@ -145,6 +141,7 @@ export async function renderPlugins() {
     kosellCanAccess = !pluginAccessError;
     kosellIsConnected = Boolean(kosell && kosell.connected);
     const yupay = (data.plugins || []).find((plugin) => plugin.key === "yupay_reseller");
+    if (!pluginAccessError) mountProductCatalogue(document.getElementById("product-first-catalogue"), Boolean(yupay?.connected), () => selectSupplierTab(false));
     const foxreload = (data.plugins || []).find((plugin) => plugin.key === "foxreload_rest");
     const resellcodes = (data.plugins || []).find((plugin) => plugin.key === "resellcodes_rest");
     const g2bulk = (data.plugins || []).find((plugin) => plugin.key === "g2bulk_public");

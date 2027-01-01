@@ -184,7 +184,11 @@ class TestPermissions(Base):
                 perms.authorize(A, f)
             self.assertEqual(c.exception.code, "feature_disabled")
             self.assertTrue(perms.authorize(OWNER, f).is_owner)
-        perms.authorize(A, Feature.AUTOMATION_REPEAT)
+        context = perms.authorize(A, Feature.AUTOMATION_REPEAT)
+        self.assertNotIn(Feature.RECREATE_ITEMS, context.enabled_features)
+        self.assertNotIn(Feature.BULK_MANAGE, context.enabled_features)
+        self.assertIn(Feature.RECREATE_ITEMS, perms.authorize_basic(OWNER).enabled_features)
+        self.assertNotIn(Feature.RECREATE_ITEMS, perms.authorize_basic(A).enabled_features)
         self.assertFalse(perms.allows(perms.authorize_basic(A), Feature.RECREATE_ITEMS))
         self.assertTrue(perms.allows(perms.authorize_basic(A), Feature.AUTOMATION_REPEAT))
 

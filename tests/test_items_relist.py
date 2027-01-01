@@ -138,10 +138,16 @@ class TestItems(ItemsBase):
         self.assertIn("/connect", (await self.svc.items_list(5002)).text)
         self.world.get_error = None
 
-        async def boom(*a, **k):
-            raise ClientAuthError()
-        self.mgr._clients[next(iter(self.mgr._clients), 0)] if False else None
         client = await self.mgr.get_client(self.ctx[A])
+        async def unbound(*a, **k):
+            raise ClientAuthError()
+        client.list_my_items = unbound
+        self.assertIn("Проверьте нужное подключение", (await self.svc.items_list(A)).text)
+        self.assertEqual(self.ctx[A].scope.list_connections()[0].status, "active")
+        async def boom(*a, **k):
+            error = ClientAuthError()
+            error.source_client = client  # real Playerok adapter supplies this provenance
+            raise error
         client.list_my_items = boom
         self.assertIn("/reauth", (await self.svc.items_list(A)).text)
         self.assertEqual(self.ctx[A].scope.list_connections()[0].status, "auth_failed")
@@ -279,6 +285,7 @@ class TestRelist(ItemsBase):
         self.assertIn("лимит запросов", r.text)
         self.assertEqual(len(self.world.publish_calls), 1)
         self.world.publish_mode = ClientAuthError()
+        self.world.publish_mode.source_client = await self.mgr.get_client(self.ctx[A])
         self.assertIn("/reauth", (await self.svc.relist_run(A)).text)
         self.assertEqual(self.ctx[A].scope.list_connections()[0].status, "auth_failed")
 

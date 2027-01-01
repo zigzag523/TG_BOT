@@ -406,7 +406,8 @@ class TestListener(ListenerBase):
         fresh = ListenerManager(self.repo, self.mgr, self.perms)
         self.assertEqual(await fresh.start_all(), 2)
         await fresh.stop_all()
-        await self.mgr.on_auth_error(self.ctx[A], self.cid[A])    # A требует нового входа
+        source = await self.mgr.get_client(self.ctx[A], self.cid[A])
+        await self.mgr.on_auth_error(self.ctx[A], self.cid[A], source_client=source)    # A требует нового входа
         fresh2 = ListenerManager(self.repo, self.mgr, self.perms)
         self.assertEqual(await fresh2.start_all(), 1)
         await fresh2.stop_all()

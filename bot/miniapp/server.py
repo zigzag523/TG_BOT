@@ -1991,7 +1991,8 @@ def create_app(config: Config, service) -> web.Application:
         game = request.query.get("game")
         if game is not None:
             from modules.provider_comparison import SUPPORTED_GAMES
-            if game not in SUPPORTED_GAMES:
+            from modules.yupay_catalog import CATALOGUE_GAME
+            if game != CATALOGUE_GAME and game not in SUPPORTED_GAMES:
                 raise ValueError("unknown_game")
         return web.json_response(await service.miniapp_plugin_yupay_catalog(
             current.telegram_id, force_refresh=force_refresh, **({"game": game} if game else {})))

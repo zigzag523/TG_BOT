@@ -21,7 +21,10 @@ from .secret_store import SecretCorrupted, SecretNotFound, SecretStoreError
 
 
 class ClientError(Exception): ...
-class ClientAuthError(ClientError): ...        # сессия отклонена (адаптер переводит UnauthorizedError)
+class ClientAuthError(ClientError):
+    """Authentication rejection; origin is server-internal and never serialized."""
+    source_client = None
+
 class ClientRateLimited(ClientError):
     """429 от Playerok. retry_after — минимальная пауза до следующего обращения."""
 
@@ -343,20 +346,40 @@ class ConnectionManager:
             await asyncio.wait_for(client.whoami(), self.config.connect_timeout_seconds)
             return True
         except ClientAuthError:
-            await self.on_auth_error(ctx, connection_id)
+            await self.on_auth_error(ctx, connection_id, source_client=client)
             return False
         except (ClientError, asyncio.TimeoutError):
             return False
 
-    async def on_auth_error(self, ctx: UserContext, connection_id: int) -> None:
-        """Вызывать, когда рабочий запрос получил отказ авторизации."""
-        self._own(ctx, connection_id)
+    async def on_auth_error(self, ctx: UserContext, connection_id: int, *, source_client: Any) -> bool:
+        """Only an error from the currently verified client may invalidate its session."""
+        if source_client is None:
+            return False
         async with self._lock(connection_id):
+            try:
+                conn = self._own(ctx, connection_id)
+            except ConnectionNotFound:
+                return False
             entry = self._clients.get(connection_id)
-            if entry and entry[0] == ctx.user_id:
-                await self._drop(connection_id)
-            ctx.scope.set_connection_status(connection_id, "auth_failed")
+            verified = self._verified_clients.get(connection_id)
+            if (entry is None or entry[0] != ctx.user_id or entry[1] is not source_client
+                    or verified is None or verified[3] is not source_client
+                    or verified[:3] != (ctx.user_id, conn.credentials_ref, conn.playerok_account_id)
+                    or conn.status != "active"):
+                return False
+            if not ctx.scope.reject_verified_connection(connection_id, conn.credentials_ref, conn.playerok_account_id):
+                return False
+            await self._drop(connection_id)
             ctx.scope.log("auth_error", "fail")
+            return True
+
+    async def on_source_auth_error(self, ctx: UserContext, source_client: Any) -> bool:
+        """Resolve a verified source by identity, never by the currently selected shop."""
+        if source_client is None:
+            return False
+        matches = [cid for cid, (uid, client) in self._clients.items()
+                   if uid == ctx.user_id and client is source_client]
+        return len(matches) == 1 and await self.on_auth_error(ctx, matches[0], source_client=source_client)
 
     async def disconnect(self, ctx: UserContext, connection_id: int) -> None:
         self._own(ctx, connection_id)

@@ -2630,12 +2630,12 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         if isinstance(error, ClientAuthError):
             try:
                 ctx = self._ctx(telegram_id)
-                active = self._active_conn(ctx)
-                if active is not None:
-                    await self.connections.on_auth_error(ctx, active.id)
+                rejected = await self.connections.on_source_auth_error(ctx, error.source_client)
+                if rejected:
+                    return Reply("⚠️ Playerok отклонил доступ к аккаунту. Войдите заново: /reauth")
             except Exception:   # noqa: BLE001
                 pass
-            return Reply("⚠️ Playerok отклонил доступ к аккаунту. Войдите заново: /reauth")
+            return Reply("⚠️ Playerok отклонил запрос. Проверьте нужное подключение и повторите операцию только после сверки её результата.")
         if isinstance(error, ClientRateLimited):
             wait = max(60, int(getattr(error, "retry_after", None) or 90))
             minutes, seconds = divmod(wait, 60)

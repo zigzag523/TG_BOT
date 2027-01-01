@@ -90,6 +90,37 @@ class PermissionServiceForTest:
 
 
 class RecoveryFlowTests(Base):
+    def test_recovery_cannot_use_disabled_edit_through_another_feature(self):
+        from dataclasses import replace
+        from core.permissions import PermissionService, AccessDenied
+        from core.bg_recovery import recover_connections
+
+        self.give(A, Plan.PRO)
+        cid = self.connect_test_account(A, "synthetic-price-shop")
+        ctx = self.perms.authorize(A, Feature.EDIT_ITEMS).for_connection(cid)
+        change = ctx.scope.price_enqueue("price-item", 100, 90, "manual")
+        ctx.scope.price_claim_due(1, iso(self.now - timedelta(minutes=31)))
+        perms = PermissionService(self.repo, replace(self.config, disabled_features=frozenset({"edit_items"})))
+        with self.assertRaises(AccessDenied):
+            perms.authorize(A, Feature.EDIT_ITEMS, audit=False)
+        self.assertNotIn(Feature.EDIT_ITEMS, perms.authorize(A, Feature.RELIST_EXPIRED, audit=False).enabled_features)
+
+        class Client:
+            edits = []
+            async def get_item(self, item_id):
+                return {"id": item_id, "price": 100, "status": "APPROVED"}
+            async def edit_item(self, item_id, payload):
+                self.edits.append((item_id, payload))
+        client = Client()
+        class Manager:
+            async def get_client(self, *args):
+                return client
+        recovery = RecoveryService(self.repo, pricing=PricingService(self.repo))
+        asyncio.run(recover_connections(self.repo, perms, Manager(), recovery, startup=True))
+        self.assertEqual(client.edits, [])
+        self.assertEqual(ctx.scope.price_list()[0]["id"], change)
+        self.assertNotEqual(ctx.scope.price_list()[0]["status"], "applied")
+
     def test_pricing_recovery_reads_before_write_and_does_not_duplicate(self):
         self.give(A, Plan.PRO)
         ctx = self.perms.authorize(A, Feature.EDIT_ITEMS)
