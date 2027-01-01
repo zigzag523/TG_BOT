@@ -558,19 +558,37 @@ def _pair_reasons(left: dict[str, Any], right: dict[str, Any]) -> list[str]:
     return reasons
 
 
+_SUPPORTED_PLATFORMS = {"mobile", "android", "ios", "pc", "steam", "xbox", "playstation", "switch"}
+
+
 def _same_platform(offers):
     platforms = {row.get("platform") for row in offers}
-    return len(platforms) == 1 and platforms <= {
-        "mobile", "android", "ios", "pc", "steam", "xbox", "playstation", "switch"
-    }
+    if offers and all(row.get("game") in BRANDS for row in offers):
+        return len(platforms) == 1  # Fixed platform vouchers need no device type.
+    return len(platforms) == 1 and platforms <= _SUPPORTED_PLATFORMS
+
+
+def _route_metadata_eligible(row):
+    return (bool(row.get("region") and row.get("delivery"))
+            and (row.get("game") in BRANDS or row.get("platform") in _SUPPORTED_PLATFORMS)
+            and not row.get("preview") and not row.get("currency_assumed")
+            and row.get("stock_mode") != "on_demand"
+            and row.get("country_compatibility") != "blocked"
+            and (not row.get("activation_country") or row.get("country_compatibility") == "allowed"))
+
+
+def _comparison_eligible(row):
+    return (_route_metadata_eligible(row)
+            and row.get("stock_known") is True and row.get("available") is True
+            and row.get("cache_fresh") is True and not row.get("cache_refresh_failed"))
 
 
 def _group_reasons(offers: list[dict[str, Any]]) -> list[str]:
     """Explain which catalogue attributes prevent a safe price comparison."""
     reasons: list[str] = []
+    if not _same_platform(offers):
+        reasons.append("платформа не подтверждена у всех поставщиков")
     if any(row.get("partner") for row in offers):
-        if not _same_platform(offers):
-            reasons.append("платформа не подтверждена у всех поставщиков")
         for row in offers:
             if row["provider"] in (PARTNERS["shop2topup"], PARTNERS["gamesdrop"]) and row.get("reason"):
                 reasons.append(row["provider"] + " — " + row["reason"])
@@ -590,6 +608,13 @@ def _group_reasons(offers: list[dict[str, Any]]) -> list[str]:
         elif len(set(variants)) > 1:
             reasons.append("режим Auto/Fast различается у поставщиков")
     for offer in offers:
+        if offer.get("preview") and not offer.get("partner"):
+            reasons.append(f"{offer['provider']}: предложение справочное")
+        if offer.get("stock_mode") == "on_demand":
+            reasons.append(f"{offer['provider']}: доступность требует подтверждения")
+        if (offer.get("country_compatibility") == "blocked"
+                or offer.get("activation_country") and offer.get("country_compatibility") != "allowed"):
+            reasons.append(f"{offer['provider']}: страна активации не подтверждена")
         if offer.get("cache_refresh_failed") is True:
             reasons.append(f"{offer['provider']}: обновление не удалось; цена справочная")
         elif offer.get("cache_fresh") is False:
@@ -609,9 +634,8 @@ def _identity_confirmed(offers: list[dict[str, Any]]) -> bool:
     """Require identical, explicit region and fulfilment; Auto/Fast if specified."""
     if len(offers) < 2:
         return False
-    if any(row.get("partner") for row in offers):
-        if not _same_platform(offers) or any(row.get("preview") for row in offers):
-            return False
+    if not _same_platform(offers) or any(not _route_metadata_eligible(row) for row in offers):
+        return False
     for field in ("region", "delivery"):
         values = [offer.get(field) for offer in offers]
         if any(value is None for value in values) or len(set(values)) != 1:
@@ -624,12 +648,12 @@ def _identity_confirmed(offers: list[dict[str, Any]]) -> bool:
 
 
 def _metadata_specificity(offer: dict[str, Any]) -> int:
-    return sum(offer.get(field) is not None for field in ("region", "delivery", "variant"))
+    return sum(offer.get(field) is not None for field in ("region", "delivery", "variant", "platform"))
 
 
 def _metadata_similarity(left: dict[str, Any], right: dict[str, Any]) -> int:
     return sum(left.get(field) is not None and left.get(field) == right.get(field)
-               for field in ("region", "delivery", "variant"))
+               for field in ("region", "delivery", "variant", "platform"))
 
 
 def _g2bulk_topup(row):
@@ -711,7 +735,7 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
                     if _g2bulk_topup(offer) or _g2bulk_topup(same_provider):
                         continue
                     same_variant = all(same_provider.get(field) == offer.get(field)
-                                       for field in ("region", "delivery", "variant"))
+                                       for field in ("region", "delivery", "variant", "platform"))
                     explicit_service_match = (
                         same_provider.get("region") is not None
                         and offer.get("region") is not None
@@ -729,12 +753,8 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
                 ))
             if duplicate_cluster is not None:
                 existing = next(row for row in duplicate_cluster if row["provider"] == offer["provider"])
-                def eligibility(row):
-                    return (row.get("stock_known") is True and row.get("available") is True
-                            and row.get("cache_fresh") is True and not row.get("preview")
-                            and not row.get("currency_assumed") and not row.get("cache_refresh_failed"))
-                if (not eligibility(offer), Decimal(offer["price"])) < (
-                        not eligibility(existing), Decimal(existing["price"])):
+                if (not _comparison_eligible(offer), not _route_metadata_eligible(offer), Decimal(offer["price"])) < (
+                        not _comparison_eligible(existing), not _route_metadata_eligible(existing), Decimal(existing["price"])):
                     duplicate_cluster[duplicate_cluster.index(existing)] = offer
                 continue
             if compatible:
@@ -759,9 +779,7 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
             # Incomplete new sources must not suppress an existing confirmed comparison.
             # They remain visible with prices under unmatched offers.
             if any(row.get("partner") for row in cluster):
-                eligible = [row for row in cluster if not row.get("preview") and row.get("platform")
-                            and row.get("delivery") and row.get("region") and row.get("stock_known")
-                            and row.get("available") and row.get("cache_fresh") and not row.get("currency_assumed")]
+                eligible = [row for row in cluster if _comparison_eligible(row)]
                 legacy = [row for row in cluster if not row.get("partner")]
                 for subset in (eligible, legacy):
                     if _identity_confirmed(subset) and not _group_reasons(subset):
@@ -1159,6 +1177,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                        cache_loaded_at=cached.get("last_success_at"))
 
     from modules.yupay_catalog import game_cache_key
+    yupay_before = ctx.scope.get_plugin_connection("yupay_reseller") or {}
     cached_v2 = ctx.scope.get_provider_catalog_cache(game_cache_key(selected_game)) or {}
     cached = cached_v2 if cached_v2.get("last_success_at") else (ctx.scope.get_provider_catalog_cache("yupay_reseller") or {})
     payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
@@ -1425,6 +1444,22 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         else:
             cache = yupay_cache if provider == "YuPay" else (ctx.scope.get_provider_catalog_cache(cache_key) or {})
             connection = ctx.scope.get_plugin_connection(cache_key) if cache_key != "g2bulk_public" else None
+        if provider == "YuPay":
+            connection = connection or {}
+            revision_changed = (
+                yupay_before.get("secret_ref") != connection.get("secret_ref")
+                or yupay_before.get("status") != connection.get("status")
+            )
+            # Old V1 cache rows predate atomic credential binding. Even recent
+            # snapshots may belong to the previous merchant; do not make them
+            # eligible just because the current connection is active.
+            legacy_unbound = (not cached_v2.get("last_success_at")
+                              and connection.get("status") == "active"
+                              and yupay_cache.get("payload", {}).get("credential_bound") is not True)
+            if revision_changed or legacy_unbound:
+                for offer in candidates:
+                    if offer["provider"] == "YuPay":
+                        offer.update(preview=True, cache_fresh=False, credential_unverified=True)
         stats[provider] = {
             **diagnostics[provider],
             "loaded": bool(cache.get("last_success_at")),
@@ -1445,6 +1480,9 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
     # consume a peer, receive a link or replace a selectable offer.
     pair_candidates = []
     for offer in selected_candidates:
+        if offer.get("credential_unverified"):
+            # Reference-only: must not consume an eligible peer or receive a ref.
+            continue
         if _g2bulk_topup(offer) and offer["source_id"] in ambiguous_routes:
             offer.update(region=None, preview=True)
         else:
@@ -1453,7 +1491,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
     # The same opaque ID identifies a SKU with or without a comparison peer.
     # No price, client-supplied URL, or guessed currency is part of the identity.
     def link_ref(offer):
-        if (not offer.get("source_id") or not offer.get("region") or not offer.get("delivery")
+        if (offer.get("credential_unverified") or not offer.get("source_id") or not offer.get("region") or not offer.get("delivery")
                 or offer.get("currency_assumed")
                 or (offer["provider"] in ("FoxReload", "ReSellCodes") and not offer.get("catalog_id"))):
             return None
@@ -1486,7 +1524,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         provider = stats[offer["provider"]]
         if (not ref or refs[ref] != 1 or ref in paired_identities or offer.get("preview")
                 or offer.get("product_key", "").startswith("opaque:") or not offer.get("quantity")
-                or not offer.get("unit") or (not offer.get("platform") and offer["game"] not in BRANDS)
+                or not offer.get("unit") or not _route_metadata_eligible(offer)
                 or not (provider["connected"] or provider["available"])):
             continue
         standalone.append({**offer, "link_ref": ref})
@@ -1521,7 +1559,9 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                 **(_shop_preview(row) if provider == PARTNERS["shop2topup"] else
                                    {"reason": row.get("reason") or "Нет подтверждённой пары или не проверены условия цены.",
                                     "preview": bool(row.get("preview"))} if provider == PARTNERS["gamesdrop"] else
-                                   {"reason": ("Обновление каталога не удалось; цена справочная."
+                                   {"reason": ("Обновите каталог: принадлежность снимка текущему подключению не подтверждена."
+                                               if row.get("credential_unverified") else
+                                               "Обновление каталога не удалось; цена справочная."
                                                if row.get("cache_refresh_failed") else
                                                "Нет подтверждённой пары или не проверены условия цены.")}),
                                 **({"topup_info": row["topup_info"], "catalog_id": row["catalog_id"],

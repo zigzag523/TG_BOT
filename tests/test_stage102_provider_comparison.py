@@ -38,6 +38,7 @@ class ProviderComparisonStage102Tests(Base):
             "offers_by_category": {
                 "topups:pubg_mobile_auto": {"data": {"offers": [{
                     "offer_id": "60_uc", "name": "60 UC", "price_usd": "0.9000", "stock": 4,
+                    "platform": "mobile",
                 }]}}
             },
         })
@@ -56,7 +57,7 @@ class ProviderComparisonStage102Tests(Base):
                     "category": {"id": "fox-pubg-auto", "name": f"PUBG Mobile {region} Auto"},
                     "products": [{
                         "id": "fox-60-uc", "name": "PUBG Mobile 60 UC", "price": "75.00",
-                        "currency": "RUB", "quantity": 3, "deliveryType": "direct_topup",
+                        "currency": "RUB", "quantity": 3, "deliveryType": "direct_topup", "platform": "mobile",
                     }],
                 }}
             },
@@ -674,14 +675,59 @@ class ProviderComparisonStage102Tests(Base):
         self.assertEqual(_stock({"stock": None, "quantity": 7}), (True, True))
         self.assertEqual(_stock({"stock": None, "quantity": 0}), (True, False))
 
+    def test_cheaper_unknown_platform_does_not_displace_verified_mobile(self):
+        self._save_re_sell()
+        self._save_fox()
+        cache = self.ctx.scope.get_provider_catalog_cache("foxreload_rest")["payload"]
+        products = cache["products_by_category"]["fox-pubg-auto"]["data"]["products"]
+        products.append({**products[0], "id": "cheap-unknown", "name": "60 UC",
+                         "price": "30", "platform": None})
+        self.ctx.scope.save_provider_catalog_cache("foxreload_rest", cache)
+        result = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")
+        group, = result["groups"]
+        self.assertTrue(group["confirmed"])
+        fox = next(row for row in group["offers"] if row["provider"] == "FoxReload")
+        self.assertEqual((fox["source_id"], fox["price"], fox["platform"]),
+                         ("fox-60-uc", "75.00", "mobile"))
+        self.assertEqual(result["unmatched"]["FoxReload"][0]["source_id"], "cheap-unknown")
+        products[:] = [products[-1]]
+        self.ctx.scope.save_provider_catalog_cache("foxreload_rest", cache)
+        group, = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")["groups"]
+        self.assertFalse(group["confirmed"])
+        self.assertFalse(group["identity_confirmed"])
+
+    def test_active_yupay_unbound_legacy_snapshot_is_reference_only(self):
+        self._save_re_sell()
+        self._save_fox()
+        self.ctx.scope.save_plugin_connection("yupay_reseller", "a" * 32)
+        payload = {"brands": [{
+            "name": "PUBG Mobile", "region": "GLOBAL", "category_slug": "top-ups",
+            "products": [{"name": "PUBG Mobile Auto", "variant": "Auto",
+                          "skus": [{"name": "60 UC", "sku_code": "old",
+                                    "price_usd": "0.1", "stock": 3, "in_stock": True,
+                                    "platform": "mobile"}]}]}]}
+        self.ctx.scope.save_provider_catalog_cache("yupay_reseller", payload)
+        result = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")
+        self.assertEqual({o["provider"] for o in result["groups"][0]["offers"]}, {"FoxReload", "ReSellCodes"})
+        self.assertTrue(result["groups"][0]["confirmed"])
+        self.assertFalse(any(o["provider"] == "YuPay" for o in result["standalone_offers"]))
+        reference, = result["unmatched"]["YuPay"]
+        self.assertIn("принадлежность", reference["reason"])
+        self.assertEqual(reference["source_id"], "old")
+        self.ctx.scope.save_provider_catalog_cache("yupay_reseller", {**payload, "credential_bound": True},
+                                                   expected_ref="a" * 32)
+        bound = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")
+        self.assertEqual(len(bound["groups"][0]["offers"]), 3)
+        self.assertTrue(bound["groups"][0]["confirmed"])
+
     def test_yupay_duplicate_keeps_available_exact_offer(self):
         self._save_re_sell()
         self.ctx.scope.save_provider_catalog_cache("yupay_reseller", {"brands": [{
             "name": "PUBG Mobile", "region": "GLOBAL", "category_slug": "top-ups",
             "products": [{"name": "PUBG Mobile Auto", "variant": "Auto",
                           "skus": [
-                              {"name": "60 UC", "sku_code": "cheap", "price_usd": "0.1", "stock": 1, "in_stock": False},
-                              {"name": "60 UC", "sku_code": "valid", "price_usd": "0.8", "stock": None, "in_stock": True},
+                              {"name": "60 UC", "sku_code": "cheap", "price_usd": "0.1", "stock": 1, "in_stock": False, "platform": "mobile"},
+                              {"name": "60 UC", "sku_code": "valid", "price_usd": "0.8", "stock": None, "in_stock": True, "platform": "mobile"},
                           ]}]}]})
         result = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")
         group, = result["groups"]
