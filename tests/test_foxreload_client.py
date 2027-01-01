@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.foxreload_fixture import save_fox
 
 import asyncio
 from typing import Any
@@ -274,7 +275,7 @@ def test_foxreload_manager_caches_category_tree_and_selected_products() -> None:
         from datetime import datetime, timezone
         fresh = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         # Simulate Stage103 caches: recent timestamps, but no normalized tree metadata version.
-        ctx.scope.save_provider_catalog_cache("foxreload_rest", {
+        save_fox(ctx.scope, {
             "categories_by_game": {"PUBG Mobile": {"categories": [{"id": "cat-pubg",
                 "game": "PUBG Mobile", "name": "Old category row"}], "loaded_at": fresh}},
             "products_by_category": {"cat-pubg": {"data": {"currency": "RUB",

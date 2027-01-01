@@ -25,12 +25,12 @@ class RepositoryPluginsMixin:
             raise ValueError("Некорректные настройки плагина.")
         now = self.now_iso()
         with self.db.tx() as c:
-            if plugin_key == "resellcodes_rest" and expected_ref is not ...:
+            if plugin_key in {"resellcodes_rest", "foxreload_rest"} and expected_ref is not ...:
                 current = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key=?",
                                     (int(user_id), plugin_key)).fetchone()
                 if (current["secret_ref"] if current else None) != expected_ref:
                     raise ValueError("connection_changed")
-            if plugin_key == "resellcodes_rest":
+            if plugin_key in {"resellcodes_rest", "foxreload_rest"}:
                 c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
                           (int(user_id), plugin_key))
             if plugin_key == "yupay_reseller":
@@ -108,7 +108,7 @@ class RepositoryPluginsMixin:
                             (int(user_id), str(plugin_key))).fetchone()
             if row is None:
                 return None
-            if plugin_key == "resellcodes_rest":
+            if plugin_key in {"resellcodes_rest", "foxreload_rest"}:
                 c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
                           (int(user_id), plugin_key))
             if plugin_key == "yupay_reseller":

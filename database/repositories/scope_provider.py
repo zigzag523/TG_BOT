@@ -14,9 +14,18 @@ def _rsc_revision(user_id, ref):
     return hashlib.sha256(f"resellcodes:{user_id}:{ref}".encode()).hexdigest()
 
 
+_BOUND_CACHE_KEYS = {"resellcodes_rest": "_rsc_revision", "foxreload_rest": "_fox_revision"}
+
+
+def _cache_revision(key, user_id, ref):
+    if key == "resellcodes_rest":
+        return _rsc_revision(user_id, ref)
+    return hashlib.sha256(f"foxreload:{user_id}:{ref}".encode()).hexdigest()
+
+
 def _check_revision(c, user_id, key, expected_ref):
-    if key == "resellcodes_rest" and not expected_ref:
-        raise ValueError("Нужна версия подключения ReSellCodes.")
+    if key in _BOUND_CACHE_KEYS and not expected_ref:
+        raise ValueError("Нужна версия подключения поставщика.")
     if key.startswith("yupay_v2_"):
         if expected_ref is None:
             raise ValueError("Нужна версия подключения YuPay.")
@@ -79,7 +88,7 @@ class ScopeProviderMixin:
                 "FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
                 (self.user_id, provider_key),
             ).fetchone()
-            if provider_key == "resellcodes_rest":
+            if provider_key in _BOUND_CACHE_KEYS:
                 connection = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? "
                                        "AND plugin_key=? AND status='active'",
                                        (self.user_id, provider_key)).fetchone()
@@ -93,14 +102,14 @@ class ScopeProviderMixin:
             payload = {}
         if not isinstance(payload, dict):
             payload = {}
-        if provider_key == "resellcodes_rest":
-            if payload.pop("_rsc_revision", None) != _rsc_revision(self.user_id, connection["secret_ref"]):
+        if provider_key in _BOUND_CACHE_KEYS:
+            if payload.pop(_BOUND_CACHE_KEYS[provider_key], None) != _cache_revision(provider_key, self.user_id, connection["secret_ref"]):
                 if row["last_success_at"] or row["sync_status"] != "error":
                     return None
                 payload = {}
         return {
             "payload": payload,
-            **({"credential_verified": bool(row["last_success_at"])} if provider_key == "resellcodes_rest" else {}),
+            **({"credential_verified": bool(row["last_success_at"])} if provider_key in _BOUND_CACHE_KEYS else {}),
             "sync_status": row["sync_status"],
             "last_attempt_at": row["last_attempt_at"],
             "last_success_at": row["last_success_at"],
@@ -137,8 +146,8 @@ class ScopeProviderMixin:
         if not re.fullmatch(r"[a-z0-9_]{2,40}", provider_key) or not isinstance(payload, dict):
             raise ValueError("Некорректный снимок каталога.")
         stored = payload
-        if provider_key == "resellcodes_rest":
-            stored = {**payload, "_rsc_revision": _rsc_revision(self.user_id, expected_ref)}
+        if provider_key in _BOUND_CACHE_KEYS:
+            stored = {**payload, _BOUND_CACHE_KEYS[provider_key]: _cache_revision(provider_key, self.user_id, expected_ref)}
         encoded = json.dumps(stored, ensure_ascii=False, separators=(",", ":"))
         if len(encoded.encode("utf-8")) > 20 * 1024 * 1024:
             raise ValueError("Каталог поставщика превышает допустимый размер.")
