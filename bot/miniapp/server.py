@@ -3040,6 +3040,8 @@ def create_app(config: Config, service) -> web.Application:
         register_operator_funding(app, config, service, identity, check_write_origin, json_body)
         from .procurement_preview import register_checkout_preview
         register_checkout_preview(app, config, service, identity, check_write_origin, json_body)
+        from .procurement_evidence import register_procurement_evidence
+        register_procurement_evidence(app, config, service, identity, check_write_origin, json_body)
         if credit_enabled:
             from .procurement_credit import register_manual_credit
             register_manual_credit(app, config, service, identity, check_write_origin, json_body)
