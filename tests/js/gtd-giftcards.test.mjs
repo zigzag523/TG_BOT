@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {test} from "node:test";
 globalThis.document={getElementById:()=>null};
 globalThis.window={Telegram:{WebApp:{initData:"signed"}},setTimeout,clearTimeout,localStorage:{getItem:()=>null}};
-const {gtdGiftcardMarkup,mountGtdGiftcards}=await import("../../bot/miniapp/static/js/screens/gtd_giftcards.js?v=318");
+const {gtdGiftcardMarkup,mountGtdGiftcards}=await import("../../bot/miniapp/static/js/screens/gtd_giftcards.js?v=319");
 const {applyBootstrap}=await import("../../bot/miniapp/static/js/core.js?v=266");
 const body={shop:"7",page:"1",search:"",product_id:"a".repeat(24)};
 const row={product_id:body.product_id,title:"Steam <card>",region:"US",from_price_usdt:"9.50",currency:"USDT",reported_availability:true,can_submit:false};
@@ -18,10 +18,16 @@ test("only explicit signed GET, filter cancels late result",async()=>{
  class Node extends EventTarget{constructor(){super();this.value="";this.isConnected=true;this.disabled=false;this.innerHTML="";this.textContent="";}querySelectorAll(){return [];}}
  const host=new Node(),nodes=Object.fromEntries(["search","load","result","prev","next"].map(key=>[key,new Node()]));
  host.querySelector=s=>nodes[s.match(/data-gtd-(\w+)/)?.[1]]||null;
- applyBootstrap({dashboard:{can_manage_connections:true,active_connection_status:"active",connections:[{id:7,status:"active",active:true}]}});
+ applyBootstrap({user:{can_read_gtd_giftcards:true},dashboard:{can_manage_connections:true,active_connection_status:"active",connections:[{id:7,status:"active",active:true}]}});
  let release,calls=[];globalThis.fetch=(path,opts)=>{calls.push([path,opts.method,opts.headers.Authorization]);return new Promise(r=>release=r);};
  mountGtdGiftcards(host,true);assert.equal(calls.length,0);
  nodes.load.dispatchEvent(new Event("click"));assert.deepEqual(calls[0],["/api/plugins/catalogue/gtd/giftcards?shop=7&page=1&search=","GET","tma signed"]);
  nodes.search.value="next";nodes.search.dispatchEvent(new Event("input"));
  release({ok:true,json:async()=>payload});await new Promise(r=>setImmediate(r));assert.doesNotMatch(nodes.result.innerHTML,/9.50/);
+});
+
+test("mock or unknown route capability hides GTD even with connected provider",()=>{
+ const host={isConnected:true,textContent:"old",innerHTML:"",querySelector:()=>null};
+ applyBootstrap({user:{can_read_gtd_giftcards:false},dashboard:{can_manage_connections:true,active_connection_status:"active",connections:[{id:7,status:"active",active:true}]}});
+ mountGtdGiftcards(host,true);assert.equal(host.textContent,"");assert.equal(host.innerHTML,"");
 });

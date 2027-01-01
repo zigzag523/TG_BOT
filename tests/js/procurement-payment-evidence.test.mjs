@@ -4,10 +4,10 @@ import {test} from "node:test";
 globalThis.window={Telegram:{WebApp:{initData:"fixture-signed"}},setTimeout,clearTimeout};
 globalThis.document={getElementById:()=>null};
 const {state}=await import("../../bot/miniapp/static/js/core.js?v=266");
-const {mountPaymentEvidence,paymentEvidenceMarkup}=await import("../../bot/miniapp/static/js/screens/procurement_payment_evidence.js?v=314");
+const {mountPaymentEvidence,paymentEvidenceMarkup,parseDealId}=await import("../../bot/miniapp/static/js/screens/procurement_payment_evidence.js?v=318");
 const ITEM="00000000-0000-4000-8000-000000000001";
 const DEAL="00000000-0000-4000-8000-000000000002";
-const report={can_submit:false,exact_own_out_paid:true,has_explicit_paid_at:false,has_explicit_currency:false,
+const report={can_submit:false,exact_own_out:true,exact_own_out_paid:true,deal_status:"PAID",has_explicit_paid_at:false,has_explicit_currency:false,
   has_transaction_id:true,has_transaction_amount:true,has_transaction_operation_sell:true,has_transaction_status:true,transaction_status_confirmed:false,has_explicit_seller_id:false,
   has_explicit_single_quantity:true,item_sale_exact_join:true,item_sale_explicit_paid_at:true,item_sale_coverage_partial:true,raw:"SECRET"};
 function fixture(){
@@ -50,4 +50,27 @@ test("one explicit scoped read; no fetch on mount, reject stale input/connection
   mountPaymentEvidence(host,7,ITEM,()=>current);
   assert.equal(host.hidden,true);
   assert.equal(host.innerHTML,"");
+});
+
+test("direct link/UUID resolves once, no listing search, reject foreign host",async()=>{
+  assert.equal(parseDealId(DEAL),DEAL);
+  assert.equal(parseDealId("https://playerok.com/deal/"+DEAL),DEAL);
+  assert.equal(parseDealId("https://playerok.com/deal/"+DEAL+"?foo=x"),DEAL);
+  for(const wrong of ["https://evil.invalid/deal/"+DEAL,"https://playerok.com.evil.invalid/deal/"+DEAL,
+    "https://evil@playerok.com/deal/"+DEAL,"http://playerok.com/deal/"+DEAL,"https://playerok.com/item/"+DEAL])assert.equal(parseDealId(wrong),null);
+  const {host,input,button,result}=fixture();
+  let calls=0;
+  globalThis.fetch=async(url,options)=>{
+    calls++;assert.equal(url,"/api/procurement/evidence/payment");
+    assert.deepEqual(JSON.parse(options.body),{shop:7,deal_id:DEAL});
+    return {ok:true,json:async()=>({...report,deal_status:"CONFIRMED",exact_own_out_paid:false})};
+  };
+  mountPaymentEvidence(host,7);
+  assert.match(host.innerHTML,/Ссылка или ID сделки/);
+  assert.equal(calls,0);
+  input.value="https://playerok.com/deal/"+DEAL;
+  await button.onclick();
+  assert.equal(calls,1);
+  assert.match(result.innerHTML,/Подтверждена/);
+  assert.match(result.innerHTML,/Автозакупка отключена/);
 });

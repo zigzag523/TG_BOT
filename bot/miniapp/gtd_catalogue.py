@@ -8,8 +8,22 @@ from core.permissions import Feature
 from modules.gtd_giftcards import browse_gtd_giftcards
 
 
-def register_gtd_catalogue(app, service, identity):
+def gtd_catalogue_enabled(config, service):
+    # Exact configuration and repository identities, never truthy defaults.
+    perms, repo = getattr(service, "perms", None), getattr(service, "repo", None)
+    manager = getattr(service, "plugin_manager", None)
+    return (config.mock_mode is False and getattr(perms, "config", None) is config
+            and repo is not None and getattr(perms, "repo", None) is repo
+            and getattr(manager, "repo", None) is repo and getattr(manager, "secrets", None) is not None)
+
+
+def register_gtd_catalogue(app, config, service, identity):
+    if not gtd_catalogue_enabled(config, service):
+        return
+
     async def read(request):
+        if not gtd_catalogue_enabled(config, service):
+            raise web.HTTPNotFound()
         actor = identity(request).telegram_id
         params = request.query
         if (len(params) != len(set(params)) or set(params) - {"shop", "page", "search", "product_id"}
@@ -28,6 +42,8 @@ def register_gtd_catalogue(app, service, identity):
             raise web.HTTPServiceUnavailable(reason="GTD catalogue unavailable")
 
         def authorize():
+            if not gtd_catalogue_enabled(config, service) or service.perms is not perms or service.plugin_manager is not manager:
+                raise web.HTTPNotFound()
             return perms.authorize(actor, Feature.PLUGINS, audit=False)
 
         result = await browse_gtd_giftcards(authorize(), manager.secrets, shop=shop,

@@ -782,6 +782,7 @@ def create_app(config: Config, service) -> web.Application:
 
     app.on_cleanup.append(close_balances)
 
+    from .gtd_catalogue import gtd_catalogue_enabled, register_gtd_catalogue
     owner_probe_enabled = config.mock_mode is False
     credit_enabled = owner_probe_enabled and getattr(config, "manual_procurement_credit", False) is True
 
@@ -817,8 +818,13 @@ def create_app(config: Config, service) -> web.Application:
                 "can_manual_procurement_credit": owner and credit_enabled,
                 "can_check_yupay_roblox_catalog": owner,
                 "can_read_procurement_orders": owner_probe_enabled and dashboard.get("can_manage_connections") is True,
-                "can_check_procurement_payment": can_request_mapping,
+                "can_check_procurement_payment": owner_probe_enabled and dashboard.get("can_manage_connections") is True
+                    and dashboard.get("active_connection_status") == "active" and "sales_stats" in (dashboard.get("features") or []),
                 "can_request_procurement_mapping": can_request_mapping,
+                "can_read_gtd_giftcards": gtd_catalogue_enabled(config, service)
+                    and dashboard.get("can_manage_connections") is True
+                    and dashboard.get("active_connection_status") == "active"
+                    and "plugins" in (dashboard.get("features") or []),
             },
             "dashboard": dashboard,
         })
@@ -2979,8 +2985,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/plugins/comparison", plugin_provider_comparison)
     from .connected_catalogue import register_connected_catalogue
     register_connected_catalogue(app, service, identity)
-    from .gtd_catalogue import register_gtd_catalogue
-    register_gtd_catalogue(app, service, identity)
+    register_gtd_catalogue(app, config, service, identity)
     app.router.add_post("/api/plugins/kosell/disconnect", plugin_kosell_disconnect)
     app.router.add_get("/api/plugins/operations", plugin_operations)
     app.router.add_post("/api/plugins/operations/{operation_key}/retry", plugin_operation_retry)

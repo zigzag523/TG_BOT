@@ -1,5 +1,6 @@
 """Actual signed GTD browse endpoint with provider mock transport."""
 import json
+from dataclasses import replace
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -62,6 +63,10 @@ class SignedGTD(ServiceBase,unittest.IsolatedAsyncioTestCase):
         return await response.json()
 
     async def test_signed_scope_and_selected_variant(self):
+        with patch.object(self.svc,"miniapp_dashboard",return_value={"can_manage_connections":True,"active_connection_status":"active","features":["plugins"],"connections":[]}), patch.object(self.svc,"miniapp_refresh_dashboard_balance",None):
+            response=await self.http.get("/api/bootstrap",headers={"Authorization":"tma "+signed_init_data(A)})
+            self.assertEqual(response.status,200)
+            self.assertTrue((await response.json())["user"]["can_read_gtd_giftcards"])
         await self.read(actor=None,expected=401)
         await self.read(actor=B,expected=403)
         await self.read(shop=str(self.other),expected=403)
@@ -83,7 +88,7 @@ class SignedGTD(ServiceBase,unittest.IsolatedAsyncioTestCase):
           import {readFileSync} from 'node:fs';
           globalThis.window={localStorage:{getItem:()=>null},Telegram:{WebApp:{initData:'signed'}}};
           globalThis.document={getElementById:()=>null};
-          const {gtdGiftcardMarkup}=await import('./bot/miniapp/static/js/screens/gtd_giftcards.js?v=318');
+          const {gtdGiftcardMarkup}=await import('./bot/miniapp/static/js/screens/gtd_giftcards.js?v=319');
           const data=JSON.parse(readFileSync(0,'utf8'));
           const html=gtdGiftcardMarkup(data,{shop:data.shop,page:'2',product_id:data.detail.product_id});
           assert.match(html,/Справочно: 9.50 USDT/);
@@ -92,3 +97,22 @@ class SignedGTD(ServiceBase,unittest.IsolatedAsyncioTestCase):
         """
         run=subprocess.run(["node","--input-type=module","-e",script],input=json.dumps(data),text=True,capture_output=True,timeout=15)
         self.assertEqual(run.returncode,0,run.stderr)
+
+    async def test_mock_and_mismatched_config_never_resolve_key(self):
+        mock_config=replace(self.config,mock_mode=True)
+        mock_service=self.make(mock_config)
+        mock_service.plugin_manager=PluginManager(self.repo,self.secrets)
+        for route_config,svc in ((mock_config,mock_service),(self.config,mock_service)):
+            with self.subTest(mode=route_config.mock_mode):
+                svc.miniapp_dashboard=lambda actor:{"can_manage_connections":True,"active_connection_status":"active","features":["plugins"],"connections":[]}
+                svc.miniapp_refresh_dashboard_balance=None
+                async with TestClient(TestServer(create_app(route_config,svc))) as client:
+                    self.secrets.get.reset_mock()
+                    headers={"Authorization":"tma "+signed_init_data(A)}
+                    response=await client.get(PATH+"?shop="+str(self.cid),headers=headers)
+                    self.assertEqual(response.status,404)
+                    bootstrap=await client.get("/api/bootstrap",headers=headers)
+                    self.assertEqual(bootstrap.status,200,await bootstrap.text())
+                    self.assertFalse((await bootstrap.json())["user"]["can_read_gtd_giftcards"])
+                    self.secrets.get.assert_not_called()
+                    self.assertEqual(self.calls,[])

@@ -26,7 +26,7 @@ export function gtdGiftcardMarkup(data,body){
 export function mountGtdGiftcards(host,connected,openConnections){
   if(!host)return;
   beginRead(host);
-  if(!ownShop())return;
+  if(state.bootstrap?.user?.can_read_gtd_giftcards!==true || !ownShop()){host.textContent="";return;}
   if(!connected){
     host.innerHTML='<details><summary>Подарочные карты GTD</summary><p class="muted">Подключите GTD для просмотра каталога.</p><button class="btn btn-quiet" data-gtd-connect>Подключения</button></details>';
     host.querySelector("[data-gtd-connect]")?.addEventListener("click",openConnections);return;
@@ -41,8 +41,8 @@ export function mountGtdGiftcards(host,connected,openConnections){
     const body={shop:ownShop(),page:String(page),search:search.value.trim()};
     if(product)body.product_id=product;
     const current=beginRead(host);
-    if(!body.shop){clear();return;}
-    const same=()=>current()&&body.shop===ownShop()&&body.page===String(page)&&body.search===search.value.trim();
+    if(!body.shop || state.bootstrap?.user?.can_read_gtd_giftcards!==true){clear();return;}
+    const same=()=>current()&&state.bootstrap?.user?.can_read_gtd_giftcards===true&&body.shop===ownShop()&&body.page===String(page)&&body.search===search.value.trim();
     button.disabled=prev.disabled=next.disabled=true;result.textContent="Читаем каталог GTD…";
     try{
       const data=await api("/api/plugins/catalogue/gtd/giftcards?"+new URLSearchParams(body));
