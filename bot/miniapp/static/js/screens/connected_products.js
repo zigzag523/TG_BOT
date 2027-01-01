@@ -34,8 +34,12 @@ export function connectedProductMarkup(data,body,now=Date.now()){
   return `<p class="muted">Сохранённые данные только по выбранной игре. Каталог неполный, найдено ${count(data.matched_loaded)}.</p><div class="provider-offer-list">${privateRows.map(card).join("")}</div>${publicRows.length?`<details><summary>Публичные справочные предложения · ${publicRows.length}</summary><div class="provider-offer-list">${publicRows.map(card).join("")}</div></details>`:""}${!rows.length?'<p class="muted">Подходящих загруженных товаров нет. Выберите другой статус или игру.</p>':""}<details><summary>Покрытие поставщиков</summary>${coverageHtml}</details>`;
 }
 
+const mountedCleanup=new WeakMap();
+
 export function mountConnectedProducts(host){
   if(!host)return;
+  mountedCleanup.get(host)?.();
+  mountedCleanup.delete(host);
   if(!ownShop(state.bootstrap?.dashboard)){
     host.innerHTML='<p class="muted">Каталог подключённых поставщиков доступен владельцу подтверждённого магазина.</p>';return;
   }
@@ -44,22 +48,31 @@ export function mountConnectedProducts(host){
   const game=get("game"),status=get("status"),search=get("search"),button=get("load"),result=get("result"),prev=get("prev"),next=get("next"),pageLabel=get("page");
   if(!game||!status||!search||!button||!result||!prev||!next||!pageLabel)return;
   let page=1, expiryTimer;
-  const clear=()=>{clearTimeout(expiryTimer);beginRead(host);result.textContent="";prev.disabled=next.disabled=true;button.disabled=false;page=1;pageLabel.textContent="1";};
+  const cancel=()=>{clearTimeout(expiryTimer);beginRead(host);};
+  mountedCleanup.set(host,cancel);
+  const clear=()=>{cancel();result.textContent="";prev.disabled=next.disabled=true;button.disabled=false;page=1;pageLabel.textContent="1";};
   const scope=()=>({shop:ownShop(state.bootstrap?.dashboard),game:game.value,status:status.value,search:search.value.trim(),page});
   async function load(){
     clearTimeout(expiryTimer);
-    const body=scope(),current=beginRead(host);
+    const body=scope();
+    const current=beginRead(host);
     if(!body.shop){clear();result.textContent="Выберите подтверждённый магазин.";return;}
     button.disabled=prev.disabled=next.disabled=true;result.textContent="Читаем сохранённый каталог…";
     const same=()=>current()&&JSON.stringify(scope())===JSON.stringify(body);
     try{
       const data=await api("/api/plugins/catalogue/connected?"+new URLSearchParams(body));
       if(!same())return;
-      result.innerHTML=connectedProductMarkup(data,body);pageLabel.textContent=String(page);
+      pageLabel.textContent=String(page);
       if(validScope(data,body)){prev.disabled=page===1;next.disabled=data.has_more!==true;
-        const expiry=Math.min(...data.rows.filter(r=>r.status!=="reference").map(r=>Date.parse(r.observed_at)+600000).filter(t=>t>Date.now()));
-        if(Number.isFinite(expiry)) expiryTimer=setTimeout(()=>{if(same())result.innerHTML=connectedProductMarkup(data,body);},Math.max(20,expiry-Date.now()+20));
-      }
+        const renderAndSchedule=()=>{
+          if(!same())return;
+          const now=Date.now();
+          result.innerHTML=connectedProductMarkup(data,body,now);
+          const expiry=Math.min(...data.rows.filter(r=>r.status!=="reference").map(r=>Date.parse(r.observed_at)+600000).filter(t=>t>now));
+          if(Number.isFinite(expiry))expiryTimer=setTimeout(renderAndSchedule,Math.max(20,expiry-now+20));
+        };
+        renderAndSchedule();
+      }else result.innerHTML=connectedProductMarkup(data,body);
     }catch(error){if(same())result.textContent="Сохранённый каталог недоступен. Повторите запрос; проверьте подключение.";}
     finally{if(current())button.disabled=false;}
   }
