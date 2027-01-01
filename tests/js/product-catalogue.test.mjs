@@ -48,12 +48,14 @@ test("mounted product view uses authenticated GET and only shows confirmed avail
   assert.deepEqual(calls,[["/api/plugins/yupay/catalog?game=catalogue","GET","tma signed"]]);
   assert.match(nodes.result.innerHTML,/Available product/);
   assert.match(nodes.result.innerHTML,/data-catalogue-draft="good"/);
+  assert.match(nodes.result.innerHTML,/data-catalogue-estimate="good"/);
   assert.match(nodes.result.innerHTML,/data-catalogue-preview="01a042ce-7bf4-7880-83bc-d9688237c93c"/);
   assert.doesNotMatch(nodes.result.innerHTML,/data-catalogue-preview="good"/);
   assert.doesNotMatch(nodes.result.innerHTML,/Out of stock product/);
   nodes.status.value="out"; nodes.status.dispatchEvent(new Event("change"));
   assert.match(nodes.result.innerHTML,/Out of stock product/);
   assert.doesNotMatch(nodes.result.innerHTML,/data-catalogue-draft="bad"/);
+  assert.doesNotMatch(nodes.result.innerHTML,/data-catalogue-estimate="bad"/);
   // Replacing the view prevents late asynchronous redraw.
   host.isConnected=false;
   // Clear the expiry timer via an explicit refresh; late response is then ignored.
