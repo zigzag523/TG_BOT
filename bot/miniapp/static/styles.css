@@ -2665,3 +2665,15 @@ label:has(input[type=checkbox]),label:has(input[type=radio]) { min-height:44px;m
   .rub-totals > div:first-child { grid-column: auto; }
   .rub-totals strong { font-size: 21px; }
 }
+
+#yupay-check .operation-result {
+  overflow-wrap: anywhere;
+}
+
+.yupay-check-items {
+  padding-inline-start: 1.25rem;
+}
+
+.yupay-check-items li + li {
+  margin-block-start: .65rem;
+}
