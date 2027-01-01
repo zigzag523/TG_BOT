@@ -1,4 +1,5 @@
 """Actual signed ReSellCodes browse endpoint with provider mock transport."""
+import asyncio
 import json
 from dataclasses import replace
 import subprocess
@@ -134,3 +135,22 @@ class SignedReSellCodes(ServiceBase,unittest.IsolatedAsyncioTestCase):
         await self.read(product_id=PID,expected=403)
         self.assertEqual(len(self.calls),3)
 
+    async def test_category_rotation_during_rate_wait_sends_zero_old_key_reads(self):
+        async def rotate(_fingerprint):
+            await asyncio.sleep(0)
+            self.seller.save_plugin_connection("resellcodes_rest","b"*32)
+        with patch("modules.plugin_manager._resellcodes_wait_rate_slot",side_effect=rotate):
+            await self.read(product_id=PID,expected=403)
+        self.assertEqual(self.calls,[])
+
+    async def test_detail_rotation_during_rate_wait_stops_before_old_key_detail(self):
+        slots=0
+        async def rotate_second(_fingerprint):
+            nonlocal slots
+            slots+=1
+            await asyncio.sleep(0)
+            if slots==2:self.seller.save_plugin_connection("resellcodes_rest","b"*32)
+        with patch("modules.plugin_manager._resellcodes_wait_rate_slot",side_effect=rotate_second):
+            await self.read(product_id=PID,expected=403)
+        self.assertEqual(slots,2)
+        self.assertEqual(self.calls,[("categories",dict(limit="600"))])

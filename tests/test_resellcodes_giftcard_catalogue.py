@@ -28,7 +28,8 @@ class RSCGiftcards(Base):
         self.assertEqual(key,KEY)
         return self
 
-    async def _get(self,path,params=None):
+    async def _get(self,path,params=None,before_send=None):
+        if before_send is not None:before_send()
         self.calls.append((path,params))
         if self.rotate:self.ctx.scope.save_plugin_connection("resellcodes_rest","b"*32)
         if path=="/gift-cards/categories":return dict(object="list",total=len(self.categories),data=self.categories)

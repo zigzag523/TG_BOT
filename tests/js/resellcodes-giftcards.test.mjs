@@ -31,4 +31,3 @@ test("mock or unknown route capability hides ReSellCodes even with connected pro
  applyBootstrap({user:{can_read_resellcodes_giftcards:false},dashboard:{can_manage_connections:true,active_connection_status:"active",connections:[{id:7,status:"active",active:true}]}});
  mountResellcodesGiftcards(host,true);assert.equal(host.textContent,"");assert.equal(host.innerHTML,"");
 });
-

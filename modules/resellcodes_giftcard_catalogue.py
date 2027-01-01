@@ -84,7 +84,7 @@ async def browse_resellcodes_giftcards(ctx,secrets,*,shop,page=1,search="",produ
         client=client_factory(key)
         async def read(path,params=None):
             guard()
-            response=await client._get(path,params=params)
+            response=await client._get(path,params=params,before_send=guard)
             guard()
             if not isinstance(response,dict) or key in json.dumps(response,ensure_ascii=False):
                 raise ValueError("invalid_catalogue")

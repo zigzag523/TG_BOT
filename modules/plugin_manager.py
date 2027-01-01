@@ -11,7 +11,7 @@ import time
 import weakref
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 
 import httpx
@@ -810,12 +810,16 @@ class ReSellCodesClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = float(timeout)
 
-    async def _get(self, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def _get(self, path: str, *, params: dict[str, Any] | None = None,
+                   before_send: Callable[[], None] | None = None) -> dict[str, Any]:
         if not path.startswith("/") or ".." in path or path.startswith("//"):
             raise PluginError("invalid_endpoint", "Недопустимый адрес ReSellCodes API.")
         await _resellcodes_wait_rate_slot(self._account_fingerprint)
         try:
             client = _shared_http_client(timeout=self.timeout, follow_redirects=False)
+            # The account rate slot can await while credentials or grants change.
+            if before_send is not None:
+                before_send()
             response = await client.get(
                 f"{self.base_url}{path}", params=params,
                 headers={"Authorization": f"Bearer {self._api_key}", "Accept": "application/json"},
