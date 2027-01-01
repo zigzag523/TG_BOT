@@ -63,7 +63,10 @@ class ScopeProviderMixin:
         return self._repo.list_plugin_connections(self.user_id)
 
     def save_plugin_connection(self, plugin_key: str, secret_ref: str, config_json: str = "{}", *,
-                               expected_ref=...) -> dict:
+                               expected_ref=..., reauthorize=None) -> dict:
+        if reauthorize is not None:
+            return self._repo.save_plugin_connection(self.user_id, plugin_key, secret_ref, config_json,
+                                                     expected_ref=expected_ref, reauthorize=reauthorize)
         if expected_ref is ...:
             return self._repo.save_plugin_connection(self.user_id, plugin_key, secret_ref, config_json)
         return self._repo.save_plugin_connection(self.user_id, plugin_key, secret_ref, config_json,
@@ -75,8 +78,11 @@ class ScopeProviderMixin:
     def delete_yupay_connection(self, telegram_id, expected_ref):
         return self._repo.delete_yupay_connection(self.user_id, telegram_id, expected_ref)
 
-    def delete_plugin_connection(self, plugin_key: str) -> dict | None:
-        return self._repo.delete_plugin_connection(self.user_id, plugin_key)
+    def delete_plugin_connection(self, plugin_key: str, *, expected_ref=..., reauthorize=None) -> dict | None:
+        if expected_ref is ... and reauthorize is None:
+            return self._repo.delete_plugin_connection(self.user_id, plugin_key)
+        return self._repo.delete_plugin_connection(self.user_id, plugin_key,
+                                                   expected_ref=expected_ref, reauthorize=reauthorize)
 
     def get_provider_catalog_cache(self, provider_key: str) -> dict | None:
         provider_key = str(provider_key).strip().lower()

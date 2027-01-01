@@ -35,9 +35,11 @@ class FoxGeneration(ServiceBase, unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.http.close)
         self.started, self.release = asyncio.Event(), asyncio.Event()
         self.delay, self.fail = None, False
+        self.fox_calls = []
         test = self
 
         async def wait(client, action):
+            test.fox_calls.append(action)
             if client._api_key == OLD and test.delay == action:
                 test.started.set()
                 await asyncio.wait_for(test.release.wait(), 10)
@@ -155,3 +157,36 @@ class FoxGeneration(ServiceBase, unittest.IsolatedAsyncioTestCase):
                 self.scope_a.save_provider_catalog_cache(FOX, payload, expected_ref=ref)
             with self.assertRaises(ValueError):
                 self.scope_a.mark_provider_catalog_sync_error(FOX, "late", expected_ref=ref)
+
+
+    async def test_delegated_roles_cannot_replace_or_delete_secret(self):
+        old=self.scope_a.get_plugin_connection(FOX)
+        cache=self.scope_a.get_provider_catalog_cache(FOX)
+        self.fox_calls.clear()
+        for actor,role in ((981234,"operator"),(981235,"analyst")):
+            self.scope_a.team_member_add(actor,role)
+            self.accept_team_invite(actor)
+            await self.request("foxreload/connect",{"api_key":NEW},403,actor)
+            await self.request("foxreload/disconnect",{},403,actor)
+        self.assertEqual(self.fox_calls,[])
+        self.assertEqual(self.scope_a.get_plugin_connection(FOX),old)
+        self.assertEqual(self.scope_a.get_provider_catalog_cache(FOX),cache)
+        self.assertEqual(self.secrets.get(old["secret_ref"],self.scope_a.user_id),OLD)
+
+    async def test_subscription_revoked_while_proposed_key_profile_waits(self):
+        await self.request("foxreload/connect",{"api_key":NEW},201,A)
+        await self.request(TREE,actor=A)
+        await self.request(PAGE,actor=A)
+        old=self.scope_b.get_plugin_connection(FOX)
+        cache=self.scope_b.get_provider_catalog_cache(FOX)
+        self.delay="me"
+        slow=asyncio.create_task(self.request("foxreload/connect",{"api_key":OLD},403,A))
+        await asyncio.wait_for(self.started.wait(),3)
+        try:
+            self.repo.set_subscription_features(self.scope_b.user_id,[])
+        finally:
+            self.release.set()
+        await slow
+        self.assertEqual(self.scope_b.get_plugin_connection(FOX),old)
+        self.assertEqual(self.scope_b.get_provider_catalog_cache(FOX),cache)
+        self.assertEqual(self.secrets.get(old["secret_ref"],self.scope_b.user_id),NEW)

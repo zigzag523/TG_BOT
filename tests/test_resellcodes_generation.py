@@ -9,7 +9,7 @@ from unittest.mock import patch
 from database.models import Plan
 from modules.plugin_manager import PluginError
 from tests import test_yupay_readiness as fixture
-from tests.base import OWNER
+from tests.base import OWNER, A
 from tests.test_bot_service import ServiceBase
 from tests.test_miniapp_server import signed_init_data
 
@@ -39,9 +39,11 @@ class Generation(ServiceBase, unittest.IsolatedAsyncioTestCase):
         self.started, self.release = asyncio.Event(), asyncio.Event()
         self.delay = None
         self.fail = False
+        self.rsc_calls = []
         test = self
 
         async def fake(client, path, *, params=None):
+            test.rsc_calls.append(path)
             if client._api_key == OLD and path == test.delay:
                 test.started.set()
                 await asyncio.wait_for(test.release.wait(), 10)
@@ -61,8 +63,8 @@ class Generation(ServiceBase, unittest.IsolatedAsyncioTestCase):
         await self.request(TREE)
         await self.request(PAGE)
 
-    async def request(self, path, body=None, expected=200):
-        headers = {"Authorization": "tma " + signed_init_data(OWNER), "Origin": str(self.http.make_url("/").origin())}
+    async def request(self, path, body=None, expected=200, actor=OWNER):
+        headers = {"Authorization": "tma " + signed_init_data(actor), "Origin": str(self.http.make_url("/").origin())}
         response = await self.http.request("GET" if body is None else "POST", "/api/plugins/" + path,
                                            headers=headers, **({} if body is None else {"json": body}))
         text = await response.text()
@@ -163,3 +165,39 @@ class Generation(ServiceBase, unittest.IsolatedAsyncioTestCase):
                 self.seller.save_provider_catalog_cache(RSC, payload, expected_ref=ref)
             with self.assertRaises(ValueError):
                 self.seller.mark_provider_catalog_sync_error(RSC, "late", expected_ref=ref)
+
+
+    async def test_delegated_roles_cannot_replace_or_delete_secret(self):
+        old=self.seller.get_plugin_connection(RSC)
+        cache=self.seller.get_provider_catalog_cache(RSC)
+        self.rsc_calls.clear()
+        for actor,role in ((981234,"operator"),(981235,"analyst")):
+            self.seller.team_member_add(actor,role)
+            self.accept_team_invite(actor)
+            await self.request("resellcodes/connect",{"api_key":NEW},403,actor)
+            await self.request("resellcodes/disconnect",{},403,actor)
+        self.assertEqual(self.rsc_calls,[])
+        self.assertEqual(self.seller.get_plugin_connection(RSC),old)
+        self.assertEqual(self.seller.get_provider_catalog_cache(RSC),cache)
+        self.assertEqual(self.secrets.get(old["secret_ref"],self.seller.user_id),OLD)
+
+    async def test_subscription_revoked_while_proposed_key_profile_waits(self):
+        self.give(A,Plan.ULTRA)
+        self.connect_test_account(A,"other-seller")
+        scope=self.scope(A)
+        await self.request("resellcodes/connect",{"api_key":NEW},201,A)
+        await self.request(TREE,actor=A)
+        await self.request(PAGE,actor=A)
+        old=scope.get_plugin_connection(RSC)
+        cache=scope.get_provider_catalog_cache(RSC)
+        self.delay="/me"
+        slow=asyncio.create_task(self.request("resellcodes/connect",{"api_key":OLD},403,A))
+        await asyncio.wait_for(self.started.wait(),3)
+        try:
+            self.repo.set_subscription_features(scope.user_id,[])
+        finally:
+            self.release.set()
+        await slow
+        self.assertEqual(scope.get_plugin_connection(RSC),old)
+        self.assertEqual(scope.get_provider_catalog_cache(RSC),cache)
+        self.assertEqual(self.secrets.get(old["secret_ref"],scope.user_id),NEW)
