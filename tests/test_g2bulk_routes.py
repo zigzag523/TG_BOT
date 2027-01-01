@@ -33,7 +33,7 @@ class G2BulkRoutes(Base):
                 dict(category_id="pubg", game="PUBG Mobile", name="PUBG Mobile Global Auto",
                      region="GLOBAL", variant="Auto", fulfillment_type="direct_topup")]}},
             "offers_by_category": {"topups:pubg": {"data": {"offers": [
-                dict(offer_id="60_uc", name="60 UC", price_usd="0.9", stock=4)]}}}})
+                dict(offer_id="60_uc", name="60 UC", price_usd="0.9", stock=4, platform="mobile")]}}}})
 
     def test_same_numeric_id_different_game_codes(self):
         a, b = self.game("pubg-a"), self.game("pubg-b", amount="0.72")
@@ -68,7 +68,7 @@ class G2BulkRoutes(Base):
                     "products_by_category": {"fox": {"data": dict(game="PUBG Mobile", currency="USD",
                         category=dict(id="fox", name="PUBG Mobile Global Auto"),
                         products=[dict(id="uc", name="PUBG Mobile 60 UC", price="0.95",
-                                       currency="USD", quantity=3, deliveryType="direct_topup")])}}})
+                                       currency="USD", quantity=3, deliveryType="direct_topup", platform="mobile")])}}})
             for cheap, costly in (("pubg-a", "pubg-b"), ("pubg-b", "pubg-a")):
                 a, b = self.game(cheap, amount="0.72"), self.game(costly)
                 for games in ((a, b), (b, a)):

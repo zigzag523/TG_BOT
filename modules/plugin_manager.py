@@ -1430,26 +1430,51 @@ class PluginManager:
                 pass
         return {"connected": True, "plugin": "kosell_rentals", "balance": balance}
 
-    async def connect_yupay(self, ctx: UserContext, api_key: str) -> dict:
+    def _require_yupay_owner(self, ctx):
+        # Seller's own identity, not just the global service owner or an operator
+        # with a delegated PLUGINS grant.
+        actor = self.repo.find_user_by_telegram_id(ctx.telegram_id)
+        if ctx.team_role or not actor or actor.id != ctx.user_id or actor.status != "active":
+            raise PluginError("owner_required", "Управлять ключом YuPay может только владелец магазина.", status=403)
+
+    @staticmethod
+    def _yupay_context_identity(ctx):
+        return (ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.scope.connection_id)
+
+    async def connect_yupay(self, ctx: UserContext, api_key: str, *, reauthorize) -> dict:
+        self._require_yupay_owner(ctx)
         api_key = str(api_key or "").strip()
         if not 8 <= len(api_key) <= 512 or not api_key.startswith("ypk_") or any(ch.isspace() for ch in api_key):
             raise ValueError("Некорректный API-ключ YuPay: ожидается формат ypk_…")
-        ref = self.secrets.put(ctx.user_id, api_key)
-        try:
-            client = YuPayClient(self.secrets.get(ref, ctx.user_id))
-            profile = await client.me()
-            catalog = await client.catalog()
-        except Exception:
-            self.secrets.delete(ref, ctx.user_id)
-            raise
         previous_row = ctx.scope.get_plugin_connection("yupay_reseller")
         previous = previous_row.get("secret_ref") if previous_row else None
+
+        def check_actor():
+            current = reauthorize()
+            self._require_yupay_owner(current)
+            if self._yupay_context_identity(current) != self._yupay_context_identity(ctx):
+                raise PluginError("connection_changed", "Контекст магазина изменился.", status=409)
+            if ctx.scope.get_plugin_connection("yupay_reseller") != previous_row:
+                raise PluginError("connection_changed", "Подключение YuPay изменилось.", status=409)
+
+        # Validate only the proposed key via reads; leave the old secret and
+        # snapshots untouched until one atomic compare-and-swap commits.
+        client = YuPayClient(api_key)
+        profile = await client.me()
+        check_actor()
+        catalog = await client.catalog()
+        check_actor()
+        ref = self.secrets.put(ctx.user_id, api_key)
         try:
-            ctx.scope.save_plugin_connection("yupay_reseller", ref, "{}")
-        except Exception:
-            self.secrets.delete(ref, ctx.user_id)
+            sync = ctx.scope.replace_yupay_connection(ctx.telegram_id, previous, ref, catalog)
+        except BaseException:
+            current = ctx.scope.get_plugin_connection("yupay_reseller")
+            if not current or current["secret_ref"] != ref:
+                try:
+                    self.secrets.delete(ref, ctx.user_id)
+                except SecretStoreError:
+                    pass
             raise
-        await _catalog_cache_save(ctx.scope, "yupay_reseller", catalog)
         if previous and previous != ref:
             try:
                 self.secrets.delete(previous, ctx.user_id)
@@ -1458,7 +1483,6 @@ class PluginManager:
         product_count = sum(len(product.get("skus", [])) for brand in catalog["brands"]
                             if isinstance(brand, dict) for product in brand.get("products", [])
                             if isinstance(product, dict) and isinstance(product.get("skus", []), list))
-        sync = await _catalog_cache_get(ctx.scope, "yupay_reseller") or {}
         ctx.scope.log("plugin_yupay_connect", "ok", f"brands={len(catalog['brands'])};skus={product_count}")
         return {"connected": True, "plugin": "yupay_reseller", "profile": profile,
                 "brands": len(catalog["brands"]), "skus": product_count,
@@ -1500,57 +1524,106 @@ class PluginManager:
             return unknown("connection_changed")
         return result
 
-    async def yupay_me(self, ctx: UserContext) -> dict:
-        return await self.yupay_provider.health(ctx)
+    @staticmethod
+    def _yupay_revision(ctx):
+        row = ctx.scope.get_plugin_connection("yupay_reseller")
+        if not row or row.get("status") != "active":
+            raise PluginError("not_connected", "Сначала подключите YuPay API-ключ.")
+        return row["secret_ref"]
 
-    async def yupay_catalog(self, ctx: UserContext, *, force_refresh: bool = False, game: str | None = None) -> dict:
+    @classmethod
+    def _check_yupay_revision(cls, ctx, expected):
+        try:
+            matches = cls._yupay_revision(ctx) == expected
+        except PluginError:
+            matches = False
+        if not matches:
+            raise PluginError("connection_changed", "Подключение YuPay изменилось; откройте каталог повторно.", status=409)
+
+    async def yupay_me(self, ctx: UserContext) -> dict:
+        self._require_yupay_owner(ctx)
+        expected = self._yupay_revision(ctx)
+        result = await self.yupay_provider.health(ctx)
+        self._check_yupay_revision(ctx, expected)
+        return result
+
+    def _reauthorize_yupay_read(self, ctx, reauthorize):
+        if reauthorize is not None and self._yupay_context_identity(reauthorize()) != self._yupay_context_identity(ctx):
+            raise PluginError("connection_changed", "Контекст магазина изменился; откройте каталог повторно.", status=409)
+
+    async def yupay_catalog(self, ctx: UserContext, *, force_refresh: bool = False, game: str | None = None,
+                            reauthorize=None) -> dict:
         if game is not None:
-            return await self._yupay_game_catalog(ctx, game, force_refresh=force_refresh)
+            return await self._yupay_game_catalog(ctx, game, force_refresh=force_refresh, reauthorize=reauthorize)
+        expected = self._yupay_revision(ctx)
         cached = await _catalog_cache_get(ctx.scope, "yupay_reseller")
+        self._check_yupay_revision(ctx, expected)
+        self._reauthorize_yupay_read(ctx, reauthorize)
         if cached and cached.get("last_success_at"):
             try:
                 updated = datetime.fromisoformat(str(cached["last_success_at"]).replace("Z", "+00:00"))
                 fresh = datetime.now(timezone.utc) - updated < timedelta(minutes=10)
             except (TypeError, ValueError):
                 fresh = False
-            if fresh and not force_refresh and isinstance(cached.get("payload"), dict):
+            if (fresh and not force_refresh and cached.get("sync_status") == "ok"
+                    and isinstance(cached.get("payload"), dict) and cached["payload"].get("credential_bound") is True):
                 return {**cached["payload"], "sync": self._yupay_sync_meta(cached), "cached": True}
         try:
             catalog = await self.yupay_provider.execute(ctx, "catalog_read", {}, "read-only")
         except PluginError as error:
-            failed = await _catalog_cache_error(ctx.scope, "yupay_reseller", error.code)
+            self._check_yupay_revision(ctx, expected)
+            self._reauthorize_yupay_read(ctx, reauthorize)
+            failed = await asyncio.to_thread(ctx.scope.mark_provider_catalog_sync_error, "yupay_reseller", error.code,
+                                             expected_ref=expected)
+            self._check_yupay_revision(ctx, expected)
             ctx.scope.log("plugin_yupay_catalog_sync", "fail", error.code)
-            if failed.get("last_success_at") and isinstance(failed.get("payload"), dict):
+            if (failed.get("last_success_at") and isinstance(failed.get("payload"), dict)
+                    and failed["payload"].get("credential_bound") is True):
                 return {**failed["payload"], "sync": self._yupay_sync_meta(failed), "stale": True}
             raise
-        saved = await _catalog_cache_save(ctx.scope, "yupay_reseller", catalog)
+        self._check_yupay_revision(ctx, expected)
+        self._reauthorize_yupay_read(ctx, reauthorize)
+        catalog = {**catalog, "credential_bound": True}
+        saved = await asyncio.to_thread(ctx.scope.save_provider_catalog_cache, "yupay_reseller", catalog,
+                                       expected_ref=expected)
+        self._check_yupay_revision(ctx, expected)
         brand_count = len(catalog.get("brands", []))
         sku_count = sum(len(product.get("skus", [])) for brand in catalog["brands"]
                         for product in brand.get("products", []))
         ctx.scope.log("plugin_yupay_catalog_sync", "ok", f"brands={brand_count};skus={sku_count}")
         return {**catalog, "sync": self._yupay_sync_meta(saved)}
 
-    async def _yupay_game_catalog(self, ctx, game, *, force_refresh=False):
+    async def _yupay_game_catalog(self, ctx, game, *, force_refresh=False, reauthorize=None):
         from modules.yupay_catalog import game_cache_key
         key = game_cache_key(game)
         row = ctx.scope.get_plugin_connection("yupay_reseller")
         if not row or row["status"] != "active":
             raise PluginError("not_connected", "Сначала подключите YuPay API-ключ.")
+        def check_revision():
+            self._reauthorize_yupay_read(ctx, reauthorize)
+            current = ctx.scope.get_plugin_connection("yupay_reseller")
+            if not current or current["status"] != "active" or current["secret_ref"] != row["secret_ref"]:
+                raise PluginError("connection_changed", "Подключение YuPay изменилось; откройте каталог повторно.")
         cached = await _catalog_cache_get(ctx.scope, key) or {}
+        check_revision()
         if not force_refresh and _catalog_entry_fresh({"loaded_at": cached.get("last_success_at")},
                 minutes=1 if (cached.get("payload") or {}).get("partial") else 10) and cached.get("sync_status") == "ok":
             return {**cached["payload"], "sync": self._yupay_sync_meta(cached), "cached": True}
         try:
             result = await self.yupay_provider.execute(ctx, "catalog_read",
                 {"game": game, "prior": cached.get("payload")}, "read-only")
+            check_revision()
             saved = await asyncio.to_thread(ctx.scope.save_provider_catalog_cache, key, result,
                                             expected_ref=row["secret_ref"])
         except PluginError as error:
+            check_revision()
             failed = await asyncio.to_thread(ctx.scope.mark_provider_catalog_sync_error, key, error.code,
                                              expected_ref=row["secret_ref"])
             if failed.get("last_success_at") and isinstance(failed.get("payload"), dict):
+                check_revision()
                 return {**failed["payload"], "sync": self._yupay_sync_meta(failed), "stale": True}
             raise
+        check_revision()
         return {**result, "sync": self._yupay_sync_meta(saved)}
 
     async def connect_foxreload(self, ctx: UserContext, api_key: str) -> dict:
@@ -1868,7 +1941,12 @@ class PluginManager:
         return {**offers, "category": category_meta, "sync": self._resellcodes_sync_meta(saved)}
 
     def disconnect(self, ctx: UserContext, plugin_key: str) -> bool:
-        row = ctx.scope.delete_plugin_connection(plugin_key)
+        if plugin_key == "yupay_reseller":
+            self._require_yupay_owner(ctx)
+            previous = ctx.scope.get_plugin_connection(plugin_key)
+            row = ctx.scope.delete_yupay_connection(ctx.telegram_id, previous["secret_ref"] if previous else None)
+        else:
+            row = ctx.scope.delete_plugin_connection(plugin_key)
         if row:
             try:
                 self.secrets.delete(row["secret_ref"], ctx.user_id)

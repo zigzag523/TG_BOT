@@ -18,7 +18,8 @@ from pathlib import Path
 
 from bootstrap_env import load_env_file
 from config import Config
-from core.backup import PREFIX, restore_backup
+from core.backup import PREFIX, restore_backup, rollback_restore
+from core.restore_quarantine import assert_unquarantined, RestoreQuarantined
 
 
 def _list_backups(directory: Path) -> int:
@@ -41,6 +42,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--env-file", default=None, help="файл .env (по умолчанию PA_ENV_FILE или .env)")
     parser.add_argument("--force", action="store_true",
                         help="не проверять блокировку запущенного экземпляра (опасно)")
+    parser.add_argument("--rollback-restore", action="store_true", help="отменить восстановление, вернуть точную предыдущую БД")
+    parser.add_argument("--status", action="store_true", help="проверить карантин базы без изменения данных")
     parser.add_argument("--list", action="store_true", help="показать доступные копии")
     args = parser.parse_args(argv)
 
@@ -58,6 +61,24 @@ def main(argv: list[str] | None = None) -> int:
     db_path = Path(args.db_path) if args.db_path else Path(config.db_path)
     backup_dir = Path(config.backup_dir)
 
+    if args.rollback_restore:
+        if args.force or args.backup or args.list or args.status:
+            parser.error("--rollback-restore нельзя сочетать с другими операциями")
+        try:
+            result = rollback_restore(db_path, lock_root=Path(__file__).resolve().parents[1])
+        except (RuntimeError, OSError, FileNotFoundError) as error:
+            print(f"Отмена восстановления не выполнена: {error}", file=sys.stderr)
+            return 1
+        print("Восстановление отменено: возвращена точная предыдущая база. Проверьте healthcheck.")
+        return 0
+    if args.status:
+        try:
+            assert_unquarantined(db_path)
+        except RestoreQuarantined as error:
+            print(str(error), file=sys.stderr)
+            return 1
+        print("Карантин восстановления не установлен.")
+        return 0
     if args.list:
         return _list_backups(backup_dir)
     if not args.backup:
@@ -73,7 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"• источник: {result['source']}")
     if result["safety_copy"]:
         print(f"• предыдущая база сохранена: {result['safety_copy']}")
-    print("Проверьте healthcheck: python tools/healthcheck.py")
+    print("Восстановленная база в карантине. Не запускайте операции до сверки выдач, оплат и закупок.")
+    print("Статус: python -m tools.restore_backup --status; docs/BACKUP_RESTORE.md")
     return 0
 
 
