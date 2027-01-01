@@ -1,4 +1,5 @@
 """One signed Mini App action with real cache, mocked upstreams and concurrent retries."""
+from tests.foxreload_fixture import save_fox
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -33,8 +34,8 @@ class ComparisonRefresh(Base):
             "categories_by_game": {"topups:PUBG Mobile": {"categories": [
                 {"category_id": name, "game": game, "fulfillment_type": "direct_topup"}
                 for name in ("selected", "never-opened")]}},
-            "offers_by_category": {"topups:selected": {"data": {"offers": []}}}})
-        scope.save_provider_catalog_cache("foxreload_rest", {
+            "offers_by_category": {"topups:selected": {"data": {"offers": []}}}}, expected_ref="a" * 32)
+        save_fox(scope, {
             "categories_by_game": {game: {"categories": [{"id": "tree-only", "game": game}]}}})
         old = {"brands": [{"name": "old-price"}]}
         scope.save_provider_catalog_cache("yupay_reseller", old)
