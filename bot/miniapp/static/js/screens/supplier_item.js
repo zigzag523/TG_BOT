@@ -2,6 +2,7 @@
 import { offerDescription, supplierRouteLabel } from "./supplier_route_label.js?v=266";
 import { priceChangeLabel } from "./supplier_price_history.js?v=266";
 import { api, esc, state } from "../core.js?v=266";
+import { mountPaymentEvidence } from "./procurement_payment_evidence.js?v=314";
 
 const sessions = new WeakMap();
 const windowMs = 10 * 60 * 1000;
@@ -48,7 +49,7 @@ function createSession(panel, data, redraw, reload) {
     Привязки хранятся на устройстве. Разрешённые для расчёта SKU сохраняются в магазине для этой карточки и игры.</p>
     <div class="toolbar"><input class="field" maxlength="128" aria-label="Название или ID карточки" placeholder="Название или ID карточки">
     <button class="btn btn-quiet" data-search>Найти мои товары</button></div>
-    <div data-results></div><div role="status"></div><div data-estimate></div></details>`;
+    <div data-results></div><div role="status"></div><div data-estimate></div><div data-payment-evidence hidden></div></details>`;
   const status = panel.querySelector("[role=status]");
   const results = panel.querySelector("[data-results]");
   const current = ticket => state.providerComparisonData === session.data && panel.isConnected
@@ -57,6 +58,9 @@ function createSession(panel, data, redraw, reload) {
   session.verify = async (item_id, refresh, changes) => {
     const ticket = ++session.request;
     session.item = null;
+    session.paymentItem = null;
+    const paymentHost = panel.querySelector("[data-payment-evidence]");
+    if (paymentHost) { paymentHost.hidden = true; paymentHost.innerHTML = ""; }
     session.links = [];
     panel.querySelector("[data-estimate]").innerHTML = "";
     status.textContent = refresh ? "Обновляем один каталог…" : "Проверяем карточку…";
@@ -89,6 +93,9 @@ function createSession(panel, data, redraw, reload) {
     status.textContent = "Поиск…";
     results.innerHTML = "";
     session.item = null;
+    session.paymentItem = null;
+    const paymentHost = panel.querySelector("[data-payment-evidence]");
+    if (paymentHost) { paymentHost.hidden = true; paymentHost.innerHTML = ""; }
     panel.querySelector("[data-estimate]").innerHTML = "";
     try {
       const found = await api(`/api/items/cached-search?${new URLSearchParams({ q, connection_id: data.shop })}`);
@@ -170,6 +177,9 @@ export function focusCatalogueOffer(data, ref) {
   session.preferredRef = ref;
   session.request++;
   session.item = null;
+  session.paymentItem = null;
+  const paymentHost = panel.querySelector("[data-payment-evidence]");
+  if (paymentHost) { paymentHost.hidden = true; paymentHost.innerHTML = ""; }
   session.links = [];
   panel.querySelector("[data-results]").innerHTML = "";
   panel.querySelector("[data-estimate]").innerHTML = "";
@@ -196,6 +206,16 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
   session.data = data;
   const { item, links } = session;
   if (!item) return Infinity;
+  // Keep diagnostic input stable while the price table redraws.
+  const paymentHost = panel.querySelector("[data-payment-evidence]");
+  const paymentEnabled = state.bootstrap?.user?.can_check_procurement_payment === true;
+  if (paymentHost && (session.paymentItem !== item || session.paymentEnabled !== paymentEnabled)) {
+    session.paymentItem = item;
+    session.paymentEnabled = paymentEnabled;
+    mountPaymentEvidence(paymentHost, Number(data.shop), item.item_id, () =>
+      panel.isConnected && !panel.hidden && sessions.get(panel) === session && session.item === item
+      && state.providerComparisonData === session.data);
+  }
   const expiry = Date.parse(item.observed) + windowMs;
   const section = panel.querySelector("[data-estimate]");
   const entries = pairs.flatMap(pair => pair.offers.filter(o => o.link_ref).map(offer => ({ pair, offer })));

@@ -1,6 +1,10 @@
 """Signed normal route returns only presence flags; no supplier calls or ledger writes."""
 from types import SimpleNamespace
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase,TestCase,skipUnless
+from pathlib import Path
+import shutil
+import subprocess
+from dataclasses import replace
 from aiohttp.test_utils import TestClient,TestServer
 
 from bot.miniapp.server import create_app
@@ -23,6 +27,7 @@ class TestSignedEvidence(ServiceBase,IsolatedAsyncioTestCase):
         self.cid=self.connect_test_account(A,ACCOUNT)
         self.other=self.connect_test_account(B,"other")
         self.calls=0
+        self.sales_calls=0
         self.rotate=False
         self.raw={"id":DEAL,"status":"PAID","direction":"OUT",
                   "item":{"__typename":"MyItem","id":ITEM},"user":{"id":"private-buyer"},
@@ -35,7 +40,11 @@ class TestSignedEvidence(ServiceBase,IsolatedAsyncioTestCase):
                 row=self.scope(A).get_connection(self.cid)
                 self.scope(A).replace_connection_credentials_ref(self.cid,row.credentials_ref,"rotated",verified_id=ACCOUNT)
             return {"deal":self.raw}
-        model=PlayerokClient(SimpleNamespace(graphql=SimpleNamespace(execute=execute)),None)
+        async def sales(item_id,status,*,limit):
+            self.assertEqual((item_id,status,limit),(ITEM,"PAID",1))
+            self.sales_calls+=1
+            return SimpleNamespace(items=[],has_next_page=False)
+        model=PlayerokClient(SimpleNamespace(graphql=SimpleNamespace(execute=execute),items=SimpleNamespace(sales=sales)),None)
         self.cache_delivery_client(self.mgr,self.perms.authorize_basic(A),model)
         self.http=TestClient(TestServer(create_app(self.config,self.svc)))
         await self.http.start_server()
@@ -65,6 +74,17 @@ class TestSignedEvidence(ServiceBase,IsolatedAsyncioTestCase):
         self.assertFalse(result["can_submit"])
         self.assertTrue(result["has_transaction_id"])
         self.assertEqual(self.calls,1)
+        self.assertEqual(self.sales_calls,1)
+        self.assertFalse(result["has_transaction_status"])
+        self.raw["item"]["user"]={"id":"different-account"}
+        await self.post(status=400)
+        self.assertEqual(self.sales_calls,1)
+        del self.raw["item"]["user"]
+        self.raw["transaction"]["status"]="PENDING"
+        report=await self.post()
+        self.assertTrue(report["has_transaction_status"])
+        self.assertFalse(report["transaction_status_confirmed"])
+        self.assertIn("transaction_status_confirmed",report["missing"])
         self.raw["direction"]="IN"
         await self.post(status=400)
         with self.db.tx(write=False) as c:
@@ -75,3 +95,28 @@ class TestSignedEvidence(ServiceBase,IsolatedAsyncioTestCase):
         self.rotate=True
         await self.post(status=400)
         self.assertEqual(self.calls,1)
+
+    async def test_bootstrap_exposes_diagnostic_only_for_own_active_granted_scope(self):
+        async def capability(http,actor):
+            r=await http.get("/api/bootstrap",headers={"Authorization":"tma "+signed_init_data(actor)})
+            self.assertEqual(r.status,200)
+            user=(await r.json())["user"]
+            return user["can_check_procurement_payment"],user["can_read_procurement_orders"]
+        self.assertEqual(await capability(self.http,A),(True,True))
+        self.repo.set_subscription_features(self.scope(B).user_id,[])
+        self.assertEqual(await capability(self.http,B),(False,True))
+        self.scope(A).team_member_add(771555,"operator")
+        self.accept_team_invite(771555)
+        self.assertEqual(await capability(self.http,771555),(False,False))
+        mock=replace(self.config,mock_mode=True)
+        http=TestClient(TestServer(create_app(mock,self.make(mock))))
+        await http.start_server()
+        self.addAsyncCleanup(http.close)
+        self.assertEqual(await capability(http,A),(False,False))
+
+class TestPaymentEvidenceUI(TestCase):
+    @skipUnless(shutil.which("node"),"Node.js required")
+    def test_explicit_one_scoped_read(self):
+        path=Path(__file__).parent/"js"/"procurement-payment-evidence.test.mjs"
+        result=subprocess.run(["node","--test",str(path)],capture_output=True,text=True,timeout=20)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)

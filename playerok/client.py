@@ -2178,7 +2178,7 @@ class PlayerokClient:
 
     async def get_procurement_paid_evidence_availability(self, deal_id: str, *, expected_item: str, expected_account: str):
         """Inspect own outgoing deal's documented projection; no invented fields."""
-        from playerok.payment_evidence import paid_evidence_availability,with_item_sale
+        from playerok.payment_evidence import paid_evidence_availability,with_item_sale,explicit_item_owner_conflict
 
         if (not isinstance(deal_id,str) or not _UUID_RE.fullmatch(deal_id)
                 or not isinstance(expected_item,str) or not _UUID_RE.fullmatch(expected_item)
@@ -2194,7 +2194,8 @@ class PlayerokClient:
         item=raw.get("item") if isinstance(raw,dict) else None
         if (self.verified_account_id()!=expected_account or not isinstance(raw,dict)
                 or raw.get("id")!=deal_id or raw.get("direction")!="OUT"
-                or not isinstance(item,dict) or item.get("__typename")!="MyItem" or item.get("id")!=expected_item):
+                or not isinstance(item,dict) or item.get("__typename")!="MyItem" or item.get("id")!=expected_item
+                or explicit_item_owner_conflict(item,expected_account)):
             raise ValueError("paid_evidence_scope")
         report=paid_evidence_availability(raw,expected_deal=deal_id,expected_item=expected_item,expected_account=expected_account)
         # Documented pinned SDK ItemSale contains paidAt. Request only the

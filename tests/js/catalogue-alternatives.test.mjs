@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {test} from "node:test";
 globalThis.document={getElementById:()=>null};
 globalThis.window={Telegram:{WebApp:{initData:"signed"}},setTimeout,clearTimeout,localStorage:{getItem:()=>null}};
-const {catalogueAlternatives,mountCatalogueAlternatives}=await import("../../bot/miniapp/static/js/screens/catalogue_alternatives.js?v=289");
+const {catalogueAlternatives,mountCatalogueAlternatives}=await import("../../bot/miniapp/static/js/screens/catalogue_alternatives.js?v=314");
 const {state,applyBootstrap}=await import("../../bot/miniapp/static/js/core.js?v=266");
 const id="01a042ce-7bf4-7880-83bc-d9688237c93c",ref="v1-"+"a".repeat(64),stamp=new Date().toISOString();
 const row={id,status:"available",section:"vouchers",region:"us",price:"9.7700",name:"10 USD",brand:"Steam Wallet",loadedAt:stamp};

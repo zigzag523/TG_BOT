@@ -8,14 +8,17 @@ def test_pinned_deal_projection_reports_real_gaps_without_disclosing_values():
          "transaction":{"id":"secret-transaction","value":"100","operation":"SELL","status":"PENDING"}}
     result=paid_evidence_availability(raw,expected_account="seller",expected_item="item-fixture",expected_deal="deal-fixture")
     assert result.exact_own_out_paid and result.has_transaction_id and result.has_transaction_amount
-    assert set(result.missing)=={"has_explicit_paid_at","has_explicit_currency","has_explicit_seller_id"}
-    assert not result.can_submit
+    assert set(result.missing)=={"has_explicit_paid_at","has_explicit_currency","has_explicit_seller_id","transaction_status_confirmed"}
+    assert not result.can_submit and result.has_transaction_status and not result.transaction_status_confirmed
     assert "secret-" not in repr(result)
     complete=raw|{"paidAt":"2026-12-01T00:00:01Z","item":raw["item"]|{"user":{"id":"seller"}},
-                  "transaction":raw["transaction"]|{"currency":"RUB"}}
+                  "transaction":raw["transaction"]|{"currency":"RUB","status":"CONFIRMED"}}
     # Even a complete shape does not prove the payment contract/semantics.
     result=paid_evidence_availability(complete,expected_account="seller",expected_item="item-fixture",expected_deal="deal-fixture")
-    assert result.missing==() and not result.can_submit
+    assert result.missing==() and result.transaction_status_confirmed and not result.can_submit
+    conflicting=complete|{"item":complete["item"]|{"user":{"id":"other-seller"}}}
+    result=paid_evidence_availability(conflicting,expected_account="seller",expected_item="item-fixture",expected_deal="deal-fixture")
+    assert not result.exact_own_out_paid and not result.has_explicit_seller_id and not result.can_submit
 
 def test_missing_quantity_and_wrong_scope_fail():
     result=paid_evidence_availability({"id":"other"},expected_account="seller",expected_item="item",expected_deal="deal")
@@ -54,6 +57,7 @@ def test_real_adapter_uses_only_known_projection_and_own_exact_deal():
 def test_documented_items_sales_exact_match_is_only_timestamp_corroboration():
     import asyncio
     from types import SimpleNamespace
+    import pytest
     from PlayerokAPI.types import ItemSale
     from playerok.client import PlayerokClient
     async def scenario():
@@ -81,6 +85,11 @@ def test_documented_items_sales_exact_match_is_only_timestamp_corroboration():
         assert not report.has_explicit_paid_at and not report.has_explicit_currency and not report.can_submit
         assert "private" not in repr(report)
         assert calls==[(item,"PAID",1)]
+        raw["item"]["user"]={"id":"different-seller"}
+        with pytest.raises(ValueError,match="paid_evidence_scope"):
+            await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="seller")
+        assert calls==[(item,"PAID",1)]
+        del raw["item"]["user"]
         sale["id"]="different"
         report=await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="seller")
         assert report.item_sale_probe=="no_exact_match" and not report.item_sale_explicit_paid_at

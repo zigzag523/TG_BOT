@@ -10,6 +10,7 @@ import { bindCashPlan, cashPlanCard } from "../cash-plan.js?v=266";
 
 import { mountBalance } from "../procurement-balance.js?v=273";
 import { mountCredit } from "../procurement-credit.js?v=273";
+import { mountProcurementOrders } from "../procurement-orders.js?v=314";
 import { mountOperatorFunding } from "../procurement-operator.js?v=292";
 
 const MAX_WALLET_PAGES = 10;
@@ -33,12 +34,15 @@ export function renderWallet() {
   const header = `${pageHeader("Финансы магазина", "Кошелёк", "Счёт закупок TG_BOT и отдельная история средств Playerok.")}
     <section id="rub-account" class="panel rub-panel" aria-label="Счёт закупок TG_BOT" hidden></section>
     <details id="rub-admin" class="panel rub-panel" hidden></details>
-    <details id="yupay-operator-admin" class="panel rub-panel" hidden></details>`;
+    <details id="yupay-operator-admin" class="panel rub-panel" hidden></details>
+    <details id="yupay-seller-orders" class="panel rub-panel" hidden></details>
+    <details id="yupay-owner-orders" class="panel rub-panel" hidden></details>`;
   if (!available) {
     view.innerHTML = `${header}<div class="empty-state"><div class="empty-icon">₽</div><strong>История Playerok недоступна</strong><div>История кошелька доступна владельцу магазина и оператору при включённой функции статистики продаж.</div></div>`;
     mountBalance();
     mountCredit();
     mountOperatorFunding();
+    mountProcurementOrders();
     return;
   }
   view.innerHTML = `${header}
@@ -49,6 +53,7 @@ export function renderWallet() {
   mountBalance();
   mountCredit();
   mountOperatorFunding();
+    mountProcurementOrders();
   state.sellerTransactionsLoading = false;
   state.sellerTransactions = [];
   state.sellerTransactionsCursor = null;

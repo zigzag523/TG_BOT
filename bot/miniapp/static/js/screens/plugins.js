@@ -3,16 +3,17 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { api, beginRead, esc, makeRequestId, number, pageHeader, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=266";
-import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=304";
+import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=314";
 
 import { mountSteamGifts } from "./steam_gifts.js?v=266";
 import { mountProcurementTest } from "./procurement_test.js?v=266";
 import { bindPriceRefresh } from "./refresh_prices.js?v=270";
 import { initRoster } from "./partner_controls.js?v=304";
-import { mountProductCatalogue } from "./product_catalogue.js?v=302";
+import { mountProductCatalogue } from "./product_catalogue.js?v=314";
 import { yuPayCheckMarkup, mountYuPayCheck } from "./yupay_check.js?v=270";
 import { partnerFees } from "./supplier_cost.js?v=266";
 import { partnerFeeFields } from "./supplier_fee_fields.js?v=276";
+import { closeProcurementOrders, mountProcurementOrders, procurementOrdersMarkup } from "../procurement-orders.js?v=314";
 
 function kosellMaxPrice(value) {
   const cap = String(value || "").trim().replace(",", ".");
@@ -26,6 +27,7 @@ function kosellMaxPrice(value) {
 export function selectSupplierTab(compare) {
   const selected = compare === true ? "compare" : compare === false ? "connections" : compare;
   if (selected !== "compare") document.getElementById("steam-gifts")?.dispatchEvent(new Event("steam-gifts-reset"));
+  if (selected !== "orders") closeProcurementOrders();
   if (selected !== "connections") document.getElementById("yupay-check")?.dispatchEvent(new Event("yupay-check-reset"));
   for (const [key, id] of Object.entries({
     compare: "provider-comparison-panel", orders: "supplier-orders", connections: "supplier-management"
@@ -51,7 +53,7 @@ export async function renderPlugins() {
       <button id="supplier-tab-connections" class="btn btn-quiet" aria-pressed="false">Подключения</button>
     </div>
     <div id="supplier-orders" hidden><h3>Заказы поставщикам</h3>
-      <p id="supplier-orders-note">Оформление и история закупок пока недоступны. В каталоге можно сравнить цены.</p>
+      ${procurementOrdersMarkup()}
       <details id="manual-test-orders" class="comparison-diagnostics" hidden></details>
       <details id="auto-test-orders" class="comparison-diagnostics" hidden></details>
       <button id="supplier-show-tools" class="btn btn-quiet">Открыть KOSell Rentals и Offline</button>
@@ -82,6 +84,7 @@ export async function renderPlugins() {
     <details class="panel section-spaced provider-panel" id="provider-g2bulk"><summary>G2Bulk · публичный каталог</summary><div class="provider-panel-body"><p class="muted">Два каталога: прямые пополнения и ваучеры/коды. Новые номиналы и цены ваучеров за единицу документированы в USD. Старые и другие цены без валюты остаются справочными. Регион и остаток не угадываются.</p><div id="g2bulk-workspace"><div class="loader"></div></div></div></details>
     <details class="panel section-spaced" id="provider-connections"><summary>Состояние подключений</summary>
       <div id="plugin-list" class="operation-result"><div class="loader"></div></div></details></div>`;
+  mountProcurementOrders();
   mountYuPayCheck(document.getElementById("yupay-check"));
   mountSteamGifts(document.getElementById("steam-gifts"));
   void mountProcurementTest(document.getElementById("procurement-test"), document.getElementById("manual-test-orders"),

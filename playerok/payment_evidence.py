@@ -8,6 +8,13 @@ def _id(obj):
     return obj.get("id") if type(obj) is dict and type(obj.get("id")) is str else None
 
 
+def explicit_item_owner_conflict(item,expected_account):
+    owner=_id(item.get("user")) if type(item) is dict else None
+    # Missing owner is a known projection limitation, never contradictory proof.
+    # A nonempty explicit different ID must override any MyItem inference.
+    return bool(owner and owner!=expected_account)
+
+
 def _money(x):
     try:
         d=Decimal(str(x))
@@ -34,6 +41,8 @@ class PaidEvidenceAvailability:
     has_transaction_id: bool
     has_transaction_amount: bool
     has_transaction_operation_sell: bool
+    has_transaction_status: bool
+    transaction_status_confirmed: bool
     has_explicit_seller_id: bool
     has_explicit_single_quantity: bool
     missing: tuple[str,...]
@@ -52,11 +61,14 @@ def paid_evidence_availability(raw,*,expected_deal,expected_item,expected_accoun
     tx=raw.get("transaction") if type(raw.get("transaction")) is dict else {}
     own=(raw.get("id")==expected_deal and _id(item)==expected_item and
          type(item) is dict and item.get("__typename")=="MyItem" and raw.get("direction")=="OUT"
+         and not explicit_item_owner_conflict(item,expected_account)
          and raw.get("status")=="PAID" and bool(_id(raw.get("user"))) and bool(_id(raw.get("chat"))))
     flags=dict(exact_own_out_paid=bool(own),has_explicit_paid_at=_time(raw.get("paidAt")),
                has_explicit_currency=tx.get("currency")=="RUB",
                has_transaction_id=bool(_id(tx)),has_transaction_amount=_money(tx.get("value")),
                has_transaction_operation_sell=tx.get("operation")=="SELL",
+               has_transaction_status=tx.get("status") in ("PENDING","PROCESSING","CONFIRMED","ROLLED_BACK","FAILED"),
+               transaction_status_confirmed=tx.get("status")=="CONFIRMED",
                has_explicit_seller_id=bool(expected_account and _id(item.get("user") if type(item) is dict else None)==expected_account),
                has_explicit_single_quantity="quantity" in raw and raw["quantity"] is None)
     return PaidEvidenceAvailability(**flags,missing=tuple(k for k,v in flags.items() if not v))

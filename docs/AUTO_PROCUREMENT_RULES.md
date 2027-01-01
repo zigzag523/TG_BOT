@@ -103,3 +103,9 @@ M3 должен оставаться остановленным. Ручная з
 [SDK ItemsMethods.sales](https://playerok-api.readthedocs.io/ru/latest/_modules/PlayerokAPI/methods/items.html#ItemsMethods.sales)
 и [ItemSale](https://playerok-api.readthedocs.io/ru/latest/_modules/PlayerokAPI/types.html#ItemSale.from_dict).
 Реальная проверка exact join и RUB всё ещё нужна; покупка выключена.
+
+Если MyItem содержит явный ID другого продавца, запрос отклоняется до
+чтения ItemSale; отсутствие поля не считается доказательством ID. Статус транзакции
+(известный enum SDK) и его значение CONFIRMED отображаются раздельно. PENDING,
+PROCESSING, ROLLED_BACK и FAILED не считаются подтверждением; даже CONFIRMED
+не разрешает закупку само по себе.

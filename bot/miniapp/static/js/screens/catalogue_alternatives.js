@@ -1,7 +1,7 @@
 /** Connected, exact catalogue alternatives: cached comparison only, no ranking or orders. */
 import { api, beginRead, esc, state } from "../core.js?v=266";
-import { cataloguePreviewOffer } from "./catalogue_listing_preview.js?v=277";
-import { sameProduct } from "./supplier_item.js?v=277";
+import { cataloguePreviewOffer } from "./catalogue_listing_preview.js?v=314";
+import { sameProduct } from "./supplier_item.js?v=314";
 
 const games = ["Steam", "PSN", "Xbox", "Nintendo eShop", "Apple iTunes", "Google Play"];
 const ttl = 600000;

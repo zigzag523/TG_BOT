@@ -57,7 +57,7 @@ class ManualCredit(ServiceBase, unittest.IsolatedAsyncioTestCase):
             self.assertIs(user["can_check_yupay_roblox_catalog"], probe)
             self.assertEqual(set(user), {
                 "first_name", "last_name", "username", "language_code",
-                "can_manual_procurement_credit", "can_check_yupay_roblox_catalog",
+                "can_manual_procurement_credit", "can_check_yupay_roblox_catalog", "can_check_procurement_payment", "can_read_procurement_orders",
             })
 
         default = Config.from_env(dict(OWNER_TELEGRAM_ID=str(OWNER), LICENSE_PEPPER="x"*32))

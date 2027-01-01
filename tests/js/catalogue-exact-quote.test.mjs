@@ -100,3 +100,39 @@ test("signed POST only after click; 502 clears old quote and retries same key, c
   assert.doesNotMatch(result.innerHTML,/83,00 ₽/);
   details.open=false;details.dispatchEvent(new Event("toggle"));
 });
+
+test("sufficient quoted balance shows explicit prepare consent, never sends purchase",async()=>{
+  class Node extends EventTarget {
+    constructor(){super();this.isConnected=true;this.dataset={};this._html="";this.disabled=false;this.checked=false;}
+    set innerHTML(v){this._html=v;}
+    get innerHTML(){return this._html;}
+    set textContent(v){this._html=v;}
+    get textContent(){return this._html;}
+    insertAdjacentHTML(_,v){this._html+=v;}
+  }
+  const host=new Node(),quote=new Node(),result=new Node(),details=new Node(),check=new Node(),prepare=new Node(),output=new Node();
+  host.dataset.catalogueQuote=id;details.open=true;host.closest=()=>details;
+  host.querySelector=k=>({"[data-quote-load]":quote,"[data-quote-result]":result})[k];
+  result.querySelector=k=>({"[data-prepare-check]":check,"[data-prepare-order]":prepare,"[data-prepare-status]":output})[k];
+  prepare.disabled=true;applyBootstrap({dashboard});
+  const calls=[];let release;
+  globalThis.fetch=(path,options)=>{calls.push({path,body:JSON.parse(options.body)});return new Promise(resolve=>release=resolve);};
+  const flush=()=>new Promise(r=>setImmediate(r));
+  mountExactQuote(host,()=>row,new Map());
+  quote.dispatchEvent(new Event("click"));
+  release({ok:true,status:200,json:async()=>({...payload,available_minor:9000,shortfall_minor:0})});
+  await flush();
+  assert.match(result.innerHTML,/Подготовить заказ YuPay/);
+  assert.equal(calls.length,1);
+  await prepare.onclick();assert.equal(calls.length,1);
+  check.checked=true;check.onchange();
+  const promise=prepare.onclick();
+  assert.equal(calls[1].path,"/api/procurement/yupay/orders/prepare");
+  assert.equal(calls[1].body.expected_total_minor,payload.total_minor);
+  assert.equal(calls[1].body.confirm,true);
+  release({ok:true,status:200,json:async()=>({order_id:"1".repeat(32),fingerprint:"2".repeat(64),total_minor:payload.total_minor})});
+  await promise;
+  assert.match(output.textContent,/Заказ сохранён/);
+  assert.equal(calls.length,2);
+  details.open=false;details.dispatchEvent(new Event("toggle"));
+});
