@@ -1,11 +1,13 @@
 """Pure/local repository estimate contract, using synthetic cached products only."""
 from copy import deepcopy
+from dataclasses import FrozenInstanceError, asdict
 from datetime import timedelta
 from unittest.mock import patch
 
 from core.permissions import Feature
 from database.models import Plan
 from modules.catalogue_estimate import estimate_catalogue_product
+from modules.catalogue_selection import select_catalogue_sku, revalidate_catalogue_selection
 from modules.yupay_catalog import game_cache_key
 from tests.base import A, B, Base
 
@@ -95,6 +97,46 @@ class CatalogueEstimateTests(Base):
         self.save(self.payload)
         self.now += timedelta(minutes=10)
         self.assertEqual(self.estimate()["reason"], "snapshot_unavailable")
+
+    def test_internal_selector_is_immutable_reference_and_strict_fence(self):
+        def select(ctx=None):
+            return select_catalogue_sku(ctx or self.ctx, shop=self.body["shop"], sku_id=SKU,
+                                        section=self.body["section"], observed_at=self.body["observed_at"], now=self.now)
+
+        selected, reason = select()
+        self.assertIsNone(reason)
+        self.assertEqual((selected.brand_slug, selected.region, selected.sku_id, selected.price_usd),
+                         ("robux", "br", SKU, "0.70"))
+        self.assertEqual(selected.sku_name, "80 Robux")
+        # Text "80 Robux" is not structured denomination evidence.
+        self.assertIsNone(selected.denomination)
+        self.assertIsNone(selected.unit)
+        self.assertIsNone(selected.required_fields)
+        self.assertIsNone(selected.stock)
+        self.assertTrue(selected.in_stock)
+        with self.assertRaises(FrozenInstanceError):
+            selected.price_usd = "0.01"
+        self.assertNotIn("a" * 32, str(asdict(selected)))
+        self.assertNotIn("owned-shop", str(asdict(selected)))
+        self.assertIsNone(revalidate_catalogue_selection(self.ctx, selected, now=self.now))
+        self.assertEqual(revalidate_catalogue_selection(self.ctx, selected, now=self.now + timedelta(minutes=10)),
+                         "snapshot_unavailable")
+        self.connect_test_account(B, "foreign-store")
+        other = self.perms.authorize(B, Feature.PLUGINS)
+        self.assertEqual(select(other)[1], "no_scope")
+        self.assertEqual(revalidate_catalogue_selection(other, selected, now=self.now), "connection_changed")
+        modified = deepcopy(self.payload)
+        modified["brands"][0]["products"][0]["skus"][0]["price_usd"] = "0.90"
+        self.save(modified)
+        self.assertEqual(revalidate_catalogue_selection(self.ctx, selected, now=self.now), "snapshot_changed")
+        modified["brands"][0]["products"][0]["skus"][0]["name"] = "   "
+        self.save(modified)
+        no_label, reason = select()
+        self.assertIsNone(reason)
+        self.assertIsNone(no_label.sku_name)
+        self.save(self.payload)
+        self.scope_a.save_plugin_connection("yupay_reseller", "b" * 32)
+        self.assertEqual(revalidate_catalogue_selection(self.ctx, selected, now=self.now), "connection_changed")
 
     def test_key_rotation_after_read_cannot_return_old_price(self):
         original = type(self.scope_a).get_provider_catalog_cache
