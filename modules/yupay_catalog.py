@@ -101,7 +101,22 @@ async def _load(client, game, prior=None):
         key = (row.get("section"), row.get("slug"))
         if key in keys and all(row.get(k) == keys[key].get(k) for k in ("name", "region")):
             saved[key] = row
-    targets.sort(key=lambda item: saved.get((item[0], item[1]["slug"]), {}).get("loaded_at", ""))
+    # Rotate by last attempted detail, not last successful load. A failing
+    # prefix must never starve unseen brands. Preserve only exact list identities.
+    attempts = {key: row["loaded_at"] for key, row in saved.items()}
+    for row in prior.get("detail_attempts", []):
+        if not isinstance(row, dict):
+            continue
+        key = (row.get("section"), row.get("slug"))
+        value = row.get("attempted_at")
+        if (key in keys and all(row.get(k) == keys[key].get(k) for k in ("name", "region"))
+                and isinstance(value, str)):
+            try:
+                if datetime.fromisoformat(value).tzinfo is not None:
+                    attempts[key] = value
+            except ValueError:
+                pass
+    targets.sort(key=lambda item: attempts.get((item[0], item[1]["slug"]), ""))
     count = 0
     retained_count = sum(len(b["products"][0]["skus"]) for b in saved.values())
     limit_hit = False
@@ -113,6 +128,7 @@ async def _load(client, game, prior=None):
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             break
+        attempts[(section, brand["slug"])] = datetime.now(timezone.utc).isoformat()
         try:
             async with asyncio.timeout(remaining):
                 detail = await _get(client, section + "/" + brand["slug"])
@@ -157,8 +173,6 @@ async def _load(client, game, prior=None):
                 dict(name=brand["name"], category_slug=category, fulfillment_type=delivery, skus=skus)])
         retained_count += len(skus) - previous
         updated += 1
-    if targets and not updated:
-        raise ValueError("no_brand_updated")
     loaded = list(saved.values())
     for brand in loaded:
         if (brand["section"], brand["slug"]) in failed_keys:
@@ -175,7 +189,11 @@ async def _load(client, game, prior=None):
     partial = fresh_count != len(targets) or bool(rejected) or bool(failed) or bool(rejected_brands)
     return dict(brands=loaded, catalog_schema_version=2, priority_game=game,
                 partial=partial, complete=not partial, total=len(targets), done=fresh_count,
-                rejected_skus=rejected, rejected_brands=rejected_brands, limit_hit=limit_hit)
+                rejected_skus=rejected, rejected_brands=rejected_brands, limit_hit=limit_hit,
+                details_updated=updated, details_failed=failed,
+                details_status="unavailable" if targets and not updated else "partial" if partial else "ok",
+                detail_attempts=[dict(**keys[key], section=key[0], attempted_at=observed)
+                                 for key, observed in attempts.items() if key in keys])
 
 
 async def read_catalog(key, base_url, timeout, game, *, prior=None):
