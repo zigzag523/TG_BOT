@@ -9,7 +9,7 @@ import { mountSteamGifts } from "./steam_gifts.js?v=266";
 import { mountProcurementTest } from "./procurement_test.js?v=266";
 import { bindPriceRefresh } from "./refresh_prices.js?v=270";
 import { initRoster } from "./partner_controls.js?v=266";
-import { yuPayCheckMarkup, mountYuPayCheck } from "./yupay_check.js?v=269";
+import { yuPayCheckMarkup, mountYuPayCheck } from "./yupay_check.js?v=270";
 import { partnerFees } from "./supplier_cost.js?v=266";
 
 function kosellMaxPrice(value) {

@@ -45,11 +45,13 @@ def _sku(row, section, brand):
         return None
     sku, price, name = row.get("sku_id"), row.get("price_usd"), row.get("name")
     stock, available = row.get("stock"), row.get("in_stock")
-    fields = row.get("fields", [])
+    fields = row.get("fields")
+    if section == "vouchers" and fields is None:
+        fields = []
     category, delivery = SECTIONS[section]
     if (not is_uuid(sku) or not UUID(sku).int or not isinstance(name, str)
             or not name.strip() or len(name) > 240 or row.get("kind", "fixed") != "fixed"
-            or not isinstance(price, str) or not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,2})?", price)
+            or not isinstance(price, str) or not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,6})?", price)
             or not price.strip("0.") or type(available) is not bool
             or stock is not None and (type(stock) is not int or not 0 <= stock <= 10**9)
             or row.get("region", brand["region"]) != brand["region"]

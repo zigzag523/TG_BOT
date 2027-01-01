@@ -27,7 +27,7 @@ class V2Catalog(fixture.OwnerReadiness):
             "/merchant/v2/topups": {"brands": [fixture.BRAND, {"name": "Other", "slug": "other"}]},
             "/merchant/v2/vouchers": {"brands": [fixture.CARD]},
             "/merchant/v2/topups/roblox": {"brand": fixture.BRAND, "skus": [fixture.SKU, dict(fixture.SKU, sku_id=str(UUID(int=3)), price_usd=None)]},
-            "/merchant/v2/vouchers/roblox-gift-cards": {"brand": fixture.CARD, "skus": [dict(fixture.GIFT, in_stock=False)]},
+            "/merchant/v2/vouchers/roblox-gift-cards": {"brand": fixture.CARD, "skus": [dict(fixture.GIFT, in_stock=False, fields=None, price_usd="9.7700")]},
         }
         result = await self.get_catalog()
         self.assertEqual(self.calls, list(self.responses))
@@ -38,6 +38,7 @@ class V2Catalog(fixture.OwnerReadiness):
         gift = brands["vouchers"]["products"][0]["skus"][0]
         self.assertFalse(gift["in_stock"])
         self.assertEqual(gift["stock"], 0)
+        self.assertEqual(gift["price_usd"], "9.7700")
         self.assertEqual(scope.get_provider_catalog_cache("yupay_reseller")["payload"], legacy)
         self.assertIsNone(self.scope(fixture.A).get_provider_catalog_cache(game_cache_key("Roblox")))
         response = await self.http.get("/api/plugins/comparison", params={"game": "Roblox"}, headers={"Authorization": "tma " + signed_init_data(fixture.OWNER)})
