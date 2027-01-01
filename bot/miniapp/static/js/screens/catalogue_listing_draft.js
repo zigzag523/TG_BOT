@@ -1,5 +1,6 @@
-/** Temporary local preparation for manual Playerok publication. No network, storage or listing API. */
+/** Temporary local preparation for manual Playerok publication. No listing writes or persistent storage. */
 import { beginRead, esc } from "../core.js?v=266";
+import { mountCatalogueEstimate } from "./catalogue_estimate.js?v=278";
 
 export function listingDraftText(title, description, price) {
   title = String(title || "").trim();
@@ -21,6 +22,7 @@ export function mountCatalogueListingDraft(host, row, lookup) {
     <details open><summary>Выбранный товар · YuPay</summary><p><strong>${esc(row.brand)} · ${esc(row.name)}</strong></p><p class="muted">SKU: ${esc(row.id)} · регион: ${esc(row.region ?? "не указан")} · ${esc(fulfillment)} · цена поставщика: ${esc(row.price)} USD. Цена продажи задаётся вами; прибыль не рассчитана.</p></details>
     <label class="field-label">Название<input class="field" maxlength="160" data-draft-title value="${esc(row.name)}"></label>
     <label class="field-label">Цена продажи, ₽<input class="field" inputmode="decimal" maxlength="12" placeholder="Введите цену" data-draft-price></label>
+    <div data-draft-estimate></div>
     <label class="field-label">Описание<textarea class="field" rows="4" maxlength="3000" placeholder="Введите своими словами проверенные условия, комплектацию, регион и способ получения. Не добавляйте непроверенные обещания." data-draft-description></textarea></label>
     <div class="action-row"><button class="btn" data-draft-prepare>Подготовить текст</button><button class="btn btn-quiet" data-draft-close>Закрыть</button></div>
     <p class="muted" data-draft-note aria-live="polite"></p>
@@ -29,6 +31,7 @@ export function mountCatalogueListingDraft(host, row, lookup) {
   const get = key => host.querySelector("[data-draft-" + key + "]");
   const title = get("title"), price = get("price"), description = get("description");
   const note = get("note"), output = get("output"), copyText = get("copy-text");
+  mountCatalogueEstimate(get("estimate"), row, lookup, price);
   const validate = () => {
     if (!current()) return null;
     const latest = lookup(row.id);
