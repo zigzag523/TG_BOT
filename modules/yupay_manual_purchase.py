@@ -19,6 +19,8 @@ from plugins.yupay_merchant_transport import YuPayMerchantTransport
 from modules.procurement_quote import PriceEvidence, FXEvidence, Charges, assess_quote
 from modules.yupay_operator_funding import OperatorFunding
 
+MAX_CONSENTED_INTENTS_PER_DAY=200
+
 
 @dataclass(frozen=True)
 class Checkout:
@@ -350,6 +352,12 @@ class ManualPurchase:
                     selection_guard()
                 prior=self._request_replay(c,i.user_id,request_key,request_digest)
                 if prior is None:
+                    # Public consent must not grow encrypted intent storage
+                    # without a bound. Exact replays bypass the quota.
+                    if consent is not None:
+                        recent=c.execute("SELECT COUNT(*) FROM yupay_live_manual_intents WHERE user_id=? AND expires_at>?",
+                                         (i.user_id,int(self.repo.clock().timestamp())-86400)).fetchone()[0]
+                        require(recent<MAX_CONSENTED_INTENTS_PER_DAY,"checkout_capacity")
                     self._actor(actor,i,write=True,audit=False)
                     require(self._shop(c,i)["seller_key_ref"] == shop["seller_key_ref"],"shop_changed")
                     require(c.execute("SELECT 1 FROM users u JOIN plugin_connections pc ON pc.user_id=u.id "

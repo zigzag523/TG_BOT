@@ -2,7 +2,7 @@
 import { api, beginRead, esc, state } from "../core.js?v=266";
 import { mountCatalogueListingDraft } from "./catalogue_listing_draft.js?v=278";
 import { alternativeControls, mountCatalogueAlternatives } from "./catalogue_alternatives.js?v=289";
-import { exactQuoteControls, mountExactQuote } from "./catalogue_exact_quote.js?v=302";
+import { exactQuoteControls, mountExactQuote } from "./catalogue_exact_quote.js?v=311";
 import { openCataloguePreview } from "./catalogue_listing_preview.js?v=277";
 
 const PAGE_SIZE = 20;

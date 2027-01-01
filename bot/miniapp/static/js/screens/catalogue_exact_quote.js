@@ -109,6 +109,36 @@ export function exactQuoteControls(row, dashboard) {
     ? `<p class="muted">${esc(exactQuoteSelection(row,dashboard).reason)}</p>` : "";
   return `<div data-catalogue-quote="${esc(row.id)}"><button type="button" class="btn btn-quiet" data-quote-load>Получить точную цену</button><div data-quote-result role="status" aria-live="polite"></div></div>`;
 }
+// An explicitly acknowledged quote creates an intent only; never submits.
+export function prepareQuoteBody(data, body, row, now=Date.now()) {
+  if (!exactQuoteMarkup(data,body,row,now).expiry || data.balance_status!=="ready" ||
+      !minor(data.available_minor) || data.available_minor<data.total_minor ||
+      data.shortfall_minor!==0 || !/^[a-f0-9]{32}$/i.test(body.request_key||"")) return null;
+  return {...body,preview_id:data.preview_id,expected_total_minor:data.total_minor,confirm:true};
+}
+function bindPrepare(result,data,body,row,stillCurrent) {
+  if (!prepareQuoteBody(data,body,row)) return;
+  result.insertAdjacentHTML("beforeend",`<div class="workflow-step"><label class="rub-confirm"><input type="checkbox" data-prepare-check> Подтверждаю точный товар и сумму ${rub(data.total_minor)}</label>
+    <button type="button" class="btn" data-prepare-order disabled>Подготовить заказ YuPay</button>
+    <p class="muted">Заказ сначала проверит владелец сервиса. Сейчас ничего не списывается.</p><div data-prepare-status role="status"></div></div>`);
+  const check=result.querySelector("[data-prepare-check]"), button=result.querySelector("[data-prepare-order]"), output=result.querySelector("[data-prepare-status]");
+  check.onchange=()=>{button.disabled=!check.checked;};
+  button.onclick=async()=>{
+    const payload=prepareQuoteBody(data,body,row);
+    if (!check.checked || button.disabled || !payload || !stillCurrent()) return;
+    button.disabled=true;check.disabled=true;output.textContent="Сохраняем заказ без списания…";
+    try {
+      const order=await api("/api/procurement/yupay/orders/prepare",{method:"POST",body:payload});
+      if (!stillCurrent()) return;
+      if (!/^[a-f0-9]{32}$/.test(order?.order_id||"") || order.total_minor!==data.total_minor ||
+          !/^[a-f0-9]{64}$/.test(order.fingerprint||"")) throw Error("invalid response");
+      output.textContent="Заказ сохранён. Откройте «Кошелёк» → «Мои заказы YuPay» для проверки и оплаты.";
+    } catch(error) {
+      if (stillCurrent()) output.textContent="Не удалось подтвердить сохранение. Проверьте «Мои заказы YuPay» в кошельке; не создавайте повторный заказ вслепую.";
+    }
+  };
+}
+
 export function mountExactQuote(host, lookup, keys=requestKeys) {
   const button=host.querySelector("[data-quote-load]"), result=host.querySelector("[data-quote-result]");
   if (!button || !result) return;
@@ -131,6 +161,7 @@ export function mountExactQuote(host, lookup, keys=requestKeys) {
       }
       const {html,expiry}=exactQuoteMarkup(data,body,row);
       result.innerHTML=html;
+      if(expiry)bindPrepare(result,data,body,row,stillCurrent);
       if(expiry)timer=setTimeout(()=>{if(current())result.textContent=exactQuoteSelection(lookup(host.dataset.catalogueQuote),state.bootstrap?.dashboard).body
           ? "Срок действия цены истёк. Повторите запрос." : "Каталог устарел. Обновите данные, чтобы получить новую цену.";},
         Math.max(20,Math.min(expiry,Date.parse(row.loadedAt)+ttl)-Date.now()+20));
