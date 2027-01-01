@@ -1,7 +1,7 @@
 /** Seller and owner mapping request history; identity verification only. */
 import {api,beginRead,esc,state} from "./core.js?v=266";
 import {canManageOperator} from "./procurement-operator.js?v=292";
-import {ruleFormMarkup,bindRuleForm,mountRuleHistory} from "./procurement-rule-setup.js?v=316";
+import {ruleFormMarkup,bindRuleForm,mountRuleHistory} from "./procurement-rule-setup.js?v=324";
 
 const root="/api/procurement/mapping-requests";
 const adminRoot="/api/admin/procurement/mapping-requests";

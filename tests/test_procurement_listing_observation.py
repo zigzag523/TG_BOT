@@ -43,6 +43,12 @@ def test_revision_pins_content_without_exposing_it_and_status_can_change_to_sold
     assert "private-listing-title" not in repr(a)
     assert "seller description" not in repr(a)
     assert a.revision == observe(RAW|{"status":"SOLD"}).revision
+    assert a.listing_price_minor is None
+    priced=observe(RAW|{"price":"1299.00"})
+    assert priced.listing_price_minor==129900 and priced.revision==a.revision
+    assert observe(RAW|{"price":"1299.001"}).listing_price_minor is None
+    for invalid in (True,"NaN","Infinity",-1,0,{},2**54):
+        assert observe(RAW|{"price":invalid}).listing_price_minor is None
     assert a.revision != observe(RAW|{"description":"different"}).revision
     b=copy.deepcopy(RAW);b["attributes"]["options"][0]["value"]="us"
     assert a.revision != observe(b).revision
@@ -60,7 +66,7 @@ async def _adapter_scenario():
     calls=[]
     async def execute(query, variables, operation_name=None, auth=False):
         calls.append((variables,operation_name,auth))
-        assert "dataFields" not in query and "dataMask" not in query and "reveal" not in query.lower()
+        assert "price" in query and "dataFields" not in query and "dataMask" not in query and "reveal" not in query.lower()
         return {"item":RAW}
     client._account.graphql=types.SimpleNamespace(execute=execute)
     with pytest.raises(ValueError):

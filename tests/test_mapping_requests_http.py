@@ -27,7 +27,7 @@ ROOT="/api/procurement/mapping-requests"
 ADMIN="/api/admin/procurement/mapping-requests"
 
 class TestMappingRequestsHTTP(ServiceBase,IsolatedAsyncioTestCase):
-    config_overrides=dict(mock_mode=False,telegram_bot_token=TOKEN,rate_limit_requests=100)
+    config_overrides=dict(mock_mode=False,telegram_bot_token=TOKEN,rate_limit_requests=100,manual_procurement_credit=True)
 
     async def asyncSetUp(self):
         self.give(A,Plan.ULTRA);self.give(B,Plan.ULTRA)
@@ -36,6 +36,8 @@ class TestMappingRequestsHTTP(ServiceBase,IsolatedAsyncioTestCase):
         self.raw=RAW|{"attributes":{"options":[{"id":"select-1","field":"region","type":"SELECTOR","value":"us"}]}}
         self.listing_reads=0;self.provider_reads=0
         self.offer_name="50 Robux"
+        self.on_profile=None
+        self.offer_price="0.80";self.offer_stock=1;self.deposit="6"
         self.seller_ref=self.secrets.put(self.scope(A).user_id,"ypk_mapping_seller")
         owner_ref=self.secrets.put(self.scope(OWNER).user_id,"ypk_mapping_owner")
         self.scope(A).save_plugin_connection("yupay_reseller",self.seller_ref)
@@ -58,10 +60,13 @@ class TestMappingRequestsHTTP(ServiceBase,IsolatedAsyncioTestCase):
             self.assertEqual(request.headers["Authorization"],"Bearer ypk_mapping_owner")
             self.provider_reads+=1
             if request.url.path.endswith("/me"):
-                return httpx.Response(200,json={"merchant_id":"operator-mapping","status":"active","balance_usd":"6"})
+                if self.on_profile:
+                    self.on_profile()
+                return httpx.Response(200,json={"merchant_id":"operator-mapping","status":"active","balance_usd":self.deposit})
             return httpx.Response(200,json={"brand":{"slug":"roblox","region":"us"},"skus":[
-                {"sku_id":SKU,"name":self.offer_name,"price_usd":"0.80","in_stock":True,"stock":1,"fields":[]}]})
+                {"sku_id":SKU,"name":self.offer_name,"price_usd":self.offer_price,"in_stock":self.offer_stock>0,"stock":self.offer_stock,"fields":[]}]})
         factory=lambda key:YuPayMerchantTransport(key,transport=httpx.MockTransport(provider))
+        self.factory=factory
         patcher=patch("bot.miniapp.procurement_mapping.MappingRequests",
                       side_effect=lambda p,c,s:MappingRequests(p,c,s,transport_factory=factory))
         patcher.start();self.addCleanup(patcher.stop)
@@ -203,6 +208,116 @@ class TestMappingRequestsHTTP(ServiceBase,IsolatedAsyncioTestCase):
             self.assertEqual(c.execute("SELECT COUNT(*) FROM auto_procurement_rule_approvals").fetchone()[0],2)
             self.assertEqual(c.execute("SELECT stopped FROM auto_procurement_rule_slots").fetchone()[0],1)
             self.assertEqual(c.execute("SELECT COUNT(*) FROM procurement_entries").fetchone()[0],0)
+
+    async def test_paid_offer_read_uses_current_exact_mapping_and_real_merchant_price(self):
+        from modules.auto_procurement_identity import IdentityMappings
+        from modules.auto_procurement_rules import ListingProof
+        from modules.yupay_operator_funding import OperatorFunding,FundingAttestation
+        from modules.yupay_paid_offers import PaidVoucherOfferReader
+        from plugins.order_journal import digest
+        from modules.procurement_quote import assess_quote
+        request=await self.call(ROOT,self.body)
+        mapping=await self.call(ADMIN+"/approve",self.approval(request),actor=OWNER)
+        body=dict(mapping_request_id=request["request_id"],mapping_revision=request["revision"],
+                  mapping_id=mapping["mapping_id"],request_key="synthetic-offer-rule",confirm=True,
+                  terms=dict(max_minor=50000,min_profit_minor=2000,daily_minor=100000,daily_count=5,
+                             max_paid_age_seconds=86400,fallback="STOP"))
+        draft=await self.call("/api/procurement/rules",body)
+        await self.call("/api/admin/procurement/rules/review",dict(rule_id=draft["rule_id"],revision=draft["revision"],
+                        confirm=True,review_reference="owner-check"),actor=OWNER)
+        identity=IdentityMappings(self.perms,self.mgr,self.secrets,transport_factory=self.factory)
+        left=await identity.read_listing(A,self.cid,ITEM)
+        product=ProductIdentity(**self.body["product"])
+        proof=ListingProof(left.user_id,left.connection_id,left.observation.account_id,left.observation.item_id,
+                           digest([left.observation.revision,asdict(product)]),left.credential_revision,product,
+                           left.observed_at,"authenticated_listing_detail",False)
+        funding=OperatorFunding(self.perms,self.secrets,transport_factory=self.factory)
+        policy=funding.attest(OWNER,FundingAttestation("fixture-receipt","6",60000,0,0,0,0,
+                            int(self.now.timestamp())+300,"external_funding_received_and_checked_full_deposit"))
+        reader=PaidVoucherOfferReader(self.perms,self.secrets,transport_factory=self.factory)
+        self.offer_price="0.75"
+        prior=self.provider_reads
+        result=reader.read(A,draft["rule_id"],proof)
+        self.assertFalse(result.rule.enabled)
+        self.assertEqual(result.policy_id,policy["policy_id"])
+        self.assertEqual(self.provider_reads-prior,2)
+        offer,=result.offers
+        self.assertEqual(offer.price.amount,"0.75")
+        self.assertTrue(offer.provider_funds_sufficient)
+        ready_path=f"/api/procurement/rules/{draft['rule_id']}/readiness?revision={draft['revision']}"
+        before=self.provider_reads
+        await self.call(ready_path,actor=B,status=400)
+        await self.call(ready_path,actor=None,status=401)
+        self.assertEqual(self.provider_reads,before)
+        result=await self.call(ready_path)
+        self.assertEqual(result["status"],"offers_checked")
+        self.assertEqual((result["payment_verified"],result["profit_minor"],result["can_submit"]),(False,None,False))
+        self.assertEqual(result["offers"][0]["total_minor"],7500)
+        self.assertFalse(result["offers"][0]["budget_ok"])
+        self.assertIsNone(result["offers"][0]["forecast"])
+        from database.procurement_credit import record_manual_credit
+        record_manual_credit(self.perms,OWNER,dict(seller_telegram_id=A,amount_minor=12000,currency="RUB",
+            payment_id="TEST-READINESS",attestation="external_payment_received_and_checked"))
+        ready=await self.call(ready_path)
+        self.assertTrue(ready["offers"][0]["budget_ok"])
+        self.assertEqual(ready["budget"]["available_minor"],12000)
+        self.assertFalse(ready["can_submit"])
+        self.raw=self.raw|{"price":"150.00"}
+        self.scope(A).update_settings({"commission_default":20,"withdraw_fee_percent":8})
+        estimate=await self.call(ready_path)
+        forecast=estimate["offers"][0]["forecast"]
+        self.assertEqual((forecast["planned_sale_minor"],forecast["commission_minor"],forecast["withdrawal_minor"],
+                          forecast["net_minor"],forecast["profit_minor"]),(15000,3000,960,11040,3540))
+        self.assertTrue(forecast["min_profit_ok"]);self.assertTrue(forecast["estimate_only"])
+        self.assertFalse(estimate["payment_verified"]);self.assertIsNone(estimate["profit_minor"]);self.assertFalse(estimate["can_submit"])
+        self.raw=self.raw|{"price":"90.00"}
+        lower=await self.call(ready_path)
+        self.assertEqual(lower["offers"][0]["forecast"]["profit_minor"],-876)
+        self.assertFalse(lower["offers"][0]["forecast"]["min_profit_ok"])
+        self.assertEqual(assess_quote(offer.price,offer.fx,offer.charges,expected_provider="yupay_reseller",
+                         expected_sku=SKU,now=int(self.now.timestamp())).total_minor,7500)
+        self.offer_stock=0
+        self.assertEqual(reader.read(A,draft["rule_id"],proof).offers,())
+        self.offer_stock=1
+        self.offer_name="Different denomination"
+        with self.assertRaisesRegex(ValueError,"voucher_identity_changed"):
+            reader.read(A,draft["rule_id"],proof)
+        self.offer_name="50 Robux"
+        self.deposit="5"
+        with self.assertRaisesRegex(ValueError,"deposit_provenance"):
+            reader.read(A,draft["rule_id"],proof)
+        self.deposit="6"
+        owner=self.scope(OWNER)
+        original=owner.get_plugin_connection("yupay_reseller")
+        # A key can be rotated while SecretStore resolves the previous key.
+        old_get=self.secrets.get
+        def rotate_on_get(ref, user_id):
+            key=old_get(ref,user_id)
+            if user_id==owner.user_id:
+                rotated=self.secrets.put(owner.user_id,"ypk_mapping_rotated")
+                owner.save_plugin_connection("yupay_reseller",rotated)
+            return key
+        prior=self.provider_reads
+        with patch.object(self.secrets,"get",side_effect=rotate_on_get):
+            await self.call(ready_path,status=400)
+        self.assertEqual(self.provider_reads,prior)
+        owner.save_plugin_connection("yupay_reseller",original["secret_ref"])
+        # A seller disconnecting during /me must prevent the next brand GET.
+        self.on_profile=lambda:self.scope(A).delete_plugin_connection("yupay_reseller")
+        prior=self.provider_reads
+        await self.call(ready_path,status=400)
+        self.assertEqual(self.provider_reads,prior+1)
+        self.on_profile=None
+        self.scope(A).delete_plugin_connection("yupay_reseller")
+        prior=self.provider_reads
+        with self.assertRaisesRegex(ValueError,"seller_supplier_changed"):
+            reader.read(A,draft["rule_id"],proof)
+        self.assertEqual(self.provider_reads,prior)
+        await self.call(ready_path,status=400)
+        self.assertEqual(self.provider_reads,prior)
+        with self.db.tx(write=False) as c:
+            self.assertEqual([tuple(r) for r in c.execute("SELECT kind,amount_minor FROM procurement_entries")],[("credit",12000)])
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_paid_voucher_orders").fetchone()[0],0)
 
 
 class TestMappingRequestsUI(TestCase):

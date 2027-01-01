@@ -2,6 +2,7 @@
 import asyncio
 from aiohttp import web
 from modules.auto_procurement_rule_setup import RuleSetup
+from modules.auto_procurement_readiness import rule_readiness
 
 
 def register_procurement_rule_setup(app,config,service,identity,check_write_origin,json_body):
@@ -30,9 +31,15 @@ def register_procurement_rule_setup(app,config,service,identity,check_write_orig
         if request.query:raise ValueError("invalid_rule_request")
         body=await json_body(request,max_bytes=1024,unique_fields=True)
         return web.json_response(await manager().review(actor,body))
+    async def readiness(request):
+        actor=identity(request).telegram_id
+        if len(request.query)!=1 or set(request.query)!={"revision"} or request.can_read_body:
+            raise ValueError("invalid_rule_request")
+        return web.json_response(await rule_readiness(manager(),actor,request.match_info["rule_id"],request.query["revision"]))
     root="/api/procurement/rules"
     admin="/api/admin/procurement/rules"
     app.router.add_get(root,list_handler(False),allow_head=False)
     app.router.add_post(root,create)
+    app.router.add_get(root+"/{rule_id}/readiness",readiness,allow_head=False)
     app.router.add_get(admin,list_handler(True),allow_head=False)
     app.router.add_post(admin+"/review",review)

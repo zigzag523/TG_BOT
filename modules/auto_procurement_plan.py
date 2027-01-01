@@ -5,7 +5,7 @@ module cannot approve a rule, reserve funds, call a provider or send anything.
 A plan is a candidate for a later independently guarded durable claim.
 """
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, DecimalException, localcontext
 import re
 
 from core.deal_safety import explicit_payment_time
@@ -195,6 +195,23 @@ def _stop(reason):
     return ProcurementPlan("hold",reason)
 
 
+def _exact_rub_amount(value):
+    if type(value) not in (str,int,float,Decimal):
+        return None
+    rendered=str(value)
+    if len(rendered)>40:
+        return None
+    try:
+        with localcontext() as context:
+            context.prec=48
+            minor=Decimal(rendered)*100
+            if not minor.is_finite() or not 0<=minor<=MAX_MINOR or minor!=minor.to_integral_value():
+                return None
+            return int(minor)
+    except (DecimalException,ValueError,OverflowError):
+        return None
+
+
 def _paid_sale(rule,paid,now):
     if (type(paid) is not PaidObservation or paid.permissions_current is not True
             or not all(_minor(x,1) for x in (paid.user_id,paid.telegram_id,paid.connection_id))
@@ -228,13 +245,28 @@ def _paid_sale(rule,paid,now):
             or not rule.approved_at<=paid_at.timestamp()<=now
             or now-paid_at.timestamp()>rule.max_paid_age_seconds):
         return None
-    raw_credit=verified_credit(dict(price=raw.get("item_price"),amount_basis=raw.get("amount_basis"),
-                                    transaction_fee=raw.get("transaction_fee")))
+    raw_amounts=dict(price=raw.get("item_price"),amount_basis=raw.get("amount_basis"),
+                    transaction_fee=raw.get("transaction_fee"))
+    # Check each money field before subtraction: a sub-kopeck difference
+    # must not disappear through Decimal context rounding.
+    for record in (raw_amounts,stored):
+        if (_exact_rub_amount(record.get("price")) is None or
+                record.get("transaction_fee") is not None and
+                _exact_rub_amount(record["transaction_fee"]) is None):
+            return None
+    raw_credit=verified_credit(raw_amounts)
     if raw_credit is None or raw_credit!=verified_credit(stored):
         return None
-    # Exact fresh destination fingerprint; no plaintext buyer/chat in plan.
-    target=digest([rule.user_id,rule.connection_id,rule.account_id,rule.item_id,deal,buyer,chat,
-                   rule.listing_revision,rule.rule_revision,transaction,paid_at.isoformat()])
+    # Exact RUB kopecks, not a rounded floating point amount. A later
+    # adjustment of the same transaction cannot authorize delivery of a hold
+    # planned from a different verified credit.
+    credit_minor=raw_credit*100
+    if not 0<credit_minor<=MAX_MINOR or credit_minor!=credit_minor.to_integral_value():
+        return None
+    # Versioned destination AND payment amount fingerprint. No plaintext
+    # buyer/chat in plan; old unversioned holds fail closed at the handoff.
+    target=digest(["paid-target-v2",rule.user_id,rule.connection_id,rule.account_id,rule.item_id,deal,buyer,chat,
+                   rule.listing_revision,rule.rule_revision,transaction,paid_at.isoformat(),"RUB",int(credit_minor)])
     return dict(stored,id=deal,quantity=None,currency="RUB"),SaleScope(rule.user_id,rule.connection_id,rule.item_id,deal,"RUB"),target
 
 

@@ -6,6 +6,7 @@ import sqlite3
 
 from tests.test_bot_service import ServiceBase
 from tests.base import A,B,OWNER
+from tests.test_miniapp_server import TOKEN,signed_init_data
 from tests.test_yupay_live_contract import ORDER,READ,CODE
 from tests.test_yupay_merchant_transport import PROFILE
 from database.models import Plan
@@ -21,7 +22,7 @@ from plugins.yupay_merchant_transport import YuPayMerchantTransport
 
 
 class TestPaidVoucher(ServiceBase):
-    config_overrides={"manual_procurement_credit":True,"yupay_live_purchase":False}
+    config_overrides={"manual_procurement_credit":True,"yupay_live_purchase":False,"telegram_bot_token":TOKEN,"rate_limit_requests":100}
 
     def setUp(self):
         super().setUp()
@@ -155,7 +156,7 @@ class TestPaidVoucher(ServiceBase):
             c.execute("UPDATE yupay_paid_voucher_orders SET sku='forged'")
         self.assertEqual(len(self.calls),1)
 
-    def _delivery_fixture(self):
+    def _delivery_fixture(self,*,settle=True):
         from unittest.mock import AsyncMock,Mock
         from modules.auto_procurement_plan import PaidObservation,_paid_sale
         from modules.yupay_paid_delivery import PaidVoucherDelivery
@@ -176,8 +177,9 @@ class TestPaidVoucher(ServiceBase):
         self.terms=replace(self.terms,claim=replace(self.claim,target_digest=result[2]))
         self.scope(A).record_deal(raw["id"],"PAID",price=150,item_id=rule.item_id,paid_at=paid_at,
                                  buyer_id=raw["buyer_id"],transaction_fee=30,amount_basis="gross")
-        self.claim_hold()
-        self.assertEqual(self.service.reconcile(A,self.terms.order_id),"SUCCESS")
+        if settle:
+            self.claim_hold()
+            self.assertEqual(self.service.reconcile(A,self.terms.order_id),"SUCCESS")
         client=AsyncMock()
         client.verified_account_id=Mock(return_value=rule.account_id)
         client.get_deal.return_value=raw
@@ -316,4 +318,139 @@ class TestPaidVoucher(ServiceBase):
         sdk_send.assert_not_awaited()
         self.assertEqual(asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader)),"UNKNOWN")
         sdk_send.assert_not_awaited()
+        self.assertEqual(self.balance(),(22300,0,7700))
+    def test_rehearsal_exact_paid_plan_create_lost_reply_recover_and_deliver(self):
+        """Only synthetic payment/approval; actual production transport/journal on MockTransport."""
+        import asyncio
+        import json
+        from modules.auto_procurement_plan import BudgetObservation,FundedOffer,plan_auto_purchase
+        from database.procurement_budget import rule_budget_snapshot
+        service,client,reader=self._delivery_fixture(settle=False)
+        paid=reader.return_value
+        now=int(self.now.timestamp())
+        with self.db.tx(write=False) as c:
+            view=rule_budget_snapshot(c,self.rule.rule_id,self.rule.rule_revision,self.rule.user_id,self.rule.account_id)
+        budget=BudgetObservation(**{k:view[k] for k in BudgetObservation.__dataclass_fields__})
+        now=max(now,budget.observed_at)
+        policy=self.funding.current()
+        fx,charges=self.funding.quote_inputs(policy)
+        offer=FundedOffer(self.rule.routes[0],self.rule.product,self.terms.price,fx,charges,"fixture-funded",
+                          now,True,True)
+        disabled=plan_auto_purchase(self.rule,paid,budget,(offer,),now=now,other_sale_cost_minor=0)
+        self.assertEqual(disabled.reason,"rule_unapproved_or_disabled")
+        # This is a synthetic approved rule only in the test. The persisted
+        # production slot remains stopped and no production executor is called.
+        synthetic=replace(self.rule,enabled=True)
+        plan=plan_auto_purchase(synthetic,paid,budget,(offer,),now=now,other_sale_cost_minor=0)
+        self.assertEqual((plan.state,plan.total_minor,plan.target_digest,plan.can_submit),
+                         ("candidate",self.terms.amount_minor,self.terms.claim.target_digest,False))
+        self.assertEqual(plan.route,self.rule.routes[0])
+        self.assertGreaterEqual(plan.profit_minor,synthetic.min_profit_minor)
+        request=self.terms.request()
+        p=self.terms.purchase()
+        ledger=self.service._ledger(p)
+        provider_calls=[]
+        def handle(req):
+            provider_calls.append(req.method)
+            if req.method=="GET":
+                return self.handle(req)
+            self.assertEqual(req.url.path,"/merchant/v2/vouchers/orders")
+            self.assertEqual(json.loads(req.content),request.body())
+            # The FULL winning hold and immutable receipt journal are already
+            # committed before a provider call can consume the user's balance.
+            self.assertEqual(self.balance(),(22000,8000,0))
+            with self.db.tx(write=False) as c:
+                row=c.execute("SELECT state,fingerprint FROM yupay_paid_voucher_orders WHERE order_id=?",(p.purchase_id,)).fetchone()
+                self.assertEqual(tuple(row),("unknown",p.fingerprint))
+                self.assertEqual(c.execute("SELECT stopped FROM auto_procurement_rule_slots").fetchone()[0],1)
+            raise httpx.ReadTimeout("synthetic server committed, response lost",request=req)
+        def claim(exact,balance):
+            self.assertEqual(exact,request)
+            def register(c):
+                self.assertEqual(c.execute("PRAGMA synchronous").fetchone()[0],2)
+                self.service.register(c,self.terms,balance)
+            return ledger.reserve(p,paid_rule=self.terms.claim,after_paid_hold=register)[1]
+        with YuPayMerchantTransport("ypk_fixture_owner_key",transport=httpx.MockTransport(handle)) as t:
+            self.assertEqual(t.submit_once(request,expected_merchant="operator-1",claim=claim).state,"unknown")
+            self.assertEqual(t.submit_once(request,expected_merchant="operator-1",claim=claim).state,"not_started")
+        self.assertEqual(provider_calls.count("POST"),1)
+        with self.db.tx(write=False) as c:
+            claimed=c.execute("SELECT claimed_at FROM procurement_paid_claims WHERE purchase_id=?",(p.purchase_id,)).fetchone()[0]
+        self.now=datetime.fromtimestamp(claimed,timezone.utc)
+        self.service=PaidVoucherReceipts(self.perms,self.secrets,transport_factory=self.transport)
+        # New process-style instance, same exact provider operation; never a second POST.
+        self.assertEqual(self.service.reconcile(A,self.terms.order_id),"SUCCESS")
+        self.assertEqual(self.balance(),(22300,0,7700))
+        async def send(chat,code,*,before_send):
+            before_send()
+            self.assertEqual((chat,code),("chat-a",CODE))
+        client.send_message.side_effect=send
+        self.assertEqual(asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader)),"SENT")
+        self.assertEqual(asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader)),"SENT")
+        client.send_message.assert_awaited_once()
+        self.assertEqual(client.send_message.call_args.args,("chat-a",CODE))
+        self.assertTrue(callable(client.send_message.call_args.kwargs["before_send"]))
+        self.assertEqual(provider_calls.count("POST"),1)
+
+    def test_signed_paid_history_is_own_scoped_readonly_and_never_reveals_code(self):
+        import asyncio
+        from aiohttp.test_utils import TestClient,TestServer
+        from bot.miniapp.server import create_app
+        service,playerok,reader=self._delivery_fixture(settle=False)
+        self.claim_hold()
+        root="/api/procurement/yupay/paid-orders"
+        admin="/api/admin/procurement/yupay/paid-orders"
+        async def run():
+            async with TestClient(TestServer(create_app(self.config,self.svc))) as http:
+                async def get(path,actor=A,status=200):
+                    headers={"Authorization":"tma "+signed_init_data(actor)} if actor is not None else {}
+                    response=await http.get(path,headers=headers)
+                    text=await response.text()
+                    self.assertEqual(response.status,status,text)
+                    for private in (CODE,"ypk_fixture_owner_key","chat-a","buyer-a","artifact_ref","target_digest"):
+                        self.assertNotIn(private,text)
+                    return await response.json()
+                await get(root,actor=None,status=401)
+                await get(admin,actor=B,status=403)
+                self.assertEqual((await get(root,actor=B))["orders"],[])
+                await get(root+"?cursor="+self.terms.order_id,actor=B,status=400)
+                held=(await get(root))["orders"][0]
+                self.assertEqual((held["financial_status"],held["held_minor"],held["captured_minor"],held["delivery_status"]),
+                                 ("UNKNOWN",8000,None,"not_started"))
+                self.assertEqual(held["deal_id"],self.terms.deal_id)
+                self.assertFalse(held["can_submit"]);self.assertFalse(held["can_reveal"])
+                owner=(await get(admin,actor=OWNER))["orders"][0]
+                self.assertEqual(owner["seller_telegram_id"],A)
+                self.assertIsNone(owner["deal_id"])
+                self.assertEqual(self.calls,[])
+                self.assertEqual(self.service.reconcile(A,self.terms.order_id),"SUCCESS")
+                before=len(self.calls)
+                captured=(await get(root))["orders"][0]
+                self.assertEqual((captured["financial_status"],captured["held_minor"],captured["captured_minor"],captured["provider_status"]),
+                                 ("SUCCESS",0,7700,"delivered"))
+                self.assertEqual(len(self.calls),before)
+                async def send(chat,code,*,before_send):
+                    before_send()
+                    self.assertEqual((chat,code),("chat-a",CODE))
+                playerok.send_message.side_effect=send
+                self.assertEqual(await service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader),"SENT")
+                self.assertEqual((await get(root))["orders"][0]["delivery_status"],"sent")
+                self.assertEqual((await get(root+"?cursor="+self.terms.order_id))["orders"],[])
+                self.assertEqual(len(self.calls),before)
+                self.assertEqual(self.balance(),(22300,0,7700))
+        asyncio.run(run())
+
+    def test_same_transaction_changed_verified_credit_cannot_release_original_voucher(self):
+        import asyncio
+        service,client,reader=self._delivery_fixture()
+        paid=reader.return_value
+        raw=paid.current_deal|{"item_price":"151.00"}
+        stored=paid.stored_sale|{"price":"151.00"}
+        reader.return_value=replace(paid,current_deal=raw,stored_sale=stored)
+        client.get_deal.return_value=raw
+        self.scope(A).record_deal(raw["id"],"PAID",price=151,item_id=self.rule.item_id,paid_at=raw["paid_at"],
+                                 buyer_id=raw["buyer_id"],transaction_fee=30,amount_basis="gross")
+        with self.assertRaisesRegex(ValueError,"paid_delivery_target_changed"):
+            asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader))
+        client.send_message.assert_not_awaited()
         self.assertEqual(self.balance(),(22300,0,7700))

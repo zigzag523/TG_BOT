@@ -102,3 +102,18 @@ def test_no_default_currency_account_quantity_or_payment_reference():
     for field in ("currency","payment_transaction_id","payment_evidence_source"):
         stored=dict(STORED);stored.pop(field)
         assert plan(paid=replace(PAID_OBS,stored_sale=stored)).state=="hold"
+
+def test_exact_payment_credit_is_pinned_to_target_and_fractional_credit_blocks():
+    first=plan()
+    changed=replace(PAID_OBS,current_deal=RAW|{"item_price":"151.00"},
+                    stored_sale=STORED|{"price":"151.00"})
+    second=plan(paid=changed)
+    assert first.state==second.state=="candidate"
+    assert second.paid_credit_minor==12100
+    assert first.target_digest!=second.target_digest
+    equivalent=replace(PAID_OBS,current_deal=RAW|{"item_price":"150.0"},
+                       stored_sale=STORED|{"price":"150"})
+    assert plan(paid=equivalent).target_digest==first.target_digest
+    fractional=replace(PAID_OBS,current_deal=RAW|{"item_price":"150.001"},
+                       stored_sale=STORED|{"price":"150.001"})
+    assert plan(paid=fractional).state=="hold"
