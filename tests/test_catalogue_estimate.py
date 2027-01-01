@@ -173,3 +173,37 @@ class CatalogueEstimateHTTP(ServiceBase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(other["reason"], "no_scope")
         self.assertIsNone(other["total_minor"])
         self.svc.plugin_manager.yupay_catalog.assert_not_awaited()
+
+    async def test_signed_estimate_rejects_same_key_same_timestamp_refresh(self):
+        from modules import catalogue_estimate
+
+        scope = self.scope(A)
+        cache_key = game_cache_key("catalogue")
+        original = scope.get_provider_catalog_cache(cache_key)
+        original_assess = catalogue_estimate.assess_quote
+
+        for changes in ({"price_usd": "1.50"}, {"in_stock": False}, {"available": 1}):
+            with self.subTest(changes=changes):
+                # Restore the exact original observation; the test repository clock
+                # is fixed, so the refresh changes neither key revision nor timestamp.
+                scope.save_provider_catalog_cache(cache_key, original["payload"], expected_ref="a" * 32)
+
+                def refresh_during_estimate(*args, **kwargs):
+                    cost = original_assess(*args, **kwargs)
+                    payload = deepcopy(original["payload"])
+                    payload["brands"][0]["products"][0]["skus"][0].update(changes)
+                    scope.save_provider_catalog_cache(cache_key, payload, expected_ref="a" * 32)
+                    changed = scope.get_provider_catalog_cache(cache_key)
+                    self.assertEqual(changed["last_success_at"], original["last_success_at"])
+                    self.assertEqual(changed["payload"]["brands"][0]["loaded_at"], self.body["observed_at"])
+                    return cost
+
+                with patch.object(catalogue_estimate, "assess_quote", refresh_during_estimate):
+                    result = await self.post()
+                self.assertEqual(result["reason"], "snapshot_changed")
+                self.assertEqual(result["status"], "unknown")
+                self.assertTrue(result["estimate_only"])
+                self.assertFalse(result["can_submit"])
+                self.assertIsNone(result["total_minor"])
+                self.assertIsNone(result["profit_minor"])
+        self.svc.plugin_manager.yupay_catalog.assert_not_awaited()
