@@ -25,6 +25,7 @@ BALANCE_TTL = 60.0          # не чаще раза в минуту на пол
 BALANCE_PARALLEL = 3
 DEAL_SYNC_PAGE_SIZE = 20
 DEAL_SYNC_PAGE_PAUSE = 0.2
+HISTORY_PAGE_TIMEOUT = 30.0
 HISTORY_RECONNECT_TTL = 900.0
 ITEMS_RECONNECT_TTL = 600.0
 REVIEWS_RECONNECT_TTL = 600.0
@@ -104,7 +105,7 @@ class ListenerManager:
         # (connection_id, deal_id) -> (next_check_at, attempts): не опрашивать зависшую сделку каждые 60 с.
         self._auto_confirm_backoff: dict[tuple[int, str], tuple[float, int]] = {}
         self._sync_page_pause = max(0.0, float(sync_page_pause))
-        self._history_sync_sem = asyncio.Semaphore(2)  # не более двух параллельных исторических обходов
+        self._history_sync_sem = asyncio.Semaphore(2)  # FIFO: не более двух запросов страниц, не обходов
 
     async def start(self, ctx: UserContext, connection_id: int) -> bool:
         """Запускает слушатель; повторный вызов для работающего — ничего не делает."""
@@ -161,14 +162,14 @@ class ListenerManager:
         return self._is_recent_iso(state.get("at"), ttl)
 
     @staticmethod
-    async def _sync_mark(ctx: UserContext, **fields) -> None:
-        """Прогресс загрузки истории для экрана статистики; готовая история не откатывается в «загружается»."""
+    async def _sync_mark(ctx: UserContext, *, cursor, scanned, **fields) -> None:
+        """Persist cursor and honest progress together, only after a complete page."""
         settings = await asyncio.to_thread(ctx.scope.get_settings)
         state = dict(settings.get("sales_sync") or {})
-        if state.get("state") in {"done", "partial"} and fields.get("state") == "running":
-            return
         state.update(fields)
-        await asyncio.to_thread(ctx.scope.update_settings, {"sales_sync": state})
+        await asyncio.to_thread(ctx.scope.update_settings, {
+            "sales_sync": state, "sales_sync_cursor": cursor, "sales_sync_scanned": scanned,
+        })
 
     async def start_all(self) -> int:
         """При запуске бота: слушатели для всех подключений с действующим доступом."""
@@ -285,69 +286,82 @@ class ListenerManager:
         if not hasattr(client, "list_my_deals"):
             return 0, 0
 
-        async with self._history_sync_sem:
-            settings = await asyncio.to_thread(ctx.scope.get_settings)
-            cursor = settings.get("sales_sync_cursor")
-            cursor = cursor if isinstance(cursor, str) and cursor else None
-            scanned = settings.get("sales_sync_scanned") if cursor else 0
-            # Cursors saved by previous versions have no reliable preceding row count.
-            scanned = scanned if type(scanned) is int and scanned >= 0 else None
-            seen_cursors = {cursor} if cursor else set()
-            pages = changed = processed = 0
-            await self._sync_mark(ctx, state="running", pages=0, changed=0, processed=0)
+        settings = await asyncio.to_thread(ctx.scope.get_settings)
+        cursor = settings.get("sales_sync_cursor")
+        cursor = cursor if isinstance(cursor, str) and cursor else None
+        scanned = settings.get("sales_sync_scanned") if cursor else 0
+        # Previous cursors may not have a trustworthy preceding row count.
+        scanned = scanned if type(scanned) is int and scanned >= 0 else None
+        previous = settings.get("sales_sync")
+        coverage_unknown = bool(cursor and (scanned is None or
+                                isinstance(previous, dict) and previous.get("coverage_unknown") is True))
+        seen_cursors = {cursor} if cursor else set()
+        pages = changed = processed = 0
+        await self._sync_mark(ctx, cursor=cursor, scanned=scanned,
+                              state="partial" if cursor else "running",
+                              coverage_unknown=coverage_unknown, pages=0, changed=0, processed=0)
 
-            while True:
-                page = await client.list_my_deals(cursor=cursor, first=DEAL_SYNC_PAGE_SIZE)
-                if not isinstance(page, dict) or not isinstance(page.get("items"), list):
-                    raise ClientTransientError("Playerok вернул некорректную страницу сделок.")
+        while True:
+            # FIFO queues waiters per bounded page, not per entire scan. No store
+            # holds a slot across DB writes, pauses or the next network page.
+            try:
+                async with self._history_sync_sem:
+                    page = await asyncio.wait_for(
+                        client.list_my_deals(cursor=cursor, first=DEAL_SYNC_PAGE_SIZE),
+                        timeout=HISTORY_PAGE_TIMEOUT,
+                    )
+            except asyncio.TimeoutError as error:
+                raise ClientTransientError("Не удалось дождаться страницы истории сделок.") from error
+            if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+                raise ClientTransientError("Playerok вернул некорректную страницу сделок.")
 
-                for deal in page["items"]:
-                    if not isinstance(deal, dict) or deal.get("direction") != "OUT":
-                        continue
-                    result = await asyncio.to_thread(ingest_deal, ctx.scope, deal, historical=True)
-                    changed += int(result in ("new", "updated"))
-                    processed += 1
+            for deal in page["items"]:
+                if not isinstance(deal, dict) or deal.get("direction") != "OUT":
+                    continue
+                result = await asyncio.to_thread(ingest_deal, ctx.scope, deal, historical=True)
+                changed += int(result in ("new", "updated"))
+                processed += 1
 
-                pages += 1
-                await self._sync_mark(ctx, state="running", pages=pages, changed=changed, processed=processed)
-                page_count = page.get("page_count", len(page["items"]))
-                if type(page_count) is not int or page_count < len(page["items"]):
-                    page_count = len(page["items"])
-                if scanned is not None:
-                    scanned += page_count
-                total = page.get("total")
-                count_indicates_more = scanned is not None and type(total) is int and total > scanned
-                has_next = bool(page.get("has_next")) or count_indicates_more
-                next_cursor = page.get("end_cursor")
-                if not has_next:
-                    # A chat scan can recover known deals, but cannot verify the deal list.
-                    coverage_unknown = (page.get("history_source") == "chats"
-                                        or (scanned is None and type(total) is int and total > page_count))
-                    await asyncio.to_thread(ctx.scope.update_settings, {
-                        "sales_sync_cursor": None, "sales_sync_scanned": None,
-                    })
-                    await self._sync_mark(ctx, state="partial" if coverage_unknown else "done",
-                                          pages=pages, changed=changed,
-                                          processed=processed,
-                                          at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-                    break
-                if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor or next_cursor in seen_cursors:
-                    await self._sync_mark(ctx, state="partial", pages=pages, changed=changed, processed=processed)
-                    raise ClientTransientError("Playerok не продвинул курсор истории сделок.")
+            pages += 1
+            page_count = page.get("page_count", len(page["items"]))
+            if type(page_count) is not int or page_count < len(page["items"]):
+                page_count = len(page["items"])
+            if scanned is not None:
+                scanned += page_count
+            total = page.get("total")
+            has_next = bool(page.get("has_next")) or (scanned is not None and type(total) is int and total > scanned)
+            next_cursor = page.get("end_cursor")
+            # Fallback can only establish partial coverage, including when
+            # subsequent pages come from deal list or after reconnect.
+            coverage_unknown = coverage_unknown or page.get("history_source") == "chats"
+            if not has_next:
+                await self._sync_mark(ctx, cursor=None, scanned=None,
+                                      state="partial" if coverage_unknown else "done",
+                                      coverage_unknown=coverage_unknown,
+                                      pages=pages, changed=changed, processed=processed,
+                                      at=self.repo.now_iso())
+                break
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor or next_cursor in seen_cursors:
+                # Retain prior confirmed cursor/count; safely replay this page.
+                prior_scanned = scanned - page_count if scanned is not None else None
+                await self._sync_mark(ctx, cursor=cursor, scanned=prior_scanned,
+                                      state="partial", coverage_unknown=True,
+                                      pages=pages, changed=changed, processed=processed)
+                raise ClientTransientError("Playerok не продвинул курсор истории сделок.")
 
-                # Сохраняем только после успешной записи всей страницы — сбой не пропустит сделки.
-                await asyncio.to_thread(ctx.scope.update_settings, {
-                    "sales_sync_cursor": next_cursor, "sales_sync_scanned": scanned,
-                })
-                cursor = next_cursor
-                seen_cursors.add(cursor)
-                if self._sync_page_pause:
-                    await asyncio.sleep(self._sync_page_pause)
+            # Save only after successful ingestion of every row in this page.
+            await self._sync_mark(ctx, cursor=next_cursor, scanned=scanned,
+                                  state="partial", coverage_unknown=coverage_unknown,
+                                  pages=pages, changed=changed, processed=processed)
+            cursor = next_cursor
+            seen_cursors.add(cursor)
+            if self._sync_page_pause:
+                await asyncio.sleep(self._sync_page_pause)
 
-            if pages:
-                log.info("История сделок сверена (user_id=%s, pages=%s, changed=%s)",
-                         ctx.user_id, pages, changed)
-            return pages, changed
+        if pages:
+            log.info("История сделок сверена (user_id=%s, pages=%s, changed=%s)",
+                     ctx.user_id, pages, changed)
+        return pages, changed
 
     async def _sync_sales_history_until_success(self, ctx: UserContext, client) -> tuple[int, int]:
         """Повторяет временно неудачную сверку, пока WebSocket работает или задачу не отменили."""
@@ -357,8 +371,8 @@ class ListenerManager:
                 return await self._sync_sales_history(ctx, client)
             except ClientAuthError:
                 raise
-            except ClientRateLimited:
-                wait = max(RATE_LIMIT_DELAY, delay)
+            except ClientRateLimited as error:
+                wait = max(RATE_LIMIT_DELAY, delay, error.retry_after or 0.0)
                 log.warning("Playerok ограничил сверку истории (user_id=%s)", ctx.user_id)
             except ClientTransientError as error:
                 wait = delay
