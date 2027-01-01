@@ -377,6 +377,9 @@ class ManualPurchase:
                     selection_guard()
                 prior=self._request_replay(c,i.user_id,request_key,request_digest)
                 if prior is None:
+                    # The configured system owner is part of the authority,
+                    # not merely an active historical owner connection.
+                    require(self.perms.config.owner_telegram_id==owner.telegram_id,"owner_changed")
                     # Public consent must not grow encrypted intent storage
                     # without a bound. Exact replays bypass the quota.
                     if consent is not None:
@@ -437,6 +440,7 @@ class ManualPurchase:
                 "seller_supplier_changed")
 
     def _intent_current(self, c, i, intent):
+        require(self.perms.config.owner_telegram_id==intent["owner_telegram_id"],"owner_changed")
         shop_ref=self._shop(c, i)["seller_key_ref"]
         require(shop_ref == intent["seller_key_ref"], "shop_changed")
         self._catalogue_current(c,i,shop_ref)
@@ -536,11 +540,13 @@ class ManualPurchase:
         require(row["secret_ref"] == intent["operator_key_ref"] and owner.telegram_id == intent["owner_telegram_id"], "operator_changed")
         def current(c):
             require(self.perms.config.mock_mode is False and self.perms.config.yupay_live_purchase is True, "live_disabled")
+            # Revalidate at both the winning durable hold and the final
+            # provider dispatch boundary, not only before profile reads.
+            self._owner_current(owner,row)
             self._actor(actor,i,write=True,audit=False)
             self._intent_current(c,i,intent)
             require(self._reviewed(c,p,intent),"review")
         def current_read():
-            self._owner_current(owner,row)
             with self.repo.db.tx(write=False) as c:
                 current(c)
             return True

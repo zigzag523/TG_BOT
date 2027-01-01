@@ -208,6 +208,41 @@ class TestManual(ServiceBase):
         self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"DECLINED")
         self.assertEqual(self.calls,before)
 
+    def test_configured_owner_changed_after_durable_hold_is_definite_no_post(self):
+        from unittest.mock import patch
+        from database.procurement_settlement import PurchaseLedger
+        consent=self.review()
+        original=PurchaseLedger.reserve
+        def reserve_then_replace_owner(ledger,*args,**kwargs):
+            result=original(ledger,*args,**kwargs)
+            if result[1]:
+                self.service.perms.config=replace(self.config,owner_telegram_id=B)
+            return result
+        with patch.object(PurchaseLedger,"reserve",reserve_then_replace_owner):
+            self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"DECLINED")
+        self.assertFalse(any(m=="POST" for m,p in self.calls))
+        balance=self.scope(A).procurement_balance()
+        self.assertEqual((balance["available_minor"],balance["reserved_minor"],balance["spent_minor"]),(15000,0,0))
+        self.service.perms.config=self.config
+        before=list(self.calls)
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"DECLINED")
+        self.assertEqual(self.calls,before)
+
+    def test_configured_owner_changed_during_intent_encryption_cannot_commit(self):
+        from unittest.mock import patch
+        original=self.secrets.put
+        def put_then_replace_owner(*args,**kwargs):
+            ref=original(*args,**kwargs)
+            self.service.perms.config=replace(self.config,owner_telegram_id=B)
+            return ref
+        with patch.object(self.secrets,"put",put_then_replace_owner):
+            with self.assertRaisesRegex(ValueError,"owner_changed"):
+                self.service.prepare(A,self.i,request_key="new-configured-owner-1",price=self.price,fx=self.fx,charges=self.charges)
+        self.assertEqual(self.calls,[])
+        self.service.perms.config=self.config
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_live_manual_intents").fetchone()[0],1)
+
     def test_manual_reconciliation_does_not_read_order_after_key_rotation_during_profile(self):
         consent=self.review()
         self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"UNKNOWN")
