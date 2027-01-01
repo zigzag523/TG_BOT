@@ -97,3 +97,36 @@ class V2Catalog(fixture.OwnerReadiness):
         self.assertTrue(b["partial"])
         self.assertEqual(b["done"], 1)
         self.assertTrue(next(x for x in b["brands"] if x["slug"] == "other-game")["last_refresh_failed"])
+
+    async def test_failed_prefix_cannot_starve_healthy_unseen_brand(self):
+        self.save()
+        self.give(fixture.OWNER, Plan.ULTRA)
+        brands = [dict(fixture.BRAND, slug=f"roblox-{i}") for i in range(13)]
+        self.responses = {"/merchant/v2/topups": {"brands": brands},
+                          "/merchant/v2/vouchers": {"brands": []}}
+        self.responses.update({f"/merchant/v2/topups/{b['slug']}": httpx.Response(503) for b in brands[:12]})
+        self.responses["/merchant/v2/topups/roblox-12"] = {"brand": brands[12], "skus": [fixture.SKU]}
+        a = await self.get_catalog(game="catalogue", force=True)
+        self.assertEqual((a["done"], a["total"], a["details_failed"], a["details_updated"]), (0, 13, 12, 0))
+        self.assertEqual(a["details_status"], "unavailable")
+        self.assertFalse(a["complete"])
+        self.assertEqual(len(a["detail_attempts"]), 12)
+        self.assertEqual(len(self.calls), 14)
+        self.calls.clear()
+        b = await self.get_catalog(game="catalogue", force=True)
+        self.assertEqual(self.calls[2], "/merchant/v2/topups/roblox-12")
+        self.assertEqual(b["done"], 1)
+        self.assertTrue(b["partial"])
+        self.assertEqual(b["brands"][0]["slug"], "roblox-12")
+        self.assertEqual(len(b["detail_attempts"]), 13)
+        self.assertLessEqual(len(self.calls), 14)
+
+    async def test_detail_rate_limit_stops_without_trying_other_brands(self):
+        self.save()
+        self.give(fixture.OWNER, Plan.ULTRA)
+        brands = [dict(fixture.BRAND, slug=f"roblox-{i}") for i in range(2)]
+        self.responses = {"/merchant/v2/topups": {"brands": brands}, "/merchant/v2/vouchers": {"brands": []},
+                          "/merchant/v2/topups/roblox-0": httpx.Response(429),
+                          "/merchant/v2/topups/roblox-1": {"brand": brands[1], "skus": [fixture.SKU]}}
+        await self.get_catalog(game="catalogue", force=True, status=429)
+        self.assertEqual(self.calls, ["/merchant/v2/topups", "/merchant/v2/vouchers", "/merchant/v2/topups/roblox-0"])
