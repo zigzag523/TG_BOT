@@ -731,7 +731,7 @@ def create_app(config: Config, service) -> web.Application:
                           timeout_seconds=timeout_seconds, connection_id=connection_id, user_id=owner_id,
                           request_hash=request_hash, required_features=required_text)
 
-    async def json_body(request: web.Request, *, max_bytes: int = 65_536) -> dict:
+    async def json_body(request: web.Request, *, max_bytes: int = 65_536, unique_fields=False) -> dict:
         if request.content_type != "application/json":
             raise ValueError("json_required")
         if request.content_length is not None and request.content_length > max_bytes:
@@ -740,7 +740,12 @@ def create_app(config: Config, service) -> web.Application:
         if len(raw) > max_bytes:
             raise ValueError("request_too_large")
         try:
-            body = json.loads(raw)
+            def unique_object(pairs):
+                if len(dict(pairs)) != len(pairs):
+                    raise ValueError("duplicate_field")
+                return dict(pairs)
+
+            body = json.loads(raw, object_pairs_hook=unique_object if unique_fields else None)
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise ValueError("invalid_json") from None
         if not isinstance(body, dict):
@@ -2984,6 +2989,12 @@ def create_app(config: Config, service) -> web.Application:
     if config.mock_mode is True:
         from .procurement_sandbox import register_auto_demo
         register_auto_demo(app, config, service, identity, check_write_origin, json_body)
+    elif config.mock_mode is False:
+        from .procurement_balance import register_procurement_balance
+        register_procurement_balance(app, service, identity)
+        if getattr(config, "manual_procurement_credit", False) is True:
+            from .procurement_credit import register_manual_credit
+            register_manual_credit(app, config, service, identity, check_write_origin, json_body)
     app.router.add_static("/static/", str(STATIC_DIR), show_index=False, follow_symlinks=False)
     return app
 

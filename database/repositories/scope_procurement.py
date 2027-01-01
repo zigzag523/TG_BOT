@@ -1,0 +1,65 @@
+"""Seller-wide, confirmed journal only. Read authorization and history in one snapshot."""
+from collections import deque
+
+MAX_MINOR = 2**53 - 1
+HISTORY_LIMIT = 50
+
+
+def _empty(status, currency=None):
+    return dict(status=status, currency=currency, available_minor=None, reserved_minor=None,
+                spent_minor=None, history=None if status == "unknown" else [], has_more=False)
+
+
+def _snapshot(currency, rows):
+    if currency != "RUB":
+        return _empty("unknown")
+    available = reserved = spent = 0
+    holds = {}
+    history = deque(maxlen=HISTORY_LIMIT + 1)
+    for row in rows:
+        kind, amount, ref = row["kind"], row["amount_minor"], row["reservation"]
+        if row["currency"] != currency or type(amount) is not int or not 0 < amount <= MAX_MINOR:
+            return _empty("unknown")
+        if kind == "credit":
+            available += amount
+        elif kind == "hold" and ref not in holds and amount <= available:
+            holds[ref] = amount
+            available -= amount
+            reserved += amount
+        elif kind in ("capture", "release") and holds.pop(ref, None) == amount:
+            reserved -= amount
+            if kind == "capture":
+                spent += amount
+            else:
+                available += amount
+        else:
+            return _empty("unknown")
+        if max(available, reserved, spent) > MAX_MINOR:
+            return _empty("unknown")
+        history.appendleft(dict(kind=kind, amount_minor=amount, recorded_at=row["recorded_at"]))
+    if not history:
+        return _empty("unfunded", currency)
+    return dict(status="ready", currency=currency, available_minor=available, reserved_minor=reserved,
+                spent_minor=spent, history=list(history)[:HISTORY_LIMIT], has_more=len(history) > HISTORY_LIMIT)
+
+
+def seller_balance(c, user_id):
+    account = c.execute(
+        "SELECT currency FROM procurement_accounts WHERE user_id=?", (user_id,)
+    ).fetchone()
+    if account is None:
+        return _empty("not_configured")
+    return _snapshot(account["currency"], c.execute(
+        "SELECT currency,kind,amount_minor,reservation,recorded_at FROM procurement_entries "
+        "WHERE user_id=? ORDER BY id", (user_id,)))
+
+
+class ScopeProcurementMixin:
+    def procurement_balance(self) -> dict:
+        with self._db.tx(write=False) as c:
+            if not c.execute(
+                "SELECT 1 FROM playerok_connections WHERE user_id=? AND id=? AND connection_status='active' "
+                "AND length(trim(playerok_account_id))>0", (self.user_id, self.connection_id)
+            ).fetchone():
+                raise PermissionError("Выберите активный магазин.")
+            return seller_balance(c, self.user_id)
