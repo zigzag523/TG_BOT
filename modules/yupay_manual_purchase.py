@@ -133,7 +133,15 @@ class ManualPurchase:
 
     def _owner(self):
         owner, row = self._owner_row()
-        return owner, row, self.secrets.get(row["secret_ref"], row["user_id"])
+        key=self.secrets.get(row["secret_ref"], row["user_id"])
+        self._owner_current(owner,row)
+        return owner,row,key
+
+    def _owner_current(self,owner,row):
+        live,current=self._owner_row()
+        require(live.id==owner.id and live.telegram_id==owner.telegram_id
+                and current["user_id"]==row["user_id"] and current["secret_ref"]==row["secret_ref"],
+                "operator_changed")
 
     def _validate_exact(self, transport, i):
         data = transport.brand(i.request.section, i.brand)
@@ -273,11 +281,25 @@ class ManualPurchase:
         policy=funding.current()
         owner,row,key=self._owner()
         require(owner.id==policy["owner_user_id"] and row["secret_ref"]==policy["operator_key_ref"],"operator_changed")
+        def current():
+            self._owner_current(owner,row)
+            fresh=self.perms.authorize(actor,Feature.PLUGINS,audit=False)
+            current_shop=fresh.scope.get_connection(selection.connection_id)
+            require(fresh.team_role is None and fresh.user_id==ctx.user_id
+                    and fresh.scope.connection_id==selection.connection_id and current_shop
+                    and current_shop.status=="active" and current_shop.playerok_account_id==selection.account_id
+                    and current_shop.credentials_ref==shop.credentials_ref and funding.current()==policy,"quote_scope_changed")
+            if selection_guard is not None:
+                selection_guard()
         with self.transport_factory(key) as transport:
+            current()
             balance=transport._profile(policy["merchant_id"])
+            current()
             with self.repo.db.tx(write=False) as c:
                 funding.verify_deposit(c,policy,format(balance,"f"))
+            current()
             data=transport.brand("vouchers",selection.brand)
+            current()
             require(data["brand"].get("region")==selection.region,"region")
             matches=[r for r in data["skus"] if r.get("sku_id")==selection.sku]
             require(len(matches)==1,"sku")
@@ -447,10 +469,19 @@ class ManualPurchase:
                 return p.fingerprint
         owner, row, key = self._owner()
         require(row["secret_ref"] == intent["operator_key_ref"] and owner.telegram_id == intent["owner_telegram_id"], "operator_changed")
+        def current():
+            self.perms.require_owner(admin)
+            self._owner_current(owner,row)
+            with self.repo.db.tx(write=False) as c:
+                self._intent_current(c,i,intent)
         with self.transport_factory(key) as t:
+            current()
             t._profile(i.merchant_id)
+            current()
             self._validate_exact(t, i)
+            current()
         with self.repo.db.tx(durable=True) as c:
+            self.perms.require_owner(admin)
             self._intent_current(c,i,intent)
             previous=self._reviewed(c,p,intent)
             if previous:
@@ -503,15 +534,36 @@ class ManualPurchase:
                 return "NOT_STARTED"
         owner, row, key = self._owner()
         require(row["secret_ref"] == intent["operator_key_ref"] and owner.telegram_id == intent["owner_telegram_id"], "operator_changed")
+        def current(c):
+            require(self.perms.config.mock_mode is False and self.perms.config.yupay_live_purchase is True, "live_disabled")
+            self._actor(actor,i,write=True,audit=False)
+            self._intent_current(c,i,intent)
+            require(self._reviewed(c,p,intent),"review")
+        def current_read():
+            self._owner_current(owner,row)
+            with self.repo.db.tx(write=False) as c:
+                current(c)
+            return True
+        def pre_submit(request):
+            require(request==i.request,"intent_mismatch")
+            with self.repo.db.tx(write=False) as c:
+                current(c)
+                pending=c.execute("SELECT 1 FROM yupay_live_manual_orders WHERE order_id=? AND user_id=? "
+                                  "AND fingerprint=? AND state='unknown'",(p.purchase_id,p.user_id,p.fingerprint)).fetchone()
+                require(pending,"hold_missing")
+            return True
         with self.transport_factory(key) as t:
+            current_read()
             self._validate_exact(t,i)
-            if i.request.section == "topups" and not t.verify_player(i.brand,i.request):
-                return "NOT_STARTED"
+            current_read()
+            if i.request.section == "topups":
+                if not t.verify_player(i.brand,i.request):
+                    return "NOT_STARTED"
+                current_read()
             def claim(request, balance):
+                require(request==i.request,"intent_mismatch")
                 def guard(c):
-                    require(self.perms.config.mock_mode is False and self.perms.config.yupay_live_purchase is True, "live_disabled")
-                    self._actor(actor,i,write=True,audit=False)
-                    self._intent_current(c,i,intent)
+                    current(c)
                     policy=self._policy_current(c,i,owner.id,intent["operator_key_ref"])
                     OperatorFunding.verify_deposit(c,policy,balance)
                     require(self._reviewed(c,p,intent), "review")
@@ -522,7 +574,8 @@ class ManualPurchase:
                     return won
                 except (ValueError, InsufficientFunds, Conflict, sqlite3.IntegrityError):
                     return False
-            result = t.submit_once(i.request,expected_merchant=i.merchant_id,claim=claim)
+            result = t.submit_once(i.request,expected_merchant=i.merchant_id,claim=claim,
+                                   before_profile=current_read,before_submit=pre_submit)
         if result.state == "not_started":
             raced = ledger.status(p)
             return raced.status if raced else "NOT_STARTED"
@@ -530,7 +583,7 @@ class ManualPurchase:
             with self.repo.db.tx(durable=True) as c:
                 if result.pin:
                     c.execute("UPDATE yupay_live_manual_orders SET state='pending',remote_ref=?,pin_json=? WHERE order_id=? AND fingerprint=? AND state='unknown'", (result.pin.reference,json.dumps(asdict(result.pin)),p.purchase_id,p.fingerprint))
-                elif result.state == "declined":
+                elif result.state in ("declined","not_sent"):
                     c.execute("UPDATE yupay_live_manual_orders SET state='declined' WHERE order_id=? AND fingerprint=? AND state='unknown'", (p.purchase_id,p.fingerprint))
         except sqlite3.IntegrityError:
             return "UNKNOWN"
@@ -548,18 +601,24 @@ class ManualPurchase:
             row=c.execute("SELECT * FROM yupay_live_manual_orders WHERE order_id=? AND fingerprint=? AND user_id=?", (p.purchase_id,p.fingerprint,p.user_id)).fetchone()
         if not row or row["state"] not in ("unknown","pending"):
             return ledger.reconcile(p,"yupay-live:"+p.purchase_id).status
-        _, _, key=self._owner()
+        owner,operator,key=self._owner()
+        def current_scope():
+            self._actor(actor,i)
+            self._owner_current(owner,operator)
         with self.transport_factory(key) as t:
+            current_scope()
             if row["pin_json"] and row["state"] == "pending":
-                pin=Pin(**json.loads(row["pin_json"]))
-                obs,code=t.read_private_delivery(i.request,pin,expected_merchant=i.merchant_id)
+                encoded=row["pin_json"]
+                pin=Pin(**json.loads(encoded))
+                obs,code=t.read_private_delivery(i.request,pin,expected_merchant=i.merchant_id,before_read=current_scope)
             elif row["state"] == "unknown" and not row["pin_json"]:
                 pin,obs,code=t.recover_private_delivery(i.request,expected_merchant=i.merchant_id,
-                    claimed_at=row["claimed_at"],now=int(self.repo.clock().timestamp()))
+                    claimed_at=row["claimed_at"],now=int(self.repo.clock().timestamp()),before_read=current_scope)
                 if pin is None:
                     return "UNKNOWN"
                 encoded=json.dumps(asdict(pin))
                 with self.repo.db.tx(durable=True) as c:
+                    current_scope()
                     c.execute("UPDATE yupay_live_manual_orders SET state='pending',remote_ref=?,pin_json=? "
                               "WHERE order_id=? AND fingerprint=? AND state='unknown' AND pin_json IS NULL",
                               (pin.reference,encoded,p.purchase_id,p.fingerprint))
@@ -582,7 +641,8 @@ class ManualPurchase:
         if obs.state in ("delivered","refunded"):
             try:
                 with self.repo.db.tx(durable=True) as c:
-                    changed=c.execute("UPDATE yupay_live_manual_orders SET state=?,artifact_ref=?,artifact_digest=?,actual_minor=? WHERE order_id=? AND fingerprint=? AND state='pending'", (obs.state,ref,obs.artifact_digest,actual,p.purchase_id,p.fingerprint)).rowcount
+                    current_scope()
+                    changed=c.execute("UPDATE yupay_live_manual_orders SET state=?,artifact_ref=?,artifact_digest=?,actual_minor=? WHERE order_id=? AND fingerprint=? AND state='pending' AND pin_json=?", (obs.state,ref,obs.artifact_digest,actual,p.purchase_id,p.fingerprint,encoded)).rowcount
                 if not changed and ref:
                     self.secrets.delete(ref,i.user_id)
             except BaseException:

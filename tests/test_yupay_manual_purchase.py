@@ -25,7 +25,7 @@ class TestManual(ServiceBase):
         record_manual_credit(self.perms,OWNER,dict(seller_telegram_id=A,amount_minor=15000,currency='RUB',payment_id='TEST-A',attestation='external_payment_received_and_checked'))
         self.i=Checkout(ORDER,self.scope(A).user_id,'seller-shop',cid,'operator-1','roblox','us','50 Robux',8000,int(self.now.timestamp())+300)
         self.calls=[];self.failure=False;self.decline=False;self.refund=False
-        self.stock=None; self.charge="0.80"; self.offer_price="0.80"; self.deposit=PROFILE["balance_usd"]; self.accepted_before_timeout=False; self.revoke_on_profile=False
+        self.stock=None; self.charge="0.80"; self.offer_price="0.80"; self.deposit=PROFILE["balance_usd"]; self.accepted_before_timeout=False; self.revoke_on_profile=False; self.rotate_on_profile=False
         self.transport=lambda key:YuPayMerchantTransport(key,transport=httpx.MockTransport(self.handle))
         self.service=ManualPurchase(self.perms,self.secrets,transport_factory=self.transport)
         now=int(self.now.timestamp())
@@ -45,6 +45,9 @@ class TestManual(ServiceBase):
         self.assertEqual(r.headers['Authorization'],'Bearer ypk_fixture_owner_key')
         self.calls.append((r.method,r.url.path))
         if r.url.path.endswith('/me'):
+            if self.rotate_on_profile:
+                self.scope(OWNER).save_plugin_connection("yupay_reseller",
+                    self.secrets.put(self.scope(OWNER).user_id,"ypk_fixture_owner_key"))
             if self.revoke_on_profile:
                 self.service.perms.config=replace(self.config,disabled_features=frozenset({'plugins'}))
             return httpx.Response(200,json=PROFILE|{"balance_usd":self.deposit})
@@ -168,6 +171,55 @@ class TestManual(ServiceBase):
         self.assertFalse(any(m=="POST" for m,p in self.calls))
         self.assertEqual(self.scope(A).procurement_balance()["reserved_minor"],0)
 
+    def test_manual_quote_permission_revoked_after_profile_prevents_brand_read(self):
+        from core.permissions import AccessDenied
+        selection=VoucherSelection(self.i.connection_id,self.i.account_id,self.i.brand,self.i.region,self.i.denomination,ORDER.sku)
+        self.revoke_on_profile=True
+        with self.assertRaises(AccessDenied):
+            self.service.quote_from_operator(A,selection)
+        self.assertEqual(self.calls,[("GET","/merchant/v2/me")])
+        self.assertEqual(self.scope(A).procurement_balance()["reserved_minor"],0)
+
+    def test_manual_review_key_rotated_during_profile_prevents_brand_read(self):
+        self.rotate_on_profile=True
+        with self.assertRaisesRegex(ValueError,"operator_changed"):
+            self.review()
+        self.assertEqual(self.calls,[("GET","/merchant/v2/me")])
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_live_manual_reviews").fetchone()[0],0)
+
+    def test_manual_scope_revoked_after_durable_hold_is_definite_no_post(self):
+        from unittest.mock import patch
+        from database.procurement_settlement import PurchaseLedger
+        consent=self.review()
+        original=PurchaseLedger.reserve
+        def reserve_then_disable(ledger,*args,**kwargs):
+            result=original(ledger,*args,**kwargs)
+            if result[1]:
+                self.service.perms.config=replace(self.config,yupay_live_purchase=False)
+            return result
+        with patch.object(PurchaseLedger,"reserve",reserve_then_disable):
+            self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"DECLINED")
+        self.assertFalse(any(m=="POST" for m,p in self.calls))
+        balance=self.scope(A).procurement_balance()
+        self.assertEqual((balance["available_minor"],balance["reserved_minor"],balance["spent_minor"]),(15000,0,0))
+        self.service.perms.config=self.config
+        before=list(self.calls)
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"DECLINED")
+        self.assertEqual(self.calls,before)
+
+    def test_manual_reconciliation_does_not_read_order_after_key_rotation_during_profile(self):
+        consent=self.review()
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"UNKNOWN")
+        self.calls.clear()
+        self.rotate_on_profile=True
+        self.assertEqual(self.service.reconcile(A,self.oid),"UNKNOWN")
+        self.assertEqual(self.calls,[("GET","/merchant/v2/me")])
+        self.assertEqual(self.scope(A).procurement_balance()["reserved_minor"],8000)
+        self.rotate_on_profile=False
+        self.assertEqual(self.service.reconcile(A,self.oid),"SUCCESS")
+        self.assertEqual(self.scope(A).procurement_balance()["spent_minor"],8000)
+
     def test_unverified_quote_or_mismatched_rub_total_rejected_before_io(self):
         for proposal,price,fx,charges in (
             (replace(self.i,total_minor=1),self.price,self.fx,self.charges),
@@ -261,14 +313,22 @@ class TestManual(ServiceBase):
                 raise ValueError("snapshot_changed")
         with self.assertRaisesRegex(ValueError,"snapshot_changed"):
             self.service.prepare_from_operator(A,selection,request_key="changed-cache-guard",selection_guard=after_read)
-        checks=[]
+        # Assert the consent guard inside the write, not a fixed number
+        # of preflight checks: additional scope checks must not weaken it.
+        from unittest.mock import patch
+        payload_written=False
+        original_put=self.secrets.put
+        def record_payload(*args,**kwargs):
+            nonlocal payload_written
+            result=original_put(*args,**kwargs)
+            payload_written=True
+            return result
         def inside_tx():
-            checks.append(True)
-            if len(checks)==5:
+            if payload_written:
                 raise ValueError("snapshot_changed")
-        with self.assertRaisesRegex(ValueError,"snapshot_changed"):
+        with patch.object(self.secrets,"put",side_effect=record_payload),self.assertRaisesRegex(ValueError,"snapshot_changed"):
             self.service.prepare_from_operator(A,selection,request_key="changed-cache-guard",selection_guard=inside_tx)
-        self.assertEqual(len(checks),5)
+        self.assertTrue(payload_written)
         with self.db.tx(write=False) as c:
             self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_live_manual_intents").fetchone()[0],1)
         self.assertFalse(any(m=="POST" for m,_ in self.calls))

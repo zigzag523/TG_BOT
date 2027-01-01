@@ -241,9 +241,29 @@ No buyer or voucher plaintext is stored in the delivery journal. A successful
 chat send is not automatic Playerok deal confirmation; the marketplace status is
 not guessed or mutated by this handoff.
 
-The trusted payment adapter and separately authorized live paid submission gate
-are **not installed**. These internal components are tested with synthetic
-provider receipts and fake Playerok clients, not live orders.
+The internal single-submission coordinator now links the verified plan to
+the actual Merchant v2 transport: the exact rule, shop, current paid evidence,
+authoritative other expenses, budget, route, funding policy and price are
+rechecked inside the winning durable reservation; the final generation and
+scope are rechecked immediately before provider POST. Credential, rule and
+payment scope are also checked after key lookup and before/after each final
+merchant brand/profile read; a revoked scope cannot start a hold. The same
+guard covers ordinary manual checkout, including after the durable hold: no
+POST on revocation, exactly one local no-send release. Receipt reconciliation
+re-checks the current seller and operator credential before/after profile and
+order GET, including before persisting the receipt. An intentional rotation
+before a retry may recover only the same verified merchant; a rotation during
+I/O leaves the hold unresolved, never retries POST. The acknowledged
+provider pin is persisted before receipt reconciliation. A documented
+price refusal or local pre-dispatch denial releases the hold exactly once;
+any ambiguous submission stays UNKNOWN and is reconciled by the original
+operation ID, never submitted again.
+
+The trusted production payment/expense adapters, explicit activation and
+listener entrypoint are **not installed**. The existing rule loader and schema
+keep all rules stopped, so enabling manual purchases cannot enable automatic
+ones. The private transport bridge is tested with synthetic guards and
+HTTP MockTransport only; no live orders.
 
 
 ### Проверка цены и баланса перед автозакупкой

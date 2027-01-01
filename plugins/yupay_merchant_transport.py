@@ -88,7 +88,7 @@ class YuPayMerchantTransport:
         status, result = self._call("POST", f"topups/{slug}/check", dict(request.recipient))
         return status == 200 and result.get("status") == "valid" and result.get("reason") is None and not result.get("suggested_brands")
 
-    def submit_once(self, request: Request, *, expected_merchant, claim):
+    def submit_once(self, request: Request, *, expected_merchant, claim, before_submit=None, before_profile=None):
         """One create at most, only after durable external claim.
 
         claim(request, verified_deposit_usd) MUST atomically validate exact
@@ -97,15 +97,30 @@ class YuPayMerchantTransport:
         This method does not retry. Once the claim wins, errors are UNKNOWN.
         """
         request.validate()
-        require(type(expected_merchant) is str and 1 <= len(expected_merchant) <= 128 and callable(claim), "operator")
+        require(type(expected_merchant) is str and 1 <= len(expected_merchant) <= 128 and callable(claim)
+                and (before_submit is None or callable(before_submit))
+                and (before_profile is None or callable(before_profile)), "operator")
         try:
+            if before_profile is not None and before_profile() is not True:
+                return Submit("not_started")
             balance = self._profile(expected_merchant)
+            if before_profile is not None and before_profile() is not True:
+                return Submit("not_started")
             if balance < usd(request.cap):
                 return Submit("not_started")
         except (ValueError, TypeError, AttributeError, httpx.HTTPError, OSError):
             return Submit("not_started")
         if claim(request, format(balance, "f")) is not True:
             return Submit("not_started")
+        # A revocation that wins after the durable claim but before the
+        # provider dispatch causes a definitive local no-send, not UNKNOWN.
+        # Once _call starts, every ambiguous failure is UNKNOWN and never retried.
+        if before_submit is not None:
+            try:
+                if before_submit(request) is not True:
+                    return Submit("not_sent")
+            except Exception:
+                return Submit("not_sent")
         try:
             status, row = self._call("POST", f"{request.section}/orders", request.body())
             if declined_without_charge(request, status, row):
@@ -114,12 +129,18 @@ class YuPayMerchantTransport:
         except (ValueError, TypeError, KeyError, AttributeError, httpx.HTTPError, OSError):
             return Submit("unknown")
 
-    def read_private_delivery(self, request, pin, *, expected_merchant):
+    def read_private_delivery(self, request, pin, *, expected_merchant, before_read=None):
         # Do not silently read from a different operator account after key rotation.
         request.validate()
         try:
+            if before_read is not None:
+                before_read()
             self._profile(expected_merchant)
+            if before_read is not None:
+                before_read()
             status, row = self._call("GET", f"orders/{request.operation}")
+            if before_read is not None:
+                before_read()
             result = reconcile(request, pin, status, row)
             code = None
             if result.state == "delivered" and request.section == "vouchers":
@@ -129,12 +150,18 @@ class YuPayMerchantTransport:
         except (ValueError, TypeError, KeyError, AttributeError, httpx.HTTPError, OSError):
             return Observation("unknown"), None
 
-    def recover_private_delivery(self, request, *, expected_merchant, claimed_at, now):
+    def recover_private_delivery(self, request, *, expected_merchant, claimed_at, now, before_read=None):
         """Read only. A 404, malformed response or wrong merchant is never permission to retry POST."""
         request.validate()
         try:
+            if before_read is not None:
+                before_read()
             self._profile(expected_merchant)
+            if before_read is not None:
+                before_read()
             status, row = self._call("GET", f"orders/{request.operation}")
+            if before_read is not None:
+                before_read()
             pin = status_pin(request,status,row,claimed_at=claimed_at,now=now)
             obs = reconcile(request,pin,status,row)
             code = None
