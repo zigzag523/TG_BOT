@@ -130,3 +130,25 @@ class V2Catalog(fixture.OwnerReadiness):
                           "/merchant/v2/topups/roblox-1": {"brand": brands[1], "skus": [fixture.SKU]}}
         await self.get_catalog(game="catalogue", force=True, status=429)
         self.assertEqual(self.calls, ["/merchant/v2/topups", "/merchant/v2/vouchers", "/merchant/v2/topups/roblox-0"])
+
+    async def test_exact_platform_voucher_with_empty_fields_is_selectable_not_guessed(self):
+        self.save()
+        self.give(fixture.OWNER, Plan.ULTRA)
+        brand = dict(name="Steam Wallet", slug="steam-wallet", region="us")
+        self.responses = {"/merchant/v2/topups": {"brands": []}, "/merchant/v2/vouchers": {"brands": [brand]},
+                          "/merchant/v2/vouchers/steam-wallet": {"brand": brand, "skus": [
+                              dict(fixture.GIFT, fields=[]),
+                              dict(fixture.GIFT, sku_id=str(UUID(int=17)), name="20 USD", fields=[fixture.PLAYER])]}}
+        result = await self.get_catalog(game="Steam")
+        self.assertEqual(result["rejected_skus"], 1)
+        product = result["brands"][0]["products"][0]
+        self.assertEqual(product["required_fields"], [])
+        self.assertEqual([r["sku_id"] for r in product["skus"]], [fixture.GIFT["sku_id"]])
+        response = await self.http.get("/api/plugins/comparison", params={"game":"Steam"},
+            headers={"Authorization":"tma "+signed_init_data(fixture.OWNER)})
+        self.assertEqual(response.status, 200, await response.text())
+        compare = await response.json()
+        offer, = [r for r in compare["standalone_offers"] if r["provider"] == "YuPay"]
+        self.assertEqual((offer["source_id"],offer["region"],offer["delivery"]), (fixture.GIFT["sku_id"],"US","gift_card_code"))
+        self.assertTrue(offer["link_ref"])
+        self.assertTrue(offer["available"])

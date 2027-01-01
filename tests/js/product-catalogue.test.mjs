@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 globalThis.window = {Telegram:{WebApp:{initData:"signed"}},localStorage:{getItem(){return null;}}};
 globalThis.document = {getElementById(){return null;}};
-const {catalogueRows} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=276");
+const {catalogueRows} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=277");
 const now=Date.parse("2027-01-01T00:10:00Z");
 const brand=(name, extra={}, skus=[])=>({name,section:"topups",region:null,loaded_at:"2027-01-01T00:09:30Z",products:[{skus}],...extra});
 const sku=(id,stock,in_stock=true)=>({sku_id:id,name:"Exact SKU",price_usd:"1.25",stock,in_stock});
@@ -25,7 +25,7 @@ test("an errored snapshot cannot assert availability; non-V2 data not promoted",
 });
 
 test("mounted product view uses authenticated GET and only shows confirmed availability by default", async()=>{
-  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=276");
+  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=277");
   class Node extends EventTarget {
     constructor(){super();this.isConnected=true;this.value="";this.innerHTML="";this.textContent="";}
     querySelector(){return null;}
@@ -38,16 +38,22 @@ test("mounted product view uses authenticated GET and only shows confirmed avail
   const fresh = new Date().toISOString();
   const response={...data,brands:[brand("Real connected brand",{loaded_at:fresh},[
     {...sku("good",3),name:"Available product"}, {...sku("bad",0),name:"Out of stock product"}
-  ])],done:1,total:1};
+  ]),brand("Steam Wallet",{loaded_at:fresh,section:"vouchers",region:"us"},[
+    {...sku("01a042ce-7bf4-7880-83bc-d9688237c93c",3),name:"10 USD"}
+  ])],done:2,total:2};
   const calls=[];
   globalThis.fetch=async (path,opts)=>{calls.push([path,opts.method,opts.headers.Authorization]);return {ok:true,json:async()=>response};};
   mountProductCatalogue(host,true,()=>{});
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(calls,[["/api/plugins/yupay/catalog?game=catalogue","GET","tma signed"]]);
   assert.match(nodes.result.innerHTML,/Available product/);
+  assert.match(nodes.result.innerHTML,/data-catalogue-draft="good"/);
+  assert.match(nodes.result.innerHTML,/data-catalogue-preview="01a042ce-7bf4-7880-83bc-d9688237c93c"/);
+  assert.doesNotMatch(nodes.result.innerHTML,/data-catalogue-preview="good"/);
   assert.doesNotMatch(nodes.result.innerHTML,/Out of stock product/);
   nodes.status.value="out"; nodes.status.dispatchEvent(new Event("change"));
   assert.match(nodes.result.innerHTML,/Out of stock product/);
+  assert.doesNotMatch(nodes.result.innerHTML,/data-catalogue-draft="bad"/);
   // Replacing the view prevents late asynchronous redraw.
   host.isConnected=false;
   // Clear the expiry timer via an explicit refresh; late response is then ignored.
@@ -56,7 +62,7 @@ test("mounted product view uses authenticated GET and only shows confirmed avail
 });
 
 test("late response does not replace current catalogue state and incomplete/stale prices are explicit", async()=>{
-  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=276");
+  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=277");
   class Node extends EventTarget {
     constructor(){super();this.isConnected=true;this.value="";this.innerHTML="";this.textContent="";}
     querySelector(){return null;}
