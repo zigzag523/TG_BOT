@@ -2587,6 +2587,12 @@ label:has(input[type=checkbox]),label:has(input[type=radio]) { min-height:44px;m
 .delivery-template { border-radius:14px;padding:13px;background:var(--surface-sunken);border:1px solid var(--stroke); }
 .delivery-template .metric-value { color:var(--cyan-ink);font-size:16px; }
 .deadline-line { position:relative;padding-left:17px; }
+.deadline-line > div { min-width: 0; overflow-wrap: anywhere; }
+.deadline-line > .tag {
+  flex: 0 0 auto;
+  max-width: 46%;
+  text-align: center;
+}
 .deadline-line::before { content:"";position:absolute;left:0;top:19px;width:8px;height:8px;background:var(--accent);border-radius:50%; }
 .deadline-line[data-urgent=true]::before { background:var(--amber); }
 .deadline-late .kpi-value { color:var(--red); }
