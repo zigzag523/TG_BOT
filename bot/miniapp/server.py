@@ -782,9 +782,22 @@ def create_app(config: Config, service) -> web.Application:
 
     app.on_cleanup.append(close_balances)
 
+    owner_probe_enabled = config.mock_mode is False
+    credit_enabled = owner_probe_enabled and getattr(config, "manual_procurement_credit", False) is True
+
+    def active_system_owner(telegram_id: int) -> bool:
+        if not owner_probe_enabled or telegram_id != config.owner_telegram_id:
+            return False
+        try:
+            service.perms.require_owner(telegram_id)
+        except AccessDenied:
+            return False
+        return True
+
     async def bootstrap(request: web.Request) -> web.Response:
         current = identity(request)
         dashboard = await asyncio.to_thread(service.miniapp_dashboard, current.telegram_id)
+        owner = await asyncio.to_thread(active_system_owner, current.telegram_id)
         refresh = getattr(service, "miniapp_refresh_dashboard_balance", None)
         active = next((row["id"] for row in dashboard.get("connections", []) if row.get("active")), None)
         key = (current.telegram_id, active)
@@ -798,6 +811,8 @@ def create_app(config: Config, service) -> web.Application:
                 "last_name": current.last_name,
                 "username": current.username,
                 "language_code": current.language_code,
+                "can_manual_procurement_credit": owner and credit_enabled,
+                "can_check_yupay_roblox_catalog": owner,
             },
             "dashboard": dashboard,
         })
@@ -3000,11 +3015,11 @@ def create_app(config: Config, service) -> web.Application:
     if config.mock_mode is True:
         from .procurement_sandbox import register_auto_demo
         register_auto_demo(app, config, service, identity, check_write_origin, json_body)
-    elif config.mock_mode is False:
+    elif owner_probe_enabled:
         app.router.add_post("/api/admin/procurement/yupay/roblox-check", owner_yupay_evidence)
         from .procurement_balance import register_procurement_balance
         register_procurement_balance(app, service, identity)
-        if getattr(config, "manual_procurement_credit", False) is True:
+        if credit_enabled:
             from .procurement_credit import register_manual_credit
             register_manual_credit(app, config, service, identity, check_write_origin, json_body)
     app.router.add_static("/static/", str(STATIC_DIR), show_index=False, follow_symlinks=False)
