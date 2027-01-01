@@ -132,9 +132,9 @@ function bindPrepare(result,data,body,row,stillCurrent) {
       if (!stillCurrent()) return;
       if (!/^[a-f0-9]{32}$/.test(order?.order_id||"") || order.total_minor!==data.total_minor ||
           !/^[a-f0-9]{64}$/.test(order.fingerprint||"")) throw Error("invalid response");
-      output.textContent="Заказ сохранён. Откройте «Кошелёк» → «Мои заказы YuPay» для проверки и оплаты.";
+      output.textContent="Заказ сохранён. Откройте «Закупки» → «Заказы» → «Мои заказы YuPay» для проверки и оплаты.";
     } catch(error) {
-      if (stillCurrent()) output.textContent="Не удалось подтвердить сохранение. Проверьте «Мои заказы YuPay» в кошельке; не создавайте повторный заказ вслепую.";
+      if (stillCurrent()) output.textContent="Не удалось подтвердить сохранение. Проверьте «Мои заказы YuPay» во вкладке «Заказы»; не создавайте повторный заказ вслепую.";
     }
   };
 }

@@ -813,6 +813,11 @@ def create_app(config: Config, service) -> web.Application:
                 "language_code": current.language_code,
                 "can_manual_procurement_credit": owner and credit_enabled,
                 "can_check_yupay_roblox_catalog": owner,
+                "can_read_procurement_orders": owner_probe_enabled and dashboard.get("can_manage_connections") is True,
+                "can_check_procurement_payment": owner_probe_enabled
+                    and dashboard.get("can_manage_connections") is True
+                    and dashboard.get("active_connection_status") == "active"
+                    and {"plugins","items_list","profit","auto_delivery"}.issubset(dashboard.get("features") or []),
             },
             "dashboard": dashboard,
         })
@@ -3040,6 +3045,8 @@ def create_app(config: Config, service) -> web.Application:
         register_operator_funding(app, config, service, identity, check_write_origin, json_body)
         from .procurement_preview import register_checkout_preview
         register_checkout_preview(app, config, service, identity, check_write_origin, json_body)
+        from .procurement_evidence import register_procurement_evidence
+        register_procurement_evidence(app, config, service, identity, check_write_origin, json_body)
         if credit_enabled:
             from .procurement_credit import register_manual_credit
             register_manual_credit(app, config, service, identity, check_write_origin, json_body)

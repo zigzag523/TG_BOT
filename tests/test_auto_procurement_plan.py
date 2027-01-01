@@ -15,9 +15,11 @@ B=ApprovedRoute("provider-b","operator-two","sku-b","b"*64,"id-b","provider-perm
 RULE=ApprovedRule("rule-one","c"*64,10,12345,7,"account-a","item-a","d"*64,"e"*64,PRODUCT,(A,B),
     "seller-confirmation","owner-review",NOW-600,10000,1000,20000,3,3600,"NEXT",True)
 RAW=dict(id="deal-a",item_id="item-a",buyer_id="buyer-a",chat_id="chat-a",seller_id="account-a",
-         direction="OUT",status="PAID",quantity=None,paid_at=PAID,item_price="150.00",transaction_fee="30.00")
+         direction="OUT",status="PAID",quantity=None,paid_at=PAID,item_price="150.00",transaction_fee="30.00",
+         currency="RUB",payment_transaction_id="transaction-a",transaction_operation="SELL",payment_verified=True)
 STORED=dict(playerok_deal_id="deal-a",user_id=10,connection_id=7,item_id="item-a",buyer_id="buyer-a",status="PAID",
-            price="150.00",transaction_fee="30.00",paid_at=PAID,paid_at_verified=1,paid_at_source="explicit_paid_at")
+            price="150.00",transaction_fee="30.00",paid_at=PAID,paid_at_verified=1,paid_at_source="explicit_paid_at",
+            currency="RUB",payment_transaction_id="transaction-a",payment_evidence_source="authenticated_verified_payment_record")
 PAID_OBS=PaidObservation(10,12345,7,"account-a","e"*64,"d"*64,"c"*64,NOW-1,True,"RUB",RAW,STORED)
 BUDGET=BudgetObservation(10,7,"account-a","item-a","c"*64,"RUB","ready",15000,0,0,NOW-100,NOW+100,NOW-1)
 FX=FXEvidence("USD","100","verified_funding",NOW-1,NOW+60,"verified-funding")
@@ -47,7 +49,8 @@ def test_exact_cheapest_funded_eligible_offer_no_execution():
 @pytest.mark.parametrize("change", [
     {"quantity":0},{"status":"SENT"},{"direction":"IN"},{"buyer_id":"wrong"},{"chat_id":""},
     {"item_id":"other"},{"seller_id":"wrong"},{"transaction_fee":None},{"item_price":"149"},
-    {"paid_at":"2027-01-01T00:00:00"},{"currency":"USD"},
+    {"paid_at":"2027-01-01T00:00:00"},{"currency":"USD"},{"payment_transaction_id":"other"},
+    {"transaction_operation":"BUY"},{"payment_verified":False},
 ])
 def test_current_paid_target_and_credit_must_match(change):
     result=plan(paid=replace(PAID_OBS,current_deal=RAW|change))
@@ -56,6 +59,7 @@ def test_current_paid_target_and_credit_must_match(change):
 @pytest.mark.parametrize("change", [
     {"paid_at_verified":0},{"paid_at_source":"inferred"},{"buyer_id":"other"},{"connection_id":8},
     {"price":149},{"status":"ROLLED_BACK"},{"playerok_deal_id":"other"},
+    {"currency":"USD"},{"payment_transaction_id":"other"},{"payment_evidence_source":"guessed"},
 ])
 def test_stored_paid_credit_and_scope_must_match(change):
     assert plan(paid=replace(PAID_OBS,stored_sale=STORED|change)).state=="hold"
@@ -89,3 +93,12 @@ def test_fallback_only_final_proof_no_retry_same_route():
     assert plan(attempts=(a,a)).state=="hold"
     assert plan(rule=replace(RULE,fallback="STOP"),attempts=(a,)).state=="hold"
     assert plan(offers=(OB,),attempts=(a,)).state=="hold"
+
+
+def test_no_default_currency_account_quantity_or_payment_reference():
+    for field in ("seller_id","currency","quantity","payment_transaction_id","payment_verified","transaction_operation"):
+        raw=dict(RAW);raw.pop(field)
+        assert plan(paid=replace(PAID_OBS,current_deal=raw)).state=="hold"
+    for field in ("currency","payment_transaction_id","payment_evidence_source"):
+        stored=dict(STORED);stored.pop(field)
+        assert plan(paid=replace(PAID_OBS,stored_sale=stored)).state=="hold"

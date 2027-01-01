@@ -84,7 +84,7 @@ function bindOrder(card,o,admin,refresh,stillCurrent) {
 
 function mount(box,admin) {
   if(!box)return;
-  const allowed=()=>admin?canManageOperator(state.bootstrap):canReadBalance(state.bootstrap?.dashboard);
+  const allowed=()=>state.bootstrap?.user?.can_read_procurement_orders === true && (admin?canManageOperator(state.bootstrap):canReadBalance(state.bootstrap?.dashboard));
   if(!allowed()){box.hidden=true;return;}
   box.hidden=false;
   box.innerHTML=`<summary>${admin?"Проверка заказов YuPay · владелец сервиса":"Мои заказы YuPay"}</summary>
@@ -120,4 +120,19 @@ function mount(box,admin) {
 export function mountProcurementOrders(){
   mount(document.getElementById("yupay-seller-orders"),false);
   mount(document.getElementById("yupay-owner-orders"),true);
+}
+
+export function procurementOrdersMarkup(){
+  const note=state.bootstrap?.user?.can_read_procurement_orders===true
+    ?"Подготовьте точный заказ YuPay из каталога и проверьте его состояние здесь. Оплата отдельно, после одобрения."
+    :"Оформление и история закупок пока недоступны. В каталоге можно сравнить цены.";
+  return `<p id="supplier-orders-note">${esc(note)}</p>
+    <details id="yupay-seller-orders" class="panel rub-panel" hidden></details>
+    <details id="yupay-owner-orders" class="panel rub-panel" hidden></details>`;
+}
+export function closeProcurementOrders(){
+  for(const key of ["yupay-seller-orders","yupay-owner-orders"]){
+    const box=document.getElementById(key);
+    if(box){box.open=false;box.ontoggle?.();}
+  }
 }

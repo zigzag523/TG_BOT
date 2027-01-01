@@ -1,5 +1,5 @@
 /** Resolve a catalogue UUID only against a current, exact, connected comparison offer. */
-import { sameProduct, focusCatalogueOffer } from "./supplier_item.js?v=277";
+import { sameProduct, focusCatalogueOffer } from "./supplier_item.js?v=314";
 import { state } from "../core.js?v=266";
 
 const voucherGames = new Set(["Steam", "PSN", "Xbox", "Nintendo eShop", "Apple iTunes", "Google Play"]);

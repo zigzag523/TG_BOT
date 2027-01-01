@@ -193,6 +193,31 @@ class AutoRuleStore:
             require(pc and pc["secret_ref"] and operator_revision(owner.id,route.provider,route.operator_account,pc["secret_ref"])==
                     route.credential_revision,"operator_connection_changed")
 
+    def _mapping_routes_current(self,c,row,payload,routes):
+        # Mapped routes must keep their durable source proof intact. Older
+        # dormant internal fixture references are not activation authority.
+        for route in routes:
+            if not route.identity_reference.startswith("mapping:"):
+                continue
+            mid=route.identity_reference.removeprefix("mapping:")
+            m=c.execute("SELECT * FROM auto_procurement_identity_mappings WHERE mapping_id=? AND user_id=? "
+                        "AND connection_id=? AND account_id=? AND item_id=?",
+                        (mid,row["user_id"],row["connection_id"],row["account_id"],row["item_id"])).fetchone()
+            require(m and m["expires_at"]>self._now() and not c.execute(
+                "SELECT 1 FROM auto_procurement_identity_revocations WHERE mapping_id=?",(mid,)).fetchone(),
+                "identity_mapping_unavailable")
+            data=json.loads(m["payload_json"])
+            left,right,terms=data["listing"],data["operator"],data["attestation"]
+            listing=payload["listing"]
+            require(digest(data)==m["payload_digest"] and left["credential_revision"]==listing["seller_credential_revision"]
+                    and digest([left["revision"],terms["product"]])==listing["listing_revision"]
+                    and terms["product"]==listing["product"] and terms["expires_at"]==m["expires_at"]
+                    and right["merchant"]==route.operator_account and right["sku"]==route.sku
+                    and right["credential_revision"]==route.credential_revision
+                    and terms["provider_authority_ref"]==route.provider_authority_reference
+                    and terms["distribution_authority_ref"]==route.distribution_authority_reference,
+                    "identity_mapping_changed")
+
     def review(self,actor,rule_id,revision,proof:ListingProof,route_proofs:tuple[RouteProof,...],*,confirm,review_reference):
         owner=self.perms.require_owner(actor)
         require(confirm is True and _ref(review_reference),"owner_review_required")
@@ -203,11 +228,13 @@ class AutoRuleStore:
             require(self._seller(row["telegram_id"]).user_id==row["user_id"],"seller_grants_changed")
             routes=tuple(ApprovedRoute(**x) for x in payload["routes"])
             require(type(route_proofs) is tuple and len(route_proofs)==len(routes)
-                    and all(type(p) is RouteProof and p.source=="verified_supplier_contract_and_distribution"
+                    and all(type(p) is RouteProof and p.source==("owner_attested_exact_specification_and_distribution"
+                                      if p.route.identity_reference.startswith("mapping:") else "verified_supplier_contract_and_distribution")
                             and type(p.operator_user_id) is int and p.operator_user_id==owner.id and p.product==proof.product
                             and type(p.observed_at) is int and 0<=self._now()-p.observed_at<=300 for p in route_proofs)
                     and tuple(p.route for p in route_proofs)==routes,"route_proof_unverified")
             self._routes_current(c,owner,routes)
+            self._mapping_routes_current(c,row,payload,routes)
             self.perms.require_owner(actor)
             return self._approval(c,row,"owner",actor,review_reference)
 
@@ -224,6 +251,7 @@ class AutoRuleStore:
                     and all(a["payload_digest"]==row["payload_digest"] for a in approvals.values()),"rule_review_missing")
             routes=tuple(ApprovedRoute(**x) for x in payload["routes"])
             self._routes_current(c,owner,routes)
+            self._mapping_routes_current(c,row,payload,routes)
             terms=RuleTerms(**payload["terms"])
             # Deliberately no activation. A future explicit authorized migration
             # must introduce real enable/stop; this rule remains disabled.

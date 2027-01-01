@@ -209,14 +209,17 @@ def _paid_sale(rule,paid,now):
     if type(raw) is not dict or type(stored) is not dict:
         return None
     deal,buyer,chat=raw.get("id"),raw.get("buyer_id"),raw.get("chat_id")
-    if (not all(_ref(x) for x in (deal,buyer,chat))
+    transaction=raw.get("payment_transaction_id")
+    if (not all(_ref(x) for x in (deal,buyer,chat,transaction))
             or raw.get("item_id")!=rule.item_id or raw.get("direction")!="OUT" or raw.get("status")!="PAID"
-            or raw.get("quantity") is not None or raw.get("seller_id",rule.account_id)!=rule.account_id
-            or raw.get("currency","RUB")!="RUB"
+            or "quantity" not in raw or raw.get("quantity") is not None or raw.get("seller_id")!=rule.account_id
+            or raw.get("currency")!="RUB" or raw.get("transaction_operation")!="SELL"
+            or raw.get("payment_verified") is not True
             or (stored.get("user_id"),stored.get("connection_id"),stored.get("playerok_deal_id"),
                 stored.get("item_id"),stored.get("buyer_id"),stored.get("status"))!=
                 (rule.user_id,rule.connection_id,deal,rule.item_id,buyer,"PAID")
-            or stored.get("currency","RUB")!="RUB"
+            or stored.get("currency")!="RUB" or stored.get("payment_transaction_id")!=transaction
+            or stored.get("payment_evidence_source")!="authenticated_verified_payment_record"
             or type(stored.get("paid_at_verified")) is not int or stored["paid_at_verified"]!=1
             or stored.get("paid_at_source")!="explicit_paid_at"):
         return None
@@ -231,7 +234,7 @@ def _paid_sale(rule,paid,now):
         return None
     # Exact fresh destination fingerprint; no plaintext buyer/chat in plan.
     target=digest([rule.user_id,rule.connection_id,rule.account_id,rule.item_id,deal,buyer,chat,
-                   rule.listing_revision,rule.rule_revision,paid_at.isoformat()])
+                   rule.listing_revision,rule.rule_revision,transaction,paid_at.isoformat()])
     return dict(stored,id=deal,quantity=None,currency="RUB"),SaleScope(rule.user_id,rule.connection_id,rule.item_id,deal,"RUB"),target
 
 

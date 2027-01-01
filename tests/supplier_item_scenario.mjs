@@ -26,7 +26,7 @@ globalThis.fetch = async (url, options) => {
 };
 const { state } = await import("../bot/miniapp/static/js/core.js?v=266");
 const { supplierCost, setRate } = await import("../bot/miniapp/static/js/screens/supplier_cost.js?v=266");
-const { renderItemPanel, itemEstimate } = await import("../bot/miniapp/static/js/screens/supplier_item.js?v=277");
+const { renderItemPanel, itemEstimate } = await import("../bot/miniapp/static/js/screens/supplier_item.js?v=314");
 setRate("USD", 100);
 state.providerComparisonData = lone || data;
 const draw = () => {
