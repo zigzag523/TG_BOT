@@ -1,4 +1,4 @@
-"""Normal seller quote boundary. No submit, account debit or delivery."""
+"""Normal seller quote and consent boundary. No submit, account debit or delivery."""
 from uuid import UUID, uuid4
 from collections import OrderedDict
 from threading import Lock
@@ -54,7 +54,7 @@ class PreviewCache:
 
     def acknowledge(self,*,user_id,preview_request_key,revision,preview_id,expected_total_minor,confirm,now):
         """Only an explicit acknowledgement of a stored unexpired observation.
-        This method is not registered as a public action.
+        Used only by the signed prepare boundary with exact server selection.
         """
         require(type(confirm) is bool and confirm is True and type(expected_total_minor) is int,
                 "preview_consent")
@@ -69,7 +69,7 @@ class PreviewCache:
         return consent
 
 
-def checkout_preview(perms,secrets,actor,body,*,purchase_factory=ManualPurchase,cache=None):
+def _selected_quote(perms, actor, body):
     require(type(body) is dict and set(body)=={"shop","sku_id","section","observed_at","request_key"},
             "invalid_preview")
     require(token(body["request_key"]) and 16<=len(body["request_key"])<=128,"invalid_request_key")
@@ -83,11 +83,11 @@ def checkout_preview(perms,secrets,actor,body,*,purchase_factory=ManualPurchase,
     selection,reason=select_catalogue_sku(ctx,shop=body["shop"],sku_id=body["sku_id"],
         section=body["section"],observed_at=body["observed_at"],now=clock())
     if reason:
-        return {"status":"unavailable","reason":reason,"can_submit":False}
+        raise ValueError(reason)
     if (selection.section!="vouchers" or not selection.brand_slug or not selection.region
             or not selection.sku_name or selection.required_fields!=()
             or str(UUID(selection.sku_id))!=selection.sku_id):
-        return {"status":"unavailable","reason":"voucher_identity_unverified","can_submit":False}
+        raise ValueError("voucher_identity_unverified")
     shop=ctx.scope.get_connection(ctx.scope.connection_id)
     require(shop and shop.status=="active" and shop.playerok_account_id,"shop")
     def guard():
@@ -99,7 +99,19 @@ def checkout_preview(perms,secrets,actor,body,*,purchase_factory=ManualPurchase,
     revision=digest([selection._identity_fingerprint,selection._snapshot_fingerprint,
                      selection.sku_id,selection.section,selection.observed_at])
     exact=VoucherSelection(shop.id,shop.playerok_account_id,selection.brand_slug,selection.region,
-                           selection.sku_name,selection.sku_id,revision,selection.expires_at)
+                           selection.sku_name,selection.sku_id,revision,selection.expires_at,selection._identity_fingerprint)
+    return ctx,selection,exact,revision,guard,authorized
+
+
+def checkout_preview(perms,secrets,actor,body,*,purchase_factory=ManualPurchase,cache=None):
+    try:
+        ctx,selection,exact,revision,guard,authorized=_selected_quote(perms,actor,body)
+    except ValueError as error:
+        if str(error) in ("invalid_preview","invalid_request_key"):
+            raise
+        return {"status":"unavailable","reason":str(error) if str(error) in SAFE_REASONS else "quote_unavailable",
+                "can_submit":False}
+    clock=perms.repo.clock
     purchase=purchase_factory(perms,secrets)
     cache_key=(ctx.user_id,body["request_key"])
     try:
@@ -136,3 +148,19 @@ def checkout_preview(perms,secrets,actor,body,*,purchase_factory=ManualPurchase,
                 balance_status=balance["status"],available_minor=available,
                 shortfall_minor=max(0,view["total_minor"]-available) if type(available) is int else None,
                 can_submit=False)
+
+
+def prepare_consented_checkout(perms,secrets,actor,body,*,cache,purchase_factory=ManualPurchase):
+    """One durable intent for an explicitly acknowledged, cached exact quote."""
+    require(type(body) is dict and set(body)=={"shop","sku_id","section","observed_at","request_key",
+            "preview_id","expected_total_minor","confirm"},"invalid_checkout")
+    selection_body={k:body[k] for k in ("shop","sku_id","section","observed_at","request_key")}
+    ctx,_,exact,revision,guard,_=_selected_quote(perms,actor,selection_body)
+    consent=cache.acknowledge(user_id=ctx.user_id,preview_request_key=body["request_key"],revision=revision,
+            preview_id=body["preview_id"],expected_total_minor=body["expected_total_minor"],confirm=body["confirm"],
+            now=int(perms.repo.clock().timestamp()))
+    purchase=purchase_factory(perms,secrets)
+    # Deterministic key: changing a browser-generated request key cannot create
+    # another intent from the same preview. A new quote needs new consent.
+    return purchase.prepare_from_consented_preview(actor,exact,request_key="preview_"+consent.preview_id,
+                                                     consent=consent,selection_guard=guard)
