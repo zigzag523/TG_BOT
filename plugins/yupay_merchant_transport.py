@@ -59,12 +59,20 @@ class YuPayMerchantTransport:
             require(type(result) is dict, "invalid_response")
             return r.status_code, result
 
+    def read_profile(self):
+        """Documented Merchant v2 account identity and USD deposit, no provider write."""
+        status,row=self._call("GET","me")
+        merchant=row.get("merchant_id")
+        require(status==200 and row.get("status")=="active"
+                and type(merchant) is str and 0<len(merchant)<=128
+                and merchant==merchant.strip() and merchant.isprintable(),"operator_not_confirmed")
+        balance=usd(row.get("balance_usd"),allow_zero=True,cents=False)
+        return {"merchant_id":merchant,"balance_usd":format(balance,"f")}
+
     def _profile(self, expected_merchant):
-        status, row = self._call("GET", "me")
-        require(status == 200 and row.get("status") == "active"
-                and type(row.get("merchant_id")) is str and row["merchant_id"] == expected_merchant,
-                "operator_not_confirmed")
-        return usd(row.get("balance_usd"), allow_zero=True, cents=False)
+        row=self.read_profile()
+        require(row["merchant_id"] == expected_merchant,"operator_not_confirmed")
+        return usd(row["balance_usd"],allow_zero=True,cents=False)
 
     def brand(self, section, slug):
         require(section in ("topups", "vouchers") and isinstance(slug, str)

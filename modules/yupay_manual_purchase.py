@@ -17,6 +17,7 @@ from plugins.order_journal import digest
 from plugins.yupay_live_contract import Request, Pin, usd
 from plugins.yupay_merchant_transport import YuPayMerchantTransport
 from modules.procurement_quote import PriceEvidence, FXEvidence, Charges, assess_quote
+from modules.yupay_operator_funding import OperatorFunding
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,7 @@ class Checkout:
     total_minor: int
     expires_at: int
     cost_evidence_json: str = ""  # canonical trusted quote inputs, encrypted with intent
+    funding_policy_id: str = ""
 
     def purchase(self):
         self.request.validate()
@@ -42,6 +44,17 @@ class Checkout:
                      digest(asdict(self)), self.total_minor, "RUB")
         p.validate()
         return p
+
+
+@dataclass(frozen=True)
+class VoucherSelection:
+    """Internal verified catalogue candidate, never a free-form title search."""
+    connection_id: int
+    account_id: str
+    brand: str
+    region: str
+    denomination: str
+    sku: str
 
 
 class ManualPurchase:
@@ -118,10 +131,70 @@ class ManualPurchase:
             return row["order_id"]
         return None
 
+    def _policy_current(self,c,i,owner_id,operator_ref):
+        row=c.execute("SELECT * FROM yupay_operator_funding_policies WHERE owner_user_id=? "
+                      "ORDER BY observed_at DESC,rowid DESC LIMIT 1",(owner_id,)).fetchone()
+        require(row and row["policy_id"]==i.funding_policy_id and row["operator_key_ref"]==operator_ref
+                and row["merchant_id"]==i.merchant_id and self.repo.clock().timestamp()<row["expires_at"],"funding_not_current")
+        fx,charges=OperatorFunding.quote_inputs(dict(row))
+        evidence=json.loads(i.cost_evidence_json)
+        require(evidence["fx"]==asdict(fx) and evidence["charges"]==asdict(charges),"funding_quote_changed")
+        return dict(row)
+
+    @staticmethod
+    def _selection_matches(i,selection):
+        return (i.connection_id,i.account_id,i.brand,i.region,i.denomination,i.request.sku)==(
+            selection.connection_id,selection.account_id,selection.brand,selection.region,selection.denomination,selection.sku)
+
+    def prepare_from_operator(self,actor,selection: VoucherSelection,*,request_key: str):
+        """Read exact operator offer with approved funding evidence; persist preview only."""
+        require(type(selection) is VoucherSelection and token(request_key) and 16<=len(request_key)<=128,"selection")
+        ctx=self.perms.authorize_basic(actor)
+        require(ctx.team_role is None,"seller_scope")
+        with self.repo.db.tx(write=False) as c:
+            prior=c.execute("SELECT order_id FROM yupay_live_manual_intents WHERE user_id=? AND request_key=?",
+                            (ctx.user_id,request_key)).fetchone()
+        if prior:
+            old,_=self._load(actor,prior["order_id"])
+            require(self._selection_matches(old,selection),"intent_request_conflict")
+            return self._public_intent(old)
+        ctx=self.perms.authorize(actor,Feature.PLUGINS)
+        require(ctx.team_role is None and ctx.scope.connection_id==selection.connection_id,"seller_scope")
+        shop=ctx.scope.get_connection(selection.connection_id)
+        require(shop and shop.status=="active" and shop.playerok_account_id==selection.account_id,"shop")
+        funding=OperatorFunding(self.perms,self.secrets,transport_factory=self.transport_factory)
+        policy=funding.current()
+        owner,row,key=self._owner()
+        require(owner.id==policy["owner_user_id"] and row["secret_ref"]==policy["operator_key_ref"],"operator_changed")
+        with self.transport_factory(key) as transport:
+            balance=transport._profile(policy["merchant_id"])
+            require(balance<=usd(policy["funded_usd"],cents=False),"deposit_provenance")
+            data=transport.brand("vouchers",selection.brand)
+            require(data["brand"].get("region")==selection.region,"region")
+            matches=[r for r in data["skus"] if r.get("sku_id")==selection.sku]
+            require(len(matches)==1,"sku")
+            sku=matches[0];amount=usd(sku.get("price_usd"))
+            stock=sku.get("stock")
+            require(sku.get("name")==selection.denomination and sku.get("in_stock") is True
+                    and (stock is None or type(stock) is int and stock>0)
+                    and sku.get("fields") in (None,[]) and sku.get("currency","USD")=="USD"
+                    and balance>=amount,"quote_unavailable")
+        now=int(self.repo.clock().timestamp())
+        expires=min(now+300,policy["expires_at"])
+        price=PriceEvidence("yupay_reseller",selection.sku,format(amount,"f"),"USD","provider_quote",
+                            now,expires,True,True,digest([policy["merchant_id"],asdict(selection),format(amount,"f"),now]))
+        fx,charges=funding.quote_inputs(policy)
+        quote=assess_quote(price,fx,charges,expected_provider="yupay_reseller",expected_sku=selection.sku,now=now)
+        require(quote.cost_basis=="verified" and type(quote.total_minor) is int,"quote_unverified")
+        proposal=Checkout(Request("operator-quote",selection.sku,"vouchers",format(amount,"f")),ctx.user_id,
+                          selection.account_id,selection.connection_id,policy["merchant_id"],selection.brand,
+                          selection.region,selection.denomination,quote.total_minor,expires,funding_policy_id=policy["policy_id"])
+        return self.prepare(actor,proposal,request_key=request_key,price=price,fx=fx,charges=charges)
+
     def prepare(self, actor, proposal: Checkout, *, request_key: str, price: PriceEvidence,
                 fx: FXEvidence, charges: Charges):
         """Internal trusted quote adapter; seller-bound request replay never creates a second intent."""
-        require(type(proposal) is Checkout and proposal.request.section == "vouchers" and not proposal.cost_evidence_json, "voucher_only")
+        require(type(proposal) is Checkout and proposal.request.section == "vouchers" and not proposal.cost_evidence_json and token(proposal.funding_policy_id), "voucher_only")
         require(type(price) is PriceEvidence and type(fx) is FXEvidence and type(charges) is Charges, "trusted_quote_required")
         require(self.perms.config.mock_mode is False, "mock_disabled")
         require(token(request_key) and 16 <= len(request_key) <= 128, "request_key")
@@ -144,6 +217,7 @@ class ManualPurchase:
         owner,operator=self._owner_row()
         with self.repo.db.tx(write=False) as c:
             shop=self._shop(c,i)
+            self._policy_current(c,i,owner.id,operator["secret_ref"])
         payload=json.dumps(asdict(i),ensure_ascii=False,sort_keys=True,separators=(",",":"))
         ref=self.secrets.put(i.user_id,payload)
         try:
@@ -156,6 +230,7 @@ class ManualPurchase:
                                       "WHERE u.telegram_id=? AND u.status='active' AND pc.plugin_key='yupay_reseller' "
                                       "AND pc.secret_ref=? AND pc.status='active'",(owner.telegram_id,operator["secret_ref"])).fetchone(),"operator_changed")
                     require(self.repo.clock().timestamp() < i.expires_at,"expired")
+                    self._policy_current(c,i,owner.id,operator["secret_ref"])
                     c.execute("INSERT INTO yupay_live_manual_intents(order_id,user_id,request_key,request_digest,connection_id,account_id,seller_key_ref,"
                               "owner_telegram_id,merchant_id,operator_key_ref,payload_ref,fingerprint,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                               (p.purchase_id,i.user_id,request_key,request_digest,i.connection_id,i.account_id,shop["seller_key_ref"],
@@ -198,22 +273,28 @@ class ManualPurchase:
                           "WHERE u.telegram_id=? AND u.status='active' AND pc.plugin_key='yupay_reseller' "
                           "AND pc.secret_ref=? AND pc.status='active'", (intent["owner_telegram_id"], intent["operator_key_ref"])).fetchone(), "operator_changed")
         require(self.repo.clock().timestamp() < i.expires_at, "expired")
+        owner=c.execute("SELECT id FROM users WHERE telegram_id=? AND status='active'",(intent["owner_telegram_id"],)).fetchone()
+        require(owner,"owner_changed")
+        self._policy_current(c,i,owner["id"],intent["operator_key_ref"])
         self._quote(i,int(self.repo.clock().timestamp()))
 
     def _reviewed(self, c, p, intent):
-        return c.execute("SELECT 1 FROM yupay_live_manual_reviews WHERE order_id=? AND user_id=? "
+        return c.execute("SELECT provider_authority_ref,distribution_authority_ref FROM yupay_live_manual_reviews WHERE order_id=? AND user_id=? "
                          "AND fingerprint=? AND merchant_id=? AND owner_telegram_id=? AND operator_key_ref=?",
                          (p.purchase_id,p.user_id,p.fingerprint,intent["merchant_id"],intent["owner_telegram_id"],intent["operator_key_ref"])).fetchone()
 
-    def review(self, admin, order_id, *, provider_authorized, distribution_authorized):
+    def review(self, admin, order_id, *, provider_authorized, distribution_authorized, provider_authority_ref, distribution_authority_ref):
         self.perms.require_owner(admin)
         require(self.perms.config.mock_mode is False, "mock_disabled")
-        require(provider_authorized is True and distribution_authorized is True, "operator_authorization")
+        require(provider_authorized is True and distribution_authorized is True
+                and token(provider_authority_ref) and token(distribution_authority_ref),"operator_authorization")
         i, intent = self._load(admin, order_id, admin=True)
         p = i.purchase()
         with self.repo.db.tx(write=False) as c:
             self._intent_current(c,i,intent)
-            if self._reviewed(c,p,intent):
+            previous=self._reviewed(c,p,intent)
+            if previous:
+                require(tuple(previous)==(provider_authority_ref,distribution_authority_ref),"review_evidence_changed")
                 return p.fingerprint
         owner, row, key = self._owner()
         require(row["secret_ref"] == intent["operator_key_ref"] and owner.telegram_id == intent["owner_telegram_id"], "operator_changed")
@@ -222,9 +303,12 @@ class ManualPurchase:
             self._validate_exact(t, i)
         with self.repo.db.tx(durable=True) as c:
             self._intent_current(c,i,intent)
-            if not self._reviewed(c,p,intent):
-                c.execute("INSERT INTO yupay_live_manual_reviews(order_id,user_id,owner_telegram_id,merchant_id,operator_key_ref,fingerprint) VALUES(?,?,?,?,?,?)",
-                          (p.purchase_id,i.user_id,owner.telegram_id,i.merchant_id,row["secret_ref"],p.fingerprint))
+            previous=self._reviewed(c,p,intent)
+            if previous:
+                require(tuple(previous)==(provider_authority_ref,distribution_authority_ref),"review_evidence_changed")
+            else:
+                c.execute("INSERT INTO yupay_live_manual_reviews(order_id,user_id,owner_telegram_id,merchant_id,operator_key_ref,fingerprint,provider_authority_ref,distribution_authority_ref) VALUES(?,?,?,?,?,?,?,?)",
+                          (p.purchase_id,i.user_id,owner.telegram_id,i.merchant_id,row["secret_ref"],p.fingerprint,provider_authority_ref,distribution_authority_ref))
         return p.fingerprint
 
     def _shop(self, c, i):
@@ -279,6 +363,8 @@ class ManualPurchase:
                     require(self.perms.config.mock_mode is False and self.perms.config.yupay_live_purchase is True, "live_disabled")
                     self._actor(actor,i,write=True,audit=False)
                     self._intent_current(c,i,intent)
+                    policy=self._policy_current(c,i,owner.id,intent["operator_key_ref"])
+                    require(usd(balance,allow_zero=True,cents=False)<=usd(policy["funded_usd"],cents=False),"deposit_provenance")
                     require(self._reviewed(c,p,intent), "review")
                     require(c.execute("SELECT 1 FROM users WHERE id=? AND telegram_id=? AND status='active'", (i.user_id,actor)).fetchone(), "seller_changed")
                     c.execute("INSERT INTO yupay_live_manual_orders(order_id,user_id,fingerprint,merchant_id,claimed_at) VALUES(?,?,?,?,?)", (p.purchase_id,i.user_id,p.fingerprint,i.merchant_id,int(self.repo.clock().timestamp())))

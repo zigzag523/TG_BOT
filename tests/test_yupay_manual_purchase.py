@@ -7,7 +7,8 @@ from tests.test_bot_service import ServiceBase
 from tests.base import A, B, OWNER
 from database.models import Plan
 from database.procurement_credit import record_manual_credit
-from modules.yupay_manual_purchase import Checkout, ManualPurchase
+from modules.yupay_manual_purchase import Checkout, ManualPurchase, VoucherSelection
+from modules.yupay_operator_funding import OperatorFunding, FundingAttestation
 from modules.procurement_quote import PriceEvidence, FXEvidence, Charges
 from plugins.yupay_merchant_transport import YuPayMerchantTransport
 from tests.test_yupay_live_contract import ORDER, CREATE, READ, CODE
@@ -29,8 +30,12 @@ class TestManual(ServiceBase):
         self.service=ManualPurchase(self.perms,self.secrets,transport_factory=self.transport)
         now=int(self.now.timestamp())
         self.price=PriceEvidence("yupay_reseller",ORDER.sku,"0.80","USD","provider_quote",now-1,now+300,True,True,"fixture-price")
-        self.fx=FXEvidence("USD","100","verified_funding",now-1,now+300,"fixture-fx")
-        self.charges=Charges(0,0,0,True,0,0,"verified_policy",now-1,now+300,"fixture-fees")
+        self.funding=OperatorFunding(self.perms,self.secrets,transport_factory=self.transport)
+        policy=self.funding.attest(OWNER,FundingAttestation("SYNTHETIC-FUNDING","10.00",100000,0,0,0,0,
+                                  now+300,"external_funding_received_and_checked_full_deposit"))
+        self.fx,self.charges=self.funding.quote_inputs(self.funding.current())
+        self.i=replace(self.i,funding_policy_id=policy["policy_id"])
+        self.calls.clear()
         self.prepared=self.service.prepare(A,self.i,request_key="synthetic-request-1",price=self.price,fx=self.fx,charges=self.charges)
         self.oid=self.prepared["order_id"]
         self.assertNotEqual(self.oid,ORDER.operation)
@@ -55,7 +60,7 @@ class TestManual(ServiceBase):
         if self.failure and not self.accepted_before_timeout:return httpx.Response(404,json={})
         if self.refund:return httpx.Response(200,json=READ|dict(order_id=self.oid,price_usd=self.charge,created_at=stamp,paid_at=stamp,status="failed",failure_reason="fulfillment_failed_refunded",refunded_usd=self.charge,delivery=None,delivered_at=None))
         return httpx.Response(200,json=READ|dict(order_id=self.oid,price_usd=self.charge,created_at=stamp,paid_at=stamp,delivered_at=delivered,delivery=READ["delivery"]|{"delivered_at":delivered}))
-    def review(self):return self.service.review(OWNER,self.oid,provider_authorized=True,distribution_authorized=True)
+    def review(self):return self.service.review(OWNER,self.oid,provider_authorized=True,distribution_authorized=True,provider_authority_ref="fixture-merchant-permission",distribution_authority_ref="fixture-distribution-permission")
     def test_actual_shape_manual_order_single_charge_replay_and_secure_code(self):
         consent=self.review()
         self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),'UNKNOWN')
@@ -105,7 +110,7 @@ class TestManual(ServiceBase):
         with self.assertRaises(ValueError):
             self.service.submit(B,self.oid,consent_digest=self.prepared["fingerprint"])
         with self.assertRaises(ValueError):
-            self.service.review(OWNER,ORDER.operation,provider_authorized=True,distribution_authorized=True)
+            self.service.review(OWNER,ORDER.operation,provider_authorized=True,distribution_authorized=True,provider_authority_ref="fixture-merchant-permission",distribution_authority_ref="fixture-distribution-permission")
         self.assertEqual(self.calls,[])
         with self.db.tx(write=False) as c:
             row=c.execute("SELECT * FROM yupay_live_manual_intents WHERE order_id=?",(self.oid,)).fetchone()
@@ -194,4 +199,30 @@ class TestManual(ServiceBase):
         self.now+=timedelta(minutes=6)
         self.scope(A).set_connection_status(self.i.connection_id,"auth_failed")
         self.assertEqual(prepare(0),replies[0])
+        self.assertEqual(self.calls,[])
+
+    def test_prepare_from_exact_operator_offer_uses_pinned_policy_and_replays_without_io(self):
+        selection=VoucherSelection(self.i.connection_id,self.i.account_id,self.i.brand,self.i.region,self.i.denomination,ORDER.sku)
+        response=self.service.prepare_from_operator(A,selection,request_key="operator-selection-1")
+        self.assertEqual(response["total_minor"],8000)
+        self.assertNotEqual(response["order_id"],self.oid)
+        self.assertTrue(self.calls and all(m=="GET" for m,p in self.calls))
+        self.calls.clear()
+        self.assertEqual(self.service.prepare_from_operator(A,selection,request_key="operator-selection-1"),response)
+        self.assertEqual(self.calls,[])
+        with self.assertRaises(ValueError):
+            self.service.prepare_from_operator(A,replace(selection,denomination="different"),request_key="operator-selection-1")
+        self.assertEqual(self.calls,[])
+
+    def test_rights_attestation_is_exact_and_replay_cannot_change_evidence(self):
+        with self.assertRaises(ValueError):
+            self.service.review(OWNER,self.oid,provider_authorized=True,distribution_authorized=True,
+                                provider_authority_ref="",distribution_authority_ref="fixture-distribution")
+        self.assertEqual(self.calls,[])
+        consent=self.review()
+        self.calls.clear()
+        self.assertEqual(self.review(),consent)
+        with self.assertRaisesRegex(ValueError,"review_evidence_changed"):
+            self.service.review(OWNER,self.oid,provider_authorized=True,distribution_authorized=True,
+                                provider_authority_ref="different-reference",distribution_authority_ref="fixture-distribution-permission")
         self.assertEqual(self.calls,[])

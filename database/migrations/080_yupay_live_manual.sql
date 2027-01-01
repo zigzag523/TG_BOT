@@ -34,6 +34,8 @@ CREATE TABLE yupay_live_manual_reviews (
     merchant_id TEXT NOT NULL,
     operator_key_ref TEXT NOT NULL,
     fingerprint TEXT NOT NULL CHECK(length(fingerprint)=64),
+    provider_authority_ref TEXT NOT NULL CHECK(length(provider_authority_ref)>0),
+    distribution_authority_ref TEXT NOT NULL CHECK(length(distribution_authority_ref)>0),
     reviewed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE yupay_live_manual_orders (
@@ -65,3 +67,32 @@ CREATE TRIGGER yupay_live_review_keep BEFORE DELETE ON yupay_live_manual_reviews
 BEGIN SELECT RAISE(ABORT,'immutable review'); END;
 CREATE TRIGGER yupay_live_order_keep BEFORE DELETE ON yupay_live_manual_orders
 BEGIN SELECT RAISE(ABORT,'immutable checkout'); END;
+
+
+-- Owner attested landed funding cost. Not a balance credit, not a provider mutation.
+CREATE TABLE yupay_operator_funding_policies (
+    policy_id TEXT PRIMARY KEY NOT NULL,
+    owner_user_id INTEGER NOT NULL REFERENCES users(id),
+    owner_telegram_id INTEGER NOT NULL,
+    merchant_id TEXT NOT NULL,
+    operator_key_ref TEXT NOT NULL,
+    receipt_id TEXT NOT NULL,
+    funded_usd TEXT NOT NULL,
+    paid_rub_minor INTEGER NOT NULL CHECK(typeof(paid_rub_minor)='integer' AND paid_rub_minor>0 AND paid_rub_minor<=9007199254740991),
+    fx_rub_per_usd TEXT NOT NULL,
+    supplier_minor INTEGER NOT NULL CHECK(supplier_minor>=0),
+    supplier_bps INTEGER NOT NULL CHECK(supplier_bps BETWEEN 0 AND 10000),
+    markup_minor INTEGER NOT NULL CHECK(markup_minor>=0),
+    markup_bps INTEGER NOT NULL CHECK(markup_bps BETWEEN 0 AND 10000),
+    observed_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL CHECK(expires_at>observed_at),
+    fingerprint TEXT NOT NULL UNIQUE CHECK(length(fingerprint)=64)
+);
+CREATE INDEX yupay_funding_owner_time ON yupay_operator_funding_policies(owner_user_id,observed_at);
+CREATE TRIGGER yupay_funding_fixed BEFORE UPDATE ON yupay_operator_funding_policies
+BEGIN SELECT RAISE(ABORT,'immutable funding policy'); END;
+CREATE TRIGGER yupay_funding_keep BEFORE DELETE ON yupay_operator_funding_policies
+BEGIN SELECT RAISE(ABORT,'immutable funding policy'); END;
+CREATE TRIGGER yupay_funding_no_replace BEFORE INSERT ON yupay_operator_funding_policies
+WHEN EXISTS (SELECT 1 FROM yupay_operator_funding_policies WHERE policy_id=NEW.policy_id OR fingerprint=NEW.fingerprint)
+BEGIN SELECT RAISE(ABORT,'duplicate funding policy'); END;
