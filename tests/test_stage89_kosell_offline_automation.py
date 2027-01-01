@@ -58,6 +58,84 @@ class TestKOSellOfflineAutomationStage89(Base):
         self.plugins._kosell = lambda ctx, **kwargs: provider
         return client, provider
 
+    def _bound_background_scenario(self, rental, switch_before):
+        from unittest.mock import patch
+        from modules.plugin_manager import kosell_connection_revision, _kosell_background_revision
+
+        # Exercise the actual provider factory and revision check; all external
+        # supplier and Playerok methods are fake and make no network calls.
+        factory = self.plugins._kosell
+        client, provider = self._destination_fakes()
+        self.plugins._kosell = factory
+        ref = self.plugins.secrets.put(self.ctx.user_id, "synthetic-kosell-key")
+        self.ctx.scope.save_plugin_connection("kosell_rentals", ref)
+        self.ctx.scope.update_settings({"active_connection_id": self.connection_id})
+        original_revision = kosell_connection_revision(self.ctx)
+        self.assertEqual(_kosell_background_revision(self.ctx), original_revision)
+        if rental:
+            self.repo.save_kosell_mapping(self.ctx.user_id, self.connection_id, "offline-listing", 123, 24, "RUB")
+        other = self.connect_test_account(A, "different-ui-store")
+        self.ctx.scope.update_settings({"active_connection_id": other if switch_before else self.connection_id})
+
+        async def fulfill(*args):
+            self.ctx.scope.update_settings({"active_connection_id": other})
+            return {"rental_uid": "r-1"} if rental else {"committed": True, "issue_id": 901}
+
+        method = provider.rent if rental else provider.offline_issue
+        method.side_effect = fulfill
+        with patch("modules.plugin_manager.KOSellClient", return_value=provider) as upstream:
+            client.verified_account_id.return_value = "different-ui-store"
+            wrong = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, client, self.deal))
+            self.assertEqual(wrong["status"], "needs_review")
+            upstream.assert_not_called()
+            method.assert_not_awaited()
+            client.send_message.assert_not_awaited()
+
+            client.verified_account_id.return_value = "kosell-offline-stage89"
+            result = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, client, self.deal))
+            self.assertEqual(result["status"], "sent")
+            self.assertEqual(self.ctx.scope.get_settings()["active_connection_id"], other)
+            with self.assertRaises(PluginError):
+                kosell_connection_revision(self.ctx)
+            self.assertEqual(_kosell_background_revision(self.ctx), original_revision)
+            # Manual provider factory must retain its selected-store guard.
+            with self.assertRaises(PluginError):
+                self.plugins._kosell(self.ctx, expected_revision=original_revision)
+            self.assertEqual(asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, client, self.deal))["status"],
+                             "duplicate")
+            method.assert_awaited_once()
+            client.send_message.assert_awaited_once()
+        lookup = self.repo.get_kosell_fulfillment if rental else self.repo.get_kosell_offline_fulfillment
+        row = lookup(self.ctx.user_id, self.connection_id, "offline-deal")
+        self.assertEqual(row["status"], "sent")
+        self.assertIsNone(lookup(self.ctx.user_id, other, "offline-deal"))
+        self.assertEqual(row["rental_uid"] if rental else row["issue_id"], "r-1" if rental else 901)
+        paid = self.ctx.scope.get_deal_by_playerok_id("offline-deal")
+        mapping = (self.repo.get_kosell_mapping if rental else self.repo.get_kosell_offline_mapping)(
+            self.ctx.user_id, self.connection_id, "offline-listing")
+        self.assertEqual(row["operation_key"], self.plugins._kosell_operation_key(
+            self.ctx, paid, mapping, "chat-77", original_revision))
+
+    def test_offline_bound_background_ignores_other_ui_store(self):
+        self._bound_background_scenario(rental=False, switch_before=True)
+
+    def test_rental_bound_background_survives_ui_store_switch_during_provider(self):
+        self._bound_background_scenario(rental=True, switch_before=False)
+
+    def test_manual_offline_resume_keeps_selected_store_guard(self):
+        client, provider = self._destination_fakes()
+        provider.offline_issue_details.side_effect = PluginError("network_unknown")
+        provider.offline_account.side_effect = PluginError("network_unknown")
+        result = asyncio.run(self.plugins.kosell_auto_fulfill(self.ctx, client, self.deal))
+        self.assertEqual(result["status"], "waiting")
+        other = self.connect_test_account(A, "another-ui-store")
+        self.ctx.scope.update_settings({"active_connection_id": other})
+        self.plugins._kosell = lambda *args, **kwargs: self.fail("stale manual context must not reach provider")
+        resumed = asyncio.run(self.plugins.kosell_offline_resume_fulfillment(self.ctx, client, "offline-deal"))
+        self.assertEqual(resumed["status"], "unknown")
+        self.assertEqual(resumed["issue_id"], 901)
+        client.send_message.assert_not_awaited()
+
     def test_current_identity_required_before_either_provider_write(self):
         client, provider = self._destination_fakes()
         for rental in (False, True):
