@@ -3,6 +3,7 @@ import { api, beginRead, esc, state } from "../core.js?v=266";
 import { mountCatalogueListingDraft } from "./catalogue_listing_draft.js?v=278";
 import { alternativeControls, mountCatalogueAlternatives } from "./catalogue_alternatives.js?v=314";
 import { exactQuoteControls, mountExactQuote } from "./catalogue_exact_quote.js?v=314";
+import { mountGtdGiftcards } from "./gtd_giftcards.js?v=318";
 import { mountConnectedProducts } from "./connected_products.js?v=312";
 import { openCataloguePreview } from "./catalogue_listing_preview.js?v=314";
 import { mappingRequestMarkup, mountMappingRequest } from "./catalogue_mapping_request.js?v=315";
@@ -34,16 +35,18 @@ export function catalogueRows(data, now = Date.now()) {
   return rows.sort((a,b) => a.brand.localeCompare(b.brand) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
 }
 
-export function mountProductCatalogue(host, connected, openConnections) {
+export function mountProductCatalogue(host, connected, openConnections, gtdConnected = false) {
   if (!host) return;
   if (!connected) {
-    host.innerHTML = '<div data-connected-products></div><p class="muted">Подключите YuPay, чтобы увидеть его реальные товары.</p><button class="btn btn-quiet" data-catalogue-connect>Подключения</button>';
+    host.innerHTML = '<div data-gtd-giftcards></div><div data-connected-products></div><p class="muted">Подключите YuPay, чтобы увидеть его реальные товары.</p><button class="btn btn-quiet" data-catalogue-connect>Подключения</button>';
     host.querySelector("[data-catalogue-connect]")?.addEventListener("click", openConnections);
     mountConnectedProducts(host.querySelector("[data-connected-products]"));
+    mountGtdGiftcards(host.querySelector("[data-gtd-giftcards]"), gtdConnected, openConnections);
     return;
   }
-  host.innerHTML = '<div data-connected-products></div><div class="section-title">Каталог товаров</div><p class="muted">Подключённый каталог YuPay · только чтение. Откройте товар для точного сравнения подключённых источников.</p><div class="toolbar"><input class="field" type="search" maxlength="100" placeholder="Поиск товара или бренда" aria-label="Поиск товара" data-catalogue-search><button class="btn btn-quiet" data-catalogue-load>Обновить / загрузить ещё</button></div><label class="field-label"><select class="field" aria-label="Наличие" data-catalogue-status><option value="available">Доступные товары</option><option value="out">Нет в наличии</option><option value="unknown">Наличие неизвестно</option><option value="all">Все загруженные</option></select></label><div data-catalogue-preview-note aria-live="polite" class="muted"></div><div data-catalogue-listing-draft hidden></div><div data-catalogue-result aria-live="polite"></div>';
+  host.innerHTML = '<div data-gtd-giftcards></div><div data-connected-products></div><div class="section-title">Каталог товаров</div><p class="muted">Подключённый каталог YuPay · только чтение. Откройте товар для точного сравнения подключённых источников.</p><div class="toolbar"><input class="field" type="search" maxlength="100" placeholder="Поиск товара или бренда" aria-label="Поиск товара" data-catalogue-search><button class="btn btn-quiet" data-catalogue-load>Обновить / загрузить ещё</button></div><label class="field-label"><select class="field" aria-label="Наличие" data-catalogue-status><option value="available">Доступные товары</option><option value="out">Нет в наличии</option><option value="unknown">Наличие неизвестно</option><option value="all">Все загруженные</option></select></label><div data-catalogue-preview-note aria-live="polite" class="muted"></div><div data-catalogue-listing-draft hidden></div><div data-catalogue-result aria-live="polite"></div>';
   mountConnectedProducts(host.querySelector("[data-connected-products]"));
+  mountGtdGiftcards(host.querySelector("[data-gtd-giftcards]"), gtdConnected, openConnections);
   const search = host.querySelector("[data-catalogue-search]");
   const status = host.querySelector("[data-catalogue-status]");
   const button = host.querySelector("[data-catalogue-load]");
