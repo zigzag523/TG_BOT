@@ -1,6 +1,7 @@
 """Strict read-only listing evidence. A snapshot is NOT a product mapping."""
 from dataclasses import dataclass
 from hashlib import sha256
+from decimal import Decimal, DecimalException
 import json
 
 
@@ -14,6 +15,7 @@ class ListingObservation:
     options: tuple[tuple[str, str, str, str | int | bool], ...]
     revision: str
     status: str
+    listing_price_minor: int | None = None
 
 
 def _text(value, cap=256):
@@ -24,6 +26,20 @@ def _id(value):
     if isinstance(value, dict) and _text(value.get("id")):
         return value["id"]
     raise ValueError("listing_identity_unverified")
+
+
+def _price_minor(value):
+    """Optional observed listing price for estimates only, not paid credit."""
+    if type(value) not in (str,int,float) or (type(value) is str and len(value)>40):
+        return None
+    try:
+        amount=Decimal(str(value))*100
+        if (not amount.is_finite() or not 0<amount<=2**53-1
+                or amount!=amount.to_integral_value()):
+            return None
+        return int(amount)
+    except (DecimalException,ValueError,OverflowError):
+        return None
 
 
 def listing_observation(raw, *, expected_account, expected_item):
@@ -67,4 +83,4 @@ def listing_observation(raw, *, expected_account, expected_item):
     if len(content)>100000:
         raise ValueError("listing_structure_unverified")
     return ListingObservation(expected_account, expected_item, game, category, obtaining,
-                              tuple(sorted(options)), sha256(content.encode()).hexdigest(), raw["status"])
+                              tuple(sorted(options)), sha256(content.encode()).hexdigest(), raw["status"], _price_minor(raw.get("price")))

@@ -84,12 +84,12 @@ query ListingItemStructure($id: UUID) {
     }
 }
 """
-# Exact documented SDK Item projection, restricted to identity/content only.
+# Exact documented SDK Item projection: identity/content and optional listing price.
 # Do not request private dataFields, reveal info, or masked delivery data.
 _PROCUREMENT_LISTING_QUERY = """
 query ProcurementListingIdentity($id: UUID) {
     item(id: $id) {
-        __typename id status name description deletedAt
+        __typename id status name description deletedAt price
         user { id }
         game { id }
         category { id }

@@ -32,9 +32,10 @@ def _minor(x):
     return type(x) is int and 0 < x <= MAX_MINOR
 
 
-def _rule(c, claim, user_id, account_id):
-    if type(claim) is not PaidRuleClaim or not claim.valid():
-        raise BudgetUnavailable("invalid_rule_claim")
+def _rule(c, rule_id, rule_revision, user_id, account_id):
+    if not (type(rule_id) is str and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", rule_id)
+            and type(rule_revision) is str and re.fullmatch(r"[0-9a-f]{64}", rule_revision)):
+        raise BudgetUnavailable("invalid_rule_identity")
     row=c.execute(
         "SELECT r.*,pc.encrypted_credentials_reference AS current_ref FROM auto_procurement_rule_versions r JOIN auto_procurement_rule_slots s "
         "ON s.current_rule_id=r.rule_id AND s.user_id=r.user_id AND s.account_id=r.account_id "
@@ -46,7 +47,7 @@ def _rule(c, claim, user_id, account_id):
         "JOIN auto_procurement_rule_approvals b ON b.rule_id=r.rule_id AND b.role='owner' "
         "AND b.payload_digest=r.payload_digest "
         "WHERE r.rule_id=? AND r.payload_digest=? AND r.user_id=? AND r.account_id=?",
-        (claim.rule_id,claim.rule_revision,user_id,account_id)).fetchone()
+        (rule_id,rule_revision,user_id,account_id)).fetchone()
     if row is None:
         raise BudgetUnavailable("rule_changed")
     try:
@@ -55,7 +56,7 @@ def _rule(c, claim, user_id, account_id):
         terms=payload["terms"]
         values=tuple(terms[x] for x in ("max_minor","daily_minor","daily_count"))
         listing=payload["listing"]
-        if (digest!=claim.rule_revision or not all(_minor(x) for x in values)
+        if (digest!=rule_revision or not all(_minor(x) for x in values)
                 or not row["current_ref"] or listing["seller_credential_revision"]!=sha256(json.dumps(
                     ["playerok",user_id,row["connection_id"],account_id,row["current_ref"]],
                     sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
@@ -67,14 +68,14 @@ def _rule(c, claim, user_id, account_id):
     return row,values
 
 
-def budget_snapshot(c, claim, user_id, account_id):
+def rule_budget_snapshot(c, rule_id, rule_revision, user_id, account_id):
     """Authoritative UTC-day gross holds, spanning all versions of this card.
 
     A declined/refunded hold still counts that day's attempt; this does not
     confuse budget with actual spend. Unknown older holds remain in wallet
     reservations. Unattributed legacy raw purchases prevent unsafe estimates.
     """
-    row, (maximum,daily,count_limit)=_rule(c,claim,user_id,account_id)
+    row, (maximum,daily,count_limit)=_rule(c,rule_id,rule_revision,user_id,account_id)
     now=c.execute("SELECT CAST(strftime('%s','now') AS INTEGER)").fetchone()[0]
     start=now-now%86400
     if c.execute("SELECT 1 FROM procurement_purchases p LEFT JOIN procurement_paid_claims k ON k.purchase_id=p.purchase_id "
@@ -98,10 +99,16 @@ def budget_snapshot(c, claim, user_id, account_id):
     if balance["status"]!="ready":
         raise BudgetUnavailable("balance_unavailable")
     return dict(user_id=user_id,connection_id=row["connection_id"],account_id=account_id,
-                item_id=row["item_id"],rule_revision=claim.rule_revision,currency="RUB",status="ready",
+                item_id=row["item_id"],rule_revision=rule_revision,currency="RUB",status="ready",
                 available_minor=balance["available_minor"],used_minor=used,used_count=count,
                 period_start=start,period_end=start+86400,observed_at=now,
                 max_minor=maximum,daily_minor=daily,daily_count=count_limit)
+
+
+def budget_snapshot(c,claim,user_id,account_id):
+    if type(claim) is not PaidRuleClaim or not claim.valid():
+        raise BudgetUnavailable("invalid_rule_claim")
+    return rule_budget_snapshot(c,claim.rule_id,claim.rule_revision,user_id,account_id)
 
 
 def check_budget(c,claim,purchase):

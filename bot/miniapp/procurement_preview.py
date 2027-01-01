@@ -4,6 +4,7 @@ from aiohttp import web
 from modules.yupay_checkout_preview import checkout_preview, PreviewCache, prepare_consented_checkout
 from modules.yupay_manual_purchase import ManualPurchase
 from modules.yupay_checkout_orders import action, list_orders, order_status
+from modules.yupay_paid_order_history import list_paid_voucher_orders
 from core.permissions import AccessDenied
 
 
@@ -64,6 +65,15 @@ def register_checkout_preview(app,config,service,identity,check_write_origin,jso
         result=await safe_call(list_orders,ManualPurchase(*context()),actor,admin=admin,cursor=request.query.get("cursor"))
         return web.json_response(result)
 
+    async def paid_history(request):
+        actor=identity(request).telegram_id
+        if len(request.query)>1 or any(key!="cursor" for key in request.query) or request.can_read_body:
+            raise ValueError("unexpected_query")
+        admin=request.path.startswith("/api/admin/")
+        perms,_=context()
+        result=await safe_call(list_paid_voucher_orders,perms,actor,admin=admin,cursor=request.query.get("cursor"))
+        return web.json_response(result)
+
     async def status(request):
         actor=identity(request).telegram_id
         if request.query:
@@ -86,6 +96,8 @@ def register_checkout_preview(app,config,service,identity,check_write_origin,jso
     app.router.add_post("/api/procurement/yupay/orders/prepare",prepare)
     app.router.add_get("/api/procurement/yupay/orders",history,allow_head=False)
     app.router.add_get("/api/admin/procurement/yupay/orders",history,allow_head=False)
+    app.router.add_get("/api/procurement/yupay/paid-orders",paid_history,allow_head=False)
+    app.router.add_get("/api/admin/procurement/yupay/paid-orders",paid_history,allow_head=False)
     for kind in ("submit","reconcile","reveal"):
         app.router.add_post("/api/procurement/yupay/orders/"+kind,run_action)
     app.router.add_post("/api/admin/procurement/yupay/orders/review",run_action)

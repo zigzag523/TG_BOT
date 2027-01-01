@@ -97,7 +97,51 @@ export function ruleCard(row,admin){
     <p class="muted">Макс. возраст оплаты: ${row.terms.max_paid_age_seconds/3600} ч. Автозакупка выключена.</p>
     ${admin&&row.can_review&&row.status==="awaiting_owner"?`<label class="field-label">ID проверки условий<input class="field" maxlength="128" data-rule-review-ref autocomplete="off"></label>
       <label class="rub-confirm"><input type="checkbox" data-rule-review-confirm> Проверил точные условия. Подтверждение не запускает закупку.</label>
-      <button type="button" class="btn" data-rule-review>Подтвердить условия</button>`:""}<div data-rule-review-result role="status"></div></article>`;
+      <button type="button" class="btn" data-rule-review>Подтвердить условия</button>`:""}
+    ${!admin&&row.status==="reviewed_disabled"&&currentShop()===row.shop?'<button type="button" class="btn btn-quiet" data-rule-readiness>Проверить цену и баланс</button><div data-rule-readiness-result role="status"></div>':""}
+    <div data-rule-review-result role="status"></div></article>`;
+}
+export function readinessMarkup(data,row,now=Math.floor(Date.now()/1000)){
+  const number=x=>Number.isSafeInteger(x)&&x>=0;
+  const validForecast=(f,cost)=>f===null||!!f&&f.estimate_only===true&&f.can_submit===false&&
+    ["planned_sale_minor","commission_minor","withdrawal_minor","net_minor","sale_bps","withdrawal_bps","observed_at"].every(k=>number(f[k]))&&
+    f.planned_sale_minor>0&&f.sale_bps<10000&&f.withdrawal_bps<10000&&f.observed_at<=now&&now-f.observed_at<=60&&
+    Number.isSafeInteger(f.profit_minor)&&f.net_minor===f.planned_sale_minor-f.commission_minor-f.withdrawal_minor&&
+    f.profit_minor===f.net_minor-cost&&f.min_profit_ok===(f.profit_minor>=row.terms.min_profit_minor);
+  if(!validRule(row)||data?.rule_id!==row.rule_id||data.revision!==row.revision||data.shop!==row.shop||
+    data.currency!=="RUB"||data.can_submit!==false||data.payment_verified!==false||data.profit_minor!==null||
+    !["offers_checked","no_available_offer"].includes(data.status)||!Array.isArray(data.offers)||data.offers.length>32||
+    !data.offers.every(x=>x.provider==="yupay_reseller"&&row.sku_ids.includes(x.sku_id)&&
+      number(x.total_minor)&&x.total_minor>0&&typeof x.budget_ok==="boolean"&&number(x.expires_at)&&x.expires_at>now&&validForecast(x.forecast,x.total_minor))||
+    (data.budget!==null&&(!data.budget||!["available_minor","used_minor","used_count","daily_minor","daily_count"].every(k=>number(data.budget[k])))))
+    return '<p class="muted">Сведения устарели или не относятся к выбранному правилу. Проверьте заново.</p>';
+  const signed=x=>x<0?"−"+rubles(-x):rubles(x);
+  const rows=data.offers.map(x=>{
+    const f=x.forecast;
+    const forecast=f?`<div class="metric-row"><span>Оценка прибыли<br><small>${f.min_profit_ok?"Соответствует минимуму":"Ниже заданного минимума"}</small></span><strong>${signed(f.profit_minor)}</strong></div>
+      <p class="muted">Цена карточки ${rubles(f.planned_sale_minor)} · Продажа ${f.sale_bps/100}% (${rubles(f.commission_minor)}) · Вывод ${f.withdrawal_bps/100}% (${rubles(f.withdrawal_minor)}). Только прогноз по текущим настройкам.</p>`:
+      '<p class="muted">Оценка прибыли недоступна: нет цены карточки или заданных комиссий.</p>';
+    return `<div class="metric-row"><span>YuPay · стоимость закупки<br><small>${x.budget_ok?"В пределах бюджета":"Недостаточно бюджета или средств"}</small></span><strong>${rubles(x.total_minor)}</strong></div>`+forecast;
+  }).join("");
+  const balance=data.budget?`<div class="metric-row"><span>Доступно в TG_BOT</span><strong>${rubles(data.budget.available_minor)}</strong></div><p class="muted">За UTC-сутки: ${rubles(data.budget.used_minor)} из ${rubles(data.budget.daily_minor)} · ${data.budget.used_count} из ${data.budget.daily_count} заказов.</p>`:'<p class="muted">Баланс или дневной бюджет не подтверждён.</p>';
+  return (rows||'<p>Нет доступных подтверждённых предложений.</p>')+balance+
+    '<p class="muted">Оплата ещё не проверена, прибыль по сделке неизвестна. Автозакупка выключена, деньги не списаны.</p>';
+}
+function bindReadiness(card,row,still){
+  const button=card.querySelector("[data-rule-readiness]");
+  if(!button)return;
+  const host=card.querySelector("[data-rule-readiness-result]");
+  button.onclick=async()=>{
+    if(!still()||!card.isConnected||currentShop()!==row.shop||button.disabled)return;
+    const current=beginRead(host);
+    const valid=()=>still()&&current()&&card.isConnected&&currentShop()===row.shop;
+    button.disabled=true;host.textContent="Проверяем актуальную цену и бюджет…";
+    try{
+      const data=await api(root+"/"+encodeURIComponent(row.rule_id)+"/readiness?revision="+encodeURIComponent(row.revision));
+      if(valid())host.innerHTML=readinessMarkup(data,row);
+    }catch(_){if(valid())host.textContent="Не удалось проверить цену и баланс. Проверьте подключение, условия и финансирование поставщика.";}
+    finally{if(valid())button.disabled=false;}
+  };
 }
 function bindReview(card,row,refresh,still){
   const button=card.querySelector("[data-rule-review]");
@@ -148,7 +192,7 @@ function mount(box,admin){
         list.insertAdjacentHTML("beforeend",'<button class="btn btn-quiet" data-rules-first>Последние</button>');
         list.querySelector("[data-rules-first]").onclick=()=>refresh();
       }
-      Array.from(list.querySelectorAll("[data-auto-rule]")).forEach((card,i)=>bindReview(card,data.rules[i],refresh,still));
+      Array.from(list.querySelectorAll("[data-auto-rule]")).forEach((card,i)=>{bindReview(card,data.rules[i],refresh,still);if(!admin)bindReadiness(card,data.rules[i],still);});
     }catch(_){if(still())list.textContent="Не удалось прочитать правила.";}
     finally{if(current())button.disabled=false;}
   };

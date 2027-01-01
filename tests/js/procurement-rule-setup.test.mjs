@@ -3,7 +3,7 @@ import {test} from "node:test";
 globalThis.window={Telegram:{WebApp:{initData:"fixture-signed"}},setTimeout,clearTimeout};
 globalThis.document={getElementById:()=>null};
 const {state}=await import("../../bot/miniapp/static/js/core.js?v=266");
-const {ruleTerms,ruleFormMarkup,ruleCard,reviewRuleBody,validRule}=await import("../../bot/miniapp/static/js/procurement-rule-setup.js?v=316");
+const {ruleTerms,ruleFormMarkup,ruleCard,reviewRuleBody,validRule,readinessMarkup}=await import("../../bot/miniapp/static/js/procurement-rule-setup.js?v=324");
 const vals={max_rub:"500,50",min_profit_rub:"20",daily_rub:"1000",daily_count:"5",age_hours:"24"};
 const terms={max_minor:50050,min_profit_minor:2000,daily_minor:100000,daily_count:5,max_paid_age_seconds:86400,fallback:"STOP"};
 test("seller must explicitly set valid bounded RUB terms",()=>{
@@ -27,4 +27,30 @@ test("owner reviews only disabled exact rule and cannot activate it",()=>{
   assert.match(ruleCard(row,true),/Автозакупка выключена/);
   assert.match(ruleCard(row,true),/&lt;img src=x&gt;/);
   assert.doesNotMatch(ruleCard(row,false),/data-rule-review>/);
+});
+
+test("readiness is a fresh scoped quote and budget, never payment or activation",()=>{
+  const row={rule_id:"a".repeat(32),revision:"b".repeat(64),version:1,shop:7,item_id:"item",sku_ids:["sku-1"],
+    product:{game:"Roblox",amount:"50",unit:"Robux"},terms,status:"reviewed_disabled",can_review:false,can_submit:false};
+  const data={rule_id:row.rule_id,revision:row.revision,shop:7,currency:"RUB",can_submit:false,payment_verified:false,profit_minor:null,
+    status:"offers_checked",offers:[{provider:"yupay_reseller",sku_id:"sku-1",total_minor:7500,budget_ok:true,expires_at:101,forecast:null}],
+    budget:{available_minor:10000,used_minor:0,used_count:0,daily_minor:100000,daily_count:5}};
+  assert.match(ruleCard(row,false),/Проверить цену и баланс/);
+  assert.doesNotMatch(ruleCard(row,true),/data-rule-readiness>/);
+  const result=readinessMarkup(data,row,100);
+  assert.match(result,/В пределах бюджета/);
+  assert.match(result,/прибыль по сделке неизвестна/);
+  assert.match(result,/Автозакупка выключена/);
+  const f={planned_sale_minor:15000,commission_minor:3000,withdrawal_minor:960,net_minor:11040,profit_minor:3540,
+    min_profit_ok:true,sale_bps:2000,withdrawal_bps:800,observed_at:100,estimate_only:true,can_submit:false};
+  const forecast=readinessMarkup({...data,offers:[{...data.offers[0],forecast:f}]},row,100);
+  assert.match(forecast,/Оценка прибыли/);
+  assert.match(forecast,/Вывод 8%/);
+  assert.match(forecast,/Только прогноз/);
+  assert.match(forecast,/прибыль по сделке неизвестна/);
+  assert.match(readinessMarkup({...data,offers:[{...data.offers[0],forecast:{...f,profit_minor:5}}]},row,100),/Сведения устарели/);
+  for(const changed of [{shop:8},{can_submit:true},{profit_minor:1},{payment_verified:true},{offers:[{...data.offers[0],sku_id:"other"}]}]){
+    assert.match(readinessMarkup({...data,...changed},row,100),/Сведения устарели/);
+  }
+  assert.match(readinessMarkup(data,row,101),/Сведения устарели/);
 });
