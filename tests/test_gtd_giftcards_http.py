@@ -88,7 +88,7 @@ class SignedGTD(ServiceBase,unittest.IsolatedAsyncioTestCase):
           import {readFileSync} from 'node:fs';
           globalThis.window={localStorage:{getItem:()=>null},Telegram:{WebApp:{initData:'signed'}}};
           globalThis.document={getElementById:()=>null};
-          const {gtdGiftcardMarkup}=await import('./bot/miniapp/static/js/screens/gtd_giftcards.js?v=319');
+          const {gtdGiftcardMarkup}=await import('./bot/miniapp/static/js/screens/gtd_giftcards.js?v=321');
           const data=JSON.parse(readFileSync(0,'utf8'));
           const html=gtdGiftcardMarkup(data,{shop:data.shop,page:'2',product_id:data.detail.product_id});
           assert.match(html,/Справочно: 9.50 USDT/);

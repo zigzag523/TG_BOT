@@ -9,11 +9,11 @@ import { mountSteamGifts } from "./steam_gifts.js?v=266";
 import { mountProcurementTest } from "./procurement_test.js?v=266";
 import { bindPriceRefresh } from "./refresh_prices.js?v=270";
 import { initRoster } from "./partner_controls.js?v=304";
-import { mountProductCatalogue } from "./product_catalogue.js?v=319";
+import { mountProductCatalogue } from "./product_catalogue.js?v=321";
 import { yuPayCheckMarkup, mountYuPayCheck } from "./yupay_check.js?v=270";
 import { partnerFees } from "./supplier_cost.js?v=266";
 import { partnerFeeFields } from "./supplier_fee_fields.js?v=276";
-import { closeProcurementOrders, mountProcurementOrders, procurementOrdersMarkup } from "../procurement-orders.js?v=318";
+import { closeProcurementOrders, mountProcurementOrders, procurementOrdersMarkup } from "../procurement-orders.js?v=320";
 
 function kosellMaxPrice(value) {
   const cap = String(value || "").trim().replace(",", ".");

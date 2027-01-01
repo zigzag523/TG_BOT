@@ -9,6 +9,8 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from bot.miniapp.server import create_app
 from config import Config
+from database.models import Plan
+from modules.plugin_manager import PluginManager
 from tests.base import A, B, OWNER
 from tests.test_bot_service import ServiceBase
 from tests.test_miniapp_server import TOKEN, signed_init_data
@@ -22,9 +24,12 @@ DATA = dict(seller_telegram_id=A, amount_minor=12345, currency="RUB", payment_id
 class ManualCredit(ServiceBase, unittest.IsolatedAsyncioTestCase):
     config_overrides = dict(telegram_bot_token=TOKEN, manual_procurement_credit=True, rate_limit_requests=100)
 
-    async def client(self, **changes):
+    async def client(self, *, gtd=False, **changes):
         config = replace(self.config, **changes)
-        http = TestClient(TestServer(create_app(config, self.make(config))))
+        service = self.make(config)
+        if gtd:
+            service.plugin_manager = PluginManager(self.repo, self.secrets)
+        http = TestClient(TestServer(create_app(config, service)))
         await http.start_server()
         self.addAsyncCleanup(http.close)
         return http
@@ -46,7 +51,7 @@ class ManualCredit(ServiceBase, unittest.IsolatedAsyncioTestCase):
         return await result.json()
 
     async def test_signed_bootstrap_capabilities(self):
-        async def check(client, actor, credit, probe):
+        async def check(client, actor, credit, probe, gtd=False):
             response = await client.get(
                 f"/api/bootstrap?telegram_id={OWNER}",
                 headers={"Authorization": "tma " + signed_init_data(actor)},
@@ -55,9 +60,10 @@ class ManualCredit(ServiceBase, unittest.IsolatedAsyncioTestCase):
             user = (await response.json())["user"]
             self.assertIs(user["can_manual_procurement_credit"], credit)
             self.assertIs(user["can_check_yupay_roblox_catalog"], probe)
+            self.assertIs(user["can_read_gtd_giftcards"], gtd)
             self.assertEqual(set(user), {
                 "first_name", "last_name", "username", "language_code",
-                "can_manual_procurement_credit", "can_check_yupay_roblox_catalog", "can_check_procurement_payment", "can_read_procurement_orders", "can_request_procurement_mapping",
+                "can_manual_procurement_credit", "can_check_yupay_roblox_catalog", "can_check_procurement_payment", "can_read_procurement_orders", "can_request_procurement_mapping", "can_read_gtd_giftcards",
             })
 
         default = Config.from_env(dict(OWNER_TELEGRAM_ID=str(OWNER), LICENSE_PEPPER="x"*32))
@@ -65,6 +71,9 @@ class ManualCredit(ServiceBase, unittest.IsolatedAsyncioTestCase):
         await check(await self.client(mock_mode=True), OWNER, False, False)
         await check(self.http, OWNER, True, True)
         await check(self.http, A, False, False)
+        self.give(A, Plan.ULTRA)
+        await check(await self.client(gtd=True, mock_mode=False), A, False, False, True)
+        await check(await self.client(gtd=True, mock_mode=True), A, False, False, False)
         for member, role in enumerate(("operator", "analyst"), 771000):
             self.scope(A).team_member_add(member, role)
             self.accept_team_invite(member)

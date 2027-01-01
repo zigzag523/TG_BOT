@@ -4,7 +4,7 @@ import {test} from "node:test";
 globalThis.window={Telegram:{WebApp:{initData:"fixture-signed"}},setTimeout,clearTimeout};
 globalThis.document={getElementById:()=>null};
 const {state}=await import("../../bot/miniapp/static/js/core.js?v=266");
-const {mountPaymentEvidence,paymentEvidenceMarkup,parseDealId}=await import("../../bot/miniapp/static/js/screens/procurement_payment_evidence.js?v=318");
+const {mountPaymentEvidence,paymentEvidenceMarkup,parseDealId}=await import("../../bot/miniapp/static/js/screens/procurement_payment_evidence.js?v=320");
 const ITEM="00000000-0000-4000-8000-000000000001";
 const DEAL="00000000-0000-4000-8000-000000000002";
 const report={can_submit:false,exact_own_out:true,exact_own_out_paid:true,deal_status:"PAID",has_explicit_paid_at:false,has_explicit_currency:false,
@@ -73,4 +73,15 @@ test("direct link/UUID resolves once, no listing search, reject foreign host",as
   assert.equal(calls,1);
   assert.match(result.innerHTML,/Подтверждена/);
   assert.match(result.innerHTML,/Автозакупка отключена/);
+});
+
+test("transient primary failure and optional sales failure have distinct safe explanations", async()=>{
+  const {host,input,button,result}=fixture();
+  globalThis.fetch=async()=>({ok:false,status:502,json:async()=>({error:"paid_evidence_deal_unavailable",message:"SECRET"})});
+  mountPaymentEvidence(host,7);
+  input.value=DEAL;await button.onclick();
+  assert.match(result.textContent,/Playerok не ответил на запрос сделки/);
+  assert.doesNotMatch(result.textContent,/SECRET/);
+  assert.match(paymentEvidenceMarkup({...report,item_sale_probe:"unavailable"}),/Список продаж временно недоступен/);
+  assert.match(paymentEvidenceMarkup({...report,item_sale_probe:"forbidden"}),/Playerok ограничил доступ/);
 });

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {test} from "node:test";
 globalThis.document={getElementById:()=>null};
 globalThis.window={Telegram:{WebApp:{initData:"signed"}},setTimeout,clearTimeout,localStorage:{getItem:()=>null}};
-const {gtdGiftcardMarkup,mountGtdGiftcards}=await import("../../bot/miniapp/static/js/screens/gtd_giftcards.js?v=319");
+const {gtdGiftcardMarkup,mountGtdGiftcards}=await import("../../bot/miniapp/static/js/screens/gtd_giftcards.js?v=321");
 const {applyBootstrap}=await import("../../bot/miniapp/static/js/core.js?v=266");
 const body={shop:"7",page:"1",search:"",product_id:"a".repeat(24)};
 const row={product_id:body.product_id,title:"Steam <card>",region:"US",from_price_usdt:"9.50",currency:"USDT",reported_availability:true,can_submit:false};
