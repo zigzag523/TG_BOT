@@ -1,0 +1,167 @@
+"""Internal RUB ledger. No submission, network access or caller-provided success flags."""
+from dataclasses import astuple, dataclass
+from enum import Enum
+import re
+from sqlite3 import Connection
+from typing import Callable
+
+from database.engine import Database
+from database.repositories.scope_procurement import MAX_MINOR, seller_balance
+
+
+class Conflict(Exception):
+    """Identity mismatch, inconsistent balance or contradictory final evidence."""
+
+
+class InsufficientFunds(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Purchase:
+    purchase_id: str
+    user_id: int
+    account_id: str
+    deal_id: str
+    fingerprint: str
+    amount_minor: int
+    currency: str
+
+    def validate(self):
+        for key in (self.purchase_id, self.account_id, self.deal_id):
+            if type(key) is not str or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", key):
+                raise ValueError("invalid purchase identity")
+        if (type(self.user_id) is not int or not 0 < self.user_id <= MAX_MINOR
+                or type(self.amount_minor) is not int or not 0 < self.amount_minor <= MAX_MINOR
+                or self.currency != "RUB" or type(self.fingerprint) is not str
+                or not re.fullmatch(r"[0-9a-f]{64}", self.fingerprint)):
+            raise ValueError("invalid purchase terms")
+
+
+class Outcome(Enum):
+    SUCCESS = "SUCCESS"
+    DECLINED = "DECLINED"
+    REFUNDED = "REFUNDED"
+    BUYER_REVERSED = "BUYER_REVERSED"
+
+
+@dataclass(frozen=True)
+class VerifiedProof:
+    purchase: Purchase
+    proof_ref: str
+    outcome: Outcome
+
+
+@dataclass(frozen=True)
+class Result:
+    status: str
+    buyer_reversed: bool
+    loss_minor: int
+
+
+def _events(c, p):
+    row = c.execute(
+        "SELECT purchase_id,user_id,account_id,deal_id,fingerprint,amount_minor,currency "
+        "FROM procurement_purchases WHERE purchase_id=? OR (user_id=? AND account_id=? AND deal_id=?)",
+        (p.purchase_id, p.user_id, p.account_id, p.deal_id)).fetchone()
+    if row is None:
+        return None
+    if tuple(row) != astuple(p):
+        raise Conflict
+    return {Outcome(r["outcome"]): r["proof_ref"] for r in c.execute(
+        "SELECT outcome,proof_ref FROM procurement_proofs WHERE purchase_id=?", (p.purchase_id,))}
+
+
+def _result(p, events):
+    reversed_sale = Outcome.BUYER_REVERSED in events
+    status = next((o.value for o in (Outcome.REFUNDED, Outcome.SUCCESS, Outcome.DECLINED)
+                   if o in events), "UNKNOWN")
+    return Result(status, reversed_sale, p.amount_minor if reversed_sale and status == "SUCCESS" else 0)
+
+
+def _post(c, p, kind):
+    # A post-capture refund is an offsetting credit linked to the original capture by the proof.
+    return c.execute(
+        "INSERT INTO procurement_entries(user_id,currency,kind,amount_minor,evidence_ref,reservation) "
+        "VALUES (?,'RUB',?,?,?,?)",
+        (p.user_id, kind, p.amount_minor, f"purchase:{kind}:{p.purchase_id}",
+         None if kind == "credit" else p.purchase_id)).lastrowid
+
+
+class PurchaseLedger:
+    def __init__(self, db: Database, lookup: Callable[[Connection, str], VerifiedProof | None]):
+        self.db = db
+        self.lookup = lookup
+
+    def status(self, p: Purchase) -> Result | None:
+        """Read without reserving. A missing purchase differs from a held UNKNOWN."""
+        p.validate()
+        with self.db.tx(write=False) as c:
+            events = _events(c, p)
+            return None if events is None else _result(p, events)
+
+    def reserve(self, p: Purchase, *, guard=None) -> tuple[Result, bool]:
+        """Return current state and whether THIS transaction created the hold."""
+        p.validate()
+        with self.db.tx() as c:
+            events = _events(c, p)
+            if events is not None:
+                return _result(p, events), False
+            if not c.execute(
+                "SELECT 1 FROM playerok_connections pc JOIN users u ON u.id=pc.user_id "
+                "WHERE pc.user_id=? AND pc.playerok_account_id=? AND pc.connection_status='active' "
+                "AND u.status='active'", (p.user_id, p.account_id)).fetchone():
+                raise PermissionError("inactive shop")
+            balance = seller_balance(c, p.user_id)
+            if balance["status"] == "unknown":
+                raise Conflict
+            if balance["status"] != "ready" or balance["available_minor"] < p.amount_minor:
+                raise InsufficientFunds
+            if balance["spent_minor"] + balance["reserved_minor"] + p.amount_minor > MAX_MINOR:
+                raise Conflict
+            if guard is not None:
+                guard(c)
+            hold = _post(c, p, "hold")
+            c.execute("INSERT INTO procurement_purchases(purchase_id,user_id,account_id,deal_id,fingerprint,"
+                      "amount_minor,currency,hold_id) VALUES(?,?,?,?,?,?,?,?)", (*astuple(p), hold))
+            return _result(p, {}), True
+
+    def reconcile(self, p: Purchase, proof_ref: str) -> Result:
+        """Resolve only from an exact, independently verified internal journal record."""
+        p.validate()
+        if type(proof_ref) is not str or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,192}", proof_ref):
+            raise ValueError("invalid proof reference")
+        with self.db.tx() as c:
+            events = _events(c, p)
+            if events is None:
+                raise Conflict
+            if proof_ref in events.values():
+                return _result(p, events)
+            if c.execute("SELECT 1 FROM procurement_proofs WHERE proof_ref=?", (proof_ref,)).fetchone():
+                raise Conflict
+            proof = self.lookup(c, proof_ref)
+            if proof is None:
+                return _result(p, events)
+            if (type(proof) is not VerifiedProof or type(proof.purchase) is not Purchase
+                    or proof.proof_ref != proof_ref or proof.purchase != p or type(proof.outcome) is not Outcome):
+                raise Conflict
+            proof.purchase.validate()
+            outcome = proof.outcome
+            if outcome in events:
+                raise Conflict
+            entry = None
+            if outcome != Outcome.BUYER_REVERSED:
+                status = _result(p, events).status
+                if status == "UNKNOWN":
+                    kind = "capture" if outcome == Outcome.SUCCESS else "release"
+                elif status == "SUCCESS" and outcome == Outcome.REFUNDED:
+                    kind = "credit"
+                else:
+                    raise Conflict
+                entry = _post(c, p, kind)
+            c.execute("INSERT INTO procurement_proofs(proof_ref,purchase_id,outcome,entry_id) VALUES(?,?,?,?)",
+                      (proof_ref, p.purchase_id, outcome.value, entry))
+            if seller_balance(c, p.user_id)["status"] != "ready":
+                raise Conflict
+            events[outcome] = proof_ref
+            return _result(p, events)

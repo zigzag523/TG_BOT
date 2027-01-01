@@ -45,6 +45,36 @@ class ManualCredit(ServiceBase, unittest.IsolatedAsyncioTestCase):
         self.assertIn("no-store", result.headers["Cache-Control"])
         return await result.json()
 
+    async def test_signed_bootstrap_capabilities(self):
+        async def check(client, actor, credit, probe):
+            response = await client.get(
+                f"/api/bootstrap?telegram_id={OWNER}",
+                headers={"Authorization": "tma " + signed_init_data(actor)},
+            )
+            self.assertEqual(response.status, 200, await response.text())
+            user = (await response.json())["user"]
+            self.assertIs(user["can_manual_procurement_credit"], credit)
+            self.assertIs(user["can_check_yupay_roblox_catalog"], probe)
+            self.assertEqual(set(user), {
+                "first_name", "last_name", "username", "language_code",
+                "can_manual_procurement_credit", "can_check_yupay_roblox_catalog",
+            })
+
+        default = Config.from_env(dict(OWNER_TELEGRAM_ID=str(OWNER), LICENSE_PEPPER="x"*32))
+        await check(await self.client(manual_procurement_credit=default.manual_procurement_credit), OWNER, False, True)
+        await check(await self.client(mock_mode=True), OWNER, False, False)
+        await check(self.http, OWNER, True, True)
+        await check(self.http, A, False, False)
+        for member, role in enumerate(("operator", "analyst"), 771000):
+            self.scope(A).team_member_add(member, role)
+            self.accept_team_invite(member)
+            await check(self.http, member, False, False)
+        with self.db.tx() as c:
+            c.execute("UPDATE users SET status='blocked' WHERE telegram_id=?", (OWNER,))
+        denied = await self.http.get("/api/bootstrap", headers={"Authorization": "tma " + signed_init_data(OWNER)})
+        self.assertEqual(denied.status, 403)
+        self.assertNotIn("user", await denied.json())
+
     async def test_opt_in_only(self):
         env = dict(OWNER_TELEGRAM_ID="1", LICENSE_PEPPER="x"*32)
         self.assertFalse(Config.from_env(env).manual_procurement_credit)
