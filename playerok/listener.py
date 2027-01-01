@@ -396,8 +396,10 @@ class ListenerManager:
                 for _ in range(RECENT_PAID_MAX_PAGES):
                     if not await asyncio.to_thread(guard):
                         return None
-                    page = await asyncio.wait_for(client.list_my_deals(cursor=cursor, first=DEAL_SYNC_PAGE_SIZE),
-                                                  RECENT_PAID_PAGE_TIMEOUT)
+                    # On 3.11 wait_for can swallow listener cancellation when its
+                    # inner task has just completed. Keep the deadline in this task.
+                    async with asyncio.timeout(RECENT_PAID_PAGE_TIMEOUT):
+                        page = await client.list_my_deals(cursor=cursor, first=DEAL_SYNC_PAGE_SIZE)
                     if not await asyncio.to_thread(guard):
                         return None
                     if (not isinstance(page, dict) or not isinstance(page.get("items"), list)
