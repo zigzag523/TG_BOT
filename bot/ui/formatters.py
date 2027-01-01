@@ -43,15 +43,13 @@ def format_main_screen(*, plan: str | None, is_owner: bool, feature_count: int) 
 
     return "\n".join((
         BRAND_LINE,
-        "Обзор",
-        "",
-        "Главное меню",
+        "Главное меню · Обзор",
         DIVIDER,
         profile,
         plan_line,
         f"Доступных функций: {feature_count}",
         "",
-        "Выберите раздел ниже: в каждом есть подсказка, что он делает и что произойдёт.",
+        "Выберите раздел для работы с магазином." if plan or is_owner else "Введите ключ в разделе «Активировать подписку».",
         "",
         SUBDIVIDER,
         "Playerok Assistant · ассистент продавца",

@@ -2,22 +2,22 @@
  *
  * Раньше весь код лежал в этом файле; теперь экраны — ES-модули в `js/` (P1-05).
  */
-import { renderAccount } from "./js/screens/account.js?v=236";
-import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=236";
-import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?v=236";
-import { api, applyBootstrap, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, updateWorkspaceChrome, view } from "./js/core.js?v=202";
-import { renderCrm } from "./js/screens/crm.js?v=236";
-import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=204";
-import { renderHome } from "./js/screens/home.js?v=203";
-import { loadItems, renderItems } from "./js/screens/items.js?v=237";
-import { renderOperations } from "./js/screens/operations.js?v=203";
-import { renderPlugins } from "./js/screens/plugins.js?v=259";
-import { renderTools } from "./js/screens/tools.js?v=237";
-import { renderWallet } from "./js/screens/wallet.js?v=236";
+import { renderAccount } from "./js/screens/account.js?v=264";
+import { loadAnalytics, renderAnalytics } from "./js/screens/analytics.js?v=264";
+import { loadCompetitors, renderCompetitors } from "./js/screens/competitors.js?v=264";
+import { api, applyBootstrap, initData, pageHeader, registerAppAction, registerRetry, setActiveNav, showError, state, updateWorkspaceChrome, view } from "./js/core.js?v=264";
+import { renderCrm } from "./js/screens/crm.js?v=264";
+import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=264";
+import { renderHome } from "./js/screens/home.js?v=264";
+import { loadItems, renderItems } from "./js/screens/items.js?v=264";
+import { renderOperations } from "./js/screens/operations.js?v=264";
+import { renderPlugins } from "./js/screens/plugins.js?v=264";
+import { renderTools } from "./js/screens/tools.js?v=264";
+import { renderWallet } from "./js/screens/wallet.js?v=264";
 
-import { bindMoreMenu } from "./js/more-menu.js?v=240";
-import { takeNotificationRef, loadNotificationTarget } from "./js/notification-target.js?v=191";
-import { initStudioSelects, initStudioTheme } from "./js/studio.js?v=203";
+import { bindMoreMenu } from "./js/more-menu.js?v=264";
+import { takeNotificationRef, loadNotificationTarget } from "./js/notification-target.js?v=264";
+import { initStudioSelects, initStudioTheme } from "./js/studio.js?v=264";
 
 const dismissMoreMenu = bindMoreMenu();
 let navigationRevision = 0;
@@ -29,6 +29,7 @@ function navigate(name) {
   navigationRevision++;
   dismissMoreMenu();
   setActiveNav(target);
+  view.setAttribute("data-screen", target);
   view.setAttribute("aria-busy", "false");
   if (target === "home") renderHome();
   else if (target === "items") renderItems();
@@ -49,7 +50,7 @@ let bootstrapRequest = 0;
 async function bootstrap() {
   const request = ++bootstrapRequest;
   if (!initData) {
-    view.innerHTML = `${pageHeader("Вход в панель", "Откройте панель в Telegram", "Рабочее пространство доступно только через Mini App вашего бота.")}<div class="error-panel">Не вводите Telegram ID вручную. Откройте чат Playerok Assistant и нажмите кнопку «Открыть панель».</div>`;
+    view.innerHTML = `${pageHeader("Вход в панель", "Откройте приложение в Telegram", "Рабочее пространство доступно только через Mini App вашего бота.")}<div class="error-panel">Не вводите Telegram ID вручную. Откройте чат Playerok Assistant и нажмите кнопку «Открыть приложение».</div>`;
     view.setAttribute("aria-busy", "false");
     return;
   }

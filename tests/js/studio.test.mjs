@@ -50,16 +50,17 @@ globalThis.window = {
   localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key,value) },
   matchMedia: () => ({ matches: true }), setTimeout, clearTimeout,
 };
-const studio = await import("../../bot/miniapp/static/js/studio.js?v=203");
-const home = await import("../../bot/miniapp/static/js/screens/home.js?v=203");
-const core = await import("../../bot/miniapp/static/js/core.js?v=202");
+const studio = await import("../../bot/miniapp/static/js/studio.js?v=264");
+const home = await import("../../bot/miniapp/static/js/screens/home.js?v=264");
+const core = await import("../../bot/miniapp/static/js/core.js?v=264");
 
 test("theme toggles locally and updates Telegram chrome; no secret state", () => {
+  assert.deepEqual(colors, [], "core must not paint a hard-coded dark Telegram header");
   studio.applyStudioTheme("light");
   assert.equal(document.documentElement.dataset.theme, "light");
   assert.equal(storage.get("pa.miniapp.theme"), "light");
-  assert.equal(byId("meta").getAttribute("content"), "#f1f3f5");
-  assert.deepEqual(colors.slice(-3), [["header","#f1f3f5"],["background","#f1f3f5"],["bottom","#f1f3f5"]]);
+  assert.equal(byId("meta").getAttribute("content"), "#eff4fb");
+  assert.deepEqual(colors.slice(-3), [["header","#eff4fb"],["background","#eff4fb"],["bottom","#eff4fb"]]);
   assert.equal(byId("theme-toggle").getAttribute("aria-pressed"), "true");
   studio.applyStudioTheme("unexpected");
   assert.equal(document.documentElement.dataset.theme, "dark");
@@ -139,32 +140,35 @@ test("catalog funnel distinguishes missing counters and local confirmed sales",(
   assert.doesNotMatch(missing,/счётчики просмотров и сделок равны нулю/);
 });
 
-test("plot marker positions use the SVG plotting area, not tall touch targets",()=>{
-  const weekdays=["Пн","Вт","Ср","Чт","Пт","Сб","Вс"].map((day,i)=>({day,sales:[0,5,2,9,1,0,3][i]}));
+test("weekday columns scale linearly from zero and expose exact counts",()=>{
+  const values=[0,5,2,9,1,0,3];
+  const weekdays=["Пн","Вт","Ср","Чт","Пт","Сб","Вс"].map((day,i)=>({day,sales:values[i]}));
   const html=home.renderHomeWeekdays({weekdays});
-  const points=[...html.matchAll(/--point-y:([0-9.]+)"/g)].map(m=>Number(m[1]));
-  const line=html.match(/class="studio-plot-line" d="([^"]+)"/)[1];
-  const ys=[...line.matchAll(/[ML] [0-9.]+ ([0-9.]+)/g)].map(m=>Number(m[1]));
-  assert.equal(points.length,7);
-  points.forEach((ratio,i)=>assert.ok(Math.abs(ratio*110-ys[i])<1e-8));
-  const css=readFileSync(new URL("../../bot/miniapp/static/styles.css",import.meta.url),"utf8");
-  assert.match(css,/--studio-plot-height:110px/);
-  assert.match(css,/\.studio-plot-svg \{ width:100%;height:var\(--studio-plot-height\)/);
-  assert.match(css,/top:calc\(var\(--point-y\) \* var\(--studio-plot-height\)\)/);
+  const heights=[...html.matchAll(/class="weekday-bar" style="height:([0-9.]+)%"/g)].map(m=>Number(m[1]));
+  assert.deepEqual(heights,values.map(v=>100*v/9));
+  assert.deepEqual([...html.matchAll(/data-plot-value="(\d+)"/g)].map(m=>Number(m[1])),values);
 });
 test("hidden statistics never request or show a graph, while navigation survives", () => {
-  core.state.bootstrap={dashboard:{features:["sales_stats"],stats_visible:false,sales:null,plan:"PRO",connections:[]}};
+  core.state.bootstrap={dashboard:{features:["sales_stats"],stats_visible:false,sales:{revenue:987,confirmed_count:12},plan:"PRO",connections:[]}};
   home.renderHome();
   const html=core.view.innerHTML;
   assert.match(html,/Отключено/);
-  assert.doesNotMatch(html,/studio-home-period|studio-home-chart/);
+  assert.doesNotMatch(html,/studio-home-period|studio-home-chart|studio-summary|987/);
   assert.match(html,/data-go="plugins"/);
   assert.doesNotMatch(html,/data-go="delivery"/);
   assert.match(html,/data-go="account"/);
   assert.doesNotMatch(html,/data-go="wallet"/);
 });
 
-test("daily shortcuts and attention precede metrics; secondary graph is lazy", async () => {
+test("missing revenue stays distinct from zero even with an available dashboard",()=>{
+  for (const [revenue, expected] of [[null,"Недоступно"],["","Недоступно"],[0,"0 ₽"],["150","150 ₽"]]) {
+    core.state.bootstrap={dashboard:{features:[],connections:[],sales:{revenue}}};
+    home.renderHome();
+    assert.equal(core.view.innerHTML.match(/class="studio-hero-amount[^"]*">([^<]+)/)[1],expected);
+  }
+});
+
+test("revenue and open weekday distribution precede actions; reopening does not refetch", async () => {
   const calls = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (path, opts) => {
@@ -175,7 +179,7 @@ test("daily shortcuts and attention precede metrics; secondary graph is lazy", a
   };
   try {
     const details = byId("home-chart-details");
-    details.open = false;
+    details.open = true;
     const select = byId("studio-home-period");
     select.value = "30";
     core.state.bootstrap = {dashboard:{active_connection_status:"active", plan:"PRO",
@@ -189,11 +193,11 @@ test("daily shortcuts and attention precede metrics; secondary graph is lazy", a
     assert.equal((html.match(/data-go="plugins"/g)||[]).length,1);
     assert.match(daily,/data-go="analytics"/);
     assert.doesNotMatch(daily,/data-go="delivery"|data-go="competitors"|data-go="account"/);
-    assert.ok(html.indexOf('id="daily-shortcuts"') < html.indexOf('class="panel studio-hero"'));
+    assert.ok(html.indexOf('id="daily-shortcuts"') > html.indexOf('class="panel studio-hero"'));
     assert.match(html,/Сделки ждут подтверждения[\s\S]*?data-go="tools"/);
-    assert.match(html,/<details class="panel studio-other-actions" id="home-chart-details">/);
+    assert.match(html,/<details class="panel studio-other-actions" id="home-chart-details" open>/);
     assert.match(html,/data-go="wallet"/);
-    assert.deepEqual(calls,[]);
+    assert.equal(calls.length,1);
     details.open = true;
     details.dispatchEvent(new Event("toggle"));
     await new Promise(resolve=>setImmediate(resolve));
@@ -272,7 +276,7 @@ test("home tap selects the entire weekday and announces the real count", () => {
 });
 
 test("bar charts show actual values by tap without rendering untrusted item names as markup", async () => {
-  const chart = await import("../../bot/miniapp/static/js/chart.js?v=203");
+  const chart = await import("../../bot/miniapp/static/js/chart.js?v=264");
   const rows = [{label:"01",value:12,detail:"<item> · 12 просмотров"},{label:"02",value:0,detail:"0 просмотров"}];
   const html = chart.renderInteractiveBars(rows);
   assert.match(html,/&lt;item&gt;/);
@@ -313,7 +317,7 @@ test("generic choices keep actual select authority, reject removed options and p
 });
 
 test("review pagination deduplicates across pages, filters unpublished reviews and halts cursor loops", async () => {
-  const { reviewPageProgress } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=203");
+  const { reviewPageProgress } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=264");
   const session={items:[],seen:new Set(),total:null};
   reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"hidden",status:"PENDING",rating:1}],has_next:true,end_cursor:"a"},null);
   reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"b",rating:3}],has_next:true,end_cursor:"b"},"a");
@@ -325,7 +329,7 @@ test("review pagination deduplicates across pages, filters unpublished reviews a
 });
 
 test("profit breakdown distinguishes actual commission, net credit and withdrawal estimate",async()=>{
-  const {renderProfitBreakdown}=await import("../../bot/miniapp/static/js/screens/analytics.js?v=203");
+  const {renderProfitBreakdown}=await import("../../bot/miniapp/static/js/screens/analytics.js?v=264");
   const html=renderProfitBreakdown({net_count:2,sales_count:3,actual_fee_count:2,
     revenue_for_net:2000,commission:300,revenue_net:1700,cost_for_net:900,net_profit:800,
     estimated_withdraw_fee:170,withdraw_fee_percent:10,profit_after_withdrawal_estimate:630,missing_cost:1});
@@ -477,7 +481,7 @@ test("all local Mini App module imports agree on their cache version", async () 
 });
 
 test("new supplier expenses survive returning to the comparison screen", async () => {
-  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=259");
+  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=264");
   byId("provider-usd-rub-rate").value = "80";
   byId("provider-ogpixelpay-fee").value = "6.5";
   byId("provider-shop2topup-fixed").value = "12";
@@ -491,7 +495,7 @@ test("new supplier expenses survive returning to the comparison screen", async (
 });
 
 test("supplier comparison shows expired USDT quotes without ranking or USD conversion", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=259");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=264");
   const game = "PUBG Mobile";
   const data = core.state.providerComparisonData;
   const offer = { title: "60 UC", currency: "USDT", price: "0.96", provider: "Game TopUp Distribution",
@@ -512,7 +516,7 @@ test("supplier comparison shows expired USDT quotes without ranking or USD conve
 });
 
 test("supplier comparison preserves opaque Topix units, IDR and gift-card face currency", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=259");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=264");
   const previous = core.state.providerComparisonData;
   const partners = { topix: "Topix", digiflazz: "Digiflazz", reloadly: "Reloadly" };
   const offers = [
@@ -539,8 +543,8 @@ test("supplier comparison preserves opaque Topix units, IDR and gift-card face c
 });
 
 test("supplier rates change the confirmed minimum and expire independently of fees and quotes", async () => {
-  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=259");
-  const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=221");
+  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=264");
+  const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=264");
   const old = core.state.providerComparisonData;
   const now = Date.now();
   const quote = { title: "60 UC", price: "1", stock_known: true, available: true,
@@ -625,8 +629,8 @@ test("supplier interface separates management and comparison while retaining exp
 });
 
 test("reference search filters single offers, adds their countries, and never ranks them", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=259");
-  const { filterReferenceOffers } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=249");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=264");
+  const { filterReferenceOffers } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=264");
   const previous = { ...core.state };
   const regionSelect = byId("provider-comparison-region");
   const previousOptions = regionSelect.options;
@@ -668,7 +672,7 @@ test("reference search filters single offers, adds their countries, and never ra
 });
 
 test("GamesDrop KZT and EUR use distinct explicit rates, never USD parity", async () => {
-  const { supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=221");
+  const { supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=264");
   const now = Date.now();
   const quote = { price: "450", currency: "KZT", cache_fresh: true, stock_known: true, available: true,
     cache_loaded_at: new Date(now).toISOString() };
@@ -684,7 +688,7 @@ test("GamesDrop KZT and EUR use distinct explicit rates, never USD parity", asyn
 
 
 test("supplier tabs switch panels without re-rendering or refreshing stored credentials", async () => {
-  const { selectSupplierTab } = await import("../../bot/miniapp/static/js/screens/plugins.js?v=232");
+  const { selectSupplierTab } = await import("../../bot/miniapp/static/js/screens/plugins.js?v=264");
   const partnerHost=byId("supplier-partner-controls");
   partnerHost.innerHTML="provider form draft";
   const compare=byId("provider-comparison-panel"), manage=byId("supplier-management");
@@ -700,7 +704,7 @@ test("supplier tabs switch panels without re-rendering or refreshing stored cred
 
 
 test("supplier background refresh only runs in comparison, leaves cached results and game selector usable", async () => {
-  const { bindPriceRefresh } = await import("../../bot/miniapp/static/js/screens/refresh_prices.js?v=207");
+  const { bindPriceRefresh } = await import("../../bot/miniapp/static/js/screens/refresh_prices.js?v=264");
   const button = byId("provider-refresh-prices"), select=byId("provider-compare-game"), panel=byId("provider-comparison-panel");
   const resultBox=byId("provider-comparison-result");
   const previous=core.state.providerComparisonData;
@@ -731,8 +735,8 @@ test("supplier background refresh only runs in comparison, leaves cached results
 });
 
 test("supplier filters use exact structured quantity, availability and same-offer region/delivery", async () => {
-  const { offerMatches, filterReferenceOffers, quantityKey } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=249");
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=259");
+  const { offerMatches, filterReferenceOffers, quantityKey } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=264");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=264");
   const previous = { ...core.state };
   const a = {provider:"Supplier A", game:"Roblox", title:"42 Robux", nominal:"42 Robux", quantity:"42", unit:"robux",
     product_type:"currency", region:"US", delivery:"direct_topup", stock_known:true, available:true, currency:"RUB", price:"42"};
@@ -762,7 +766,7 @@ test("supplier filters use exact structured quantity, availability and same-offe
 });
 
 test("supplier preview cost reason is visible before expanding reference details", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=259");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=264");
   const previous = { ...core.state };
   const reason = "Валюта баланса отличается: итоговое списание зависит от конвертации <test>";
   const offer = {provider:"GamesDrop", game:"PUBG Mobile", title:"60 UC", nominal:"60 UC",
@@ -788,7 +792,7 @@ test("supplier preview cost reason is visible before expanding reference details
 });
 
 test("G2Bulk copy differentiates documented USD from unknown legacy prices", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=259");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=264");
   const source = readFileSync(new URL("../../bot/miniapp/static/js/screens/plugins.js", import.meta.url), "utf8");
   assert.match(source, /Валюта неуточнённых цен G2Bulk/);
   assert.match(source, /Новые номиналы и цены ваучеров за единицу документированы в USD/);
@@ -806,7 +810,7 @@ test("G2Bulk copy differentiates documented USD from unknown legacy prices", asy
 });
 
 test("G2Bulk top-up requirements are visible in comparison and reference rows", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=259");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=264");
   const previous = { ...core.state };
   const offer = {provider:"G2Bulk", game:"PUBG Mobile", title:"60 UC", nominal:"60 UC",
     unit:"UC", quantity:"60", product_type:"currency", delivery:"direct_topup",

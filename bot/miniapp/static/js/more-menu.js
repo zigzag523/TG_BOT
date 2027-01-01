@@ -1,4 +1,4 @@
-import { closeMoreMenu, state, toggleMoreMenu } from "./core.js?v=202";
+import { closeMoreMenu, state, toggleMoreMenu } from "./core.js?v=264";
 
 export function bindMoreMenu() {
   const toggle = document.querySelector("[data-more-toggle]");

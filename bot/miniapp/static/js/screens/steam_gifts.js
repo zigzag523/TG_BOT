@@ -1,4 +1,4 @@
-import { api, beginRead, esc, state } from "../core.js?v=202";
+import { api, beginRead, esc, state } from "../core.js?v=264";
 
 const errors = {
   400: "Проверьте название игры или ID приложения Steam.",

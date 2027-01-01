@@ -2,9 +2,9 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, esc, metric, money, number, pageHeader, showError, state, statusName, timestamp, view } from "../core.js?v=202";
-import { enhancePeriodSelect } from "../studio.js?v=203";
-import { downloadFinanceCsv } from "./operations.js?v=203";
+import { api, beginRead, date, esc, metric, money, number, pageHeader, showError, state, statusName, timestamp, view } from "../core.js?v=264";
+import { enhancePeriodSelect } from "../studio.js?v=264";
+import { downloadFinanceCsv } from "./operations.js?v=264";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 const failedNote = "Неудачные сделки (FAILED) учитываются отдельно от возвратов. Их стоимость не входит в выручку. Если даты завершения нет, для истории используется дата обновления сделки.";
@@ -69,9 +69,9 @@ export function renderAnalytics() {
   const preview = snapshot ? `<section class="panel"><div class="section-note">Локальный снимок от ${esc(timestamp(snapshot.collected_at))}. Данные могут быть устаревшими.</div>
     <div class="kpi-grid">${metric("Карточек в снимке", number(snapshot.items))}${metric("Просмотры", number(snapshot.views))}${metric("Сделки", number(snapshot.deals))}</div></section>` : "";
   view.innerHTML = `
-    ${pageHeader("Показатели и данные", "Аналитика", "Продажи и прибыль за период из локальной истории. Анализ каталога и прогноз — отдельно.")}
+    ${pageHeader("Показатели и данные", "Аналитика", "Продажи и прибыль по сохранённой истории.")}
       <div class="section-head"><div class="section-title">Финансы за период</div><select id="finance-period" class="field select-field" style="max-width:130px"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option></select></div>
-      <section class="panel"><div id="finance-content"><div class="muted">Загружаем финансовую сводку…</div></div></section>
+      <section class="panel finance-report"><div id="finance-content"><div class="muted">Загружаем финансовую сводку…</div></div></section>
       ${state.bootstrap?.dashboard?.features?.includes("profit") && state.bootstrap.dashboard.connections?.some(row => row.active && row.status === "active") ? '<section class="panel"><details class="studio-card-details" open><summary class="section-title">Экономика по товарам</summary><p class="muted">Локальные данные по карточкам за выбранный выше период.</p><button id="sku-economics-load" type="button" class="btn btn-quiet">Показать расчёт</button><button id="sku-economics-compare" type="button" class="btn btn-quiet">Сравнить с предыдущим периодом</button><div id="sku-economics-content" aria-live="polite"></div></details></section>' : ""}
     <div class="action-row"><button id="export-finance" class="btn btn-quiet">↓ Скачать CSV</button></div>
     ${ownerPortfolio ? accountsPanelMarkup() : ""}

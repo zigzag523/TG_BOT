@@ -57,9 +57,7 @@ if (tg) {
   try {
     tg.ready();
     tg.expand();
-    tg.setHeaderColor("#080b14");
-    tg.setBackgroundColor("#080b14");
-    if (typeof tg.setBottomBarColor === "function") tg.setBottomBarColor("#080b14");
+    // initStudioTheme applies the saved palette once, including Telegram chrome.
   } catch (_) { /* Older Telegram clients may not expose every cosmetic method. */ }
 }
 
@@ -341,7 +339,15 @@ export function toggleMoreMenu(force) {
 }
 
 export function pageHeader(kicker, title, description) {
-  return `<header class="page-header"><p class="eyebrow">${esc(kicker)}</p><h1 class="page-heading">${esc(title)}</h1><p class="page-description">${esc(description)}</p></header>`;
+  // Reuse the original section icon on retries and in-place screen updates too.
+  const icons = { items: "box", tools: "clock", delivery: "zap", crm: "users", operations: "settings",
+    analytics: "chart", wallet: "wallet", plugins: "layers", competitors: "target", account: "settings" };
+  const icon = icons[state.active];
+  return `<header class="page-header">
+    <p class="eyebrow">${esc(kicker)}</p><h1 class="page-heading">${esc(title)}</h1>
+    ${description ? `<p class="page-description">${esc(description)}</p>` : ""}
+    ${icon ? `<span class="section-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#studio-${esc(icon)}"></use></svg></span>` : ""}
+  </header>`;
 }
 
 export function updateWorkspaceChrome() {
@@ -373,7 +379,7 @@ export function updateWorkspaceChrome() {
 }
 
 export function metric(label, value, modifier = "") {
-  return `<article class="kpi ${modifier}"><div class="kpi-icon" aria-hidden="true">✦</div><div class="kpi-value">${esc(value)}</div><div class="kpi-label">${esc(label)}</div></article>`;
+  return `<article class="kpi ${modifier}"><div class="kpi-icon" aria-hidden="true"></div><div class="kpi-value">${esc(value)}</div><div class="kpi-label">${esc(label)}</div></article>`;
 }
 
 export function connectionRows(connections, interactive = false) {

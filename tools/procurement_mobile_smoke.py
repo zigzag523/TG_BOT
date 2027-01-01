@@ -96,10 +96,13 @@ def smoke(browser, width, theme):
     page.click("[data-item='0']")
     page.select_option("#supplier-item-panel select", "0")
     page.click("[data-link]")
-    page.click("#supplier-item-panel .comparison-diagnostics summary")
-    preview = page.inner_text("#supplier-item-panel .comparison-diagnostics")
-    assert all(text in preview for text in ["p42", "SKU uc60", "Правило не создано", "недоступна"])
-    assert "Оценочная маржа" in page.inner_text("#supplier-item-panel")
+    # A local link alone must not opt the shop into preview routes.
+    panel = page.locator("#supplier-item-panel")
+    preview = panel.locator(".workflow-step[role=status]").inner_text()
+    assert "Привяжите SKU и разрешите его для расчёта" in preview
+    assert "Автозакупка и выдача отключены" in preview
+    assert all(text in panel.inner_text() for text in ["p42", "uc60", "Оценочная маржа", "Разрешить для расчёта"])
+    assert not any("routes" in body for body in writes)
     layout()
     page.click("#supplier-tab-connections")
     page.click("[data-partner=gamesdrop] summary")

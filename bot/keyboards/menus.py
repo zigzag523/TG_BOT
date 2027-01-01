@@ -221,14 +221,16 @@ def main_markup(allowed: frozenset[F], *, has_plan: bool, is_owner: bool, mini_a
     elif has_plan:
         rows = _rows(MAIN_ROWS, allowed)
     else:
-        rows = [[InlineKeyboardButton(**button_visuals("🔑 Активировать подписку", style="success"),
+        rows = [[InlineKeyboardButton(**button_visuals("🔑 Активировать подписку", style="primary"),
                                        callback_data=_p(MAIN, "activate"))]]
     if mini_app_url:
-        rows.insert(0, [InlineKeyboardButton(text="📱 Открыть приложение", web_app=WebAppInfo(url=mini_app_url))])
-    rows.append([InlineKeyboardButton(**button_visuals("❓ Помощь", style="primary"),
-                                      callback_data=_p("help"))])
-    rows.append([InlineKeyboardButton(**button_visuals("💬 Обратная связь", style="primary"),
-                                      callback_data=_p("feedback"))])
+        rows.insert(0, [InlineKeyboardButton(
+            **button_visuals("📱 Открыть приложение", style="primary"), web_app=WebAppInfo(url=mini_app_url)
+        )])
+    rows.append([
+        InlineKeyboardButton(**button_visuals("❓ Помощь"), callback_data=_p("help")),
+        InlineKeyboardButton(**button_visuals("💬 Обратная связь"), callback_data=_p("feedback")),
+    ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

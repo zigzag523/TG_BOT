@@ -1,6 +1,6 @@
 /** Browse reference/standalone prices without making them eligible for ranking. */
-import { topupGameCode, topupRouteLabel } from "./supplier_route_label.js?v=258";
-import { esc, number } from "../core.js?v=202";
+import { topupGameCode, topupRouteLabel } from "./supplier_route_label.js?v=264";
+import { esc, number } from "../core.js?v=264";
 
 const topupFieldLabels = new Map([
   ["userid", "ID игрока"], ["serverid", "ID сервера"], ["charname", "имя персонажа"]

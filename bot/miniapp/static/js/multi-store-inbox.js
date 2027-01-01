@@ -1,5 +1,5 @@
 /** Explicit, read-only first-page observations for selected owned stores. */
-import { api, beginRead, esc, number, showError, state, timestamp } from "./core.js?v=202";
+import { api, beginRead, esc, number, showError, state, timestamp } from "./core.js?v=264";
 
 const states={unavailable:"Нет проверенного активного сеанса",timeout:"Истекло время чтения",
   rate_limited:"Ограничение запросов Playerok",denied:"Playerok не предоставил доступ",error:"Страница не распознана"};

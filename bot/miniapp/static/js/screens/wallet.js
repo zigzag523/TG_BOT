@@ -2,11 +2,11 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { bindInteractiveBars, renderInteractiveBars } from "../chart.js?v=203";
-import { api, beginRead, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js?v=202";
+import { bindInteractiveBars, renderInteractiveBars } from "../chart.js?v=264";
+import { api, beginRead, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js?v=264";
 
-import { isLowData } from "../display-prefs.js?v=191";
-import { bindCashPlan, cashPlanCard } from "../cash-plan.js?v=203";
+import { isLowData } from "../display-prefs.js?v=264";
+import { bindCashPlan, cashPlanCard } from "../cash-plan.js?v=264";
 
 const MAX_WALLET_PAGES = 10;
 const periods = [[7, "7 дней"], [30, "30 дней"], [90, "90 дней"], [0, "Всё время"]];
@@ -124,7 +124,7 @@ export function renderWalletTransactions() {
       : ["PENDING", "PROCESSING"].includes(status) ? "warn"
       : ["FAILED", "ROLLED_BACK", "CANCELLED"].includes(status) ? "bad" : "";
     const fee = walletAmount(transaction.fee);
-    return `<article class="wallet-transaction"><div class="wallet-transaction-mark ${amountClass}" aria-hidden="true">${direction === "in" ? "↙" : direction === "out" ? "↗" : "•"}</div><div class="wallet-transaction-main"><div class="wallet-transaction-title">${esc(walletOperationLabel(transaction.operation))}</div><div class="wallet-transaction-meta"><time>${esc(timestamp(transaction.created_at))}</time>${transaction.provider ? `<span>${esc(transaction.provider)}</span>` : ""}</div><div class="wallet-transaction-badges"><span class="tag ${statusClassName}">${esc(walletStatusLabel(status))}</span>${transaction.is_suspicious ? `<span class="tag warn">Требует внимания</span>` : ""}</div>${transaction.status_description ? `<div class="wallet-transaction-description">${esc(transaction.status_description)}</div>` : ""}</div><div class="wallet-transaction-value"><strong class="${amountClass}">${amount == null ? "—" : `${sign}${money(Math.abs(amount))}`}</strong><span>Комиссия: ${fee == null ? "—" : money(Math.abs(fee))}</span></div></article>`;
+    return `<article class="wallet-transaction"><div class="wallet-transaction-mark ${amountClass}" aria-hidden="true">${direction === "unknown" ? "•" : '<svg viewBox="0 0 24 24"><path d="M5 19 19 5M7 5h12v12"/></svg>'}</div><div class="wallet-transaction-main"><div class="wallet-transaction-title">${esc(walletOperationLabel(transaction.operation))}</div><div class="wallet-transaction-meta"><time>${esc(timestamp(transaction.created_at))}</time>${transaction.provider ? `<span>${esc(transaction.provider)}</span>` : ""}</div><div class="wallet-transaction-badges"><span class="tag ${statusClassName}">${esc(walletStatusLabel(status))}</span>${transaction.is_suspicious ? `<span class="tag warn">Требует внимания</span>` : ""}</div>${transaction.status_description ? `<div class="wallet-transaction-description">${esc(transaction.status_description)}</div>` : ""}</div><div class="wallet-transaction-value"><strong class="${amountClass}">${amount == null ? "—" : `${sign}${money(Math.abs(amount))}`}</strong><span>Комиссия: ${fee == null ? "—" : money(Math.abs(fee))}</span></div></article>`;
   }).join("");
   const countText = `Показано ${number(filtered.length)} · загружено ${number(loaded.length)}`;
   const partial = state.walletPartial || state.sellerTransactionsHasNext || state.sellerTransactionsStale ||

@@ -22,9 +22,9 @@ globalThis.fetch = async (url, options) => {
   return { ok: true, json: async () => url.includes("cached-search")
     ? { connection_id: Number(data.shop), items: [{ name: card.title, id: card.item_id }] } : card };
 };
-const { state } = await import("../bot/miniapp/static/js/core.js?v=202");
-const { supplierCost, setRate } = await import("../bot/miniapp/static/js/screens/supplier_cost.js?v=221");
-const { renderItemPanel, itemEstimate } = await import("../bot/miniapp/static/js/screens/supplier_item.js?v=221");
+const { state } = await import("../bot/miniapp/static/js/core.js?v=264");
+const { supplierCost, setRate } = await import("../bot/miniapp/static/js/screens/supplier_cost.js?v=264");
+const { renderItemPanel, itemEstimate } = await import("../bot/miniapp/static/js/screens/supplier_item.js?v=264");
 setRate("USD", 100);
 state.providerComparisonData = lone || data;
 const draw = () => {
@@ -51,6 +51,9 @@ if (saved) {
   node("route").dataset.route = "0";
   await node("route").onclick();
   assert.match(estimate(), /Единственный вариант/);
+  assert.match(estimate(), /Прямое пополнение/);
+  assert.doesNotMatch(estimate(), /direct_topup/);
+  assert.match(estimate(), /Автозакупка и выдача отключены/);
   node("select").value = "0";
   node("[data-link]").onclick();
   node("route").dataset.route = "1";

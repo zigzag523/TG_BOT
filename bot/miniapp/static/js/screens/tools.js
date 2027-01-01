@@ -2,13 +2,13 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, esc, number, pageHeader, state, view } from "../core.js?v=202";
-import { loadDealDeadlines, loadSellerReviews } from "./wallet.js?v=236";
-import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=203";
-import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=191";
-import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=203";
-import { bindEventCalendar, eventCalendarMarkup } from "../event-calendar.js?v=191";
-import { bindSkuJournal, skuJournalMarkup } from "../sku-review-journal.js?v=191";
+import { api, beginRead, esc, number, pageHeader, state, view } from "../core.js?v=264";
+import { loadDealDeadlines, loadSellerReviews } from "./wallet.js?v=264";
+import { bindObservedWorklist, observedWorklistMarkup } from "../deal-worklist.js?v=264";
+import { bindReviewQuality, reviewQualityMarkup } from "../review-quality.js?v=264";
+import { bindBusinessRisks, businessRiskMarkup } from "../business-risk.js?v=264";
+import { bindEventCalendar, eventCalendarMarkup } from "../event-calendar.js?v=264";
+import { bindSkuJournal, skuJournalMarkup } from "../sku-review-journal.js?v=264";
 
 function reviewDate(text) {
   if (typeof text !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(text)) return null;
@@ -62,9 +62,9 @@ export function bindPromotionRefundReview() {
 
 export function renderTools() {
   const worklist = observedWorklistMarkup(true);
-  view.innerHTML = `${pageHeader("Работа с заказами", "Заказы", "Сроки и очередь текущего магазина. Остальные инструменты ниже.")}
+  view.innerHTML = `${pageHeader("Работа с заказами", "Заказы", "Сроки и очередь текущего магазина.")}
     ${worklist ? `<section class="panel">${worklist}</section>` : ""}
-    <section class="panel"><div class="section-head"><div class="section-title">Сроки выполнения заказов</div><button id="deadlines-refresh" class="btn btn-quiet">Обновить</button></div><p class="wallet-intro-copy">Сроки рассчитаны только по подтверждённому времени оплаты.</p><div id="deadlines-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем активные заказы…</div></div><details class="section-spaced studio-card-details"><summary>Как считаются сроки</summary><p class="wallet-intro-copy">Показываем стандартный ориентир для оплаченных заказов. В исторических данных источник времени оплаты не всегда подтверждён. Фактический срок проверяйте в сделке. Время первого локального сохранения не равно времени оплаты.</p></details></section>
+    <section class="panel order-deadlines"><div class="section-head"><div class="section-title">Сроки выполнения заказов</div><button id="deadlines-refresh" class="btn btn-quiet">Обновить</button></div><p class="wallet-intro-copy">Сроки рассчитаны только по подтверждённому времени оплаты.</p><div id="deadlines-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div><div class="muted">Загружаем активные заказы…</div></div><details class="section-spaced studio-card-details"><summary>Как считаются сроки</summary><p class="wallet-intro-copy">Показываем стандартный ориентир для оплаченных заказов. В исторических данных источник времени оплаты не всегда подтверждён. Фактический срок проверяйте в сделке. Время первого локального сохранения не равно времени оплаты.</p></details></section>
     ${businessRiskMarkup()}
     <details class="panel studio-other-actions" id="tools-reviews-details"><summary class="section-title">Отзывы покупателей</summary><div class="section-head"><button id="seller-reviews-refresh" class="btn btn-quiet">Обновить</button></div><p class="wallet-intro-copy">Отзывы, полученные на Playerok. В обычном режиме следующие страницы подгружаются автоматически при прокрутке; в экономном — только кнопкой.</p><div id="seller-reviews-content"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></details>
     <details class="panel studio-other-actions" id="tools-advanced"><summary class="section-title">Дополнительные инструменты</summary><p class="muted">Планирование и разовые проверки.</p>

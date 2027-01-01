@@ -1,5 +1,5 @@
 /** Read-only, touch-friendly bar charts; every label and metric comes from the API. */
-import { esc } from "./core.js?v=202";
+import { esc } from "./core.js?v=264";
 
 export function renderInteractiveBars(rows, hours = false) {
   if (!rows.length) return "";

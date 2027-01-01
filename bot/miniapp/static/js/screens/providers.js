@@ -2,13 +2,13 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { comparisonFilters, filterComparisonPairs, renderReferenceOffers, renderTopupRequirements } from "./supplier_reference.js?v=258";
-import { topupRouteLabel } from "./supplier_route_label.js?v=258";
-import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=221";
-import { renderItemPanel, sameProduct } from "./supplier_item.js?v=259";
-import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=221";
-import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=202";
-import { activationLabel } from "./partner_controls.js?v=231";
+import { comparisonFilters, filterComparisonPairs, renderReferenceOffers, renderTopupRequirements } from "./supplier_reference.js?v=264";
+import { deliveryLabel, regionLabel, topupRouteLabel } from "./supplier_route_label.js?v=264";
+import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=264";
+import { renderItemPanel, sameProduct } from "./supplier_item.js?v=264";
+import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=264";
+import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=264";
+import { activationLabel } from "./partner_controls.js?v=264";
 
 export async function loadYuPayCatalog(forceRefresh = false) {
   const box = document.getElementById("yupay-catalog-box"); if (!box) return;
@@ -447,13 +447,6 @@ export function renderSupplierComparison() {
       : `на ${offer.cache_loaded_at}`;
     return `${label}${offer.supplier_type ? " · " + offer.supplier_type : ""} · ${date} · вне рейтинга`;
   };
-  const deliveryLabel = value => ({ direct_topup: "Прямое пополнение", login_topup: "Пополнение по логину",
-    redeem_code: "Код активации", gift_card_code: "Подарочная карта", esim: "eSIM-код",
-    banking_card: "Банковская карта", banking_card_topup: "Пополнение банковской карты" }[value] || value || "Не указан");
-  const regionLabel = value => ({ GLOBAL: "Глобальный", EUROPE: "Европа", TURKEY: "Турция", USA: "США",
-    RUSSIA: "Россия", CIS: "СНГ", ASIA: "Азия", SEA: "Юго-Восточная Азия", MENA: "Ближний Восток и Северная Африка",
-    MIDDLE_EAST: "Ближний Восток", UAE: "ОАЭ", EU: "Евросоюз", LATAM: "Латинская Америка",
-    NORTH_AMERICA: "Северная Америка", SOUTH_AMERICA: "Южная Америка" }[value] || value || "Не подтверждён");
   const stockLabel = offer => {
     if (offer.stock_mode === "on_demand") return "По запросу";
     if (!offer.stock_known) return "Остаток неизвестен";

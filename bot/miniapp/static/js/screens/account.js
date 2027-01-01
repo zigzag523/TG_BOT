@@ -2,10 +2,10 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { bindCostPackage, costPackageCard } from "../cost-package.js?v=203";
-import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js?v=202";
+import { bindCostPackage, costPackageCard } from "../cost-package.js?v=264";
+import { api, beginRead, runAppAction, bindConnectionSwitch, connectionRows, date, esc, featureName, metric, money, number, pageHeader, state, toast, view } from "../core.js?v=264";
 
-import { bindLowDataToggle } from "../display-prefs.js?v=191";
+import { bindLowDataToggle } from "../display-prefs.js?v=264";
 
 // The server returns this owner-only projection from the signed bootstrap.
 function onboardingChecklist(data) {
@@ -191,11 +191,11 @@ export function renderAccount() {
   const user = state.bootstrap.user;
   const connectionAttention = ["auth_failed", "error"].includes(data.active_connection_status);
   view.innerHTML = `
-    ${pageHeader("Профиль и подключения", "Аккаунт и настройки", "Профиль Telegram, тариф, подключение Playerok и набор доступных функций.")}
+    ${pageHeader("Профиль и подключения", "Аккаунт и настройки", "Профиль Telegram, тариф и доступные функции.")}
     ${accountConnectionControls(data)}
     ${connectionAttention ? diagnosticsPanel(true) : ""}
     ${state.bootstrap.dashboard.active_connection_status !== "active" ? onboardingChecklist(data) : ""}
-    <section class="panel">
+    <section class="panel profile-card">
       <div class="eyebrow">Профиль Telegram</div><div class="hero-greeting">${esc([user.first_name, user.last_name].filter(Boolean).join(" ") || "Пользователь")}</div><div class="muted">${user.username ? `@${esc(user.username)}` : "Telegram-профиль подтверждён"}</div>
       <div class="metric-row" style="margin-top:12px"><div class="metric-name">Тариф</div><div class="metric-value">${esc(data.plan || "Нет подписки")}</div></div>
       <div class="metric-row"><div class="metric-name">Подписка до</div><div class="metric-value">${date(data.subscription_expires_at)}</div></div>

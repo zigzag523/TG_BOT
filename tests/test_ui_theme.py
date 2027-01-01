@@ -123,6 +123,21 @@ class TestAutomationAndSettingsScreens(unittest.TestCase):
 
 
 class TestMenuCopy(unittest.TestCase):
+    def test_main_menu_keeps_access_and_callback_targets(self):
+        from bot.keyboards.menus import MenuCb, main_markup
+
+        url = "https://example.invalid/miniapp"
+        guest = main_markup(frozenset(), has_plan=False, is_owner=False, mini_app_url=url).inline_keyboard
+        self.assertEqual(guest[0][0].web_app.url, url)
+        self.assertEqual(guest[0][0].style, "primary")
+        self.assertEqual(MenuCb.unpack(guest[1][0].callback_data).action, "activate")
+        self.assertEqual([MenuCb.unpack(b.callback_data).section for b in guest[-1]], ["help", "feedback"])
+        self.assertEqual(len(guest), 3)
+        member = main_markup(frozenset(), has_plan=True, is_owner=False).inline_keyboard
+        self.assertTrue(all(b.web_app is None for row in member for b in row))
+        self.assertFalse({"admin", "items"} & {MenuCb.unpack(b.callback_data).section for row in member for b in row})
+
+
     def test_hub_texts_use_plain_separators_and_russian_titles(self):
         from bot.keyboards.menus import HUBS
         for key, hub in HUBS.items():

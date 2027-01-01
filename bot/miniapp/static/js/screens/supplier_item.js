@@ -1,7 +1,7 @@
 /** Explicit, device-local links. Preview routes are separately opted in on the server. */
-import { supplierRouteLabel } from "./supplier_route_label.js?v=258";
-import { priceChangeLabel } from "./supplier_price_history.js?v=221";
-import { api, esc, state } from "../core.js?v=202";
+import { offerDescription, supplierRouteLabel } from "./supplier_route_label.js?v=264";
+import { priceChangeLabel } from "./supplier_price_history.js?v=264";
+import { api, esc, state } from "../core.js?v=264";
 
 const sessions = new WeakMap();
 const windowMs = 10 * 60 * 1000;
@@ -40,7 +40,7 @@ function createSession(panel, data, redraw, reload) {
   panel.innerHTML = `<details><summary>Моя карточка · закупка и маржа</summary>
     <p class="muted">Найдите товар в локальном каталоге. При выборе проверим владельца и цену в Playerok.
     Привязки хранятся на устройстве. Разрешённые для расчёта SKU сохраняются в магазине для этой карточки и игры.</p>
-    <div class="toolbar"><input class="field" maxlength="128" placeholder="Название или ID карточки">
+    <div class="toolbar"><input class="field" maxlength="128" aria-label="Название или ID карточки" placeholder="Название или ID карточки">
     <button class="btn btn-quiet" data-search>Найти мои товары</button></div>
     <div data-results></div><div role="status"></div><div data-estimate></div></details>`;
   const status = panel.querySelector("[role=status]");
@@ -139,8 +139,10 @@ function rulePreview(item, routes, data, now) {
   const estimate = best && itemEstimate(item, best, now);
   return `<div class="workflow-step" role="status"><strong>Предпросмотр закупки · доступно ${compatible ? ready.length : 0} из ${routes.length}</strong>
     ${best ? `<p>${ready.length > 1 ? "Минимальная цена" : "Единственный вариант"} · ${esc(best.provider)} · ${esc(supplierRouteLabel(best, "SKU "))} · ${esc(best.title)}</p>
-      <div>Товар ${rub(best.priceRub)} + расходы ${rub(best.feeRub)} = ${rub(best.comparablePrice)}</div>
-      <div>С комиссией продажи и выводом ${rub(estimate.full)} · маржа ${rub(estimate.margin)}</div>
+      <div class="preview-total"><span>Товар и расходы</span><strong>${rub(best.comparablePrice)}</strong></div>
+      <div class="muted">Товар ${rub(best.priceRub)} + расходы ${rub(best.feeRub)}</div>
+      <div class="preview-total"><span>С комиссией продажи и выводом</span><strong>${rub(estimate.full)}</strong></div>
+      <div class="preview-total"><span>Оценочная маржа</span><strong>${rub(estimate.margin)}</strong></div>
       ${estimate.margin <= 0 ? "<strong>Нет прибыли при текущей цене продажи</strong>" : ""}`
       : !routes.length ? "<p>Привяжите SKU и разрешите его для расчёта.</p>"
       : ready.length ? "<p>Маршруты больше не совпадают. Проверьте привязки.</p>"
@@ -187,10 +189,9 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
     <p class="muted">Цена карточки действует для оценки 10 минут. Полная себестоимость включает закупку,
     комиссию продажи и вывод с суммы после комиссии. Порог округлён вверх до целого рубля.</p>
     <p>Подтвердите вручную, что номинал, регион, платформа и выдача совпадают с карточкой.</p>
-    ${options.length && expiry > now ? `<select class="field"><option value="">Выберите точный SKU</option>
+    ${options.length && expiry > now ? `<select class="field" aria-label="Точный SKU поставщика"><option value="">Выберите точный SKU</option>
       ${options.map(({ pair, offer }, i) => `<option value="${i}">${esc([offer.provider, supplierRouteLabel(offer),
-        pair.game, pair.nominal, offer.title, offer.region, offer.platform || "платформу проверить",
-        offer.delivery, offer.variant, offer.price + " " + offer.currency, pair.standalone ? "Нет сравнимого аналога" : ""].filter(Boolean).join(" · "))}</option>`).join("")}
+        pair.game, pair.nominal, offer.title, offerDescription(offer), offer.price + " " + offer.currency, pair.standalone ? "Нет сравнимого аналога" : ""].filter(Boolean).join(" · "))}</option>`).join("")}
       </select><button class="btn" data-link>Подтверждаю совпадение и привязываю</button>`
       : !links.length ? '<div class="muted">Нужны свежая карточка, подтверждённый SKU с ID и действующие курсы.</div>' : ""}
     ${rulePreview(item, routes, data, now)}
@@ -201,7 +202,7 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
       const canEstimate = !issue || (!permitted && compatible && entry?.pair.confirmed && active(offer));
       const estimate = canEstimate ? itemEstimate(item, offer, now) : { issue };
       return `<div class="workflow-step"><strong>${offer ? esc([offer.provider, supplierRouteLabel(offer), offer.title,
-        offer.region, offer.delivery, offer.platform, offer.variant].filter(Boolean).join(" · ")) : "SKU исчез или изменился"}</strong>
+        offerDescription(offer)].filter(Boolean).join(" · ")) : "SKU исчез или изменился"}</strong>
         ${offer ? `<div>${esc(offer.price)} ${esc(offer.currency)} · ${date(offer.cache_loaded_at)}
           · ${!offer.stock_known ? "остаток неизвестен" : offer.available ? "в наличии" : "нет в наличии"}</div>
           ${entry.pair.standalone ? '<p class="muted">Нет сравнимого аналога. Это оценка одного предложения, а не лучший поставщик.</p>' : ""}

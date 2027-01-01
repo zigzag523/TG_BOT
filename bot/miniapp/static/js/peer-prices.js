@@ -1,5 +1,5 @@
 /** Compare stored price observations for seller-selected linked peers. No API or writes. */
-import { esc, money, timestamp } from "./core.js?v=202";
+import { esc, money, timestamp } from "./core.js?v=264";
 
 const MAX_AGE_MS = 30 * 60 * 1000;
 const id = value => typeof value === "string" && value.length >= 1 && value.length <= 128
