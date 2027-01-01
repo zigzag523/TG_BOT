@@ -22,11 +22,22 @@ def record_manual_credit(perms, actor, data):
             or not isinstance(payment, str) or not re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,95}", payment)):
         raise ValueError("invalid_attestation")
     evidence = "manual:" + payment
-    with perms.repo.db.tx() as c:
+    with perms.repo.db.tx(durable=True) as c:
         # Recheck the system owner and the exact personal seller under BEGIN IMMEDIATE.
         if not c.execute("SELECT 1 FROM users WHERE id=? AND telegram_id=? AND status='active'",
                          (admin.id, config.owner_telegram_id)).fetchone():
             raise PermissionError("Доступ закрыт.")
+        # A replay is evidence of an already-recorded external payment, not
+        # a fresh credit. Return the immutable result even when the store was
+        # disconnected between the initial commit and the HTTP acknowledgement.
+        previous = c.execute(
+            "SELECT e.id,e.user_id,e.seller_telegram_id,e.amount_minor,e.currency,e.kind,e.attestation,u.telegram_id "
+            "FROM procurement_entries e JOIN users u ON u.id=e.user_id WHERE e.evidence_ref=?", (evidence,)).fetchone()
+        if previous:
+            if tuple(previous)[2:] != (seller, amount, "RUB", "credit", data["attestation"], seller):
+                raise CreditConflict
+            return dict(status="already_recorded", entry_id=previous["id"])
+
         target = c.execute(
             "SELECT u.id FROM users u WHERE u.telegram_id=? AND u.status='active' AND EXISTS ("
             "SELECT 1 FROM playerok_connections p WHERE p.user_id=u.id AND p.connection_status='active' "
@@ -34,13 +45,6 @@ def record_manual_credit(perms, actor, data):
         if target is None:
             raise ValueError("invalid_seller")
         uid = target["id"]
-        previous = c.execute(
-            "SELECT id,user_id,seller_telegram_id,amount_minor,currency,kind,attestation "
-            "FROM procurement_entries WHERE evidence_ref=?", (evidence,)).fetchone()
-        if previous:
-            if tuple(previous)[1:] != (uid, seller, amount, "RUB", "credit", data["attestation"]):
-                raise CreditConflict
-            return dict(status="already_recorded", entry_id=previous["id"])
 
         c.execute("INSERT INTO procurement_accounts(user_id,currency,currency_evidence) VALUES (?,'RUB',?) "
                   "ON CONFLICT(user_id) DO NOTHING", (uid, evidence))

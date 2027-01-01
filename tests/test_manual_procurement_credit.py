@@ -134,6 +134,15 @@ class ManualCredit(ServiceBase, unittest.IsolatedAsyncioTestCase):
         await self.post(dict(DATA, payment_id="BANK-0002"))
         self.assertEqual(self.scope(A).procurement_balance()["available_minor"], 24690)
 
+    async def test_ack_retry_after_connection_failure_uses_same_credit(self):
+        first = await self.post()
+        self.scope(A).set_connection_status(self.cid, "auth_failed")
+        self.assertEqual(await self.post(), dict(status="already_recorded", entry_id=first["entry_id"]))
+        self.assertEqual(await self.post(dict(DATA, amount_minor=1), status=409), {"error": "credit_conflict"})
+        await self.post(dict(DATA, payment_id="BANK-0003"), status=400)
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT count(*),sum(amount_minor) FROM procurement_entries").fetchone()[:], (1,12345))
+
     async def test_immutable_audit(self):
         await self.post()
         with self.db.tx(write=False) as c:

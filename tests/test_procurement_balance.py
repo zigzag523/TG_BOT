@@ -79,7 +79,8 @@ class ProcurementBalance(ServiceBase, unittest.IsolatedAsyncioTestCase):
 
     async def test_permissions_and_read_only(self):
         await self.read(None, 401)
-        await self.read(OWNER, 403)
+        self.assertEqual((await self.read(OWNER))["status"], "not_configured")
+        await self.read(OWNER, 403, {"connection_id": "None"})
         self.connect_test_account(OWNER, "own")
         self.assertEqual((await self.read(OWNER))["status"], "not_configured")
         await self.read(A, 400, {"user_id": self.uid})
@@ -90,8 +91,13 @@ class ProcurementBalance(ServiceBase, unittest.IsolatedAsyncioTestCase):
             self.scope(A).team_member_add(actor, role)
             self.accept_team_invite(actor)
             await self.read(actor, 403)
+        self.configure()
+        self.entry("credit", 12345, "fixture")
         self.scope(A).set_connection_status(self.first, "auth_failed")
-        await self.read(A, 403)
+        self.assertEqual((await self.read(A))["available_minor"], 12345)
+        self.scope(A).disable_connection_and_take_credentials_ref(self.first)
+        self.assertEqual((await self.read(A))["available_minor"], 12345)
+        self.assertEqual((await self.read(B))["status"], "not_configured")
         self.users.set_blocked(OWNER, self.scope(B).user_id, True)
         await self.read(B, 403)
 

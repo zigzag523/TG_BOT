@@ -62,11 +62,13 @@ def seller_balance(c, user_id):
 
 
 class ScopeProcurementMixin:
-    def procurement_balance(self) -> dict:
+    def procurement_balance(self, *, actor_telegram_id: int | None = None) -> dict:
+        """Read the seller account, independent of Playerok connectivity."""
         with self._db.tx(write=False) as c:
-            if not c.execute(
-                "SELECT 1 FROM playerok_connections WHERE user_id=? AND id=? AND connection_status='active' "
-                "AND length(trim(playerok_account_id))>0", (self.user_id, self.connection_id)
+            if actor_telegram_id is not None and not c.execute(
+                "WITH seller(user_id,telegram_id,status) AS (SELECT id,telegram_id,status FROM users) "
+                "SELECT 1 FROM seller WHERE user_id=? AND telegram_id=? AND status='active'",
+                (self.user_id, actor_telegram_id)
             ).fetchone():
-                raise PermissionError("Выберите активный магазин.")
+                raise PermissionError("Баланс закупок доступен только владельцу.")
             return seller_balance(c, self.user_id)

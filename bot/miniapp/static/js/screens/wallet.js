@@ -8,8 +8,8 @@ import { api, beginRead, bindQuickNav, date, esc, isTransientHttpError, metric, 
 import { isLowData } from "../display-prefs.js?v=266";
 import { bindCashPlan, cashPlanCard } from "../cash-plan.js?v=266";
 
-import { mountBalance } from "../procurement-balance.js?v=268";
-import { mountCredit } from "../procurement-credit.js?v=268";
+import { mountBalance } from "../procurement-balance.js?v=273";
+import { mountCredit } from "../procurement-credit.js?v=273";
 
 const MAX_WALLET_PAGES = 10;
 const periods = [[7, "7 дней"], [30, "30 дней"], [90, "90 дней"], [0, "Всё время"]];
@@ -29,7 +29,7 @@ export function walletSnapshot(dashboard) {
 
 export function renderWallet() {
   const available = state.bootstrap?.dashboard?.wallet_history_available === true;
-  const header = `${pageHeader("Финансы магазина", "Кошелёк", "Только просмотр операций Playerok: без платежей, вывода и изменения баланса.")}
+  const header = `${pageHeader("Финансы магазина", "Кошелёк", "Счёт закупок TG_BOT и отдельная история средств Playerok.")}
     <section id="rub-account" class="panel rub-panel" aria-label="Счёт закупок TG_BOT" hidden></section>
     <details id="rub-admin" class="panel rub-panel" hidden></details>`;
   if (!available) {

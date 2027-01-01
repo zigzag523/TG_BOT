@@ -84,3 +84,8 @@ def acquire_instance_lock(project_root: Path, *, filename: str = "instance.lock"
     handle.write(f"pid={os.getpid()}\nproject={project_root.resolve()}\n")
     handle.flush()
     return handle
+
+
+def acquire_database_lock(db_path: Path | str) -> TextIO:
+    """Same database, even via a different project or symlink, has one writer process."""
+    return acquire_instance_lock(Path(db_path).resolve(), filename="database.lock")

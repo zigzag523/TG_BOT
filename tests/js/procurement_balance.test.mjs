@@ -3,8 +3,8 @@ import { test } from "node:test";
 
 globalThis.document = { getElementById: () => null, querySelector: () => null };
 globalThis.window = { Telegram: { WebApp: { initData: "fixture" } }, setTimeout, clearTimeout };
-const { balanceMarkup, balanceConnection, rubles } = await import("../../bot/miniapp/static/js/procurement-balance.js?v=268");
-const { canCredit, creditRequest, submitAttestation } = await import("../../bot/miniapp/static/js/procurement-credit.js?v=268");
+const { balanceMarkup, canReadBalance, mountBalance, rubles } = await import("../../bot/miniapp/static/js/procurement-balance.js?v=273");
+const { canCredit, creditRequest, submitAttestation } = await import("../../bot/miniapp/static/js/procurement-credit.js?v=273");
 
 const owner = { can_manage_connections: true, active_connection_status: "active",
   connections: [{ active: true, id: 7, status: "active" }] };
@@ -13,23 +13,64 @@ const snapshot = { status: "ready", currency: "RUB", available_minor: 0, reserve
     kind, amount_minor: [1,24,24,2,2,25][i], recorded_at: "2026-01-01T10:20:00Z", payment_id: "PRIVATE" })),
   has_more: false };
 
-test("store owner may read selected store, never implies permission to attest", () => {
-  assert.equal(balanceConnection(owner), 7);
-  for (const changes of [{ can_manage_connections: false }, { active_connection_status: "error" },
+test("seller-wide read independent of store, never implies permission to attest", () => {
+  assert.equal(canReadBalance(owner), true);
+  for (const changes of [{ active_connection_status: "error" },
     { connections: [] }, { connections: [...owner.connections, ...owner.connections] }]) {
-    assert.equal(balanceConnection({ ...owner, ...changes }), null);
+    assert.equal(canReadBalance({ ...owner, ...changes }), true);
   }
+  assert.equal(canReadBalance({ ...owner, can_manage_connections: false }), false);
+  assert.equal(canReadBalance(), false);
   for (const value of [undefined, false, "true", 1, null, true]) {
     assert.equal(canCredit({ user: { can_manual_procurement_credit: value }, dashboard: { ...owner, plan: "OWNER" } }), value === true);
   }
 });
 
+test("wallet mounts for disconnected seller and requests signed account-wide balance", async () => {
+  const { state } = await import("../../bot/miniapp/static/js/core.js?v=266");
+  const previous = state.bootstrap;
+  const prevGet = document.getElementById;
+  const prevFetch = globalThis.fetch;
+  const box = { innerHTML: "", textContent: "", isConnected: true };
+  const button = { disabled: false, addEventListener() {} };
+  const root = { hidden: true, innerHTML: "", lastElementChild: box, querySelector: () => button };
+  const requests = [];
+  try {
+    document.getElementById = id => id === "rub-account" ? root : null;
+    state.bootstrap = { dashboard: { can_manage_connections: true, connections: [], active_connection_status: "auth_failed" } };
+    globalThis.fetch = async (path, options) => {
+      requests.push([path, options.headers.Authorization]);
+      return { ok: true, json: async () => snapshot };
+    };
+    mountBalance();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(root.hidden, false);
+    assert.deepEqual(requests, [["/api/procurement/balance", "tma fixture"]]);
+    assert.match(box.innerHTML, /0,00 ₽/);
+    assert.equal(button.disabled, false);
+    root.hidden = true;
+    state.bootstrap.dashboard.can_manage_connections = false;
+    mountBalance();
+    assert.equal(root.hidden, true);
+    assert.equal(requests.length, 1);
+  } finally {
+    state.bootstrap = previous;
+    document.getElementById = prevGet;
+    globalThis.fetch = prevFetch;
+  }
+});
+
 test("unverified and incomplete balances never fabricate zeros or expose partial results", () => {
-  for (const [status, label] of [["unknown", "Баланс не подтверждён"], ["not_configured", "Счёт не настроен"],
-    ["unfunded", "Счёт не пополнен"]]) {
-    const text = balanceMarkup({ ...snapshot, status });
+  const empty = { status: "not_configured", currency: null, available_minor: null,
+    reserved_minor: null, spent_minor: null, history: [], has_more: false };
+  for (const [data, label] of [[empty, "Счёт не настроен"],
+    [{ ...empty, status: "unfunded", currency: "RUB" }, "Счёт не пополнен"]]) {
+    const text = balanceMarkup(data);
+    assert.match(text, /0,00 ₽/);
     assert.ok(text.includes(label));
-    assert.doesNotMatch(text, /₽/);
+  }
+  for (const status of ["unknown", "not_configured", "unfunded"]) {
+    assert.doesNotMatch(balanceMarkup({ ...snapshot, status }), /₽/);
   }
   for (const changes of [{ currency: "USD" }, { available_minor: null }, { reserved_minor: -1 },
     { spent_minor: 2 ** 53 }, { history: null }, { history: [{ ...snapshot.history[0], kind: "constructor" }] },
@@ -39,9 +80,10 @@ test("unverified and incomplete balances never fabricate zeros or expose partial
 });
 
 test("public journal preserves ordering, reserve semantics, limit and exact kopecks", () => {
-  const text = balanceMarkup(snapshot);
+  const text = balanceMarkup({ ...snapshot, history: [...snapshot.history, { ...snapshot.history[0], kind: "refund" }] });
   assert.match(text, /0,00 ₽.*Из доступных в резерв.*Из резерва в расходы.*Вернулось в доступные средства.*Зачисление/s);
   assert.doesNotMatch(text, /PRIVATE|последние 50/);
+  assert.match(text, /Возврат поставщика/);
   const many = balanceMarkup({ ...snapshot, history: Array(50).fill(snapshot.history[0]), has_more: true });
   assert.equal(many.match(/<li>/g).length, 50);
   assert.match(many, /последние 50/);
