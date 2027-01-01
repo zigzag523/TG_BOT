@@ -2971,6 +2971,8 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/plugins/comparison/refresh", plugin_refresh_prices)
     app.router.add_post("/api/plugins/comparison/catalog", plugin_comparison_catalog)
     app.router.add_get("/api/plugins/comparison", plugin_provider_comparison)
+    from .connected_catalogue import register_connected_catalogue
+    register_connected_catalogue(app, service, identity)
     app.router.add_post("/api/plugins/kosell/disconnect", plugin_kosell_disconnect)
     app.router.add_get("/api/plugins/operations", plugin_operations)
     app.router.add_post("/api/plugins/operations/{operation_key}/retry", plugin_operation_retry)
