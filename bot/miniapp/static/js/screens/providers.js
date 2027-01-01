@@ -8,7 +8,7 @@ import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_histor
 import { renderItemPanel, sameProduct } from "./supplier_item.js?v=277";
 import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=266";
 import { api, beginRead, bindProviderPager, esc, number, providerPage, providerComparePrefs, state, timestamp } from "../core.js?v=266";
-import { activationLabel } from "./partner_controls.js?v=266";
+import { activationLabel, providerRefreshGuidance } from "./partner_controls.js?v=304";
 
 const yupayV2Games = ["Roblox", "PUBG Mobile", "Mobile Legends", "Free Fire", "Genshin Impact"];
 export async function loadYuPayCatalog(forceRefresh = false) {
@@ -35,7 +35,7 @@ export function renderYuPayCatalog() {
   const sync = data.sync || {};
   const coverage = data.partial ? `<div class="muted">Каталог загружен частично. Брендов получено ${esc(data.done)} из ${esc(data.total)}. Пропущено SKU без подтверждения ${esc(data.rejected_skus)}.</div>` : "";
   const syncStatus = sync.status === "error"
-    ? `<div class="error-panel">Последнее обновление не удалось (${esc(sync.last_error_code || "ошибка API")}). Показаны сохранённые цены последней успешной синхронизации.</div>`
+    ? `<div class="error-panel">Последнее обновление не удалось. ${esc(providerRefreshGuidance(sync.last_error_code))} Сохранённый снимок не подтверждает актуальные цены.</div>`
     : `<div class="muted">${sync.last_success_at ? `Последняя успешная синхронизация: ${esc(sync.last_success_at)}` : "Каталог получен; время синхронизации не указано."}</div>`;
   const brands = Array.isArray(data.brands) ? data.brands : [];
   const gameSelect = document.getElementById("yupay-game");
@@ -138,7 +138,7 @@ export function renderFoxReloadCatalog() {
   if (!box || !data) return;
   const sync = data.sync || {};
   const syncStatus = sync.status === "error"
-    ? `<div class="error-panel">Обновление не удалось (${esc(sync.last_error_code || "ошибка API")}). Ниже может быть показан предыдущий снимок.</div>`
+    ? `<div class="error-panel">Обновление не удалось. ${esc(providerRefreshGuidance(sync.last_error_code))} Ниже может быть показан предыдущий снимок.</div>`
     : `<div class="muted">${sync.last_success_at ? `Последняя успешная синхронизация: ${esc(sync.last_success_at)}` : "Каталог получен."}</div>`;
   const needle = (document.getElementById("foxreload-filter")?.value || "").trim().toLocaleLowerCase();
   const rows = (data.products || []).filter(product => {
@@ -517,7 +517,7 @@ export function renderSupplierComparison() {
       : row.available ? "Публичный каталог ещё не загружен"
       : row.connected ? "Подключён · каталог не загружен"
       : "Не подключён";
-    const error = row.sync_status === "error" ? ` · ${esc(row.last_error_code || "ошибка API")}` : "";
+    const error = row.sync_status === "error" ? providerRefreshGuidance(row.last_error_code) : "";
     const samples = row.unparsed_samples || [];
     const recognizedUnits = Array.isArray(row.recognized_units) && row.recognized_units.length
       ? `<div class="muted">Распознаны типы: ${row.recognized_units.map(esc).join(", ")}</div>` : "";
@@ -529,7 +529,7 @@ export function renderSupplierComparison() {
         ? "В сохранённых строках нет подтверждённой валюты. Обновите каталог. Для оставшихся неизвестных можно выбрать валюту в разделе «Комиссии и расходы поставщиков»; цены останутся справочными."
         : row.connected && !row.loaded ? "Подключение есть, но снимок каталога ещё не сохранён. Открой поставщика и загрузи подкатегории/предложения."
         : "";
-    return `<div class="compare-provider-stat"><div class="compare-provider-stat-head"><strong>${esc(name)}</strong><span class="tag ${row.loaded ? "good" : "warn"}">${status}</span></div>${hint ? `<div class="muted">${esc(hint)}</div>` : ""}${recognizedUnits}<div class="compare-provider-stat-grid"><span>Категории<strong>${number(row.categories || 0)}</strong></span><span>Загружены предложения<strong>${number(row.offer_categories || 0)}</strong></span><span>Строки API<strong>${number(row.raw_offers || 0)}</strong></span><span>Распознано SKU<strong>${number(row.candidates || 0)}</strong></span><span>Не распознано<strong>${number(row.unparsed_denomination || 0)}</strong></span><span>Нет валюты<strong>${number(row.missing_currency || 0)}</strong></span><span>Цена зависит от суммы/количества<strong>${number(row.variable_price_skus || 0)}</strong></span><span>Без пары<strong>${number(row.unpaired_candidates || 0)}</strong></span></div>${error ? `<div class="muted">${error}</div>` : ""}${excluded}${samplesHtml}${row.last_success_at ? `<div class="muted">Последняя успешная загрузка: ${esc(row.last_success_at)}</div>` : ""}</div>`;
+    return `<div class="compare-provider-stat"><div class="compare-provider-stat-head"><strong>${esc(name)}</strong><span class="tag ${row.sync_status === "ok" && row.loaded ? "" : "warn"}">${status}</span></div>${hint ? `<div class="muted">${esc(hint)}</div>` : ""}${recognizedUnits}<div class="compare-provider-stat-grid"><span>Категории<strong>${number(row.categories || 0)}</strong></span><span>Загружены предложения<strong>${number(row.offer_categories || 0)}</strong></span><span>Строки API<strong>${number(row.raw_offers || 0)}</strong></span><span>Распознано SKU<strong>${number(row.candidates || 0)}</strong></span><span>Не распознано<strong>${number(row.unparsed_denomination || 0)}</strong></span><span>Нет валюты<strong>${number(row.missing_currency || 0)}</strong></span><span>Цена зависит от суммы/количества<strong>${number(row.variable_price_skus || 0)}</strong></span><span>Без пары<strong>${number(row.unpaired_candidates || 0)}</strong></span></div>${error ? `<div class="muted">${esc(error)} Сохранённый ключ или снимок не подтверждает актуальную цену, наличие и баланс.</div>` : ""}${excluded}${samplesHtml}${row.last_success_at ? `<div class="muted">Последняя успешная загрузка: ${esc(row.last_success_at)}</div>` : ""}</div>`;
   };
 
   const pairCard = (pair) => {
@@ -675,7 +675,7 @@ export function renderG2BulkCatalog() {
   if (!box || !data) return;
   const sync = data.sync || {};
   const syncStatus = sync.status === "error"
-    ? `<div class="error-panel">Обновление не удалось (${esc(sync.last_error_code || "ошибка API")}). Может отображаться предыдущий снимок.</div>`
+    ? `<div class="error-panel">Обновление не удалось. ${esc(providerRefreshGuidance(sync.last_error_code))} Может отображаться предыдущий снимок.</div>`
     : `<div class="muted">${sync.last_success_at ? `Обновлено: ${esc(sync.last_success_at)}` : "Каталог получен."}${data.refresh_limited ? " · повторное обновление доступно позже" : ""}</div>`;
   const needle = (document.getElementById("g2bulk-filter")?.value || "").trim().toLocaleLowerCase();
   const rows = [];

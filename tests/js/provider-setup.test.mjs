@@ -4,7 +4,7 @@ globalThis.document = { getElementById: () => ({}) };
 globalThis.window = { Telegram: { WebApp: { initData: "mock" } },
   localStorage: { getItem: () => null, setItem() {} }, setTimeout, clearTimeout };
 const { state } = await import("../../bot/miniapp/static/js/core.js?v=266");
-const { partnerControls, partnerSetupStatus, bindPartners, mountPartnerControls } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=266");
+const { partnerControls, partnerSetupStatus, bindPartners, mountPartnerControls, providerRefreshGuidance } = await import("../../bot/miniapp/static/js/screens/partner_controls.js?v=266");
 test("supplier setup distinguishes stored credentials, unverified catalog, stale snapshot and success", async () => {
   const now = Date.now();
   const game = "PUBG Mobile";
@@ -133,4 +133,52 @@ test("same-shop remount during pending save never restores or resends the saved 
   assert.deepEqual(requests.map(x=>x.action),["connect","refresh"]);
   assert.equal(reloaded,1);
   assert.equal(row.dataset.busy,undefined);
+});
+
+test("saved refresh reasons are fixed actionable guidance, never raw error or false readiness", () => {
+  const game = "Roblox";
+  const stats={connected:true,loaded:true,sync_status:"error",snapshot_game:game,
+    last_success_at:new Date().toISOString(),last_error_code:"topix_forbidden"};
+  const data={shop:"17",game,partners:{topix:"Topix"},stats:{Topix:stats}};
+  const html=partnerControls(data);
+  assert.match(html,/Ключ сохранён/);
+  assert.match(html,/старый снимок/);
+  assert.match(html,/Allowed origins, разрешённый IP сервера/);
+  assert.match(html,/не подтверждает цену, наличие или баланс/);
+  assert.doesNotMatch(html,/tag good|topix_forbidden/);
+  for(const [code,pattern] of [
+    ["provider_auth", /права чтения/], ["auth_failed", /разрешения аккаунта/],
+    ["provider_forbidden", /ограничения аккаунта/], ["provider_rate_limited", /Подождите/],
+    ["rate_limited", /Подождите/], ["provider_not_found", /категории/],
+    ["provider_unavailable", /позже/], ["provider_secret_unavailable", /Не удаляйте/],
+    ["network_error", /ответ/], ["invalid_response", /поддержку TG_BOT/],
+    ["refresh_cancelled", /прервана/],
+  ]) assert.match(providerRefreshGuidance(code), pattern);
+  for(const code of [null, "Bearer secret-value", "x-api-key: private", "constructor", "<script>"]) {
+    const markup=partnerControls({...data,stats:{Topix:{...stats,last_error_code:code}}});
+    assert.match(markup,/Причина не подтверждена/);
+    assert.doesNotMatch(markup,/secret-value|x-api-key|constructor|script/);
+  }
+  assert.doesNotMatch(partnerControls({...data,stats:{Topix:{...stats,sync_status:"ok",
+    last_success_at:"2020-01-01T00:00:00Z"}}}),/tag good/);
+});
+
+test("failed refresh rereads saved diagnostics once without retrying supplier request or leaking error", async()=>{
+  const data={shop:"17",game:"Roblox",partners:{topix:"Topix"},stats:{Topix:{connected:true}}};
+  state.providerComparisonData=data;
+  let handler, reloaded=0, requests=[];
+  const status={};
+  const row={dataset:{partner:"topix"},querySelector:sel=>sel==="[role=status]"?status:null,
+    addEventListener(_event,cb){handler=cb;}};
+  const box={querySelectorAll:()=>[row]};
+  globalThis.fetch=async(_url,options)=>{
+    requests.push(JSON.parse(options.body));
+    return {ok:false,status:502,json:async()=>({error:"Bearer private-token"})};
+  };
+  bindPartners(box,data,async()=>{reloaded++;});
+  await handler({target:{dataset:{action:"refresh"}}});
+  assert.deepEqual(requests,[{action:"refresh",provider:"topix",game:"Roblox",shop:"17"}]);
+  assert.equal(reloaded,1);
+  assert.match(status.textContent,/сохранённого каталога/);
+  assert.doesNotMatch(status.textContent,/private-token|Bearer/);
 });
