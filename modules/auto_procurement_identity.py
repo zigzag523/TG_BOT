@@ -175,6 +175,10 @@ class IdentityMappings:
         return self._listing_payload(listing),self._operator_payload(operator)
 
     def attest(self,actor,listing,operator,terms: MappingAttestation):
+        with self.repo.db.tx(durable=True) as c:
+            return self._attest_in_transaction(c,actor,listing,operator,terms)
+
+    def _attest_in_transaction(self,c,actor,listing,operator,terms: MappingAttestation):
         owner=self.perms.require_owner(actor)
         left,right=self._evidence(listing,operator)
         now=self._now()
@@ -187,20 +191,19 @@ class IdentityMappings:
                 and right["owner_user_id"]==owner.id and right["owner_telegram_id"]==actor,"identity_attestation_required")
         payload=dict(listing=left,operator=right,attestation=asdict(terms))
         revision=digest(payload)
-        with self.repo.db.tx(durable=True) as c:
-            self._evidence(listing,operator)
-            self._current(c,left,right)
-            prior=c.execute("SELECT mapping_id FROM auto_procurement_identity_mappings WHERE payload_digest=?",(revision,)).fetchone()
-            if prior:
-                require(not c.execute("SELECT 1 FROM auto_procurement_identity_revocations WHERE mapping_id=?",(prior["mapping_id"],)).fetchone(),
-                        "identity_revoked")
-                return prior["mapping_id"]
-            mid=uuid4().hex
-            c.execute("INSERT INTO auto_procurement_identity_mappings(mapping_id,user_id,telegram_id,connection_id,account_id,item_id,"
-                      "owner_user_id,owner_telegram_id,payload_json,payload_digest,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (mid,listing.user_id,listing.telegram_id,listing.connection_id,left["account_id"],left["item_id"],
-                       owner.id,actor,json.dumps(payload,sort_keys=True,separators=(",",":")),revision,now,terms.expires_at))
-            return mid
+        self._evidence(listing,operator)
+        self._current(c,left,right)
+        prior=c.execute("SELECT mapping_id FROM auto_procurement_identity_mappings WHERE payload_digest=?",(revision,)).fetchone()
+        if prior:
+            require(not c.execute("SELECT 1 FROM auto_procurement_identity_revocations WHERE mapping_id=?",(prior["mapping_id"],)).fetchone(),
+                    "identity_revoked")
+            return prior["mapping_id"]
+        mid=uuid4().hex
+        c.execute("INSERT INTO auto_procurement_identity_mappings(mapping_id,user_id,telegram_id,connection_id,account_id,item_id,"
+                  "owner_user_id,owner_telegram_id,payload_json,payload_digest,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (mid,listing.user_id,listing.telegram_id,listing.connection_id,left["account_id"],left["item_id"],
+                   owner.id,actor,json.dumps(payload,sort_keys=True,separators=(",",":")),revision,now,terms.expires_at))
+        return mid
 
     def proofs(self,actor,mapping_id,listing,operator):
         left,right=self._evidence(listing,operator)

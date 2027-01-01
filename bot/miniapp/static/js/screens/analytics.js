@@ -10,6 +10,42 @@ const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits:
 const failedNote = "Неудачные сделки (FAILED) учитываются отдельно от возвратов. Их стоимость не входит в выручку. Если даты завершения нет, для истории используется дата обновления сделки.";
 const refundNote = "Сумма сделок с возвратом взята из сохранённых записей. Фактическая сумма возврата покупателю и возврат комиссии не подтверждены.";
 
+function profitCostEvidence(profit) {
+  const total = profit?.profit_sales_count ?? profit?.sales_count;
+  const receipt = profit?.receipt_cost_count, estimated = profit?.estimated_cost_count;
+  const nonintact = profit?.nonintact_count, factual = profit?.actual_contribution_count;
+  const net = profit?.net_count, amount = profit?.actual_contribution;
+  const validCount = v => Number.isSafeInteger(v) && v >= 0;
+  if (![total, receipt, estimated, nonintact, factual, net].every(validCount)
+      || receipt + estimated > total || nonintact > total || factual > receipt
+      || factual > net || net > total || (factual > 0 && !(typeof amount === "number" && Number.isFinite(amount))))
+    return null;
+  return {total, receipt, estimated, nonintact, factual, amount,
+    partial: factual < total || nonintact > 0, estimatedTotal: factual !== net || nonintact > 0};
+}
+
+function profitEstimateLabel(profit) {
+  const evidence = profitCostEvidence(profit);
+  return !evidence || evidence.estimatedTotal ? " (оценка)" : "";
+}
+
+export function renderProfitCostCoverage(profit) {
+  if (!profit) return "";
+  const evidence = profitCostEvidence(profit);
+  if (!evidence) return `<div class="muted">Источник себестоимости не подтверждён. Расчёт ориентировочный.</div>`;
+  const {total, receipt, estimated, factual, amount, partial} = evidence;
+  const unknown = total - receipt - estimated;
+  const coverage = [
+    `Фактическая себестоимость склада: ${number(receipt)} из ${number(total)}`,
+    estimated ? `Ручная/плановая (оценка): ${number(estimated)}` : "",
+    unknown ? `Неизвестна: ${number(unknown)}` : "",
+  ].filter(Boolean).join(" · ");
+  return `<div class="muted">${esc(coverage)}.</div>
+    ${factual > 0 ? `<div class="metric-row"><span class="metric-name">Подтверждённый вклад (${number(factual)} из ${number(total)})</span><strong>${money(amount)}</strong></div>` : ""}
+    ${partial ? '<div class="muted">Фактический вклад подтверждён не по всем продажам. Неполные данные, оценки и возвраты не входят в подтверждённый вклад.</div>' : ""}
+  `;
+}
+
 export function renderProfitBreakdown(profit) {
   if (!profit) return "";
   const count = Number(profit.net_count) || 0;
@@ -19,7 +55,7 @@ export function renderProfitBreakdown(profit) {
   const row = (label, value) => `<div class="metric-row compact-money-row"><span class="metric-name">${esc(label)}</span><strong>${money(value)}</strong></div>`;
   const coverage = [missing ? `Без себестоимости: ${number(missing)}` : "",
                     unknownFee ? `Без подтверждённого зачисления: ${number(unknownFee)}` : ""].filter(Boolean).join(" · ");
-  if (!count) return `<div class="muted">Прибыль не рассчитана.${coverage ? " " + esc(coverage) + "." : " Нужны себестоимость и зачисление по сделке."}</div>`;
+  if (!count) return `<div class="muted">Прибыль не рассчитана.${coverage ? " " + esc(coverage) + "." : " Нужны себестоимость и зачисление по сделке."}</div>${renderProfitCostCoverage(profit)}`;
   const actual = Number(profit.actual_fee_count) || 0;
   const estimated = Number(profit.estimated_fee_count) || 0;
   return `<div class="muted">Расчёт по ${number(count)}${total ? ` из ${number(total)}` : ""} продажам с известными зачислением и себестоимостью. До возвратов.</div>
@@ -27,7 +63,8 @@ export function renderProfitBreakdown(profit) {
     ${row("− Комиссия за продажи", profit.commission)}
     ${row("Поступило после комиссии", profit.revenue_net)}
     ${row("− Себестоимость учтённых продаж", profit.cost_for_net)}
-    <div class="metric-row compact-money-total"><span>Прибыль до вывода</span><strong>${money(profit.net_profit)}</strong></div>
+    <div class="metric-row compact-money-total"><span>Прибыль до вывода${profitEstimateLabel(profit)}</span><strong>${money(profit.net_profit)}</strong></div>
+    ${renderProfitCostCoverage(profit)}
     <div class="muted">Комиссия: ${number(actual)} по фактическим данным Playerok${profit.net_only_count ? `, для ${number(profit.net_only_count)} известно только зачисление` : ""}${estimated ? `, ${number(estimated)} по настроенным ставкам (оценка)` : ""}.</div>
     ${profit.estimated_withdraw_fee != null ? `${row(`− Комиссия вывода (${number(profit.withdraw_fee_percent)}%, оценка)`, profit.estimated_withdraw_fee)}<div class="metric-row compact-money-total"><span>После вывода (оценка)</span><strong>${money(profit.profit_after_withdrawal_estimate)}</strong></div><div class="muted">Оценка при выводе всей суммы учтённых начислений, не фактические расходы кошелька.</div>` : '<div class="muted">Комиссия вывода не включена. Её можно настроить в аккаунте.</div>'}
     ${coverage ? `<div class="muted">${esc(coverage)}. Эти сделки не входят в прибыль.</div>` : ""}`;
@@ -156,7 +193,8 @@ export async function loadAnalytics() {
     container.innerHTML = `
       <div class="section-head"><div class="section-title">Продажи и возвраты за всё время</div><div class="section-note">${historyNote}</div></div>
       <section class="panel studio-financial-hero">${data.all_time ? `<div class="kpi-grid">${metric("Выручка до возвратов", money(data.all_time.revenue), "kpi-cyan")}${metric("Подтверждено", number(data.all_time.sales_count))}${metric("Сделки с возвратом", `${number(data.all_time.refund_count)} · из истории ${money(data.all_time.refund_amount)}`, "kpi-violet")}${metric("Неудачные сделки", `${number(data.all_time.cancellation_count)} · ${money(data.all_time.cancellation_amount)}`, "kpi-green")}</div>${data.all_time.settlement?.known_count ? `<div class="metric-row"><span class="metric-name">Комиссия Playerok (до возвратов)</span><strong>${money(data.all_time.settlement.fee)}</strong></div><div class="metric-row"><span class="metric-name">Начисления после комиссии (до возвратов)</span><strong>${money(data.all_time.settlement.net)}</strong></div>` : ""}${data.all_time.settlement?.unknown_count ? `<div class="muted">Комиссия и выручка ещё не сверены по ${number(data.all_time.settlement.unknown_count)} сделкам. Суммы могут быть неполными.</div>` : ""}<div class="metric-row"><span class="metric-name">Оплачено, ожидает завершения</span><strong>${number(data.all_time.active_count)} · ${money(data.all_time.active_amount)}</strong></div>
-      ${data.all_time.net_count ? `<div class="metric-row compact-money-total"><span>Прибыль до вывода по ${number(data.all_time.net_count)} продажам</span><strong>${money(data.all_time.net_profit)}</strong></div>` : ""}
+      ${data.all_time.net_count ? `<div class="metric-row compact-money-total"><span>Прибыль до вывода по ${number(data.all_time.net_count)} продажам${profitEstimateLabel(data.all_time)}</span><strong>${money(data.all_time.net_profit)}</strong></div>` : ""}
+      ${data.all_time.profit_sales_count != null ? renderProfitCostCoverage(data.all_time) : ""}
       ${data.all_time.profit_sales_count != null ? `<details class="studio-card-details compact-finance-details"><summary>Как рассчитана прибыль</summary>${renderProfitBreakdown(data.all_time)}</details>` : ""}
       ${historyCoverage(data.all_time)}<details class="studio-card-details compact-finance-details"><summary>Как считаются итоги</summary><div class="muted">${failedNote} ${refundNote} Выручка и прибыль до возвратов.</div></details>` : `<div class="empty-state">Финансовая сводка недоступна или скрыта в настройках статистики.</div>`}</section>
       <div class="section-head"><div class="section-title">Каталог</div></div>
@@ -375,10 +413,11 @@ export async function loadFinancials(days) {
       `${tone} ${value.length > 12 ? "finance-kpi-long" : ""}`.trim());
     const summary = `<div class="kpi-grid finance-headline">
       ${headlineMetric("Выручка до возвратов", money(revenue), "kpi-cyan")}
-      ${headlineMetric("Прибыль до вывода", knownProfit ? money(profit.net_profit) : "—")}
+      ${headlineMetric("Прибыль до вывода" + (knownProfit ? profitEstimateLabel(profit) : ""), knownProfit ? money(profit.net_profit) : "—")}
     </div>
     ${financeScale(profit)}
-    <p class="muted finance-coverage">${profit ? (knownProfit ? `Прибыль по ${number(profit.net_count)} продажам с известными зачислением и себестоимостью, до возвратов.` : "Прибыль пока не рассчитана: нужна подтверждённая себестоимость и зачисление.") : "Учёт прибыли недоступен на текущем тарифе."}</p>`;
+    <p class="muted finance-coverage">${profit ? (knownProfit ? `Прибыль по ${number(profit.net_count)} продажам с известными зачислением и себестоимостью, до возвратов.` : "Прибыль пока не рассчитана: нужна подтверждённая себестоимость и зачисление.") : "Учёт прибыли недоступен на текущем тарифе."}</p>
+    ${renderProfitCostCoverage(profit)}`;
     const countAndAmount = (count, amount) => {
       if (count == null && amount == null) return "Нет данных";
       return `${number(count)} · ${amount == null ? "сумма неизвестна" : money(amount)}`;

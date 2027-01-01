@@ -2,6 +2,7 @@
 import {api,beginRead,esc,state} from "./core.js?v=266";
 import {rubles,canReadBalance,mountBalance} from "./procurement-balance.js?v=273";
 import {canManageOperator} from "./procurement-operator.js?v=292";
+import {mountMappingHistory} from "./procurement-mapping-requests.js?v=316";
 
 const root="/api/procurement/yupay/orders", adminRoot="/api/admin/procurement/yupay/orders";
 const id=/^[a-f0-9]{32}$/, rev=/^[a-f0-9]{64}$/, ref=/^[A-Za-z0-9_-]{1,128}$/;
@@ -120,6 +121,7 @@ function mount(box,admin) {
 export function mountProcurementOrders(){
   mount(document.getElementById("yupay-seller-orders"),false);
   mount(document.getElementById("yupay-owner-orders"),true);
+  mountMappingHistory();
 }
 
 export function procurementOrdersMarkup(){
@@ -128,10 +130,14 @@ export function procurementOrdersMarkup(){
     :"Оформление и история закупок пока недоступны. В каталоге можно сравнить цены.";
   return `<p id="supplier-orders-note">${esc(note)}</p>
     <details id="yupay-seller-orders" class="panel rub-panel" hidden></details>
-    <details id="yupay-owner-orders" class="panel rub-panel" hidden></details>`;
+    <details id="yupay-owner-orders" class="panel rub-panel" hidden></details>
+    <details id="procurement-seller-mappings" class="panel rub-panel" hidden></details>
+    <details id="procurement-owner-mappings" class="panel rub-panel" hidden></details>
+    <details id="procurement-seller-rules" class="panel rub-panel" hidden></details>
+    <details id="procurement-owner-rules" class="panel rub-panel" hidden></details>`;
 }
 export function closeProcurementOrders(){
-  for(const key of ["yupay-seller-orders","yupay-owner-orders"]){
+  for(const key of ["yupay-seller-orders","yupay-owner-orders","procurement-seller-mappings","procurement-owner-mappings","procurement-seller-rules","procurement-owner-rules"]){
     const box=document.getElementById(key);
     if(box){box.open=false;box.ontoggle?.();}
   }

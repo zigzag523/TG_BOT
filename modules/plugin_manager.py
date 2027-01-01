@@ -74,20 +74,35 @@ class PluginError(RuntimeError):
         self.code, self.status, self.retry_after = code, status, retry_after
 
 
-def kosell_connection_revision(ctx: UserContext, row: dict | None = None) -> str:
-    """A non-secret binding to the selected store and current provider-key record."""
+def _kosell_store_revision(ctx: UserContext, row: dict | None, *, bound_background: bool) -> str:
+    """Bind credentials to a concrete store, without retiming operation UUIDs."""
     row = row if row is not None else ctx.scope.get_plugin_connection("kosell_rentals")
     if not row or row.get("status") != "active" or not row.get("secret_ref"):
         raise PluginError("not_connected", "Сначала подключите KOSell API ключ.")
-    selected = ctx.scope.get_settings().get("active_connection_id")
-    if selected is not None and selected != ctx.scope.connection_id:
-        raise PluginError("connection_changed", "Активный магазин изменился.")
+    if not bound_background:
+        selected = ctx.scope.get_settings().get("active_connection_id")
+        if selected is not None and selected != ctx.scope.connection_id:
+            raise PluginError("connection_changed", "Активный магазин изменился.")
     store = ctx.scope.get_connection(ctx.scope.connection_id) if ctx.scope.connection_id is not None else None
     if ctx.scope.connection_id is not None and store is None:
         raise PluginError("connection_changed", "Магазин больше недоступен.")
+    if bound_background and (ctx.scope.user_id != ctx.user_id or row.get("user_id") != ctx.user_id
+            or not store or store.user_id != ctx.user_id or store.status != "active"
+            or not store.playerok_account_id or not store.credentials_ref):
+        raise PluginError("connection_changed", "Подключение магазина больше не подтверждено.")
     identity = [ctx.user_id, ctx.scope.connection_id, getattr(store, "playerok_account_id", None),
                 getattr(store, "credentials_ref", None), row["secret_ref"]]
     return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+
+
+def kosell_connection_revision(ctx: UserContext, row: dict | None = None) -> str:
+    """Manual UI binding: the selected store must still match."""
+    return _kosell_store_revision(ctx, row, bound_background=False)
+
+
+def _kosell_background_revision(ctx: UserContext, row: dict | None = None) -> str:
+    """Scheduler/listener binding: exact bound authenticated store, not the UI selection."""
+    return _kosell_store_revision(ctx, row, bound_background=True)
 
 
 def normalize_kosell_cap(value: str) -> str:
@@ -2017,11 +2032,13 @@ class PluginManager:
                 ctx.scope.log("plugin_resellcodes_disconnect", "ok", "credentials_removed")
         return bool(row)
 
-    def _kosell(self, ctx: UserContext, *, expected_revision: str | None = None) -> KOSellClient:
+    def _kosell(self, ctx: UserContext, *, expected_revision: str | None = None,
+                bound_background: bool = False) -> KOSellClient:
         row = ctx.scope.get_plugin_connection("kosell_rentals")
         if row is None or row["status"] != "active":
             raise PluginError("not_connected", "Сначала подключите KOSell API ключ.")
-        if expected_revision is not None and kosell_connection_revision(ctx, row) != expected_revision:
+        revision = _kosell_background_revision if bound_background else kosell_connection_revision
+        if expected_revision is not None and revision(ctx, row) != expected_revision:
             raise PluginError("connection_changed", "Подключение KOSell или магазин изменились. Ничего не отправлено.")
         try:
             key = self.secrets.get(row["secret_ref"], ctx.user_id)
@@ -2393,16 +2410,19 @@ class PluginManager:
         return "", ""
 
     async def _kosell_offline_deliver(self, ctx: UserContext, playerok_client, row: dict,
-                                     issue_id: int) -> dict:
+                                     issue_id: int, provider, revision: str, *, bound_background=False) -> dict:
         connection_id = int(row["connection_id"])
         deal_id = str(row["playerok_deal_id"])
-        provider = self._kosell(ctx)
         issue_data = {}
         details_error = ""
         try:
             issue_data = await provider.offline_issue_details(issue_id, str(row["buyer_ref"]))
         except PluginError as error:
             details_error = error.code
+        if self._offline_explicit_issue_id(issue_data) not in (None, issue_id):
+            await asyncio.to_thread(self.repo.update_kosell_offline_fulfillment,
+                ctx.user_id, connection_id, deal_id, "unknown", error_code="account_issue_mismatch")
+            return {"status": "unknown", "reason": "account_issue_mismatch", "issue_id": issue_id}
         login, password = self._offline_credentials(issue_data)
         if not login or not password:
             # KOSell exposes current credentials through /offline/games/{id}/account;
@@ -2432,6 +2452,9 @@ class PluginManager:
             return {"status": "unknown", "reason": "credentials_shape_unknown", "issue_id": issue_id}
         message = (f"🎮 Ваш аккаунт\nЛогин: {login}\nПароль: {password}\n\n"
                    "Для Steam Guard напишите продавцу. Данные доступа не пересылайте третьим лицам.")
+        saved = await asyncio.to_thread(self.repo.get_kosell_offline_fulfillment, ctx.user_id, connection_id, deal_id)
+        if not saved or saved.get("issue_id") != issue_id:
+            return {"status": "unknown", "reason": "receipt_changed"}
         claimed = await asyncio.to_thread(self.repo.claim_kosell_offline_fulfillment_send,
                                            ctx.user_id, connection_id, deal_id, issue_id)
         if not claimed:
@@ -2439,8 +2462,12 @@ class PluginManager:
                                                ctx.user_id, connection_id, deal_id)
             return {"status": "duplicate" if current and current.get("status") == "sent" else "unknown",
                     "reason": "delivery_send_already_claimed", "issue_id": issue_id}
+        blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, receipt=issue_id, sending=True,
+                                                bound_background=bound_background)
+        if blocked:
+            return blocked
         try:
-            await playerok_client.send_message(str(row["chat_id"]), message)
+            await playerok_client.send_message(row["chat_id"], message)
         except Exception as error:  # send outcome is ambiguous; credentials are never auto-sent twice
             await asyncio.to_thread(self.repo.update_kosell_offline_fulfillment,
                 ctx.user_id, connection_id, deal_id, "unknown", issue_id=issue_id,
@@ -2461,22 +2488,138 @@ class PluginManager:
         return {"status": "sent", "issue_id": issue_id, "deal_id": deal_id}
 
     @staticmethod
-    async def _kosell_deal_block(playerok_client, deal_id: str) -> dict | None:
-        fresh = await playerok_client.get_deal(deal_id)
-        if requires_manual_delivery(fresh):
-            return {"status": "needs_review", "reason": QUANTITY_REVIEW}
-        if fresh.get("direction") != "OUT" or fresh.get("status") != "PAID":
-            return {"status": "skipped", "reason": "not_paid_outgoing"}
-        return None
+    def _kosell_revision(ctx, *, bound_background=False):
+        try:
+            return (_kosell_background_revision if bound_background else kosell_connection_revision)(ctx)
+        except PluginError:
+            return None
+
+    @staticmethod
+    def _kosell_buyer_ref(ctx, buyer_id):
+        digest = hashlib.sha256(f"{ctx.user_id}:{ctx.scope.connection_id}:{buyer_id}".encode()).hexdigest()
+        return f"po_{digest[:48]}"
+
+    @staticmethod
+    def _kosell_operation_key(ctx, paid, mapping, chat_id, revision):
+        # Bind the existing unique per-deal row to the original payment, SKU and
+        # credentials across restarts. Never replace an existing provider UUID.
+        identity = ["kosell-v2", ctx.user_id, ctx.scope.connection_id, revision,
+                    paid.playerok_deal_id, paid.item_id, paid.buyer_id, chat_id,
+                    paid.id, paid.paid_at, mapping]
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(identity, sort_keys=True)))
+
+    @staticmethod
+    def _kosell_matches(deal, paid, chat_id, account):
+        if not isinstance(deal, dict) or deal.get("direction") != "OUT" or deal.get("status") != "PAID":
+            return False
+        if requires_manual_delivery(deal):
+            return False
+        for expected, names in (
+            (paid.playerok_deal_id, ("id", "playerok_deal_id", "deal_id")),
+            (paid.item_id, ("item_id", "itemId")),
+            (paid.buyer_id, ("buyer_id", "buyerId")),
+            (chat_id, ("chat_id", "chatId")),
+        ):
+            values = [deal[name] for name in names if name in deal]
+            if (not isinstance(expected, str) or not expected.strip() or expected != expected.strip()
+                    or not values or any(value != expected for value in values)):
+                return False
+        return all(deal[name] == account for name in ("account_id", "playerok_account_id") if name in deal)
+
+    async def _kosell_new_destination(self, ctx, client, deal, paid, chat_id):
+        # Reject incomplete events before reserving the unique destination in the queue.
+        try:
+            store = await asyncio.to_thread(ctx.scope.get_connection, ctx.scope.connection_id)
+            account = client.verified_account_id()
+            if not store or store.status != "active" or account != store.playerok_account_id:
+                return False
+            fresh = await client.get_deal(paid.playerok_deal_id)
+            return (account and self._kosell_matches(deal, paid, chat_id, account)
+                    and self._kosell_matches(fresh, paid, chat_id, account))
+        except Exception:
+            return False
+
+    def _kosell_current(self, ctx, client, row, fresh, event, revision, *, bound_background=False):
+        from core.permissions import Feature, FEATURE_MIN_PLAN
+
+        uid, cid = ctx.user_id, ctx.scope.connection_id
+        required = {Feature.PLUGINS, Feature.AUTO_DELIVERY}
+        if cid is None or ctx.scope.user_id != uid or not required <= ctx.enabled_features:
+            return False
+        user = self.repo.get_user(uid)
+        if not user or user.status != "active":
+            return False
+        if ctx.team_role:
+            member = self.repo.find_team_member_by_telegram_id(ctx.telegram_id)
+            if (not member or member["owner_user_id"] != uid or member["role"] != ctx.team_role
+                    or ctx.team_role == "analyst"):
+                return False
+        elif user.telegram_id != ctx.telegram_id:
+            return False
+        if not ctx.is_owner:
+            sub = self.repo.current_subscription(uid)
+            if not sub or any(f.value not in sub.enabled_features or sub.plan.rank < FEATURE_MIN_PLAN[f].rank
+                              for f in required):
+                return False
+        store = ctx.scope.get_connection(cid)
+        if (not store or store.status != "active" or store.user_id != uid or not store.credentials_ref
+                or not store.playerok_account_id or client.verified_account_id() != store.playerok_account_id
+                or (_kosell_background_revision if bound_background else kosell_connection_revision)(ctx) != revision):
+            return False
+        deal_id, item_id = row["playerok_deal_id"], row["playerok_item_id"]
+        paid = ctx.scope.get_deal_by_playerok_id(deal_id)
+        if (not paid or paid.user_id != uid or paid.status != "PAID" or not paid.paid_at_verified
+                or not paid.paid_at or paid.item_id != item_id or paid.playerok_deal_id != deal_id
+                or not self._kosell_matches(fresh, paid, row["chat_id"], store.playerok_account_id)
+                or (event is not None and not self._kosell_matches(event, paid, row["chat_id"], store.playerok_account_id))):
+            return False
+        offline = "buyer_ref" in row
+        lookup = self.repo.get_kosell_offline_mapping if offline else self.repo.get_kosell_mapping
+        mapping = lookup(uid, cid, item_id)
+        if (not mapping or not mapping["enabled"] or not mapping["updated_at"]
+                or mapping["updated_at"] > paid.paid_at or mapping["playerok_item_id"] != item_id
+                or row["kosell_product_id"] != mapping["kosell_product_id"]
+                or row["operation_key"] != self._kosell_operation_key(ctx, paid, mapping, row["chat_id"], revision)):
+            return False
+        if offline:
+            return row["buyer_ref"] == self._kosell_buyer_ref(ctx, paid.buyer_id)
+        return all(row[k] == mapping[k] for k in ("duration_hours", "currency")) and row["buyer_id"] == paid.buyer_id
+
+    async def _kosell_deal_block(self, ctx, client, row, revision, *, event=None, receipt=None, sending=False,
+                                 bound_background=False):
+        offline = "buyer_ref" in row
+        get = self.repo.get_kosell_offline_fulfillment if offline else self.repo.get_kosell_fulfillment
+        update = self.repo.update_kosell_offline_fulfillment if offline else self.repo.update_kosell_fulfillment
+        key = (ctx.user_id, ctx.scope.connection_id, row["playerok_deal_id"])
+        field = "issue_id" if offline else "rental_uid"
+        current = None
+        statuses = {"sending"} if sending else ({"issued", "rented", "waiting"} if receipt else {"started", "unknown"})
+        try:
+            fresh = await client.get_deal(key[2])
+            current = await asyncio.to_thread(get, *key)
+            if (current and current["status"] in statuses and current.get(field) == receipt
+                    and all(current[k] == row[k] for k in ("id", "operation_key", "chat_id", "playerok_item_id"))
+                    and await asyncio.to_thread(self._kosell_current, ctx, client, current, fresh, event, revision,
+                                                bound_background=bound_background)):
+                return None
+        except Exception:
+            # No cached destination on a failed read. Cancellation still propagates.
+            pass
+        reason = "destination_unverified"
+        if receipt:
+            if current is None:
+                current = await asyncio.to_thread(get, *key)
+            if current and current.get(field) == receipt and current["status"] in statuses:
+                await asyncio.to_thread(update, *key, "unknown", error_code=reason)
+            return {"status": "unknown", "reason": reason, field: receipt}
+        return {"status": "needs_review", "reason": reason}
 
     async def kosell_offline_resume_fulfillment(self, ctx: UserContext, playerok_client,
                                                 deal_id: str, *, created: bool = False) -> dict:
-        blocked = await self._kosell_deal_block(playerok_client, deal_id)
-        if blocked:
-            return blocked
         return await self._resume_verified_offline(ctx, playerok_client, deal_id, created=created)
 
-    async def _resume_verified_offline(self, ctx: UserContext, playerok_client, deal_id: str, *, created: bool) -> dict:
+    async def _resume_verified_offline(self, ctx: UserContext, playerok_client, deal_id: str, *, created: bool, event=None,
+                                       bound_background=False) -> dict:
         connection_id = ctx.scope.connection_id
         if connection_id is None:
             return {"status": "skipped", "reason": "playerok_connection_missing"}
@@ -2490,7 +2633,11 @@ class PluginManager:
         if row["status"] == "sending" or (row["status"] == "unknown" and issue_id is not None):
             return {"status": "unknown", "reason": "previous_delivery_outcome_requires_manual_check", "issue_id": issue_id}
 
-        provider = self._kosell(ctx)
+        revision = self._kosell_revision(ctx, bound_background=bound_background)
+        blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, event=event, receipt=issue_id, bound_background=bound_background)
+        if blocked:
+            return blocked
+        provider = self._kosell(ctx, expected_revision=revision, bound_background=bound_background)
         if issue_id is None:
             try:
                 if not created:
@@ -2502,6 +2649,10 @@ class PluginManager:
                             ctx.user_id, connection_id, deal_id, "unknown", error_code="attempt_state_unknown")
                         return {"status": "unknown", "reason": "provider_attempt_state_unknown"}
                 if issue_id is None:
+                    if not created:
+                        blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, event=event, bound_background=bound_background)
+                        if blocked:
+                            return blocked
                     issued = await provider.offline_issue(int(row["kosell_product_id"]), str(row["buyer_ref"]),
                                                           str(row["operation_key"]))
                     if issued.get("committed") is False:
@@ -2528,7 +2679,11 @@ class PluginManager:
                 return {"status": "unknown", "reason": "provider_response_missing_issue_id"}
             await asyncio.to_thread(self.repo.update_kosell_offline_fulfillment,
                 ctx.user_id, connection_id, deal_id, "issued", issue_id=issue_id)
-        return await self._kosell_offline_deliver(ctx, playerok_client, row, issue_id)
+            blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, receipt=issue_id, bound_background=bound_background)
+            if blocked:
+                return blocked
+        return await self._kosell_offline_deliver(ctx, playerok_client, row, issue_id, provider, revision,
+                                                  bound_background=bound_background)
 
     async def kosell_offline_auto_fulfill(self, ctx: UserContext, playerok_client, deal: dict) -> dict:
         """Issue one KOSell Offline account for one verified paid Playerok buyer."""
@@ -2555,21 +2710,22 @@ class PluginManager:
         if mapping.get("updated_at", "") > paid.paid_at:
             return {"status": "skipped", "reason": "mapping_created_after_payment"}
 
-        blocked = await self._kosell_deal_block(playerok_client, deal_id)
-        if blocked:
-            return blocked
         # Opaque stable customer namespace; no Playerok buyer ID is stored in this fulfillment record.
-        buyer_digest = hashlib.sha256(f"{ctx.user_id}:{connection_id}:{buyer_id}".encode()).hexdigest()[:48]
-        buyer_ref = f"po_{buyer_digest}"
-        operation_key = str(uuid.uuid5(uuid.NAMESPACE_URL,
-            f"playerok-assistant:kosell-offline:{ctx.user_id}:{connection_id}:{deal_id}"))
+        buyer_ref = self._kosell_buyer_ref(ctx, buyer_id)
+        revision = self._kosell_revision(ctx, bound_background=True)
+        if not revision:
+            return {"status": "needs_review", "reason": "connection_unverified"}
+        existing = await asyncio.to_thread(self.repo.get_kosell_offline_fulfillment, ctx.user_id, connection_id, deal_id)
+        if not existing and not await self._kosell_new_destination(ctx, playerok_client, deal, paid, chat_id):
+            return {"status": "needs_review", "reason": "destination_unverified"}
+        operation_key = self._kosell_operation_key(ctx, paid, mapping, chat_id, revision)
         row, created = await asyncio.to_thread(self.repo.begin_kosell_offline_fulfillment,
             ctx.user_id, connection_id, deal_id, item_id, chat_id, buyer_ref, mapping, operation_key)
         if row["status"] == "failed":
             return {"status": "failed", "error_code": row.get("error_code", "")}
         if row["status"] in {"sending", "unknown"} and row.get("issue_id"):
             return {"status": "unknown", "reason": "previous_delivery_outcome_requires_manual_check"}
-        return await self._resume_verified_offline(ctx, playerok_client, deal_id, created=created)
+        return await self._resume_verified_offline(ctx, playerok_client, deal_id, created=created, event=dict(deal), bound_background=True)
 
     async def kosell_auto_fulfill(self, ctx: UserContext, playerok_client, deal: dict) -> dict:
         """Fulfill a mapped PAID Playerok order with KOSell; safe on replay and startup history sync."""
@@ -2605,12 +2761,14 @@ class PluginManager:
                     or (offline_mapping and offline_mapping.get("enabled"))):
                 return {"status": "skipped", "reason": "mapping_created_after_payment"}
             return {"status": "not_mapped"}
-        blocked = await self._kosell_deal_block(playerok_client, deal_id)
-        if blocked:
-            return blocked
         mapping = rental_mapping
-        operation_key = str(uuid.uuid5(uuid.NAMESPACE_URL,
-            f"playerok-assistant:kosell:{ctx.user_id}:{connection_id}:{deal_id}"))
+        revision = self._kosell_revision(ctx, bound_background=True)
+        if not revision:
+            return {"status": "needs_review", "reason": "connection_unverified"}
+        existing = await asyncio.to_thread(self.repo.get_kosell_fulfillment, ctx.user_id, connection_id, deal_id)
+        if not existing and not await self._kosell_new_destination(ctx, playerok_client, deal, paid_record, chat_id):
+            return {"status": "needs_review", "reason": "destination_unverified"}
+        operation_key = self._kosell_operation_key(ctx, paid_record, mapping, chat_id, revision)
         row, created = await asyncio.to_thread(self.repo.begin_kosell_fulfillment, ctx.user_id, connection_id,
                                                deal_id, item_id, chat_id, buyer_id, mapping, operation_key)
         if row["status"] == "sent":
@@ -2619,12 +2777,15 @@ class PluginManager:
             return {"status": "failed", "error_code": row.get("error_code", "")}
         if row["status"] == "sending" or (row["status"] == "unknown" and row.get("rental_uid")):
             return {"status": "unknown", "reason": "previous_delivery_outcome_unknown"}
-        provider = self._kosell(ctx)
-        rental_uid = str(row.get("rental_uid") or "")
+        rental_uid = row.get("rental_uid")
+        blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, event=deal, receipt=rental_uid, bound_background=True)
+        if blocked:
+            return blocked
+        provider = self._kosell(ctx, expected_revision=revision, bound_background=True)
         if row["status"] in {"started", "unknown"} and not rental_uid:
             try:
                 rent_result = await provider.rent(int(row["kosell_product_id"]), int(row["duration_hours"]),
-                                                 str(row["currency"]), operation_key)
+                                                 str(row["currency"]), row["operation_key"])
             except PluginError as error:
                 state = "unknown" if error.code in {"network_unknown", "upstream_error", "rate_limited"} else "failed"
                 await asyncio.to_thread(self.repo.update_kosell_fulfillment, ctx.user_id, connection_id, deal_id,
@@ -2642,6 +2803,9 @@ class PluginManager:
                 return {"status": "unknown", "reason": "provider_response_missing_rental_uid"}
             await asyncio.to_thread(self.repo.update_kosell_fulfillment, ctx.user_id, connection_id, deal_id,
                                     "rented", rental_uid=rental_uid)
+            blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, receipt=rental_uid, bound_background=True)
+            if blocked:
+                return blocked
         delivery_data = {}
         ready = False
         for attempt in range(5):
@@ -2666,6 +2830,10 @@ class PluginManager:
             await asyncio.to_thread(self.repo.update_kosell_fulfillment, ctx.user_id, connection_id, deal_id,
                                     "waiting", rental_uid=rental_uid, error_code=error.code)
             return {"status": "waiting", "error_code": error.code}
+        if credential_data.get("rental_uid", rental_uid) != rental_uid:
+            await asyncio.to_thread(self.repo.update_kosell_fulfillment, ctx.user_id, connection_id, deal_id,
+                                    "unknown", error_code="rental_uid_mismatch")
+            return {"status": "unknown", "reason": "rental_uid_mismatch", "rental_uid": rental_uid}
         source = credential_data.get("credentials") or credential_data.get("account") or credential_data
         if not isinstance(source, dict):
             source = {}
@@ -2683,14 +2851,20 @@ class PluginManager:
         message = (f"🎮 Аренда подготовлена\nСрок: {int(row['duration_hours'])} ч.\n"
                    f"Логин: {login}\nПароль: {password}\n\n"
                    "Для кода Steam Guard обратитесь к продавцу. Не меняйте пароль без согласования срока аренды.")
+        saved = await asyncio.to_thread(self.repo.get_kosell_fulfillment, ctx.user_id, connection_id, deal_id)
+        if not saved or saved.get("rental_uid") != rental_uid:
+            return {"status": "unknown", "reason": "receipt_changed"}
         claimed = await asyncio.to_thread(self.repo.claim_kosell_fulfillment_send,
                                            ctx.user_id, connection_id, deal_id, rental_uid)
         if not claimed:
             current = await asyncio.to_thread(self.repo.get_kosell_fulfillment, ctx.user_id, connection_id, deal_id)
             return {"status": "duplicate" if current and current.get("status") == "sent" else "unknown",
                     "reason": "delivery_send_already_claimed", "rental_uid": rental_uid}
+        blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, receipt=rental_uid, sending=True, bound_background=True)
+        if blocked:
+            return blocked
         try:
-            await playerok_client.send_message(chat_id, message)
+            await playerok_client.send_message(row["chat_id"], message)
         except Exception as error:  # noqa: BLE001 — send outcome may be unknown; never auto-send credentials twice
             await asyncio.to_thread(self.repo.update_kosell_fulfillment, ctx.user_id, connection_id, deal_id,
                                     "unknown", rental_uid=rental_uid, error_code=type(error).__name__)

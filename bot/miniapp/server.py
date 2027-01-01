@@ -805,6 +805,9 @@ def create_app(config: Config, service) -> web.Application:
             task = asyncio.create_task(refresh_home_balance(refresh, current.telegram_id))
             balance_tasks[key] = task
             task.add_done_callback(lambda _: balance_tasks.pop(key, None))
+        can_request_mapping = (owner_probe_enabled and dashboard.get("can_manage_connections") is True
+                               and dashboard.get("active_connection_status") == "active"
+                               and {"plugins","items_list","profit","auto_delivery"}.issubset(dashboard.get("features") or []))
         return web.json_response({
             "user": {
                 "first_name": current.first_name,
@@ -814,10 +817,8 @@ def create_app(config: Config, service) -> web.Application:
                 "can_manual_procurement_credit": owner and credit_enabled,
                 "can_check_yupay_roblox_catalog": owner,
                 "can_read_procurement_orders": owner_probe_enabled and dashboard.get("can_manage_connections") is True,
-                "can_check_procurement_payment": owner_probe_enabled
-                    and dashboard.get("can_manage_connections") is True
-                    and dashboard.get("active_connection_status") == "active"
-                    and {"plugins","items_list","profit","auto_delivery"}.issubset(dashboard.get("features") or []),
+                "can_check_procurement_payment": can_request_mapping,
+                "can_request_procurement_mapping": can_request_mapping,
             },
             "dashboard": dashboard,
         })
@@ -3047,6 +3048,10 @@ def create_app(config: Config, service) -> web.Application:
         register_checkout_preview(app, config, service, identity, check_write_origin, json_body)
         from .procurement_evidence import register_procurement_evidence
         register_procurement_evidence(app, config, service, identity, check_write_origin, json_body)
+        from .procurement_mapping import register_procurement_mapping
+        register_procurement_mapping(app, config, service, identity, check_write_origin, json_body)
+        from .procurement_rule_setup import register_procurement_rule_setup
+        register_procurement_rule_setup(app, config, service, identity, check_write_origin, json_body)
         if credit_enabled:
             from .procurement_credit import register_manual_credit
             register_manual_credit(app, config, service, identity, check_write_origin, json_body)

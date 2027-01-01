@@ -1154,3 +1154,27 @@ test("cohort monetary coverage preserves explicit zero and CSV is aggregate-only
   assert.doesNotMatch(csv,/HYPERLINK|private-customer/);
   assert.equal(crm.buyerCohortCsv({status:"history_too_large"}), null);
 });
+
+test("A16 finance summary distinguishes factual allocated contribution, estimate and unknown", async()=>{
+  setup();
+  const base={net_count:2,sales_count:3,net_profit:100,receipt_cost_count:1,
+    estimated_cost_count:1,nonintact_count:1,actual_contribution_count:1,actual_contribution:49.99};
+  const req=analytics.loadFinancials(30);
+  resolve("/api/finance?days=30",{...finance(300),profit:base}); await req;
+  const html=byId("finance-content").innerHTML;
+  assert.match(html,/Прибыль до вывода \(оценка\)/);
+  assert.match(html,/Фактическая себестоимость склада: 1 из 3/);
+  assert.match(html,/Ручная\/плановая \(оценка\): 1/);
+  assert.match(html,/Подтверждённый вклад \(1 из 3\)[\s\S]*?49,99 ₽/);
+  assert.match(html,/Неполные данные/);
+  assert.match(analytics.renderProfitCostCoverage({...base,actual_contribution:0}),/0 ₽/);
+  for(const invalid of [
+    {...base,actual_contribution:null},
+    {...base,actual_contribution_count:0,actual_contribution:null},
+    {...base,actual_contribution_count:2},
+    {...base,receipt_cost_count:"1"},
+  ]){
+    assert.doesNotMatch(analytics.renderProfitCostCoverage(invalid),/Подтверждённый вклад \(/);
+    assert.doesNotMatch(analytics.renderProfitCostCoverage(invalid),/0 ₽/);
+  }
+});

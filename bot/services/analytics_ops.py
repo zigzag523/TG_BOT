@@ -325,6 +325,9 @@ class AnalyticsOpsMixin:
                 "gross_profit": round(summary["gross_profit"], 2) if summary["gross_profit"] is not None else None,
                 "missing_cost": int(summary["missing_cost"]),
                 "costed_count": int(summary["costed_count"]),
+                "receipt_cost_count": int(summary.get("receipt_cost_count", 0)),
+                "estimated_cost_count": int(summary.get("estimated_cost_count", summary["costed_count"])),
+                "nonintact_count": int(summary.get("nonintact_count", 0)),
             }
             if all_time is not None:
                 all_summary = await asyncio.to_thread(
@@ -341,6 +344,9 @@ class AnalyticsOpsMixin:
                     "missing_cost": int(all_summary["missing_cost"]),
                     "costed_count": int(all_summary["costed_count"]),
                     "profit_sales_count": int(all_summary["sales_count"]),
+                    "receipt_cost_count": int(all_summary.get("receipt_cost_count", 0)),
+                    "estimated_cost_count": int(all_summary.get("estimated_cost_count", all_summary["costed_count"])),
+                    "nonintact_count": int(all_summary.get("nonintact_count", 0)),
                 })
 
         # Mini App тоже собирает контрольную точку, но не чаще раза в 15 минут.
@@ -472,6 +478,9 @@ class AnalyticsOpsMixin:
                 "missing_cost": int(summary["missing_cost"]),
                 "missing_price": int(summary["missing_price"]),
                 **profit_net_breakdown(net, profit_settings),
+                "receipt_cost_count": int(summary.get("receipt_cost_count", 0)),
+                "estimated_cost_count": int(summary.get("estimated_cost_count", summary["costed_count"])),
+                "nonintact_count": int(summary.get("nonintact_count", 0)),
             }
         return {
             "period_days": days,
