@@ -549,26 +549,64 @@ class ScopeDealsMixin:
                 "SELECT item_name, price, success_at FROM deals WHERE user_id = ? AND (? IS NULL OR connection_id = ?) AND success_at >= ? "
                 "AND success_at < ? ORDER BY success_at LIMIT ?", (self.user_id, *self._cxp, start, end, limit))]
 
-    def period_profit_summary(self, start: str, end: str) -> dict[str, int | float | None]:
-        """Финансовая сводка подтверждённых продаж в [start, end), только текущего пользователя.
+    def _period_profit_projection(self):
+        """Only immutable, exact shop/account/item allocation may replace recorded estimate.
 
-        Прибыль рассчитывается только там, где пользователь указал себестоимость.
-        Возвраты не маскируются: их сумма/количество берутся отдельно через period_summary().
+        Receipt uniqueness is enforced by (user_id, account_id, playerok_deal_id)
+        in migration 069. A same-account reconnect can move the deal; the old
+        receipt retains its original connection, which must still identify that
+        same disabled account. No receipt can be attributed to an unbound scope.
         """
+        return """
+            WITH source AS (
+                SELECT d.*, p.cost_price AS manual_cost, p.profit AS manual_profit,
+                    CASE WHEN r.currency='RUB' AND typeof(r.unit_cost_minor)='integer'
+                        AND r.unit_cost_minor BETWEEN 0 AND 9999999999
+                        AND r.item_id=d.item_id AND d.item_id<>'' AND r.attempt>0
+                        AND strftime('%Y-%m-%dT%H:%M:%SZ',r.sent_at)=r.sent_at
+                        AND r.sent_at<=d.success_at
+                        AND EXISTS (SELECT 1 FROM playerok_connections origin
+                            WHERE origin.id=r.original_connection_id AND origin.user_id=d.user_id
+                            AND origin.playerok_account_id=shop.playerok_account_id
+                            AND (origin.id=shop.id OR origin.connection_status='disabled'))
+                    THEN r.unit_cost_minor END AS receipt_minor
+                FROM deals d LEFT JOIN profit_records p ON p.user_id=d.user_id AND p.deal_id=d.id
+                LEFT JOIN playerok_connections shop ON shop.id=d.connection_id AND shop.user_id=d.user_id
+                    AND shop.id=? AND shop.connection_status='active' AND trim(shop.playerok_account_id)<>''
+                    AND shop.playerok_account_id=trim(shop.playerok_account_id)
+                    AND trim(shop.encrypted_credentials_reference)<>''
+                LEFT JOIN customer_stock_consumption_receipts r ON r.user_id=d.user_id
+                    AND r.account_id=shop.playerok_account_id AND r.playerok_deal_id=d.playerok_deal_id
+                WHERE d.user_id=? AND (? IS NULL OR d.connection_id=?) AND d.success_at>=? AND d.success_at<?
+            ), priced AS (
+                SELECT source.*,
+                    CASE WHEN receipt_minor IS NOT NULL THEN receipt_minor/100.0 ELSE manual_cost END AS cost_price,
+                    CASE WHEN receipt_minor IS NOT NULL THEN price-receipt_minor/100.0 ELSE manual_profit END AS profit,
+                    CASE WHEN receipt_minor IS NOT NULL THEN 'receipt'
+                        WHEN manual_cost IS NOT NULL THEN 'estimate' ELSE 'unknown' END AS cost_basis,
+                    CASE WHEN status='CONFIRMED' AND category='success'
+                        AND refund_at IS NULL AND cancel_at IS NULL THEN 1 ELSE 0 END AS intact_sale
+                FROM source
+            )
+        """
+
+    def period_profit_summary(self, start: str, end: str) -> dict[str, int | float | None]:
+        """Read-only confirmed sales; local receipt cost supersedes estimate for reports only."""
         with self._db.tx(write=False) as c:
-            r = c.execute(
+            r = c.execute(self._period_profit_projection() +
                 "SELECT COUNT(*) AS sales_count, "
-                "CASE WHEN COUNT(*) = COUNT(CASE WHEN d.transaction_fee IS NOT NULL OR d.amount_basis='gross' "
-                "THEN d.price END) THEN COALESCE(SUM(d.price), 0) END AS revenue, "
-                "COUNT(p.deal_id) AS costed_count, "
-                "COALESCE(SUM(p.cost_price), 0) AS recorded_cost, "
-                "CASE WHEN COUNT(p.profit) = COUNT(CASE WHEN d.transaction_fee IS NOT NULL OR d.amount_basis='gross' "
-                "THEN p.profit END) THEN SUM(p.profit) END AS gross_profit, "
-                "COALESCE(SUM(CASE WHEN d.price IS NOT NULL AND p.deal_id IS NULL THEN 1 ELSE 0 END), 0) AS missing_cost, "
-                "COALESCE(SUM(CASE WHEN d.price IS NULL THEN 1 ELSE 0 END), 0) AS missing_price "
-                "FROM deals d LEFT JOIN profit_records p ON p.user_id = d.user_id AND p.deal_id = d.id "
-                "WHERE d.user_id = ? AND (? IS NULL OR d.connection_id = ?) AND d.success_at >= ? AND d.success_at < ?",
-                (self.user_id, *self._cxp, start, end),
+                "CASE WHEN COUNT(*) = COUNT(CASE WHEN transaction_fee IS NOT NULL OR amount_basis='gross' "
+                "THEN price END) THEN COALESCE(SUM(price),0) END AS revenue, "
+                "COUNT(cost_price) AS costed_count, COALESCE(SUM(cost_price),0) AS recorded_cost, "
+                "CASE WHEN COUNT(profit) = COUNT(CASE WHEN transaction_fee IS NOT NULL OR amount_basis='gross' "
+                "THEN profit END) THEN SUM(profit) END AS gross_profit, "
+                "COALESCE(SUM(CASE WHEN price IS NOT NULL AND cost_price IS NULL THEN 1 ELSE 0 END),0) AS missing_cost, "
+                "COALESCE(SUM(CASE WHEN price IS NULL THEN 1 ELSE 0 END),0) AS missing_price, "
+                "COUNT(CASE WHEN cost_basis='receipt' THEN 1 END) AS receipt_cost_count, "
+                "COUNT(CASE WHEN cost_basis='estimate' THEN 1 END) AS estimated_cost_count, "
+                "COUNT(CASE WHEN intact_sale=0 THEN 1 END) AS nonintact_count "
+                "FROM priced",
+                (self.connection_id, self.user_id, *self._cxp, start, end),
             ).fetchone()
             return {
                 "sales_count": int(r["sales_count"]),
@@ -578,16 +616,18 @@ class ScopeDealsMixin:
                 "gross_profit": r["gross_profit"],
                 "missing_cost": int(r["missing_cost"]),
                 "missing_price": int(r["missing_price"]),
+                "receipt_cost_count": int(r["receipt_cost_count"]),
+                "estimated_cost_count": int(r["estimated_cost_count"]),
+                "nonintact_count": int(r["nonintact_count"]),
             }
 
     def period_profit_rows(self, start: str, end: str) -> list[dict]:
-        """Сумма price может быть ценой, зачислением или суммой неизвестного происхождения."""
+        """Effective report cost with evidence; recorded historical cost is never overwritten."""
         with self._db.tx(write=False) as c:
-            return [dict(r) for r in c.execute(
-                "SELECT d.item_id, d.price, p.cost_price, d.transaction_fee, d.amount_basis "
-                "FROM deals d LEFT JOIN profit_records p ON p.user_id = d.user_id AND p.deal_id = d.id "
-                "WHERE d.user_id = ? AND (? IS NULL OR d.connection_id = ?) AND d.success_at >= ? AND d.success_at < ? AND d.price IS NOT NULL",
-                (self.user_id, *self._cxp, start, end))]
+            return [dict(r) for r in c.execute(self._period_profit_projection() +
+                "SELECT item_id,price,cost_price,transaction_fee,amount_basis,cost_basis,receipt_minor,intact_sale "
+                "FROM priced WHERE price IS NOT NULL",
+                (self.connection_id, self.user_id, *self._cxp, start, end))]
 
     def list_deal_financial_rows(self, start: str, end: str) -> list[dict]:
         """Все сделки с финансовыми полями, у которых событие попало в период пользователя."""
