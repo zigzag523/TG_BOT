@@ -1997,6 +1997,14 @@ def create_app(config: Config, service) -> web.Application:
         return web.json_response(await service.miniapp_plugin_yupay_catalog(
             current.telegram_id, force_refresh=force_refresh, **({"game": game} if game else {})))
 
+    async def plugin_yupay_estimate(request: web.Request) -> web.Response:
+        current = identity(request)
+        check_write_origin(request)
+        if request.query:
+            raise ValueError("unexpected_query")
+        body = await json_body(request, max_bytes=2048, unique_fields=True)
+        return web.json_response(await service.miniapp_plugin_yupay_estimate(current.telegram_id, body))
+
     async def plugin_foxreload_connect(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
@@ -2941,6 +2949,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/plugins/yupay/disconnect", plugin_yupay_disconnect)
     app.router.add_get("/api/plugins/yupay/me", plugin_yupay_me)
     app.router.add_get("/api/plugins/yupay/catalog", plugin_yupay_catalog)
+    app.router.add_post("/api/plugins/yupay/catalog/estimate", plugin_yupay_estimate)
     app.router.add_post("/api/plugins/foxreload/connect", plugin_foxreload_connect)
     app.router.add_post("/api/plugins/foxreload/disconnect", plugin_foxreload_disconnect)
     app.router.add_get("/api/plugins/foxreload/me", plugin_foxreload_me)
