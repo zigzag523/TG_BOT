@@ -17,6 +17,9 @@ import stat
 import uuid
 
 
+QUARANTINE_APPLICATION_ID = 0x54474251  # TG_BOT restore quarantine, reserved DB header marker.
+
+
 class RestoreQuarantined(RuntimeError):
     def __init__(self):
         super().__init__("База в карантине после восстановления: автоматизации и операции остановлены до сверки выдач и закупок. См. docs/BACKUP_RESTORE.md.")
@@ -34,8 +37,14 @@ def _sidecar_exists(db_path: Path | str) -> bool:
         return False
 
 
-def _has_embedded_marker(conn: sqlite3.Connection) -> bool:
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE name='restore_quarantine' LIMIT 1").fetchone() is not None
+def _has_embedded_marker(conn: sqlite3.Connection, *, check_schema: bool = True) -> bool:
+    # SQLite's application_id is persisted in the database header and copied by
+    # the backup API. Checking it avoids a schema SELECT on every transaction.
+    if conn.execute("PRAGMA application_id").fetchone()[0] == QUARANTINE_APPLICATION_ID:
+        return True
+    return check_schema and conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='restore_quarantine' LIMIT 1"
+    ).fetchone() is not None
 
 
 def assert_no_sidecar(db_path: Path | str) -> None:
@@ -48,7 +57,7 @@ def assert_unquarantined(db_path: Path | str, conn: sqlite3.Connection | None = 
         return
     assert_no_sidecar(db_path)
     if conn is not None:
-        if _has_embedded_marker(conn):
+        if _has_embedded_marker(conn, check_schema=False):
             raise RestoreQuarantined()
         return
     path = Path(db_path).resolve()
@@ -105,6 +114,7 @@ def mark_staged_restore(temp: Path, db_path: Path, safety_copy: Path | None) -> 
             raise RestoreQuarantined()
         conn.execute("CREATE TABLE restore_quarantine(generation TEXT PRIMARY KEY NOT NULL)")
         conn.execute("INSERT INTO restore_quarantine VALUES (?)", (generation,))
+        conn.execute("PRAGMA application_id = 1413956177")  # QUARANTINE_APPLICATION_ID
         conn.commit()
     finally:
         conn.close()
