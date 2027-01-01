@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from database.engine import Database
+from core.restore_quarantine import assert_unquarantined, mark_staged_restore, sync_directory
 
 PREFIX = "assistant-"
 
@@ -154,8 +155,9 @@ def restore_backup(db_path: Path | str, backup_path: Path | str, *,
     """
     from core.instance_lock import acquire_database_lock, acquire_instance_lock
 
-    db_path, backup_path = Path(db_path), Path(backup_path)
+    db_path, backup_path = Path(db_path).resolve(), Path(backup_path).resolve()
     _verify_backup(backup_path)
+    assert_unquarantined(backup_path)
 
     lock_handle = database_lock = None
     if not force:
@@ -167,10 +169,13 @@ def restore_backup(db_path: Path | str, backup_path: Path | str, *,
                 lock_handle.close()
             raise RuntimeError(f"{error}\nОстановите бота перед восстановлением базы.") from None
     try:
+        assert_unquarantined(db_path)
         stamp = clock().strftime("%Y%m%dT%H%M%SZ")
         safety_copy: Path | None = None
         if db_path.exists():
             safety_copy = db_path.with_name(f"{db_path.name}.pre-restore-{stamp}")
+            fd = os.open(safety_copy, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
             safety_conn = sqlite3.connect(str(db_path))
             try:
                 target = sqlite3.connect(str(safety_copy))
@@ -195,7 +200,9 @@ def restore_backup(db_path: Path | str, backup_path: Path | str, *,
                 target_stream.flush()
                 os.fsync(target_stream.fileno())
             os.chmod(temp, 0o600)
+            quarantine = mark_staged_restore(temp, db_path, safety_copy)
             os.replace(temp, db_path)
+            sync_directory(db_path.parent)
         except BaseException:
             temp.unlink(missing_ok=True)
             raise
@@ -203,7 +210,7 @@ def restore_backup(db_path: Path | str, backup_path: Path | str, *,
             Path(f"{db_path}{suffix}").unlink(missing_ok=True)
         _verify_backup(db_path)
         return {"restored": str(db_path), "source": str(backup_path),
-                "safety_copy": str(safety_copy) if safety_copy else None}
+                "safety_copy": str(safety_copy) if safety_copy else None, "quarantine": str(quarantine)}
     finally:
         if database_lock is not None:
             database_lock.close()

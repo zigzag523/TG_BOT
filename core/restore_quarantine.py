@@ -1,0 +1,92 @@
+"""Fail-closed recovery fence for supported database restores.
+
+External provider/marketplace side effects are not rolled back by SQLite.
+An external marker protects the replace/crash interval; an embedded marker
+protects the restored database if it is moved or backed up again.
+Neither proves reconciliation, and no automatic clearing is supported.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import uuid
+
+
+class RestoreQuarantined(RuntimeError):
+    def __init__(self):
+        super().__init__("База в карантине после восстановления: автоматизации и операции остановлены до сверки выдач и закупок. См. docs/BACKUP_RESTORE.md.")
+
+
+def marker_path(db_path: Path | str) -> Path:
+    return Path(str(Path(db_path).resolve()) + ".restore-quarantine")
+
+
+def _sidecar_exists(db_path: Path | str) -> bool:
+    try:
+        marker_path(db_path).lstat()
+        return True  # also a symlink or malformed marker: never assume safe
+    except FileNotFoundError:
+        return False
+
+
+def _has_embedded_marker(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name='restore_quarantine' LIMIT 1").fetchone() is not None
+
+
+def assert_no_sidecar(db_path: Path | str) -> None:
+    if str(db_path) != ":memory:" and _sidecar_exists(db_path):
+        raise RestoreQuarantined()
+
+
+def assert_unquarantined(db_path: Path | str, conn: sqlite3.Connection | None = None) -> None:
+    if str(db_path) == ":memory:":
+        return
+    assert_no_sidecar(db_path)
+    if conn is not None:
+        if _has_embedded_marker(conn):
+            raise RestoreQuarantined()
+        return
+    path = Path(db_path).resolve()
+    if not path.exists():
+        return
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as read:
+        if _has_embedded_marker(read):
+            raise RestoreQuarantined()
+
+
+def sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def mark_staged_restore(temp: Path, db_path: Path, safety_copy: Path | None) -> Path:
+    """Prepare embedded+external fences before the restored DB replaces the live path."""
+    generation = uuid.uuid4().hex
+    conn = sqlite3.connect(str(temp))
+    try:
+        conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("PRAGMA synchronous=FULL")
+        if _has_embedded_marker(conn):
+            raise RestoreQuarantined()
+        conn.execute("CREATE TABLE restore_quarantine(generation TEXT PRIMARY KEY NOT NULL)")
+        conn.execute("INSERT INTO restore_quarantine VALUES (?)", (generation,))
+        conn.commit()
+    finally:
+        conn.close()
+    with temp.open("rb") as f:
+        os.fsync(f.fileno())
+    marker = marker_path(db_path)
+    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # A partial marker must still block startup if writing/fsync fails.
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump({"generation": generation, "safety_copy": safety_copy.name if safety_copy else None}, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    sync_directory(marker.parent)
+    return marker

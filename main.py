@@ -72,6 +72,7 @@ from bot.miniapp.server import start_server as start_miniapp_server
 from bot.miniapp.tunnel import CloudflareQuickTunnel, supervise_quick_tunnel
 from core import logsafe
 from core.backup import make_backup
+from core.restore_quarantine import assert_unquarantined
 from core.maintenance import run_retention
 from core.ratelimit import RateLimiter
 
@@ -115,7 +116,8 @@ async def main() -> None:
     # Keep the handle for the entire main coroutine (before network/bootstrap).
     try:
         _database_lock_handle = acquire_database_lock(config.db_path)
-    except RuntimeError as error:
+        assert_unquarantined(config.db_path)
+    except (RuntimeError, OSError) as error:
         sys.exit(str(error))
     if not config.telegram_bot_token:
         sys.exit("TG_BOT_TOKEN не задан.")
