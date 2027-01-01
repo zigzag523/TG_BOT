@@ -34,6 +34,16 @@ class Checkout:
     expires_at: int
     cost_evidence_json: str = ""  # canonical trusted quote inputs, encrypted with intent
     funding_policy_id: str = ""
+    catalogue_revision: str = ""  # opaque exact server cache/credential snapshot, encrypted with intent
+    preview_id: str = ""
+    preview_consent_digest: str = ""
+
+    def identity_payload(self):
+        value=asdict(self)
+        for optional in ("catalogue_revision","preview_id","preview_consent_digest"):
+            if not value[optional]:
+                value.pop(optional)
+        return value
 
     def purchase(self):
         self.request.validate()
@@ -41,7 +51,7 @@ class Checkout:
                 and isinstance(self.region,str) and bool(self.region) and isinstance(self.denomination,str) and bool(self.denomination)
                 and type(self.expires_at) is int and isinstance(self.merchant_id,str) and bool(self.merchant_id), "checkout")
         p = Purchase(self.request.operation, self.user_id, self.account_id, "manual:" + self.request.operation,
-                     digest(asdict(self)), self.total_minor, "RUB")
+                     digest(self.identity_payload()), self.total_minor, "RUB")
         p.validate()
         return p
 
@@ -55,6 +65,53 @@ class VoucherSelection:
     region: str
     denomination: str
     sku: str
+    catalogue_revision: str = ""
+    selection_expires_at: int | None = None
+
+
+@dataclass(frozen=True)
+class PreviewConsent:
+    """Trusted server-cache observation explicitly acknowledged by the seller.
+
+    No owner approval, payment authorization, or provider write is implied.
+    """
+    user_id: int
+    catalogue_revision: str
+    preview_id: str
+    sku: str
+    provider_price_usd: str
+    base_minor: int
+    fee_minor: int
+    markup_minor: int
+    total_minor: int
+    funding_policy_id: str
+    expires_at: int
+
+    def validate(self):
+        require(type(self.user_id) is int and self.user_id>0
+                and type(self.catalogue_revision) is str and len(self.catalogue_revision)==64
+                and token(self.preview_id) and len(self.preview_id)==32
+                and token(self.funding_policy_id) and type(self.expires_at) is int
+                and all(type(x) is int and 0<=x<=2**53-1 for x in
+                        (self.base_minor,self.fee_minor,self.markup_minor,self.total_minor))
+                and self.total_minor==self.base_minor+self.fee_minor+self.markup_minor
+                and self.total_minor>0,"preview_consent")
+        usd(self.provider_price_usd)
+
+    def fingerprint(self):
+        self.validate()
+        return digest(asdict(self))
+
+    def matches(self,proposal,cost):
+        self.validate()
+        return (proposal.user_id==self.user_id and proposal.catalogue_revision==self.catalogue_revision
+                and proposal.request.sku==self.sku and proposal.request.section=="vouchers"
+                and usd(proposal.request.cap)==usd(self.provider_price_usd)
+                and proposal.funding_policy_id==self.funding_policy_id
+                and cost.cost_basis=="verified"
+                and (cost.base_minor,cost.fee_minor,cost.markup_minor,cost.total_minor)==
+                    (self.base_minor,self.fee_minor,self.markup_minor,self.total_minor)
+                and proposal.total_minor==self.total_minor)
 
 
 class ManualPurchase:
@@ -143,12 +200,15 @@ class ManualPurchase:
 
     @staticmethod
     def _selection_matches(i,selection):
-        return (i.connection_id,i.account_id,i.brand,i.region,i.denomination,i.request.sku)==(
-            selection.connection_id,selection.account_id,selection.brand,selection.region,selection.denomination,selection.sku)
+        return (i.connection_id,i.account_id,i.brand,i.region,i.denomination,i.request.sku,i.catalogue_revision)==(
+            selection.connection_id,selection.account_id,selection.brand,selection.region,selection.denomination,selection.sku,selection.catalogue_revision)
 
-    def prepare_from_operator(self,actor,selection: VoucherSelection,*,request_key: str):
+    def prepare_from_operator(self,actor,selection: VoucherSelection,*,request_key: str,selection_guard=None):
         """Read exact operator offer with approved funding evidence; persist preview only."""
         require(type(selection) is VoucherSelection and token(request_key) and 16<=len(request_key)<=128,"selection")
+        require(not selection.catalogue_revision or (len(selection.catalogue_revision)==64 and callable(selection_guard)), "catalogue_guard")
+        if selection_guard is not None:
+            selection_guard()
         ctx=self.perms.authorize_basic(actor)
         require(ctx.team_role is None,"seller_scope")
         with self.repo.db.tx(write=False) as c:
@@ -157,7 +217,49 @@ class ManualPurchase:
         if prior:
             old,_=self._load(actor,prior["order_id"])
             require(self._selection_matches(old,selection),"intent_request_conflict")
+            if selection_guard is not None:
+                selection_guard()
             return self._public_intent(old)
+        proposal,price,fx,charges,_=self.quote_from_operator(actor,selection,selection_guard=selection_guard)
+        return self.prepare(actor,proposal,request_key=request_key,price=price,fx=fx,charges=charges,
+                            selection_guard=selection_guard)
+
+    def prepare_from_consented_preview(self,actor,selection: VoucherSelection,*,request_key,consent: PreviewConsent,
+                                       selection_guard):
+        """Dormant internal step: persist only the exact price explicitly acknowledged."""
+        require(type(consent) is PreviewConsent and type(selection) is VoucherSelection
+                and token(request_key) and 16<=len(request_key)<=128 and callable(selection_guard),"preview_consent")
+        consent.validate()
+        ctx=self.perms.authorize(actor,Feature.PLUGINS,audit=False)
+        require(ctx.team_role is None and ctx.user_id==consent.user_id
+                and ctx.scope.connection_id==selection.connection_id
+                and selection.catalogue_revision==consent.catalogue_revision
+                and selection.sku==consent.sku,"seller_scope")
+        selection_guard()
+        pin=consent.fingerprint()
+        with self.repo.db.tx(write=False) as c:
+            prior=c.execute("SELECT order_id FROM yupay_live_manual_intents WHERE user_id=? AND request_key=?",
+                            (ctx.user_id,request_key)).fetchone()
+        if prior:
+            old,_=self._load(actor,prior["order_id"])
+            require(self._selection_matches(old,selection) and old.preview_id==consent.preview_id
+                    and old.preview_consent_digest==pin,"intent_request_conflict")
+            selection_guard()
+            return self._public_intent(old)
+        require(self.repo.clock().timestamp()<consent.expires_at,"preview_expired")
+        proposal,price,fx,charges,cost=self.quote_from_operator(actor,selection,selection_guard=selection_guard)
+        require(consent.matches(proposal,cost),"preview_quote_changed")
+        proposal=replace(proposal,preview_id=consent.preview_id,preview_consent_digest=pin,
+                         expires_at=min(proposal.expires_at,consent.expires_at))
+        return self.prepare(actor,proposal,request_key=request_key,price=price,fx=fx,charges=charges,
+                            selection_guard=selection_guard,consent=consent)
+
+    def quote_from_operator(self,actor,selection: VoucherSelection,*,selection_guard=None):
+        """Actual read-only operator quote. No intent file, hold or journal entry."""
+        require(type(selection) is VoucherSelection and
+                (not selection.catalogue_revision or callable(selection_guard)),"catalogue_guard")
+        if selection_guard is not None:
+            selection_guard()
         ctx=self.perms.authorize(actor,Feature.PLUGINS)
         require(ctx.team_role is None and ctx.scope.connection_id==selection.connection_id,"seller_scope")
         shop=ctx.scope.get_connection(selection.connection_id)
@@ -180,8 +282,11 @@ class ManualPurchase:
                     and (stock is None or type(stock) is int and stock>0)
                     and sku.get("fields") in (None,[]) and sku.get("currency","USD")=="USD"
                     and balance>=amount,"quote_unavailable")
+        if selection_guard is not None:
+            selection_guard()
         now=int(self.repo.clock().timestamp())
-        expires=min(now+300,policy["expires_at"])
+        expires=min(now+300,policy["expires_at"],selection.selection_expires_at if selection.selection_expires_at is not None else now+300)
+        require(expires>now,"price_stale")
         price=PriceEvidence("yupay_reseller",selection.sku,format(amount,"f"),"USD","provider_quote",
                             now,expires,True,True,digest([policy["merchant_id"],asdict(selection),format(amount,"f"),now]))
         fx,charges=funding.quote_inputs(policy)
@@ -189,25 +294,43 @@ class ManualPurchase:
         require(quote.cost_basis=="verified" and type(quote.total_minor) is int,"quote_unverified")
         proposal=Checkout(Request("operator-quote",selection.sku,"vouchers",format(amount,"f")),ctx.user_id,
                           selection.account_id,selection.connection_id,policy["merchant_id"],selection.brand,
-                          selection.region,selection.denomination,quote.total_minor,expires,funding_policy_id=policy["policy_id"])
-        return self.prepare(actor,proposal,request_key=request_key,price=price,fx=fx,charges=charges)
+                          selection.region,selection.denomination,quote.total_minor,expires,funding_policy_id=policy["policy_id"],
+                          catalogue_revision=selection.catalogue_revision)
+        return proposal,price,fx,charges,quote
 
     def prepare(self, actor, proposal: Checkout, *, request_key: str, price: PriceEvidence,
-                fx: FXEvidence, charges: Charges):
+                fx: FXEvidence, charges: Charges, selection_guard=None, consent: PreviewConsent | None = None):
         """Internal trusted quote adapter; seller-bound request replay never creates a second intent."""
         require(type(proposal) is Checkout and proposal.request.section == "vouchers" and not proposal.cost_evidence_json and token(proposal.funding_policy_id), "voucher_only")
         require(type(price) is PriceEvidence and type(fx) is FXEvidence and type(charges) is Charges, "trusted_quote_required")
         require(self.perms.config.mock_mode is False, "mock_disabled")
         require(token(request_key) and 16 <= len(request_key) <= 128, "request_key")
+        require(not proposal.catalogue_revision or (len(proposal.catalogue_revision)==64 and callable(selection_guard)), "catalogue_guard")
+        if selection_guard is not None:
+            selection_guard()
         self._actor(actor,proposal)
         evidence=json.dumps({"price":asdict(price),"fx":asdict(fx),"charges":asdict(charges)},
                             sort_keys=True,separators=(",",":"),default=str)
         # Exclude any caller supplied operation ID: only the server generates it.
         normalized=replace(proposal,request=replace(proposal.request,operation="prepare-request"),cost_evidence_json=evidence)
-        request_digest=digest(asdict(normalized))
+        if consent is not None:
+            require(type(consent) is PreviewConsent and proposal.preview_id==consent.preview_id
+                    and proposal.preview_consent_digest==consent.fingerprint()
+                    and proposal.expires_at<=consent.expires_at
+                    and self.repo.clock().timestamp()<consent.expires_at,"preview_consent")
+            assessment=assess_quote(price,fx,charges,expected_provider="yupay_reseller",expected_sku=proposal.request.sku,
+                                    now=int(self.repo.clock().timestamp()))
+            require(consent.matches(proposal,assessment),"preview_quote_changed")
+            request_digest=digest(["consented-preview",consent.fingerprint(),proposal.connection_id,proposal.account_id,
+                                   proposal.brand,proposal.region,proposal.denomination])
+        else:
+            require(not proposal.preview_id and not proposal.preview_consent_digest,"preview_consent")
+            request_digest=digest(normalized.identity_payload())
         with self.repo.db.tx(write=False) as c:
             prior=self._request_replay(c,proposal.user_id,request_key,request_digest)
         if prior is not None:
+            if selection_guard is not None:
+                selection_guard()
             return self._public_intent(self._load(actor,prior)[0])
         i=replace(normalized,request=replace(normalized.request,operation=uuid.uuid4().hex))
         self._actor(actor,i,write=True)
@@ -223,6 +346,8 @@ class ManualPurchase:
         ref=self.secrets.put(i.user_id,payload)
         try:
             with self.repo.db.tx(durable=True) as c:
+                if selection_guard is not None:
+                    selection_guard()
                 prior=self._request_replay(c,i.user_id,request_key,request_digest)
                 if prior is None:
                     self._actor(actor,i,write=True,audit=False)

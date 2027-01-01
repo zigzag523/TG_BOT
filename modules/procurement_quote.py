@@ -231,3 +231,29 @@ def assess_quote(price: PriceEvidence, fx: FXEvidence | None, charges: Charges, 
         limits_met = None if profit is None else total <= max_purchase_minor and profit >= min_profit_minor
     return QuoteAssessment(base_minor, fee, markup, total, credit, profit, cost_basis,
                            limits_met, not reasons and limits_met is True, False, tuple(reasons))
+
+
+@dataclass(frozen=True)
+class HypotheticalContribution:
+    planned_sale_minor: int
+    commission_minor: int
+    withdrawal_minor: int
+    net_minor: int
+    profit_minor: int
+    estimate_only: bool = True
+    can_submit: bool = False
+
+
+def estimate_hypothetical_sale(cost: QuoteAssessment, *, planned_sale_minor: int,
+                               commission_bps: int, withdrawal_bps: int) -> HypotheticalContribution | None:
+    """Forecast from an explicit sale price and fee assumptions, never actual PAID credit."""
+    if (type(cost) is not QuoteAssessment or not _minor(cost.total_minor, minimum=1)
+            or not _minor(planned_sale_minor, minimum=1)
+            or not all(type(v) is int and 0 <= v < 10000 for v in (commission_bps, withdrawal_bps))):
+        return None
+    # Integer ceiling of each fee, withdrawal charged after commission.
+    commission = (planned_sale_minor * commission_bps + 9999) // 10000
+    after_commission = planned_sale_minor - commission
+    withdrawal = (after_commission * withdrawal_bps + 9999) // 10000
+    net = after_commission - withdrawal
+    return HypotheticalContribution(planned_sale_minor, commission, withdrawal, net, net - cost.total_minor)

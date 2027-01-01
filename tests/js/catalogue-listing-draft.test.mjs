@@ -3,7 +3,7 @@ import {test} from "node:test";
 
 globalThis.window={Telegram:{WebApp:{initData:"signed"}},localStorage:{getItem(){return null;}}};
 globalThis.document={getElementById(){return null;}};
-const {listingDraftText,mountCatalogueListingDraft}=await import("../../bot/miniapp/static/js/screens/catalogue_listing_draft.js?v=276");
+const {listingDraftText,mountCatalogueListingDraft}=await import("../../bot/miniapp/static/js/screens/catalogue_listing_draft.js?v=278");
 
 class Node extends EventTarget {
   constructor(){super();this.isConnected=true;this.value="";this.hidden=false;this.innerHTML="";this.textContent="";}
