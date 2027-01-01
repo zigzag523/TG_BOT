@@ -102,3 +102,29 @@ class CardRoutes(ServiceBase, unittest.IsolatedAsyncioTestCase):
         self.ctx.scope.update_settings({"stats_visible": False})
         await self.post(403)
         await self.post(403, **save)
+
+    async def test_explicit_listing_conflict_cannot_save_new_routes(self):
+        for title in ("Roblox 100 Robux", "PUBG Mobile 100 UC",
+                      "PUBG Mobile 60 WOW Coins", "PUBG Mobile 60 UC Europe"):
+            with self.subTest(title=title):
+                self.item["name"] = title
+                card = await self.post()
+                self.assertEqual(card["compatibility_status"], "conflict" if title.startswith("Roblox") else "unverified")
+                self.assertFalse(card["can_submit"])
+                await self.post(400, version=card["version"], routes=self.refs)
+                self.assertEqual((await self.post())["routes"], [])
+
+    async def test_ambiguous_title_only_preview_and_removal_of_old_conflicting_routes(self):
+        self.item["name"] = "Roblox or PUBG Mobile 100 Robux / 60 UC"
+        card = await self.post()
+        saved = await self.post(version=card["version"], routes=self.refs)
+        self.assertEqual(saved["compatibility_status"], "unverified")
+        self.assertFalse(saved["can_submit"])
+        self.assertEqual(saved["routes"], self.refs)
+        self.item["name"] = "Roblox 100 Robux"
+        card = await self.post()
+        # Simulate a historical compatibility-unverified preview persisted before this fix.
+        self.ctx.scope.card_preview_routes(self.item["id"], "PUBG Mobile", card["version"], self.refs)
+        self.assertEqual((await self.post())["routes"], self.refs)
+        self.assertEqual((await self.post(version=card["version"], routes=[]))["routes"], [])
+        await self.post(400, version=card["version"], routes=self.refs)
