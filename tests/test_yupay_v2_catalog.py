@@ -75,3 +75,25 @@ class V2Catalog(fixture.OwnerReadiness):
         self.assertEqual(self.calls[2], "/merchant/v2/topups/roblox-12")
         self.assertEqual((b["done"], b["total"], b["complete"]), (13, 13, True))
         self.assertEqual(len(b["brands"]), 13)
+
+    async def test_product_first_unclassified_brands_and_partial_refresh(self):
+        self.save()
+        self.give(fixture.OWNER, Plan.ULTRA)
+        other = dict(name="Unclassified service", slug="other-game", region=None)
+        third = dict(name="Third game", slug="third-game", region=None)
+        self.responses = {
+            "/merchant/v2/topups": {"brands": [other, third]},
+            "/merchant/v2/vouchers": {"brands": []},
+            "/merchant/v2/topups/other-game": {"brand": other, "skus": [fixture.SKU]},
+            "/merchant/v2/topups/third-game": {"brand": third, "skus": [dict(fixture.SKU, sku_id=str(UUID(int=3)))]},
+        }
+        a = await self.get_catalog(game="catalogue")
+        self.assertTrue(a["complete"])
+        self.assertEqual({b["slug"] for b in a["brands"]}, {"other-game", "third-game"})
+        self.assertEqual(a["done"], 2)
+        self.assertIsNone(self.scope(fixture.A).get_provider_catalog_cache(game_cache_key("catalogue")))
+        self.responses["/merchant/v2/topups/other-game"] = httpx.Response(503)
+        b = await self.get_catalog(game="catalogue", force=True)
+        self.assertTrue(b["partial"])
+        self.assertEqual(b["done"], 1)
+        self.assertTrue(next(x for x in b["brands"] if x["slug"] == "other-game")["last_refresh_failed"])

@@ -1536,7 +1536,12 @@ class PluginManager:
         row = ctx.scope.get_plugin_connection("yupay_reseller")
         if not row or row["status"] != "active":
             raise PluginError("not_connected", "Сначала подключите YuPay API-ключ.")
+        def check_revision():
+            current = ctx.scope.get_plugin_connection("yupay_reseller")
+            if not current or current["status"] != "active" or current["secret_ref"] != row["secret_ref"]:
+                raise PluginError("connection_changed", "Подключение YuPay изменилось; откройте каталог повторно.")
         cached = await _catalog_cache_get(ctx.scope, key) or {}
+        check_revision()
         if not force_refresh and _catalog_entry_fresh({"loaded_at": cached.get("last_success_at")},
                 minutes=1 if (cached.get("payload") or {}).get("partial") else 10) and cached.get("sync_status") == "ok":
             return {**cached["payload"], "sync": self._yupay_sync_meta(cached), "cached": True}
@@ -1549,8 +1554,10 @@ class PluginManager:
             failed = await asyncio.to_thread(ctx.scope.mark_provider_catalog_sync_error, key, error.code,
                                              expected_ref=row["secret_ref"])
             if failed.get("last_success_at") and isinstance(failed.get("payload"), dict):
+                check_revision()
                 return {**failed["payload"], "sync": self._yupay_sync_meta(failed), "stale": True}
             raise
+        check_revision()
         return {**result, "sync": self._yupay_sync_meta(saved)}
 
     async def connect_foxreload(self, ctx: UserContext, api_key: str) -> dict:

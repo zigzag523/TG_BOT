@@ -14,12 +14,13 @@ from modules.platform_vouchers import BRANDS, brand_of
 from modules.provider_comparison import normalize_game, SUPPORTED_GAMES
 from modules.yupay_readiness import _get, _Unavailable
 
+CATALOGUE_GAME = "catalogue"
 MAX_DETAILS = 12
 MAX_SKUS = 5000
 SECTIONS = {"topups": ("top-ups", "direct_topup"), "vouchers": ("gift-cards", "gift_card_code")}
 
 def game_cache_key(game):
-    if game not in SUPPORTED_GAMES:
+    if game != CATALOGUE_GAME and game not in SUPPORTED_GAMES:
         raise ValueError("unknown_game")
     return "yupay_v2_" + sha256(game.encode()).hexdigest()[:16]
 
@@ -67,6 +68,7 @@ def _sku(row, section, brand):
 async def _load(client, game, prior=None):
     game_cache_key(game)
     sections = []
+    rejected_brands = 0
     started = asyncio.get_running_loop().time()
     deadline = started + 11.5
     for section in SECTIONS:
@@ -78,12 +80,13 @@ async def _load(client, game, prior=None):
             try:
                 brand = _brand(row)
             except (ValueError, AttributeError, TypeError):
+                rejected_brands += 1
                 continue
             name = brand["name"] + " " + brand["slug"]
             recognized = normalize_game(name) or brand_of(brand["name"])
             if recognized is None and re.fullmatch(r"robux(?:-[a-z0-9]{1,16}){0,4}", brand["slug"]) and re.match(r"^robux\b", brand["name"], re.I):
                 recognized = "Roblox"
-            if recognized == game and (game not in BRANDS or section == "vouchers"):
+            if game == CATALOGUE_GAME or (recognized == game and (game not in BRANDS or section == "vouchers")):
                 brands.append(brand)
         if len({b["slug"] for b in brands}) != len(brands):
             raise ValueError("duplicate_brand")
@@ -100,9 +103,12 @@ async def _load(client, game, prior=None):
             saved[key] = row
     targets.sort(key=lambda item: saved.get((item[0], item[1]["slug"]), {}).get("loaded_at", ""))
     count = 0
+    retained_count = sum(len(b["products"][0]["skus"]) for b in saved.values())
+    limit_hit = False
     rejected = 0
     updated = 0
     failed = 0
+    failed_keys = set()
     for section, brand in targets[:MAX_DETAILS]:
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
@@ -114,20 +120,26 @@ async def _load(client, game, prior=None):
                     or not isinstance(detail.get("skus"), list)):
                 raise ValueError("detail")
         except TimeoutError:
+            failed_keys.add((section, brand["slug"]))
             failed += 1
             break
         except _Unavailable as exc:
             if str(exc) in ("access_denied", "rate_limited"):
                 raise
+            failed_keys.add((section, brand["slug"]))
             failed += 1
             continue
         except (ValueError, TypeError, AttributeError, httpx.HTTPError):
+            failed_keys.add((section, brand["slug"]))
             failed += 1
             continue
         rows = detail["skus"]
-        if count + len(rows) > MAX_SKUS:
+        previous = len(saved.get((section, brand["slug"]), {}).get("products", [{}])[0].get("skus", []))
+        if count + len(rows) > MAX_SKUS or retained_count - previous + len(rows) > MAX_SKUS:
+            limit_hit = True
+            failed_keys.add((section, brand["slug"]))
             failed += 1
-            break
+            continue
         count += len(rows)
         category, delivery = SECTIONS[section]
         skus = []
@@ -143,10 +155,14 @@ async def _load(client, game, prior=None):
         saved[(section, brand["slug"])] = dict(**brand, section=section, category_slug=category,
             loaded_at=datetime.now(timezone.utc).isoformat(), rejected_skus=missing, products=[
                 dict(name=brand["name"], category_slug=category, fulfillment_type=delivery, skus=skus)])
+        retained_count += len(skus) - previous
         updated += 1
     if targets and not updated:
         raise ValueError("no_brand_updated")
     loaded = list(saved.values())
+    for brand in loaded:
+        if (brand["section"], brand["slug"]) in failed_keys:
+            brand["last_refresh_failed"] = True
     ids = Counter(s["sku_id"].lower() for brand in loaded for s in brand["products"][0]["skus"])
     for brand in loaded:
         skus = brand["products"][0]["skus"]
@@ -154,12 +170,12 @@ async def _load(client, game, prior=None):
         skus[:] = [s for s in skus if ids[s["sku_id"].lower()] == 1]
         brand["rejected_skus"] = brand.get("rejected_skus", 0) + duplicates
     now = datetime.now(timezone.utc)
-    fresh_count = sum(now - datetime.fromisoformat(b["loaded_at"]) < timedelta(minutes=10) for b in loaded)
+    fresh_count = sum(not b.get("last_refresh_failed") and now - datetime.fromisoformat(b["loaded_at"]) < timedelta(minutes=10) for b in loaded)
     rejected = sum(b.get("rejected_skus", 0) for b in loaded)
-    partial = fresh_count != len(targets) or bool(rejected) or bool(failed)
+    partial = fresh_count != len(targets) or bool(rejected) or bool(failed) or bool(rejected_brands)
     return dict(brands=loaded, catalog_schema_version=2, priority_game=game,
                 partial=partial, complete=not partial, total=len(targets), done=fresh_count,
-                rejected_skus=rejected)
+                rejected_skus=rejected, rejected_brands=rejected_brands, limit_hit=limit_hit)
 
 
 async def read_catalog(key, base_url, timeout, game, *, prior=None):
