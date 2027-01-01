@@ -1,6 +1,7 @@
 /** Read-only catalogue of exact supplier-specific products. No inferred equivalence or checkout. */
 import { api, beginRead, esc } from "../core.js?v=266";
 import { mountCatalogueListingDraft } from "./catalogue_listing_draft.js?v=276";
+import { openCataloguePreview } from "./catalogue_listing_preview.js?v=277";
 
 const PAGE_SIZE = 20;
 export function catalogueRows(data, now = Date.now()) {
@@ -28,12 +29,13 @@ export function mountProductCatalogue(host, connected, openConnections) {
     host.querySelector("[data-catalogue-connect]")?.addEventListener("click", openConnections);
     return;
   }
-  host.innerHTML = '<div class="section-title">Каталог товаров</div><p class="muted">Подключённый каталог YuPay · только чтение. Сравнение других источников доступно ниже.</p><div class="toolbar"><input class="field" type="search" maxlength="100" placeholder="Поиск товара или бренда" aria-label="Поиск товара" data-catalogue-search><button class="btn btn-quiet" data-catalogue-load>Обновить / загрузить ещё</button></div><label class="field-label"><select class="field" aria-label="Наличие" data-catalogue-status><option value="available">Доступные товары</option><option value="out">Нет в наличии</option><option value="unknown">Наличие неизвестно</option><option value="all">Все загруженные</option></select></label><div data-catalogue-listing-draft hidden></div><div data-catalogue-result aria-live="polite"></div>';
+  host.innerHTML = '<div class="section-title">Каталог товаров</div><p class="muted">Подключённый каталог YuPay · только чтение. Сравнение других источников доступно ниже.</p><div class="toolbar"><input class="field" type="search" maxlength="100" placeholder="Поиск товара или бренда" aria-label="Поиск товара" data-catalogue-search><button class="btn btn-quiet" data-catalogue-load>Обновить / загрузить ещё</button></div><label class="field-label"><select class="field" aria-label="Наличие" data-catalogue-status><option value="available">Доступные товары</option><option value="out">Нет в наличии</option><option value="unknown">Наличие неизвестно</option><option value="all">Все загруженные</option></select></label><div data-catalogue-preview-note aria-live="polite" class="muted"></div><div data-catalogue-listing-draft hidden></div><div data-catalogue-result aria-live="polite"></div>';
   const search = host.querySelector("[data-catalogue-search]");
   const status = host.querySelector("[data-catalogue-status]");
   const button = host.querySelector("[data-catalogue-load]");
   const result = host.querySelector("[data-catalogue-result]");
   const draftHost = host.querySelector("[data-catalogue-listing-draft]");
+  const previewNote = host.querySelector("[data-catalogue-preview-note]");
   let data, page = 1, expiryTimer;
   function render() {
     if (!data || host.isConnected === false) return;
@@ -48,7 +50,7 @@ export function mountProductCatalogue(host, connected, openConnections) {
     result.innerHTML = `<p class="muted">${partial ? "Данные неполные или требуют обновления" : "Загружен весь доступный каталог"} · Бренды ${esc(data.done ?? "—")} из ${esc(data.total ?? "—")} · неподтверждённых SKU: ${esc(data.rejected_skus ?? "—")} · пропущенных брендов: ${esc(data.rejected_brands ?? "—")}</p>${data.limit_hit ? '<p class="muted">Достигнут лимит снимка. Каталог не полный.</p>' : ""}
       ${data.details_status === "unavailable" ? '<p class="muted">Не удалось обновить ни одну карточку бренда. При следующей загрузке проверим остальные.</p>' : ""}
       <p class="muted">Найдено: ${rows.length} из ${all.length} загруженных товаров.</p>
-      <div class="provider-offer-list">${rows.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE).map(row => `<article class="provider-offer-card"><div class="provider-offer-head"><strong>${esc(row.name)}</strong><strong>${row.price === null ? "Цена неизвестна" : (row.status === "unknown" ? "Справочно: " : "") + esc(row.price) + " USD"}</strong></div><div class="provider-offer-meta"><span>${esc(row.brand)}</span><span>${row.section === "topups" ? "Пополнение" : "Подарочная карта"}</span><span>Регион: ${esc(row.region ?? "не указан")}</span></div><details><summary>1 предложение · YuPay · ${row.status === "available" ? "В наличии" : row.status === "out" ? "Нет в наличии" : "Наличие не подтверждено"}</summary><p class="muted">SKU: ${esc(row.id)} · остаток: ${esc(row.stock ?? "не учитывается")} · данные: ${esc(row.loadedAt)}. Цена поставщика без пересчёта комиссий; не означает возможность заказа.</p>${row.status === "available" ? `<button type="button" class="btn btn-quiet" data-catalogue-draft="${esc(row.id)}">Подготовить черновик</button>` : ""}</details></article>`).join("") || '<p class="muted">В загруженной части каталога нет подходящих товаров. Проверьте фильтр или загрузите ещё.</p>'}</div>
+      <div class="provider-offer-list">${rows.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE).map(row => `<article class="provider-offer-card"><div class="provider-offer-head"><strong>${esc(row.name)}</strong><strong>${row.price === null ? "Цена неизвестна" : (row.status === "unknown" ? "Справочно: " : "") + esc(row.price) + " USD"}</strong></div><div class="provider-offer-meta"><span>${esc(row.brand)}</span><span>${row.section === "topups" ? "Пополнение" : "Подарочная карта"}</span><span>Регион: ${esc(row.region ?? "не указан")}</span></div><details><summary>1 предложение · YuPay · ${row.status === "available" ? "В наличии" : row.status === "out" ? "Нет в наличии" : "Наличие не подтверждено"}</summary><p class="muted">SKU: ${esc(row.id)} · остаток: ${esc(row.stock ?? "не учитывается")} · данные: ${esc(row.loadedAt)}. Цена поставщика без пересчёта комиссий; не означает возможность заказа.</p>${row.status === "available" ? `<button type="button" class="btn btn-quiet" data-catalogue-draft="${esc(row.id)}">Подготовить черновик</button>${row.section === "vouchers" ? ` <button type="button" class="btn btn-quiet" data-catalogue-preview="${esc(row.id)}">Найти мою карточку для расчёта</button>` : '<p class="muted">Платформа и условия для расчёта пока не подтверждены.</p>'}` : ""}</details></article>`).join("") || '<p class="muted">В загруженной части каталога нет подходящих товаров. Проверьте фильтр или загрузите ещё.</p>'}</div>
       <div class="provider-pagination"><button class="btn btn-quiet" data-catalogue-prev ${page===1?"disabled":""}>Назад</button><span>${page} / ${pages}</span><button class="btn btn-quiet" data-catalogue-next ${page===pages?"disabled":""}>Далее</button></div>`;
     for (const button of result.querySelectorAll?.("[data-catalogue-draft]") || []) {
       button.addEventListener("click", () => {
@@ -63,6 +65,12 @@ export function mountProductCatalogue(host, connected, openConnections) {
         }
         mountCatalogueListingDraft(draftHost, row, lookup);
         draftHost.scrollIntoView?.({block:"nearest"});
+      });
+    }
+    for (const button of result.querySelectorAll?.("[data-catalogue-preview]") || []) {
+      button.addEventListener("click", () => {
+        const row = catalogueRows(data).find(row => row.id === button.dataset.cataloguePreview);
+        if (previewNote) previewNote.textContent = openCataloguePreview(row);
       });
     }
     result.querySelector("[data-catalogue-prev]")?.addEventListener("click", () => {page--; render();});
