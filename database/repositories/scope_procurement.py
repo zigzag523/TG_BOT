@@ -15,6 +15,7 @@ def _snapshot(currency, rows):
         return _empty("unknown")
     available = reserved = spent = 0
     holds = {}
+    captures = {}
     history = deque(maxlen=HISTORY_LIMIT + 1)
     for row in rows:
         kind, amount, ref = row["kind"], row["amount_minor"], row["reservation"]
@@ -22,6 +23,9 @@ def _snapshot(currency, rows):
             return _empty("unknown")
         if kind == "credit":
             available += amount
+        elif kind == "refund" and captures.pop(ref, None) == amount:
+            available += amount
+            spent -= amount
         elif kind == "hold" and ref not in holds and amount <= available:
             holds[ref] = amount
             available -= amount
@@ -29,12 +33,13 @@ def _snapshot(currency, rows):
         elif kind in ("capture", "release") and holds.pop(ref, None) == amount:
             reserved -= amount
             if kind == "capture":
+                captures[ref] = amount
                 spent += amount
             else:
                 available += amount
         else:
             return _empty("unknown")
-        if max(available, reserved, spent) > MAX_MINOR:
+        if max(available + reserved, spent) > MAX_MINOR:
             return _empty("unknown")
         history.appendleft(dict(kind=kind, amount_minor=amount, recorded_at=row["recorded_at"]))
     if not history:
@@ -50,8 +55,10 @@ def seller_balance(c, user_id):
     if account is None:
         return _empty("not_configured")
     return _snapshot(account["currency"], c.execute(
-        "SELECT currency,kind,amount_minor,reservation,recorded_at FROM procurement_entries "
-        "WHERE user_id=? ORDER BY id", (user_id,)))
+        "SELECT e.currency,CASE WHEN r.outcome='REFUNDED' AND e.kind='credit' THEN 'refund' ELSE e.kind END kind,"
+        "e.amount_minor,COALESCE(e.reservation,r.purchase_id) reservation,e.recorded_at "
+        "FROM procurement_entries e LEFT JOIN procurement_proofs r ON r.entry_id=e.id "
+        "WHERE e.user_id=? ORDER BY e.id", (user_id,)))
 
 
 class ScopeProcurementMixin:

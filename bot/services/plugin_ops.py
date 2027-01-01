@@ -107,6 +107,19 @@ class PluginOpsMixin:
     async def miniapp_plugin_yupay_connect(self, telegram_id: int, api_key: str) -> dict:
         ctx = self._plugin_ctx(telegram_id)
         return await self.plugin_manager.connect_yupay(ctx, api_key)
+    async def miniapp_owner_yupay_evidence(self, telegram_id: int) -> dict:
+        from modules.yupay_readiness import unknown
+        owner = self.perms.require_owner(telegram_id)
+        if self.config.mock_mode is not False or self.plugin_manager is None:
+            return unknown("diagnostic_unavailable")
+        ctx = self._plugin_ctx(telegram_id)
+        if not ctx.is_owner or ctx.user_id != owner.id or ctx.team_role:
+            return unknown("owner_required")
+        result = await self.plugin_manager.owner_yupay_evidence(ctx)
+        if self.perms.require_owner(telegram_id).id != owner.id:
+            return unknown("owner_changed")
+        return result
+
     async def miniapp_plugin_yupay_me(self, telegram_id: int) -> dict:
         return await self.plugin_manager.yupay_me(self._plugin_ctx(telegram_id))
     async def miniapp_plugin_yupay_catalog(self, telegram_id: int, *, force_refresh: bool = False) -> dict:

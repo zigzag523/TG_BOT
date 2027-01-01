@@ -1955,6 +1955,17 @@ def create_app(config: Config, service) -> web.Application:
             raise ValueError("invalid_yupay_disconnect")
         return web.json_response(service.miniapp_plugin_disconnect(current.telegram_id, "yupay_reseller"))
 
+    async def owner_yupay_evidence(request: web.Request) -> web.Response:
+        current = identity(request)
+        check_write_origin(request)
+        service.perms.require_owner(current.telegram_id)
+        if request.query:
+            raise ValueError("unexpected_query")
+        body = await json_body(request, max_bytes=256, unique_fields=True)
+        if body != {"action": "check_my_saved_yupay_roblox_catalog_only"}:
+            raise ValueError("explicit_owner_action_required")
+        return web.json_response(await service.miniapp_owner_yupay_evidence(current.telegram_id))
+
     async def plugin_yupay_me(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(await service.miniapp_plugin_yupay_me(current.telegram_id))
@@ -2990,6 +3001,7 @@ def create_app(config: Config, service) -> web.Application:
         from .procurement_sandbox import register_auto_demo
         register_auto_demo(app, config, service, identity, check_write_origin, json_body)
     elif config.mock_mode is False:
+        app.router.add_post("/api/admin/procurement/yupay/roblox-check", owner_yupay_evidence)
         from .procurement_balance import register_procurement_balance
         register_procurement_balance(app, service, identity)
         if getattr(config, "manual_procurement_credit", False) is True:

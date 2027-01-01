@@ -162,6 +162,10 @@ class YuPayClient:
             raise PluginError("invalid_response", "YuPay вернул неожиданный формат ответа.")
         return data
 
+    async def roblox_evidence(self) -> dict:
+        from modules.yupay_readiness import inspect_catalog
+        return await inspect_catalog(self._api_key)
+
     async def me(self) -> dict:
         data = await self._get("/merchant/v1/me")
         return {key: data.get(key) for key in ("balance_usd", "merchant_id", "status", "title")}
@@ -1462,6 +1466,24 @@ class PluginManager:
         except SecretStoreError as exc:
             raise PluginError("secret_unavailable", "API-ключ YuPay недоступен; переподключите интеграцию.") from exc
         return YuPayClient(key)
+
+    async def owner_yupay_evidence(self, ctx: UserContext) -> dict:
+        from modules.yupay_readiness import unknown
+        if not ctx.is_owner or ctx.team_role or ctx.scope.user_id != ctx.user_id:
+            return unknown("owner_required")
+        row = ctx.scope.get_plugin_connection("yupay_reseller")
+        if not row or row["user_id"] != ctx.user_id or row["status"] != "active":
+            return unknown("owner_connection_missing")
+        try:
+            client = self._yupay(ctx)
+        except (PluginError, ValueError, OSError):
+            return unknown("owner_secret_unavailable")
+        if row != ctx.scope.get_plugin_connection("yupay_reseller"):
+            return unknown("connection_changed")
+        result = await client.roblox_evidence()
+        if row != ctx.scope.get_plugin_connection("yupay_reseller"):
+            return unknown("connection_changed")
+        return result
 
     async def yupay_me(self, ctx: UserContext) -> dict:
         return await self.yupay_provider.health(ctx)
