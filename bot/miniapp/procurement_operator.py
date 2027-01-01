@@ -10,19 +10,29 @@ from modules.yupay_operator_funding import FundingAttestation, OperatorFunding
 def register_operator_funding(app, config, service, identity, check_write_origin, json_body):
     if config.mock_mode is not False:
         return
-    if service.perms.config is not config or service.perms.repo is not service.repo:
-        raise RuntimeError("Mismatched administrative context")
+    def context():
+        perms=getattr(service,"perms",None)
+        repo=getattr(service,"repo",None)
+        secrets=getattr(getattr(service,"connections",None),"secrets",None)
+        if (repo is None or secrets is None or getattr(perms,"config",None) is not config
+                or getattr(perms,"repo",None) is not repo):
+            # Isolate an unavailable optional module from unrelated Mini App routes.
+            # Never fall back to a different permission/configuration context.
+            raise web.HTTPServiceUnavailable(reason="Operator context unavailable")
+        return perms,secrets
 
     async def body_for_owner(request):
         actor = identity(request).telegram_id
-        await asyncio.to_thread(service.perms.require_owner, actor)
         check_write_origin(request)
+        perms,_=context()
+        await asyncio.to_thread(perms.require_owner, actor)
         if request.query:
             raise ValueError("unexpected_query")
         return actor, await json_body(request, max_bytes=2048, unique_fields=True)
 
     def funding():
-        return OperatorFunding(service.perms, service.connections.secrets)
+        perms,secrets=context()
+        return OperatorFunding(perms,secrets)
 
     async def profile(request):
         actor, data = await body_for_owner(request)

@@ -152,3 +152,15 @@ class OperatorHTTP(ServiceBase, unittest.IsolatedAsyncioTestCase):
         with self.db.tx(write=False) as c:
             self.assertEqual(c.execute("SELECT count(*) FROM yupay_operator_funding_policies").fetchone()[0],2)
         self.assertEqual(len(posts),1)
+
+    async def test_optional_module_mismatched_context_does_not_break_app(self):
+        config=replace(self.config,rate_limit_requests=99,manual_procurement_credit=False)
+        # Main app can run with an alternate config in test/harness, but
+        # funding must never execute against another permission context.
+        client=TestClient(TestServer(create_app(config,self.svc)))
+        await client.start_server();self.addAsyncCleanup(client.close)
+        response=await client.get("/static/app.js")
+        self.assertEqual(response.status,200)
+        await response.read()
+        await self.post("operator-profile",PROFILE,client=client,status=503)
+        self.assertEqual(self.calls,[])
