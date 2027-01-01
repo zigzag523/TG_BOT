@@ -31,7 +31,8 @@ export function catalogueAlternatives(row, data, dashboard, now = Date.now()) {
     (data.standalone_offers || []).find(offer => offer.link_ref === anchor.ref);
   if (!anchorOffer || !eligible(anchorOffer,data,now)) return {offers:[],reason:"Точный источник больше не подтверждён. Обновите сравнение."};
   const alternatives = groups.length === 1 ? groups[0].offers.filter(offer =>
-    offer.provider !== anchorOffer.provider && eligible(offer,data,now) &&
+    offer.provider !== anchorOffer.provider && data.stats?.[offer.provider]?.credential_verified === true &&
+    eligible(offer,data,now) &&
     sameProduct([anchorOffer,offer],true) && (offer.activation_country || null) === (anchorOffer.activation_country || null)) : [];
   // Ambiguous provider rows are excluded; never choose one by a lower apparent price.
   const unique = alternatives.filter(offer => alternatives.filter(peer => peer.provider === offer.provider).length === 1);

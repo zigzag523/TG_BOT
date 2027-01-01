@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {test} from "node:test";
 globalThis.document={getElementById:()=>null};
 globalThis.window={Telegram:{WebApp:{initData:"signed"}},setTimeout,clearTimeout,localStorage:{getItem:()=>null}};
-const {catalogueAlternatives,mountCatalogueAlternatives}=await import("../../bot/miniapp/static/js/screens/catalogue_alternatives.js?v=279");
+const {catalogueAlternatives,mountCatalogueAlternatives}=await import("../../bot/miniapp/static/js/screens/catalogue_alternatives.js?v=289");
 const {state,applyBootstrap}=await import("../../bot/miniapp/static/js/core.js?v=266");
 const id="01a042ce-7bf4-7880-83bc-d9688237c93c",ref="v1-"+"a".repeat(64),stamp=new Date().toISOString();
 const row={id,status:"available",section:"vouchers",region:"us",price:"9.7700",name:"10 USD",brand:"Steam Wallet",loadedAt:stamp};
@@ -11,7 +11,7 @@ const offer={provider:"YuPay",source_id:id,link_ref:ref,game:"Steam",category_sl
   stock_known:true,available:true,platform:null,product_type:"gift_card",unit:"usd",quantity:"10",nominal:"10 USD",variant:null};
 const alt={...offer,provider:"ReSellCodes",source_id:"some-other-exact-sku",link_ref:"v1-"+"b".repeat(64),currency:"RUB",price:"1050"};
 const data={game:"Steam",vouchers:true,shop:"7",item_scope:"scope-proof",groups:[{identity_confirmed:true,offers:[offer,alt]}],standalone_offers:[],
-  stats:{YuPay:{connected:true,sync_status:"ok"},ReSellCodes:{connected:true,sync_status:"ok"}}};
+  stats:{YuPay:{connected:true,sync_status:"ok"},ReSellCodes:{connected:true,sync_status:"ok",credential_verified:true}}};
 const dashboard={connections:[{id:7,active:true,status:"active"}]};
 const resolve=(changed=data, r=row, d=dashboard)=>catalogueAlternatives(r,changed,d,Date.parse(stamp)+1000);
 test("same exact group only, cross-currency values shown without ranking",()=>{
@@ -30,7 +30,7 @@ test("reject reference, stale, incompatible, ambiguous and non-connected alterna
     {platform:"mobile"},{activation_country:"GB",country_compatibility:"allowed"},{price:"0"}]){
     assert.deepEqual(resolve({...data,groups:[{identity_confirmed:true,offers:[offer,{...alt,...fields}]}]}).offers,[offer],JSON.stringify(fields));
   }
-  for(const fields of [{connected:false},{sync_status:"error"},{available:true}]){
+  for(const fields of [{credential_verified:undefined},{credential_verified:false},{credential_verified:"true"},{connected:false},{sync_status:"error"},{available:true}]){
     assert.deepEqual(resolve({...data,stats:{...data.stats,ReSellCodes:{...data.stats.ReSellCodes,...fields}}}).offers,[offer]);
   }
   assert.deepEqual(resolve({...data,groups:[{identity_confirmed:true,offers:[offer,alt,{...alt,link_ref:"v1-"+"c".repeat(64)}]}]}).offers,[offer]);

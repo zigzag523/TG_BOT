@@ -4,11 +4,19 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 
 
+def _rsc_revision(user_id, ref):
+    # Only a fingerprint of the opaque secret-store reference goes into SQLite JSON.
+    return hashlib.sha256(f"resellcodes:{user_id}:{ref}".encode()).hexdigest()
+
+
 def _check_revision(c, user_id, key, expected_ref):
+    if key == "resellcodes_rest" and not expected_ref:
+        raise ValueError("Нужна версия подключения ReSellCodes.")
     if key.startswith("yupay_v2_"):
         if expected_ref is None:
             raise ValueError("Нужна версия подключения YuPay.")
@@ -45,8 +53,15 @@ class ScopeProviderMixin:
     def list_plugin_connections(self) -> list[dict]:
         return self._repo.list_plugin_connections(self.user_id)
 
-    def save_plugin_connection(self, plugin_key: str, secret_ref: str, config_json: str = "{}") -> dict:
-        return self._repo.save_plugin_connection(self.user_id, plugin_key, secret_ref, config_json)
+    def save_plugin_connection(self, plugin_key: str, secret_ref: str, config_json: str = "{}", *,
+                               expected_ref=..., reauthorize=None) -> dict:
+        if reauthorize is not None:
+            return self._repo.save_plugin_connection(self.user_id, plugin_key, secret_ref, config_json,
+                                                     expected_ref=expected_ref, reauthorize=reauthorize)
+        if expected_ref is ...:
+            return self._repo.save_plugin_connection(self.user_id, plugin_key, secret_ref, config_json)
+        return self._repo.save_plugin_connection(self.user_id, plugin_key, secret_ref, config_json,
+                                                 expected_ref=expected_ref)
 
     def replace_yupay_connection(self, telegram_id, expected_ref, secret_ref, catalog):
         return self._repo.replace_yupay_connection(self.user_id, telegram_id, expected_ref, secret_ref, catalog)
@@ -54,8 +69,11 @@ class ScopeProviderMixin:
     def delete_yupay_connection(self, telegram_id, expected_ref):
         return self._repo.delete_yupay_connection(self.user_id, telegram_id, expected_ref)
 
-    def delete_plugin_connection(self, plugin_key: str) -> dict | None:
-        return self._repo.delete_plugin_connection(self.user_id, plugin_key)
+    def delete_plugin_connection(self, plugin_key: str, *, expected_ref=..., reauthorize=None) -> dict | None:
+        if expected_ref is ... and reauthorize is None:
+            return self._repo.delete_plugin_connection(self.user_id, plugin_key)
+        return self._repo.delete_plugin_connection(self.user_id, plugin_key,
+                                                   expected_ref=expected_ref, reauthorize=reauthorize)
 
     def get_provider_catalog_cache(self, provider_key: str) -> dict | None:
         provider_key = str(provider_key).strip().lower()
@@ -67,6 +85,12 @@ class ScopeProviderMixin:
                 "FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
                 (self.user_id, provider_key),
             ).fetchone()
+            if provider_key == "resellcodes_rest":
+                connection = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? "
+                                       "AND plugin_key=? AND status='active'",
+                                       (self.user_id, provider_key)).fetchone()
+                if not connection:
+                    return None
         if row is None:
             return None
         try:
@@ -75,8 +99,14 @@ class ScopeProviderMixin:
             payload = {}
         if not isinstance(payload, dict):
             payload = {}
+        if provider_key == "resellcodes_rest":
+            if payload.pop("_rsc_revision", None) != _rsc_revision(self.user_id, connection["secret_ref"]):
+                if row["last_success_at"] or row["sync_status"] != "error":
+                    return None
+                payload = {}
         return {
             "payload": payload,
+            **({"credential_verified": bool(row["last_success_at"])} if provider_key == "resellcodes_rest" else {}),
             "sync_status": row["sync_status"],
             "last_attempt_at": row["last_attempt_at"],
             "last_success_at": row["last_success_at"],
@@ -112,7 +142,10 @@ class ScopeProviderMixin:
         provider_key = str(provider_key).strip().lower()
         if not re.fullmatch(r"[a-z0-9_]{2,40}", provider_key) or not isinstance(payload, dict):
             raise ValueError("Некорректный снимок каталога.")
-        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        stored = payload
+        if provider_key == "resellcodes_rest":
+            stored = {**payload, "_rsc_revision": _rsc_revision(self.user_id, expected_ref)}
+        encoded = json.dumps(stored, ensure_ascii=False, separators=(",", ":"))
         if len(encoded.encode("utf-8")) > 20 * 1024 * 1024:
             raise ValueError("Каталог поставщика превышает допустимый размер.")
         now = self._now()

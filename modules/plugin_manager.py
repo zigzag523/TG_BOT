@@ -18,6 +18,7 @@ import httpx
 
 from core.deal_safety import QUANTITY_REVIEW, requires_manual_delivery
 from core.permissions import UserContext
+from core.provider_owner import supplier_owner_guard
 from core.identifiers import is_uuid
 from core.connections import SecretStore
 from core.secret_store import SecretStoreError
@@ -1797,22 +1798,21 @@ class PluginManager:
                       f"games={catalog.get('game_count', 0)};skus={catalog.get('sku_count', 0)}")
         return {**catalog, "sync": self._foxreload_sync_meta(saved)}
 
-    async def connect_resellcodes(self, ctx: UserContext, api_key: str) -> dict:
+    async def connect_resellcodes(self, ctx: UserContext, api_key: str, *, reauthorize) -> dict:
+        guard = supplier_owner_guard(ctx, reauthorize)
         api_key = str(api_key or "").strip()
         if not re.fullmatch(r"rsc_live_[0-9a-fA-F]{48}", api_key):
             raise ValueError("Некорректный API-ключ ReSellCodes.")
-        ref = self.secrets.put(ctx.user_id, api_key)
-        try:
-            profile = await ReSellCodesClient(self.secrets.get(ref, ctx.user_id)).me()
-            if str(profile.get("status", "")).upper() != "ACTIVE":
-                raise PluginError("account_inactive", "Аккаунт ReSellCodes не активен.")
-        except Exception:
-            self.secrets.delete(ref, ctx.user_id)
-            raise
         previous_row = ctx.scope.get_plugin_connection("resellcodes_rest")
         previous = previous_row.get("secret_ref") if previous_row else None
+        profile = await ReSellCodesClient(api_key).me()
+        guard()
+        if str(profile.get("status", "")).upper() != "ACTIVE":
+            raise PluginError("account_inactive", "Аккаунт ReSellCodes не активен.")
+        ref = self.secrets.put(ctx.user_id, api_key)
         try:
-            ctx.scope.save_plugin_connection("resellcodes_rest", ref, "{}")
+            ctx.scope.save_plugin_connection("resellcodes_rest", ref, "{}", expected_ref=previous,
+                                             reauthorize=guard)
         except Exception:
             self.secrets.delete(ref, ctx.user_id)
             raise
@@ -1824,12 +1824,36 @@ class PluginManager:
         ctx.scope.log("plugin_resellcodes_connect", "ok", "profile_verified_read_only")
         return {"connected": True, "plugin": "resellcodes_rest", "profile": profile}
 
-    def _resellcodes(self, ctx: UserContext) -> ReSellCodesClient:
+    @staticmethod
+    def _resellcodes_ref(ctx, expected=None):
         row = ctx.scope.get_plugin_connection("resellcodes_rest")
-        if row is None or row["status"] != "active":
+        ref = row.get("secret_ref") if row and row["status"] == "active" else None
+        if expected is not None and ref != expected:
+            raise PluginError("connection_changed", "Подключение ReSellCodes изменилось.", status=409)
+        if not ref:
             raise PluginError("not_connected", "Сначала подключите API-ключ ReSellCodes.")
+        return ref
+
+    async def _resellcodes_snapshot(self, ctx):
+        ref = self._resellcodes_ref(ctx)
+        cached = await _catalog_cache_get(ctx.scope, "resellcodes_rest") or {}
+        self._resellcodes_ref(ctx, ref)
+        return ref, cached
+
+    async def _resellcodes_publish(self, ctx, ref, value, *, failed=False):
+        write = ctx.scope.mark_provider_catalog_sync_error if failed else ctx.scope.save_provider_catalog_cache
         try:
-            key = self.secrets.get(row["secret_ref"], ctx.user_id)
+            result = await asyncio.to_thread(write, "resellcodes_rest", value, expected_ref=ref)
+        except ValueError:
+            self._resellcodes_ref(ctx, ref)
+            raise
+        self._resellcodes_ref(ctx, ref)
+        return result
+
+    def _resellcodes(self, ctx: UserContext, expected=None) -> ReSellCodesClient:
+        ref = self._resellcodes_ref(ctx, expected)
+        try:
+            key = self.secrets.get(ref, ctx.user_id)
         except SecretStoreError as exc:
             raise PluginError("secret_unavailable", "API-ключ ReSellCodes недоступен; переподключите интеграцию.") from exc
         return ReSellCodesClient(key)
@@ -1860,7 +1884,7 @@ class PluginManager:
         if game not in supported_games:
             raise ValueError("Выбранная игра не поддерживается каталогом ReSellCodes.")
 
-        cached = await _catalog_cache_get(ctx.scope, "resellcodes_rest") or {}
+        ref, cached = await self._resellcodes_snapshot(ctx)
         payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         category_key = f"{family}:{game}"
         categories_cache = payload.get("categories_by_game") if isinstance(payload.get("categories_by_game"), dict) else {}
@@ -1871,9 +1895,9 @@ class PluginManager:
                     "sync": self._resellcodes_sync_meta(cached), "cached": True}
 
         try:
-            categories = await self._resellcodes(ctx).categories_for_game(game, family=family)
+            categories = await self._resellcodes(ctx, ref).categories_for_game(game, family=family)
         except PluginError as error:
-            failed = await _catalog_cache_error(ctx.scope, "resellcodes_rest", error.code)
+            failed = await self._resellcodes_publish(ctx, ref, error.code, failed=True)
             ctx.scope.log("plugin_resellcodes_categories_sync", "fail", error.code)
             previous = categories_cache.get(category_key) if isinstance(categories_cache, dict) else None
             if isinstance(previous, dict):
@@ -1888,7 +1912,7 @@ class PluginManager:
         }
         payload["categories_by_game"] = categories_cache
         payload.setdefault("offers_by_category", {})
-        saved = await _catalog_cache_save(ctx.scope, "resellcodes_rest", payload)
+        saved = await self._resellcodes_publish(ctx, ref, payload)
         ctx.scope.log("plugin_resellcodes_categories_sync", "ok", f"game={game};categories={len(categories)}")
         return {"currency": "USD", "game": game, "family": family,
                 "categories": categories, "sync": self._resellcodes_sync_meta(saved)}
@@ -1899,7 +1923,7 @@ class PluginManager:
             raise ValueError("Некорректный тип каталога ReSellCodes.")
         if not isinstance(category_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", category_id):
             raise ValueError("Некорректный ID категории ReSellCodes.")
-        cached = await _catalog_cache_get(ctx.scope, "resellcodes_rest") or {}
+        ref, cached = await self._resellcodes_snapshot(ctx)
         payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         category_meta = None
         by_game = payload.get("categories_by_game", {})
@@ -1923,9 +1947,9 @@ class PluginManager:
                     "sync": self._resellcodes_sync_meta(cached), "cached": True}
 
         try:
-            offers = await self._resellcodes(ctx).category_offers(category_id, family=family)
+            offers = await self._resellcodes(ctx, ref).category_offers(category_id, family=family)
         except PluginError as error:
-            failed = await _catalog_cache_error(ctx.scope, "resellcodes_rest", error.code)
+            failed = await self._resellcodes_publish(ctx, ref, error.code, failed=True)
             ctx.scope.log("plugin_resellcodes_offers_sync", "fail", error.code)
             if cached_entry and isinstance(cached_entry.get("data"), dict):
                 return {**cached_entry["data"], "category": category_meta, "stale": True,
@@ -1935,16 +1959,23 @@ class PluginManager:
         offers_cache[cache_key] = {"data": offers,
                                    "loaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         payload["offers_by_category"] = offers_cache
-        saved = await _catalog_cache_save(ctx.scope, "resellcodes_rest", payload)
+        saved = await self._resellcodes_publish(ctx, ref, payload)
         ctx.scope.log("plugin_resellcodes_offers_sync", "ok",
                       f"category={category_id};offers={len(offers.get('offers', []))}")
         return {**offers, "category": category_meta, "sync": self._resellcodes_sync_meta(saved)}
 
-    def disconnect(self, ctx: UserContext, plugin_key: str) -> bool:
+    def disconnect(self, ctx: UserContext, plugin_key: str, *, reauthorize=None) -> bool:
         if plugin_key == "yupay_reseller":
             self._require_yupay_owner(ctx)
             previous = ctx.scope.get_plugin_connection(plugin_key)
             row = ctx.scope.delete_yupay_connection(ctx.telegram_id, previous["secret_ref"] if previous else None)
+        elif plugin_key == "resellcodes_rest":
+            if reauthorize is None:
+                raise ValueError("Необходимо проверить права владельца.")
+            guard = supplier_owner_guard(ctx, reauthorize)
+            previous = ctx.scope.get_plugin_connection(plugin_key)
+            row = ctx.scope.delete_plugin_connection(plugin_key,
+                expected_ref=previous["secret_ref"] if previous else None, reauthorize=guard)
         else:
             row = ctx.scope.delete_plugin_connection(plugin_key)
         if row:

@@ -33,7 +33,7 @@ class ComparisonRefresh(Base):
             "categories_by_game": {"topups:PUBG Mobile": {"categories": [
                 {"category_id": name, "game": game, "fulfillment_type": "direct_topup"}
                 for name in ("selected", "never-opened")]}},
-            "offers_by_category": {"topups:selected": {"data": {"offers": []}}}})
+            "offers_by_category": {"topups:selected": {"data": {"offers": []}}}}, expected_ref="a" * 32)
         scope.save_provider_catalog_cache("foxreload_rest", {
             "categories_by_game": {game: {"categories": [{"id": "tree-only", "game": game}]}}})
         old = {"brands": [{"name": "old-price"}]}

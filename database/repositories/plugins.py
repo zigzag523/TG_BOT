@@ -14,7 +14,7 @@ class RepositoryPluginsMixin:
     """Внешние плагины, Kosell-маппинги и журнал операций."""
 
     def save_plugin_connection(self, user_id: int, plugin_key: str, secret_ref: str,
-                               config_json: str = "{}") -> dict:
+                               config_json: str = "{}", *, expected_ref=..., reauthorize=None) -> dict:
         plugin_key = str(plugin_key).strip().lower()
         if not re.fullmatch(r"[a-z0-9_]{2,40}", plugin_key):
             raise ValueError("Некорректный ключ плагина.")
@@ -25,6 +25,16 @@ class RepositoryPluginsMixin:
             raise ValueError("Некорректные настройки плагина.")
         now = self.now_iso()
         with self.db.tx() as c:
+            if reauthorize is not None:
+                reauthorize()
+            if expected_ref is not ...:
+                current = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key=?",
+                                    (int(user_id), plugin_key)).fetchone()
+                if (current["secret_ref"] if current else None) != expected_ref:
+                    raise ValueError("connection_changed")
+            if plugin_key == "resellcodes_rest":
+                c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
+                          (int(user_id), plugin_key))
             if plugin_key == "yupay_reseller":
                 c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND (provider_key='yupay_reseller' OR provider_key GLOB 'yupay_v2_*')", (int(user_id),))
             c.execute("INSERT INTO plugin_connections(user_id,plugin_key,secret_ref,config_json,status,created_at,updated_at) "
@@ -94,12 +104,19 @@ class RepositoryPluginsMixin:
                              "FROM plugin_connections WHERE user_id=? ORDER BY plugin_key", (int(user_id),)).fetchall()
             return [dict(row) for row in rows]
 
-    def delete_plugin_connection(self, user_id: int, plugin_key: str) -> dict | None:
+    def delete_plugin_connection(self, user_id: int, plugin_key: str, *, expected_ref=..., reauthorize=None) -> dict | None:
         with self.db.tx() as c:
+            if reauthorize is not None:
+                reauthorize()
             row = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key=?",
                             (int(user_id), str(plugin_key))).fetchone()
+            if expected_ref is not ... and (row["secret_ref"] if row else None) != expected_ref:
+                raise ValueError("connection_changed")
             if row is None:
                 return None
+            if plugin_key == "resellcodes_rest":
+                c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
+                          (int(user_id), plugin_key))
             if plugin_key == "yupay_reseller":
                 c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND (provider_key='yupay_reseller' OR provider_key GLOB 'yupay_v2_*')", (int(user_id),))
             c.execute("DELETE FROM plugin_connections WHERE user_id=? AND plugin_key=?", (int(user_id), str(plugin_key)))
