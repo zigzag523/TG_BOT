@@ -1988,8 +1988,13 @@ def create_app(config: Config, service) -> web.Application:
     async def plugin_yupay_catalog(request: web.Request) -> web.Response:
         current = identity(request)
         force_refresh = request.query.get("refresh") == "1"
+        game = request.query.get("game")
+        if game is not None:
+            from modules.provider_comparison import SUPPORTED_GAMES
+            if game not in SUPPORTED_GAMES:
+                raise ValueError("unknown_game")
         return web.json_response(await service.miniapp_plugin_yupay_catalog(
-            current.telegram_id, force_refresh=force_refresh))
+            current.telegram_id, force_refresh=force_refresh, **({"game": game} if game else {})))
 
     async def plugin_foxreload_connect(request: web.Request) -> web.Response:
         check_write_origin(request)

@@ -2,7 +2,7 @@
 import { api, esc, state } from "../core.js?v=266";
 
 const labels = {
-  updated: "Обновлено", cached: "Кэш свеж", limited: "Лимит API, повторите позже",
+  partial: "Каталог загружен частично", updated: "Обновлено", cached: "Кэш свеж", limited: "Лимит API, повторите позже",
   disconnected: "Не подключён", unsupported: "Нет каталога для этой платформы",
   timeout: "Время ожидания истекло", error: "Ошибка обновления",
   changed: "Магазин изменился", choose: "Не выбрана категория"
@@ -10,7 +10,7 @@ const labels = {
 
 function showResults(box, rows) {
   const good = rows.filter(row => ["updated", "cached"].includes(row.status)).length;
-  const issues = rows.filter(row => ["error", "timeout", "limited", "choose"].includes(row.status)).length;
+  const issues = rows.filter(row => ["partial", "error", "timeout", "limited", "choose"].includes(row.status)).length;
   const details = rows.map(row => {
     const time = new Date(row.checked_at).toLocaleTimeString("ru-RU");
     const count = row.total ? ` · ${row.done} из ${row.total} категорий` : "";

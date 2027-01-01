@@ -122,8 +122,8 @@ class PluginOpsMixin:
 
     async def miniapp_plugin_yupay_me(self, telegram_id: int) -> dict:
         return await self.plugin_manager.yupay_me(self._plugin_ctx(telegram_id))
-    async def miniapp_plugin_yupay_catalog(self, telegram_id: int, *, force_refresh: bool = False) -> dict:
-        return await self.plugin_manager.yupay_catalog(self._plugin_ctx(telegram_id), force_refresh=force_refresh)
+    async def miniapp_plugin_yupay_catalog(self, telegram_id: int, *, force_refresh: bool = False, game=None) -> dict:
+        return await self.plugin_manager.yupay_catalog(self._plugin_ctx(telegram_id), force_refresh=force_refresh, **({"game": game} if game else {}))
     async def miniapp_plugin_foxreload_connect(self, telegram_id: int, api_key: str) -> dict:
         return await self.plugin_manager.connect_foxreload(self._plugin_ctx(telegram_id), api_key)
     async def miniapp_plugin_foxreload_me(self, telegram_id: int) -> dict:

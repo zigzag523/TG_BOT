@@ -7,18 +7,25 @@ import { deliveryLabel, regionLabel, topupRouteLabel } from "./supplier_route_la
 import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=266";
 import { renderItemPanel, sameProduct } from "./supplier_item.js?v=266";
 import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=266";
-import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state, timestamp } from "../core.js?v=266";
+import { api, beginRead, bindProviderPager, esc, number, providerPage, providerComparePrefs, state, timestamp } from "../core.js?v=266";
 import { activationLabel } from "./partner_controls.js?v=266";
 
+const yupayV2Games = ["Roblox", "PUBG Mobile", "Mobile Legends", "Free Fire", "Genshin Impact"];
 export async function loadYuPayCatalog(forceRefresh = false) {
   const box = document.getElementById("yupay-catalog-box"); if (!box) return;
+  const current = beginRead(box);
+  const game = state.yupayV2Game ??= "Roblox";
+  const refresh = document.getElementById("yupay-refresh"); if (refresh) refresh.disabled = true;
+  const params = new URLSearchParams(game ? { game } : {}); if (forceRefresh) params.set("refresh", "1");
   box.innerHTML = `<div class="loader"></div><div class="muted">${forceRefresh ? "Обновляем цены YuPay…" : "Загружаем сохранённый каталог YuPay…"}</div>`;
   try {
-    const data = await api(`/api/plugins/yupay/catalog${forceRefresh ? "?refresh=1" : ""}`);
+    const data = await api(`/api/plugins/yupay/catalog?${params}`);
+    if (!current()) return;
     state.yupayCatalog = data;
     renderYuPayCatalog();
     loadSupplierComparison(true);
-  } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  } catch (error) { if (current()) box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
+  finally { if (current() && refresh) refresh.disabled = false; }
 }
 
 export function renderYuPayCatalog() {
@@ -26,6 +33,7 @@ export function renderYuPayCatalog() {
   const data = state.yupayCatalog;
   if (!box || !data) return;
   const sync = data.sync || {};
+  const coverage = data.partial ? `<div class="muted">Каталог загружен частично. Брендов получено ${esc(data.done)} из ${esc(data.total)}. Пропущено SKU без подтверждения ${esc(data.rejected_skus)}.</div>` : "";
   const syncStatus = sync.status === "error"
     ? `<div class="error-panel">Последнее обновление не удалось (${esc(sync.last_error_code || "ошибка API")}). Показаны сохранённые цены последней успешной синхронизации.</div>`
     : `<div class="muted">${sync.last_success_at ? `Последняя успешная синхронизация: ${esc(sync.last_success_at)}` : "Каталог получен; время синхронизации не указано."}</div>`;
@@ -34,12 +42,10 @@ export function renderYuPayCatalog() {
   const productSelect = document.getElementById("yupay-product");
   const gameNames = [...new Set(brands.map(brand => String(brand.name || brand.slug || "").trim()).filter(Boolean))].sort((a,b) => a.localeCompare(b));
   if (gameSelect) {
-    const wanted = state.yupayGame && gameNames.includes(state.yupayGame) ? state.yupayGame : "";
-    state.yupayGame = wanted;
-    gameSelect.innerHTML = `<option value="">Все игры</option>${gameNames.map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join("")}`;
-    gameSelect.value = wanted;
+    gameSelect.innerHTML = `<option value="">Все игры (старый каталог)</option>${yupayV2Games.map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join("")}`;
+    gameSelect.value = state.yupayV2Game ?? "Roblox";
   }
-  const selectedBrands = state.yupayGame ? brands.filter(brand => String(brand.name || brand.slug || "") === state.yupayGame) : brands;
+  const selectedBrands = brands;
   const products = [];
   for (const brand of selectedBrands) for (const product of (brand.products || [])) {
     products.push({ brand, product, key: `${brand.name || brand.slug}::${product.name || product.slug || ""}` });
@@ -62,12 +68,13 @@ export function renderYuPayCatalog() {
       if (needle && !searchable.includes(needle)) continue;
       rows.push({ game: brand.name || brand.slug, product: product.name || product.slug, sku: sku.name || sku.sku_code,
         price: sku.price_usd != null ? `$${sku.price_usd}` : sku.unit_price_usd != null ? `$${sku.unit_price_usd} / ${sku.unit || "ед."}` : "—",
-        stock: sku.stock == null ? "не учитывается" : String(sku.stock), kind: sku.kind || "—" });
+        stock: sku.in_stock === false ? "нет" : sku.stock != null ? String(sku.stock) : sku.in_stock ? "есть" : "не учитывается",
+        kind: brand.section ? `${brand.section === "topups" ? "Пополнение" : "Ваучер"} · ${brand.region || "регион не указан"}` : sku.kind || "—" });
     }
   }
   rows.sort((a,b) => a.game.localeCompare(b.game) || a.product.localeCompare(b.product) || a.sku.localeCompare(b.sku));
   const page = providerPage(rows, "yupay", 30);
-  box.innerHTML = `${syncStatus}<div class="muted">Игр: ${gameNames.length} · подкатегорий: ${productNames.length} · найдено SKU: ${rows.length}. Цены USD, по твоему аккаунту YuPay.</div><div class="table-wrap"><table><thead><tr><th>Игра</th><th>Товар / подкатегория</th><th>Номинал</th><th>Цена</th><th>Остаток</th><th>Тип</th></tr></thead><tbody>${page.items.map(row => `<tr><td>${esc(row.game)}</td><td>${esc(row.product)}</td><td>${esc(row.sku)}</td><td><strong>${esc(row.price)}</strong></td><td>${esc(row.stock)}</td><td>${esc(row.kind)}</td></tr>`).join("") || `<tr><td colspan="6">Ничего не найдено.</td></tr>`}</tbody></table></div>${page.footer}`;
+  box.innerHTML = `${syncStatus}${coverage}<div class="muted">Игр: ${gameNames.length} · подкатегорий: ${productNames.length} · найдено SKU: ${rows.length}. Цены USD, по твоему аккаунту YuPay.</div><div class="table-wrap"><table><thead><tr><th>Игра</th><th>Товар / подкатегория</th><th>Номинал</th><th>Цена</th><th>Остаток</th><th>Тип</th></tr></thead><tbody>${page.items.map(row => `<tr><td>${esc(row.game)}</td><td>${esc(row.product)}</td><td>${esc(row.sku)}</td><td><strong>${esc(row.price)}</strong></td><td>${esc(row.stock)}</td><td>${esc(row.kind)}</td></tr>`).join("") || `<tr><td colspan="6">Ничего не найдено.</td></tr>`}</tbody></table></div>${page.footer}`;
   bindProviderPager(box, "yupay", page, renderYuPayCatalog);
 }
 
