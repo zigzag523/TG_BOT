@@ -18,6 +18,9 @@ from plugins.yupay_live_contract import Request, Pin, usd
 from plugins.yupay_merchant_transport import YuPayMerchantTransport
 from modules.procurement_quote import PriceEvidence, FXEvidence, Charges, assess_quote
 from modules.yupay_operator_funding import OperatorFunding
+from modules.catalogue_selection import catalogue_binding_digest
+
+MAX_CONSENTED_INTENTS_PER_DAY=200
 
 
 @dataclass(frozen=True)
@@ -37,10 +40,11 @@ class Checkout:
     catalogue_revision: str = ""  # opaque exact server cache/credential snapshot, encrypted with intent
     preview_id: str = ""
     preview_consent_digest: str = ""
+    catalogue_identity: str = ""  # encrypted digest of seller shop + supplier revision
 
     def identity_payload(self):
         value=asdict(self)
-        for optional in ("catalogue_revision","preview_id","preview_consent_digest"):
+        for optional in ("catalogue_revision","preview_id","preview_consent_digest","catalogue_identity"):
             if not value[optional]:
                 value.pop(optional)
         return value
@@ -67,6 +71,7 @@ class VoucherSelection:
     sku: str
     catalogue_revision: str = ""
     selection_expires_at: int | None = None
+    catalogue_identity: str = ""
 
 
 @dataclass(frozen=True)
@@ -200,8 +205,8 @@ class ManualPurchase:
 
     @staticmethod
     def _selection_matches(i,selection):
-        return (i.connection_id,i.account_id,i.brand,i.region,i.denomination,i.request.sku,i.catalogue_revision)==(
-            selection.connection_id,selection.account_id,selection.brand,selection.region,selection.denomination,selection.sku,selection.catalogue_revision)
+        return (i.connection_id,i.account_id,i.brand,i.region,i.denomination,i.request.sku,i.catalogue_revision,i.catalogue_identity)==(
+            selection.connection_id,selection.account_id,selection.brand,selection.region,selection.denomination,selection.sku,selection.catalogue_revision,selection.catalogue_identity)
 
     def prepare_from_operator(self,actor,selection: VoucherSelection,*,request_key: str,selection_guard=None):
         """Read exact operator offer with approved funding evidence; persist preview only."""
@@ -295,7 +300,7 @@ class ManualPurchase:
         proposal=Checkout(Request("operator-quote",selection.sku,"vouchers",format(amount,"f")),ctx.user_id,
                           selection.account_id,selection.connection_id,policy["merchant_id"],selection.brand,
                           selection.region,selection.denomination,quote.total_minor,expires,funding_policy_id=policy["policy_id"],
-                          catalogue_revision=selection.catalogue_revision)
+                          catalogue_revision=selection.catalogue_revision,catalogue_identity=selection.catalogue_identity)
         return proposal,price,fx,charges,quote
 
     def prepare(self, actor, proposal: Checkout, *, request_key: str, price: PriceEvidence,
@@ -350,8 +355,16 @@ class ManualPurchase:
                     selection_guard()
                 prior=self._request_replay(c,i.user_id,request_key,request_digest)
                 if prior is None:
+                    # Public consent must not grow encrypted intent storage
+                    # without a bound. Exact replays bypass the quota.
+                    if consent is not None:
+                        recent=c.execute("SELECT COUNT(*) FROM yupay_live_manual_intents WHERE user_id=? AND expires_at>?",
+                                         (i.user_id,int(self.repo.clock().timestamp())-86400)).fetchone()[0]
+                        require(recent<MAX_CONSENTED_INTENTS_PER_DAY,"checkout_capacity")
                     self._actor(actor,i,write=True,audit=False)
                     require(self._shop(c,i)["seller_key_ref"] == shop["seller_key_ref"],"shop_changed")
+                    if i.catalogue_identity:
+                        self._catalogue_current(c,i,shop["seller_key_ref"])
                     require(c.execute("SELECT 1 FROM users u JOIN plugin_connections pc ON pc.user_id=u.id "
                                       "WHERE u.telegram_id=? AND u.status='active' AND pc.plugin_key='yupay_reseller' "
                                       "AND pc.secret_ref=? AND pc.status='active'",(owner.telegram_id,operator["secret_ref"])).fetchone(),"operator_changed")
@@ -393,8 +406,18 @@ class ManualPurchase:
                 (row["user_id"],row["account_id"],row["connection_id"],row["merchant_id"],row["expires_at"]), "intent_mismatch")
         return i, row
 
+    def _catalogue_current(self, c, i, shop_ref):
+        if not i.preview_id:
+            return
+        supplier=c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key='yupay_reseller' AND status='active'",(i.user_id,)).fetchone()
+        require(supplier and supplier["secret_ref"] and i.catalogue_identity
+                and catalogue_binding_digest(i.user_id,i.connection_id,i.account_id,shop_ref,supplier["secret_ref"])==i.catalogue_identity,
+                "seller_supplier_changed")
+
     def _intent_current(self, c, i, intent):
-        require(self._shop(c, i)["seller_key_ref"] == intent["seller_key_ref"], "shop_changed")
+        shop_ref=self._shop(c, i)["seller_key_ref"]
+        require(shop_ref == intent["seller_key_ref"], "shop_changed")
+        self._catalogue_current(c,i,shop_ref)
         require(c.execute("SELECT 1 FROM users u JOIN plugin_connections pc ON pc.user_id=u.id "
                           "WHERE u.telegram_id=? AND u.status='active' AND pc.plugin_key='yupay_reseller' "
                           "AND pc.secret_ref=? AND pc.status='active'", (intent["owner_telegram_id"], intent["operator_key_ref"])).fetchone(), "operator_changed")
