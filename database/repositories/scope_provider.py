@@ -19,6 +19,22 @@ def _check_revision(c, user_id, key, expected_ref):
 class ScopeProviderMixin:
     """Подключения поставщиков и снимки каталогов."""
 
+    def card_preview_routes(self, item_id, game, version, refs=None):
+        key = (self.user_id, self.connection_id, item_id, game)
+        with self._db.tx(write=refs is not None) as c:
+            if refs is not None:
+                c.execute(
+                    "INSERT INTO card_preview_routes(user_id,connection_id,item_id,game,version,refs_json) "
+                    "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,connection_id,item_id,game) DO UPDATE SET "
+                    "version=excluded.version,refs_json=excluded.refs_json",
+                    (*key, version, json.dumps(refs)),
+                )
+            row = c.execute(
+                "SELECT refs_json FROM card_preview_routes WHERE user_id=? AND connection_id=? "
+                "AND item_id=? AND game=? AND version=?", (*key, version),
+            ).fetchone()
+        return json.loads(row["refs_json"]) if row else []
+
     def get_plugin_connection(self, plugin_key: str) -> dict | None:
         return self._repo.get_plugin_connection(self.user_id, plugin_key)
 

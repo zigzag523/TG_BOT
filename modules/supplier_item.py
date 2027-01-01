@@ -1,4 +1,4 @@
-"""Read-only seller item verification and one-catalog refresh for price comparison."""
+"""Seller item verification, preview preferences and one-catalog refresh for price comparison."""
 from __future__ import annotations
 
 import hashlib
@@ -75,10 +75,42 @@ async def _refresh(manager, ctx, game, ref):
     return bool(data.get("refresh_limited"))
 
 
+def _validate_routes(ctx, game, refs):
+    """Resolve opaque IDs in one confirmed product group. Public prices are reference only."""
+    if not refs:
+        return
+    data = compare_cached_provider_catalogs(ctx, game)
+    groups = [group["offers"] for group in data["groups"] if group["identity_confirmed"]]
+    groups.extend([offer] for offer in data["standalone_offers"])
+    for group in groups:
+        rows = [row for row in group if row.get("link_ref") in refs]
+        if len(rows) != len(refs) or len({row["provider"] for row in rows}) != len(refs):
+            continue
+        fields = ("game", "product_type", "unit", "quantity", "region", "delivery")
+        if not data["vouchers"]:
+            fields += ("platform",)
+        if not all(rows[0].get(k) and all(r.get(k) == rows[0][k] for r in rows) for k in fields):
+            continue
+        if all(data["stats"][r["provider"]]["connected"] and not r.get("preview")
+               and r.get("platform") == rows[0].get("platform")
+               and r.get("stock_mode") != "on_demand" and r.get("country_compatibility") != "blocked"
+               and (not r.get("activation_country") or r.get("country_compatibility") == "allowed")
+               for r in rows):
+            return
+    raise ValueError("Проверьте подключения и совпадение выбранных SKU.")
+
+
 async def comparison_item(service, actor, body):
-    if (not isinstance(body, dict) or set(body) - {"scope", "game", "item_id", "refresh"}
+    if (not isinstance(body, dict) or set(body) - {"scope", "game", "item_id", "refresh", "routes", "version"}
             or body.get("game") not in SUPPORTED_GAMES or not is_uuid(body.get("item_id"))):
         raise ValueError("Выберите карточку из своего каталога.")
+    refs = body.get("routes")
+    if "routes" in body or "version" in body:
+        if ("refresh" in body or not isinstance(body.get("version"), str)
+                or not isinstance(refs, list) or len(refs) > 32
+                or any(not isinstance(ref, str) or len(ref) != 67 for ref in refs)
+                or len(set(refs)) != len(refs)):
+            raise ValueError("Некорректный список маршрутов.")
     expected, item_id = body.get("scope"), body["item_id"]
     ctx, shop, _ = _binding(service, actor, expected)
     api_ctx, connection_id, client = await service._api(actor, Feature.ITEMS_LIST)
@@ -106,10 +138,19 @@ async def comparison_item(service, actor, body):
         price = None if isinstance(item["price"], bool) else float(item["price"])
     except (TypeError, ValueError, KeyError, OverflowError):
         price = None
+    version = _digest(expected, item_id, item["name"], item.get("description"))
+    if refs is not None:
+        if version != body["version"]:
+            raise ValueError("Карточка изменилась. Проверьте привязки заново.")
+        previous = ctx.scope.card_preview_routes(item_id, body["game"], version)
+        # Removing even a disappeared SKU must remain possible.
+        if not set(refs).issubset(previous):
+            _validate_routes(ctx, body["game"], refs)
+    routes = ctx.scope.card_preview_routes(item_id, body["game"], version, refs)
     withdrawal = settings.get("withdraw_fee_percent")
     return {
         "scope": expected, "item_id": item_id, "title": item["name"][:180], "status": item.get("status"),
-        "version": _digest(expected, item_id, item["name"], item.get("description")),
+        "version": version, "routes": routes, "can_submit": False,
         "price": price if price and math.isfinite(price) and price > 0 else None,
         "commission": commission_rate(settings, item_id),
         "withdrawal": withdrawal if type(withdrawal) in (int, float) and 0 <= withdrawal < 100 else None,
