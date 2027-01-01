@@ -5,9 +5,10 @@ Never enable live spending before account/distribution verification. The
 upstream transport sends only after atomic ledger hold + durable live claim.
 User-facing preview/recovery must preserve the original recipient securely.
 """
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import sqlite3
+import uuid
 
 from core.permissions import Feature
 from database.procurement_settlement import Purchase, PurchaseLedger, VerifiedProof, Outcome, Conflict, InsufficientFunds
@@ -46,12 +47,16 @@ class ManualPurchase:
         self.perms, self.repo, self.secrets = perms, perms.repo, secrets
         self.transport_factory = transport_factory
 
-    def _owner(self):
+    def _owner_row(self):
         owner = self.perms.require_owner(self.perms.config.owner_telegram_id)
         ctx = self.perms.authorize_basic(owner.telegram_id)
         row = ctx.scope.get_plugin_connection("yupay_reseller")
         require(row and row["status"] == "active" and row["user_id"] == ctx.user_id, "owner_connection")
-        return owner, row, self.secrets.get(row["secret_ref"], ctx.user_id)
+        return owner, row
+
+    def _owner(self):
+        owner, row = self._owner_row()
+        return owner, row, self.secrets.get(row["secret_ref"], row["user_id"])
 
     def _validate_exact(self, transport, i):
         data = transport.brand(i.request.section, i.brand)
@@ -61,6 +66,8 @@ class ManualPurchase:
         row = rows[0]
         require(row.get("name") == i.denomination and row.get("in_stock") is True
                 and row.get("currency", "USD") == "USD" and usd(row.get("price_usd")) == usd(i.request.cap), "quote_changed")
+        stock = row.get("stock")
+        require(stock is None or type(stock) is int and stock > 0, "stock_unavailable")
         fields = row.get("fields")
         if i.request.section == "vouchers":
             require(fields in (None, []), "voucher_fields")
@@ -74,28 +81,104 @@ class ManualPurchase:
             for spec in fields:
                 _field(spec, supplied.get(spec["key"]))
 
-    def review(self, admin, i, *, provider_authorized, distribution_authorized):
-        # Explicit system owner per-intent attestation, not a provider API claim.
+    def prepare(self, actor, proposal: Checkout):
+        """Internal trusted quote adapter only, not a client-supplied checkout route.
+
+        Generates a new opaque order ID. No transport; a separate system-owner
+        review validates provider facts and the approved exact RUB amount.
+        """
+        require(type(proposal) is Checkout and proposal.request.section == "vouchers", "voucher_only")
+        require(self.perms.config.mock_mode is False, "mock_disabled")
+        i = replace(proposal, request=replace(proposal.request, operation=uuid.uuid4().hex))
+        self._actor(actor, i, write=True)
+        p = i.purchase()
+        now = int(self.repo.clock().timestamp())
+        require(now < i.expires_at <= now + 300, "expired")
+        owner, operator = self._owner_row()
+        with self.repo.db.tx(write=False) as c:
+            shop = self._shop(c, i)
+        payload = json.dumps(asdict(i), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        ref = self.secrets.put(i.user_id, payload)
+        try:
+            with self.repo.db.tx(durable=True) as c:
+                require(self._shop(c, i)["seller_key_ref"] == shop["seller_key_ref"], "shop_changed")
+                require(c.execute("SELECT 1 FROM users u JOIN plugin_connections pc ON pc.user_id=u.id "
+                                  "WHERE u.telegram_id=? AND u.status='active' AND pc.plugin_key='yupay_reseller' "
+                                  "AND pc.secret_ref=? AND pc.status='active'", (owner.telegram_id, operator["secret_ref"])).fetchone(), "operator_changed")
+                c.execute("INSERT INTO yupay_live_manual_intents(order_id,user_id,connection_id,account_id,seller_key_ref,"
+                          "owner_telegram_id,merchant_id,operator_key_ref,payload_ref,fingerprint,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                          (p.purchase_id,i.user_id,i.connection_id,i.account_id,shop["seller_key_ref"],owner.telegram_id,
+                           i.merchant_id,operator["secret_ref"],ref,p.fingerprint,i.expires_at))
+        except BaseException:
+            self.secrets.delete(ref,i.user_id)
+            raise
+        return {"order_id": p.purchase_id, "fingerprint": p.fingerprint, "total_minor": i.total_minor, "expires_at": i.expires_at}
+
+    def _load(self, actor, order_id, *, admin=False):
+        require(token(order_id), "intent")
+        if admin:
+            self.perms.require_owner(actor)
+            uid = None
+        else:
+            ctx = self.perms.authorize_basic(actor)
+            require(ctx.team_role is None, "seller_scope")
+            uid = ctx.user_id
+        with self.repo.db.tx(write=False) as c:
+            row = c.execute("SELECT * FROM yupay_live_manual_intents WHERE order_id=? AND (? IS NULL OR user_id=?)",
+                            (order_id,uid,uid)).fetchone()
+            require(row, "intent")
+            row = dict(row)
+        payload = json.loads(self.secrets.get(row["payload_ref"],row["user_id"]))
+        request = payload.pop("request")
+        request["recipient"] = tuple(tuple(pair) for pair in request["recipient"])
+        i = Checkout(Request(**request), **payload)
+        p = i.purchase()
+        require(p.purchase_id == order_id and p.fingerprint == row["fingerprint"]
+                and (i.user_id,i.account_id,i.connection_id,i.merchant_id,i.expires_at) ==
+                (row["user_id"],row["account_id"],row["connection_id"],row["merchant_id"],row["expires_at"]), "intent_mismatch")
+        return i, row
+
+    def _intent_current(self, c, i, intent):
+        require(self._shop(c, i)["seller_key_ref"] == intent["seller_key_ref"], "shop_changed")
+        require(c.execute("SELECT 1 FROM users u JOIN plugin_connections pc ON pc.user_id=u.id "
+                          "WHERE u.telegram_id=? AND u.status='active' AND pc.plugin_key='yupay_reseller' "
+                          "AND pc.secret_ref=? AND pc.status='active'", (intent["owner_telegram_id"], intent["operator_key_ref"])).fetchone(), "operator_changed")
+        require(self.repo.clock().timestamp() < i.expires_at, "expired")
+
+    def _reviewed(self, c, p, intent):
+        return c.execute("SELECT 1 FROM yupay_live_manual_reviews WHERE order_id=? AND user_id=? "
+                         "AND fingerprint=? AND merchant_id=? AND owner_telegram_id=? AND operator_key_ref=?",
+                         (p.purchase_id,p.user_id,p.fingerprint,intent["merchant_id"],intent["owner_telegram_id"],intent["operator_key_ref"])).fetchone()
+
+    def review(self, admin, order_id, *, provider_authorized, distribution_authorized):
         self.perms.require_owner(admin)
         require(self.perms.config.mock_mode is False, "mock_disabled")
         require(provider_authorized is True and distribution_authorized is True, "operator_authorization")
+        i, intent = self._load(admin, order_id, admin=True)
         p = i.purchase()
-        require(self.repo.clock().timestamp() < i.expires_at, "expired")
+        with self.repo.db.tx(write=False) as c:
+            self._intent_current(c,i,intent)
+            if self._reviewed(c,p,intent):
+                return p.fingerprint
         owner, row, key = self._owner()
+        require(row["secret_ref"] == intent["operator_key_ref"] and owner.telegram_id == intent["owner_telegram_id"], "operator_changed")
         with self.transport_factory(key) as t:
             t._profile(i.merchant_id)
             self._validate_exact(t, i)
-        with self.repo.db.tx() as c:
-            self._shop(c, i)
-            require(c.execute("SELECT 1 FROM plugin_connections WHERE user_id=? AND plugin_key='yupay_reseller' AND secret_ref=? AND status='active'", (row["user_id"], row["secret_ref"])).fetchone(), "operator_changed")
-            c.execute("INSERT INTO yupay_live_manual_reviews(order_id,user_id,owner_telegram_id,merchant_id,operator_key_ref,fingerprint) VALUES(?,?,?,?,?,?)", (p.purchase_id, i.user_id, owner.telegram_id, i.merchant_id, row["secret_ref"], p.fingerprint))
+        with self.repo.db.tx(durable=True) as c:
+            self._intent_current(c,i,intent)
+            if not self._reviewed(c,p,intent):
+                c.execute("INSERT INTO yupay_live_manual_reviews(order_id,user_id,owner_telegram_id,merchant_id,operator_key_ref,fingerprint) VALUES(?,?,?,?,?,?)",
+                          (p.purchase_id,i.user_id,owner.telegram_id,i.merchant_id,row["secret_ref"],p.fingerprint))
         return p.fingerprint
 
     def _shop(self, c, i):
-        require(c.execute("SELECT 1 FROM playerok_connections pc JOIN users u ON u.id=pc.user_id WHERE pc.user_id=? AND pc.id=? AND pc.playerok_account_id=? AND pc.connection_status='active' AND u.status='active'", (i.user_id,i.connection_id,i.account_id)).fetchone(), "shop")
+        row = c.execute("SELECT pc.encrypted_credentials_reference AS seller_key_ref FROM playerok_connections pc JOIN users u ON u.id=pc.user_id WHERE pc.user_id=? AND pc.id=? AND pc.playerok_account_id=? AND pc.connection_status='active' AND u.status='active'", (i.user_id,i.connection_id,i.account_id)).fetchone()
+        require(row and row["seller_key_ref"], "shop")
+        return row
 
-    def _actor(self, actor, i, *, write=False):
-        ctx = self.perms.authorize(actor, Feature.PLUGINS) if write else self.perms.authorize_basic(actor)
+    def _actor(self, actor, i, *, write=False, audit=True):
+        ctx = self.perms.authorize(actor, Feature.PLUGINS, audit=audit) if write else self.perms.authorize_basic(actor)
         require(ctx.team_role is None and ctx.user_id == i.user_id
                 and (not write or ctx.scope.connection_id == i.connection_id), "seller_scope")
 
@@ -111,26 +194,34 @@ class ManualPurchase:
             return VerifiedProof(p, ref, outcome) if outcome else None
         return PurchaseLedger(self.repo.db, lookup)
 
-    def submit(self, actor, i, *, consent_digest):
+    def submit(self, actor, order_id, *, consent_digest):
         require(self.perms.config.mock_mode is False and self.perms.config.yupay_live_purchase is True, "live_disabled")
-        self._actor(actor,i,write=True)
+        i, intent = self._load(actor, order_id)
         p = i.purchase()
-        require(consent_digest == p.fingerprint and self.repo.clock().timestamp() < i.expires_at, "consent")
+        require(consent_digest == p.fingerprint, "consent")
         ledger = self._ledger(p,voucher=i.request.section == "vouchers")
         existing = ledger.status(p)
         if existing is not None:
             return existing.status
+        self._actor(actor,i,write=True)
+        with self.repo.db.tx(write=False) as c:
+            self._intent_current(c,i,intent)
+            if not self._reviewed(c,p,intent):
+                return "NOT_STARTED"
         owner, row, key = self._owner()
+        require(row["secret_ref"] == intent["operator_key_ref"] and owner.telegram_id == intent["owner_telegram_id"], "operator_changed")
         with self.transport_factory(key) as t:
             self._validate_exact(t,i)
             if i.request.section == "topups" and not t.verify_player(i.brand,i.request):
                 return "NOT_STARTED"
             def claim(request, balance):
                 def guard(c):
-                    self._shop(c,i)
-                    require(self.repo.clock().timestamp() < i.expires_at and c.execute("SELECT 1 FROM yupay_live_manual_reviews r JOIN users u ON u.telegram_id=r.owner_telegram_id JOIN plugin_connections pc ON pc.user_id=u.id WHERE r.order_id=? AND r.user_id=? AND r.fingerprint=? AND r.merchant_id=? AND r.owner_telegram_id=? AND r.operator_key_ref=? AND pc.plugin_key='yupay_reseller' AND pc.secret_ref=r.operator_key_ref AND pc.status='active' AND u.status='active'", (p.purchase_id,i.user_id,p.fingerprint,i.merchant_id,owner.telegram_id,row["secret_ref"])).fetchone(), "review")
+                    require(self.perms.config.mock_mode is False and self.perms.config.yupay_live_purchase is True, "live_disabled")
+                    self._actor(actor,i,write=True,audit=False)
+                    self._intent_current(c,i,intent)
+                    require(self._reviewed(c,p,intent), "review")
                     require(c.execute("SELECT 1 FROM users WHERE id=? AND telegram_id=? AND status='active'", (i.user_id,actor)).fetchone(), "seller_changed")
-                    c.execute("INSERT INTO yupay_live_manual_orders(order_id,user_id,fingerprint,merchant_id) VALUES(?,?,?,?)", (p.purchase_id,i.user_id,p.fingerprint,i.merchant_id))
+                    c.execute("INSERT INTO yupay_live_manual_orders(order_id,user_id,fingerprint,merchant_id,claimed_at) VALUES(?,?,?,?,?)", (p.purchase_id,i.user_id,p.fingerprint,i.merchant_id,int(self.repo.clock().timestamp())))
                 try:
                     _, won = ledger.reserve(p,guard=guard)
                     return won
@@ -141,7 +232,7 @@ class ManualPurchase:
             raced = ledger.status(p)
             return raced.status if raced else "NOT_STARTED"
         try:
-            with self.repo.db.tx() as c:
+            with self.repo.db.tx(durable=True) as c:
                 if result.pin:
                     c.execute("UPDATE yupay_live_manual_orders SET state='pending',remote_ref=?,pin_json=? WHERE order_id=? AND fingerprint=? AND state='unknown'", (result.pin.reference,json.dumps(asdict(result.pin)),p.purchase_id,p.fingerprint))
                 elif result.state == "declined":
@@ -150,8 +241,9 @@ class ManualPurchase:
             return "UNKNOWN"
         return ledger.reconcile(p,"yupay-live:"+p.purchase_id).status
 
-    def reconcile(self, actor, i):
+    def reconcile(self, actor, order_id):
         require(self.perms.config.mock_mode is False, "mock_disabled")
+        i, _intent = self._load(actor,order_id)
         self._actor(actor,i)
         p=i.purchase();ledger=self._ledger(p,voucher=i.request.section == "vouchers")
         current=ledger.status(p)
@@ -159,19 +251,38 @@ class ManualPurchase:
             return current.status if current else "NOT_STARTED"
         with self.repo.db.tx(write=False) as c:
             row=c.execute("SELECT * FROM yupay_live_manual_orders WHERE order_id=? AND fingerprint=? AND user_id=?", (p.purchase_id,p.fingerprint,p.user_id)).fetchone()
-        if not row or not row["pin_json"] or row["state"] != "pending":
+        if not row or row["state"] not in ("unknown","pending"):
             return ledger.reconcile(p,"yupay-live:"+p.purchase_id).status
-        pin=Pin(**json.loads(row["pin_json"]))
         _, _, key=self._owner()
         with self.transport_factory(key) as t:
-            obs,code=t.read_private_delivery(i.request,pin,expected_merchant=i.merchant_id)
+            if row["pin_json"] and row["state"] == "pending":
+                pin=Pin(**json.loads(row["pin_json"]))
+                obs,code=t.read_private_delivery(i.request,pin,expected_merchant=i.merchant_id)
+            elif row["state"] == "unknown" and not row["pin_json"]:
+                pin,obs,code=t.recover_private_delivery(i.request,expected_merchant=i.merchant_id,
+                    claimed_at=row["claimed_at"],now=int(self.repo.clock().timestamp()))
+                if pin is None:
+                    return "UNKNOWN"
+                encoded=json.dumps(asdict(pin))
+                with self.repo.db.tx(durable=True) as c:
+                    c.execute("UPDATE yupay_live_manual_orders SET state='pending',remote_ref=?,pin_json=? "
+                              "WHERE order_id=? AND fingerprint=? AND state='unknown' AND pin_json IS NULL",
+                              (pin.reference,encoded,p.purchase_id,p.fingerprint))
+                    current=c.execute("SELECT state,pin_json FROM yupay_live_manual_orders WHERE order_id=? AND fingerprint=?",
+                                      (p.purchase_id,p.fingerprint)).fetchone()
+                    if not current or current["state"] != "pending" or current["pin_json"] != encoded:
+                        return "UNKNOWN"
+            else:
+                return "UNKNOWN"
+        if obs.state == "delivered" and usd(pin.charged_usd) != usd(i.request.cap):
+            return "UNKNOWN"  # exact actual-cost settlement still needs a verified adjustment
         ref=None
         if obs.state == "delivered" and i.request.section == "vouchers":
             require(code and obs.artifact_digest, "artifact")
             ref=self.secrets.put(i.user_id,code)
         if obs.state in ("delivered","refunded"):
             try:
-                with self.repo.db.tx() as c:
+                with self.repo.db.tx(durable=True) as c:
                     changed=c.execute("UPDATE yupay_live_manual_orders SET state=?,artifact_ref=?,artifact_digest=? WHERE order_id=? AND fingerprint=? AND state='pending'", (obs.state,ref,obs.artifact_digest,p.purchase_id,p.fingerprint)).rowcount
                 if not changed and ref:
                     self.secrets.delete(ref,i.user_id)
@@ -181,8 +292,9 @@ class ManualPurchase:
                 raise
         return ledger.reconcile(p,"yupay-live:"+p.purchase_id).status
 
-    def retrieve_code(self, actor, i):
+    def retrieve_code(self, actor, order_id):
         """Internal explicit seller reveal only after durable capture; no logging."""
+        i, _intent = self._load(actor,order_id)
         self._actor(actor,i)
         p=i.purchase()
         current=self._ledger(p,voucher=i.request.section == "vouchers").status(p)

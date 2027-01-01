@@ -196,6 +196,19 @@ class YuPayClient:
             normalized_brands.append(normalized_brand)
         return {"brands": normalized_brands}
 
+    async def catalog_v2(self, *, game: str, prior=None) -> dict:
+        from modules.yupay_catalog import read_catalog
+        from modules.yupay_readiness import _Unavailable
+        try:
+            return await read_catalog(self._api_key, self.base_url, self.timeout, game, prior=prior)
+        except _Unavailable as exc:
+            code = "auth_failed" if str(exc) == "access_denied" else str(exc)
+            raise PluginError(code, "Каталог YuPay недоступен.") from exc
+        except (TimeoutError, httpx.HTTPError) as exc:
+            raise PluginError("network_error", "YuPay временно недоступен.") from exc
+        except (ValueError, RecursionError, OverflowError) as exc:
+            raise PluginError("invalid_catalog", "Не удалось подтвердить каталог YuPay.") from exc
+
 
 class YuPayProviderPlugin(ProviderPlugin):
     """ProviderPlugin adapter exposing strictly read-only YuPay actions."""
@@ -210,6 +223,8 @@ class YuPayProviderPlugin(ProviderPlugin):
 
     async def execute(self, ctx: UserContext, action: str, payload: dict[str, Any],
                       operation_key: str) -> dict[str, Any]:
+        if action == "catalog_read" and isinstance(payload, dict) and set(payload) == {"game", "prior"}:
+            return await self._client_factory(ctx).catalog_v2(game=payload["game"], prior=payload["prior"])
         if payload not in ({}, None):
             raise PluginError("read_only", "YuPay поддерживает только чтение каталога и профиля.")
         client = self._client_factory(ctx)
@@ -1488,7 +1503,9 @@ class PluginManager:
     async def yupay_me(self, ctx: UserContext) -> dict:
         return await self.yupay_provider.health(ctx)
 
-    async def yupay_catalog(self, ctx: UserContext, *, force_refresh: bool = False) -> dict:
+    async def yupay_catalog(self, ctx: UserContext, *, force_refresh: bool = False, game: str | None = None) -> dict:
+        if game is not None:
+            return await self._yupay_game_catalog(ctx, game, force_refresh=force_refresh)
         cached = await _catalog_cache_get(ctx.scope, "yupay_reseller")
         if cached and cached.get("last_success_at"):
             try:
@@ -1512,6 +1529,29 @@ class PluginManager:
                         for product in brand.get("products", []))
         ctx.scope.log("plugin_yupay_catalog_sync", "ok", f"brands={brand_count};skus={sku_count}")
         return {**catalog, "sync": self._yupay_sync_meta(saved)}
+
+    async def _yupay_game_catalog(self, ctx, game, *, force_refresh=False):
+        from modules.yupay_catalog import game_cache_key
+        key = game_cache_key(game)
+        row = ctx.scope.get_plugin_connection("yupay_reseller")
+        if not row or row["status"] != "active":
+            raise PluginError("not_connected", "Сначала подключите YuPay API-ключ.")
+        cached = await _catalog_cache_get(ctx.scope, key) or {}
+        if not force_refresh and _catalog_entry_fresh({"loaded_at": cached.get("last_success_at")},
+                minutes=1 if (cached.get("payload") or {}).get("partial") else 10) and cached.get("sync_status") == "ok":
+            return {**cached["payload"], "sync": self._yupay_sync_meta(cached), "cached": True}
+        try:
+            result = await self.yupay_provider.execute(ctx, "catalog_read",
+                {"game": game, "prior": cached.get("payload")}, "read-only")
+            saved = await asyncio.to_thread(ctx.scope.save_provider_catalog_cache, key, result,
+                                            expected_ref=row["secret_ref"])
+        except PluginError as error:
+            failed = await asyncio.to_thread(ctx.scope.mark_provider_catalog_sync_error, key, error.code,
+                                             expected_ref=row["secret_ref"])
+            if failed.get("last_success_at") and isinstance(failed.get("payload"), dict):
+                return {**failed["payload"], "sync": self._yupay_sync_meta(failed), "stale": True}
+            raise
+        return {**result, "sync": self._yupay_sync_meta(saved)}
 
     async def connect_foxreload(self, ctx: UserContext, api_key: str) -> dict:
         api_key = str(api_key or "").strip()

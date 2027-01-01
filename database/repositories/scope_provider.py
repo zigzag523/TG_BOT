@@ -9,6 +9,10 @@ import re
 
 
 def _check_revision(c, user_id, key, expected_ref):
+    if key.startswith("yupay_v2_"):
+        if expected_ref is None:
+            raise ValueError("Нужна версия подключения YuPay.")
+        key = "yupay_reseller"
     if expected_ref is not None and not c.execute(
         "SELECT 1 FROM plugin_connections WHERE user_id=? AND plugin_key=? AND secret_ref=? AND status='active'",
         (user_id, key, expected_ref),

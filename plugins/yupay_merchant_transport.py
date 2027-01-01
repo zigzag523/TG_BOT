@@ -11,7 +11,7 @@ import re
 import httpx
 
 from plugins.order_contracts import require
-from plugins.yupay_live_contract import Request, Pin, Observation, usd, created, reconcile, declined_without_charge
+from plugins.yupay_live_contract import Request, Pin, Observation, usd, created, reconcile, declined_without_charge, status_pin
 
 ORIGIN = "https://api.yupay.uz"
 MAX_BYTES = 2_000_000
@@ -120,6 +120,22 @@ class YuPayMerchantTransport:
             return result, code
         except (ValueError, TypeError, KeyError, AttributeError, httpx.HTTPError, OSError):
             return Observation("unknown"), None
+
+    def recover_private_delivery(self, request, *, expected_merchant, claimed_at, now):
+        """Read only. A 404, malformed response or wrong merchant is never permission to retry POST."""
+        request.validate()
+        try:
+            self._profile(expected_merchant)
+            status, row = self._call("GET", f"orders/{request.operation}")
+            pin = status_pin(request,status,row,claimed_at=claimed_at,now=now)
+            obs = reconcile(request,pin,status,row)
+            code = None
+            if obs.state == "delivered" and request.section == "vouchers":
+                artifact = row["delivery"]["artifact"]
+                code = artifact["code"] if "code" in artifact else artifact["codes"][0]
+            return pin, obs, code
+        except (ValueError, TypeError, KeyError, AttributeError, httpx.HTTPError, OSError):
+            return None, Observation("unknown"), None
 
     def read(self, request, pin, *, expected_merchant):
         return self.read_private_delivery(request, pin, expected_merchant=expected_merchant)[0]

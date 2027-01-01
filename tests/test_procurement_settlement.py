@@ -61,6 +61,21 @@ class Settlement(Base):
         with self.assertRaises(Conflict):
             self.settle(Outcome.DECLINED, "conflict")
 
+    def test_monetary_fences_use_full_synchronous_on_the_write_connection(self):
+        seen = []
+        def check_pragma(c):
+            seen.append(c.execute("PRAGMA synchronous").fetchone()[0])
+        self.ledger.reserve(self.p, guard=check_pragma)
+        self.proofs["receipt"] = VerifiedProof(self.p, "receipt", Outcome.SUCCESS)
+        def lookup(c, key):
+            check_pragma(c)
+            return self.proofs.get(key)
+        self.ledger.lookup = lookup
+        self.assertEqual(self.ledger.reconcile(self.p, "receipt").status, "SUCCESS")
+        self.assertEqual(seen, [2, 2])
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("PRAGMA synchronous").fetchone()[0],1)
+
     def test_exact_terms_and_no_alternate_attempt(self):
         for amount in (0, -1, 1.0, True, 2**53):
             with self.assertRaises(ValueError):

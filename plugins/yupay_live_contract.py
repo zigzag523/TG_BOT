@@ -102,6 +102,20 @@ def created(request, status_code, row):
     return pin
 
 
+def status_pin(request, status_code, row, *, claimed_at, now):
+    """Recover an acknowledged order by exact authenticated GET after a lost POST.
+
+    Caller pins merchant identity separately. Random server-issued operation ID,
+    exact SKU/cap and a bounded creation timestamp are mandatory.
+    """
+    require(status_code == 200 and type(claimed_at) is int and type(now) is int
+            and 0 < claimed_at <= now, "status_identity")
+    pin = _identity(request, row)
+    require(claimed_at - 60 <= stamp(pin.created).timestamp() <= now + 60
+            and type(row.get("status")) is str and bool(row["status"]), "status_time")
+    return pin
+
+
 def declined_without_charge(request, status_code, row):
     """RFC7807 code plus documented current_price proves this max_price refusal; else unknown."""
     try:

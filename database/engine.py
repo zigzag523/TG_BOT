@@ -54,9 +54,20 @@ class Database:
         return conn
 
     @contextmanager
-    def tx(self, write: bool = True) -> Iterator[sqlite3.Connection]:
+    def tx(self, write: bool = True, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
+        """Use a FULL-synchronous WAL commit for financial/irreversible operation fences.
+
+        Set before BEGIN on the same connection; keep ordinary reads/writes at NORMAL.
+        An external call must only follow a successfully returned durable transaction.
+        """
+        if durable and not write:
+            raise ValueError("durable transactions must be writes")
         conn = self._connect()
         try:
+            if durable:
+                conn.execute("PRAGMA synchronous = FULL")
+                if conn.execute("PRAGMA synchronous").fetchone()[0] != 2:
+                    raise RuntimeError("durable SQLite transaction unavailable")
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
                 yield conn

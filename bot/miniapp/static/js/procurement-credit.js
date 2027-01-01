@@ -1,5 +1,5 @@
 import { api, esc, state } from "./core.js?v=266";
-import { rubles } from "./procurement-balance.js?v=268";
+import { rubles } from "./procurement-balance.js?v=273";
 
 export function canCredit(bootstrap) {
   return bootstrap?.user?.can_manual_procurement_credit === true;

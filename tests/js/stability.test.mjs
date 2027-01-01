@@ -240,7 +240,7 @@ test("economy is opt-in session state and produces no automatic image src",()=>{
 test("wallet uses compact read-only heading and keeps fee summary above actual transactions",async()=>{
   walletSetup(); core.state.bootstrap.dashboard.wallet_history_available=true;
   wallet.renderWallet();
-  assert.match(core.view.innerHTML,/Только просмотр операций Playerok: без платежей, вывода и изменения баланса/);
+  assert.match(core.view.innerHTML,/Счёт закупок TG_BOT и отдельная история средств Playerok/);
   assert.doesNotMatch(core.view.innerHTML,/class="wallet-intro panel"/);
   assert.equal(pending[0].path,"/api/seller/transactions");
   resolve("/api/seller/transactions",{items:[{id:"tx",direction:"IN",status:"CONFIRMED",operation:"SELL",value:250,fee:12}],has_next:false});

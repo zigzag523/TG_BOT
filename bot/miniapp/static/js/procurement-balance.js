@@ -4,14 +4,12 @@ const movement = new Map([
   ["credit", ["Зачисление", "В доступные средства"]],
   ["hold", ["Резервирование", "Из доступных в резерв"]],
   ["capture", ["Списание", "Из резерва в расходы"]],
+  ["refund", ["Возврат поставщика", "Вернулось в доступные средства"]],
   ["release", ["Снятие резерва", "Вернулось в доступные средства"]],
 ]);
 
-export function balanceConnection(dashboard) {
-  if (dashboard?.can_manage_connections !== true || dashboard.active_connection_status !== "active") return null;
-  const selected = dashboard.connections?.filter(row => row.active === true) || [];
-  const id = selected[0]?.id;
-  return selected.length === 1 && selected[0].status === "active" && Number.isSafeInteger(id) && id > 0 ? id : null;
+export function canReadBalance(dashboard) {
+  return dashboard?.can_manage_connections === true;
 }
 
 export function rubles(minor) {
@@ -30,8 +28,14 @@ function validSnapshot(data) {
 }
 
 export function balanceMarkup(data) {
-  if (data?.status === "not_configured") return "<strong>Счёт не настроен</strong>";
-  if (data?.status === "unfunded") return "<strong>Счёт не пополнен</strong>";
+  // Only authoritative empty ledger states, never a failed/partial read.
+  const empty = data?.available_minor === null && data.reserved_minor === null
+    && data.spent_minor === null && Array.isArray(data.history) && !data.history.length
+    && data.has_more === false;
+  if (empty && data.status === "not_configured" && data.currency === null)
+    return '<strong>0,00 ₽</strong><p class="muted">Счёт не настроен. Средства не зачислены.</p>';
+  if (empty && data.status === "unfunded" && data.currency === "RUB")
+    return '<strong>0,00 ₽</strong><p class="muted">Счёт не пополнен.</p>';
   if (!validSnapshot(data)) return "<strong>Баланс не подтверждён</strong>";
   const entries = data.history.map(row => {
     const [title, note] = movement.get(row.kind);
@@ -51,8 +55,7 @@ export function balanceMarkup(data) {
 export function mountBalance() {
   const root = document.getElementById("rub-account");
   if (!root) return;
-  const id = balanceConnection(state.bootstrap?.dashboard);
-  if (!id) return;
+  if (!canReadBalance(state.bootstrap?.dashboard)) return;
   root.hidden = false;
   root.innerHTML = `<div class="section-head"><h2 class="section-title">TG_BOT · RUB</h2>
     <button type="button" class="btn btn-quiet" aria-label="Обновить баланс TG_BOT">Обновить</button></div>
@@ -60,16 +63,16 @@ export function mountBalance() {
   const box = root.lastElementChild;
   const button = root.querySelector("button");
   async function refresh() {
-    if (balanceConnection(state.bootstrap?.dashboard) !== id) return;
+    if (!canReadBalance(state.bootstrap?.dashboard)) return;
     const current = beginRead(box);
     button.disabled = true;
     box.textContent = "Проверяем баланс…";
     try {
-      const data = await api(`/api/procurement/balance?connection_id=${id}`);
+      const data = await api("/api/procurement/balance");
       if (current()) box.innerHTML = balanceMarkup(data);
     } catch (error) {
       if (current()) box.textContent = error.status === 403
-        ? "Счёт доступен владельцу активного магазина." : "Баланс не подтверждён. Повторите запрос.";
+        ? "Счёт доступен только владельцу." : "Баланс не подтверждён. Повторите запрос.";
     } finally {
       if (current()) button.disabled = false;
     }

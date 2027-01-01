@@ -3,13 +3,13 @@
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
 import { api, beginRead, esc, makeRequestId, number, pageHeader, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=266";
-import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=266";
+import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=270";
 
 import { mountSteamGifts } from "./steam_gifts.js?v=266";
 import { mountProcurementTest } from "./procurement_test.js?v=266";
-import { bindPriceRefresh } from "./refresh_prices.js?v=266";
+import { bindPriceRefresh } from "./refresh_prices.js?v=270";
 import { initRoster } from "./partner_controls.js?v=266";
-import { yuPayCheckMarkup, mountYuPayCheck } from "./yupay_check.js?v=269";
+import { yuPayCheckMarkup, mountYuPayCheck } from "./yupay_check.js?v=270";
 import { partnerFees } from "./supplier_cost.js?v=266";
 
 function kosellMaxPrice(value) {
@@ -153,7 +153,7 @@ export async function renderPlugins() {
     const resellcodesWorkspace = document.getElementById("resellcodes-workspace");
     const yupayWorkspace = document.getElementById("yupay-workspace");
     yupayWorkspace.innerHTML = pluginAccessError ? `<div class="muted">Внешние интеграции требуют доступа к разделу плагинов.</div>` : yupay && yupay.connected
-      ? `<div class="section-head"><span class="tag good">YuPay подключён</span><button id="yupay-refresh" class="btn">Обновить каталог</button><button id="yupay-me" class="btn btn-quiet">Профиль</button><button id="yupay-disconnect" class="btn btn-quiet">Отключить</button></div><div id="yupay-profile" class="operation-result"></div><div class="toolbar"><select id="yupay-game" class="field select-field"><option value="">Все игры</option></select><select id="yupay-product" class="field select-field" disabled><option value="">Сначала выбери игру</option></select></div><label class="muted">Поиск по выбранной игре / подкатегории<input id="yupay-filter" class="field" maxlength="80" placeholder="Номинал, регион, способ выдачи…"></label><div id="yupay-catalog-box" class="operation-result"><div class="loader"></div></div>`
+      ? `<div class="section-head"><span class="tag good">YuPay подключён</span><button id="yupay-refresh" class="btn">Обновить каталог</button><button id="yupay-me" class="btn btn-quiet">Профиль</button><button id="yupay-disconnect" class="btn btn-quiet">Отключить</button></div><div id="yupay-profile" class="operation-result"></div><div class="toolbar"><select id="yupay-game" class="field select-field" aria-label="Игра YuPay"><option value="Roblox">Roblox</option><option value="PUBG Mobile">PUBG Mobile</option><option value="Mobile Legends">Mobile Legends</option><option value="Free Fire">Free Fire</option><option value="Genshin Impact">Genshin Impact</option><option value="">Все игры (старый каталог)</option></select><select id="yupay-product" class="field select-field" disabled><option value="">Сначала выбери игру</option></select></div><label class="muted">Поиск по выбранной игре / подкатегории<input id="yupay-filter" class="field" maxlength="80" placeholder="Номинал, регион, способ выдачи…"></label><div id="yupay-catalog-box" class="operation-result"><div class="loader"></div></div>`
       : `<label class="muted">Новый API-ключ YuPay (ypk_)<input id="yupay-api-key" class="field" type="password" autocomplete="off" maxlength="512" placeholder="Вставьте API-ключ YuPay"></label><button id="yupay-connect" class="btn">Проверить и подключить</button><div id="yupay-connect-result" class="operation-result"></div>`;
     foxreloadWorkspace.innerHTML = pluginAccessError ? `<div class="muted">Внешние интеграции требуют доступа к разделу плагинов.</div>` : foxreload && foxreload.connected
       ? `<div class="section-head"><span class="tag good">FoxReload подключён · только GET</span><button id="foxreload-me" class="btn btn-quiet">Профиль</button><button id="foxreload-disconnect" class="btn btn-quiet">Отключить</button></div><div id="foxreload-profile" class="operation-result"></div><div class="toolbar"><select id="foxreload-game" class="field select-field"><option value="">Выбери игру…</option><option>PUBG Mobile</option><option>Mobile Legends</option><option>Free Fire</option><option>Roblox</option><option>Genshin Impact</option></select><select id="foxreload-category" class="field select-field" disabled><option value="">Сначала выбери игру</option></select><button id="foxreload-refresh" class="btn btn-quiet" disabled>Обновить</button></div><label class="muted">Поиск в выбранной категории<input id="foxreload-filter" class="field" maxlength="80" placeholder="Номинал, регион, способ выдачи…"></label><div id="foxreload-catalog-box" class="operation-result"><div class="muted">Выбери игру, затем категорию. Товары загружаются только для выбранной категории.</div></div>`
@@ -214,7 +214,7 @@ export async function renderPlugins() {
       } else {
         document.getElementById("yupay-refresh")?.addEventListener("click", () => loadYuPayCatalog(true));
         document.getElementById("yupay-filter")?.addEventListener("input", renderYuPayCatalog);
-        document.getElementById("yupay-game")?.addEventListener("change", (event) => { state.yupayGame = event.currentTarget.value; state.yupayProduct = ""; renderYuPayCatalog(); });
+        document.getElementById("yupay-game")?.addEventListener("change", (event) => { state.yupayV2Game = event.currentTarget.value; state.yupayProduct = ""; state.providerPages.yupay = 1; void loadYuPayCatalog(); });
         document.getElementById("yupay-product")?.addEventListener("change", (event) => { state.yupayProduct = event.currentTarget.value; renderYuPayCatalog(); });
         document.getElementById("yupay-me")?.addEventListener("click", async () => { const box = document.getElementById("yupay-profile"); box.textContent = "Загружаем профиль…"; try { box.innerHTML = `<pre>${esc(JSON.stringify(await api("/api/plugins/yupay/me"), null, 2))}</pre>`; } catch (error) { box.textContent = error.message; } });
         document.getElementById("yupay-disconnect")?.addEventListener("click", async (event) => { if (!confirm("Отключить YuPay?")) return; event.currentTarget.disabled = true; try { await api("/api/plugins/yupay/disconnect", { method: "POST", body: {} }); await renderPlugins(); } catch (error) { toast(error.message); } });

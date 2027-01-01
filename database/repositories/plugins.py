@@ -25,6 +25,8 @@ class RepositoryPluginsMixin:
             raise ValueError("Некорректные настройки плагина.")
         now = self.now_iso()
         with self.db.tx() as c:
+            if plugin_key == "yupay_reseller":
+                c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key GLOB 'yupay_v2_*'", (int(user_id),))
             c.execute("INSERT INTO plugin_connections(user_id,plugin_key,secret_ref,config_json,status,created_at,updated_at) "
                       "VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id,plugin_key) DO UPDATE SET "
                       "secret_ref=excluded.secret_ref,config_json=excluded.config_json,status='active',updated_at=excluded.updated_at",
@@ -51,6 +53,8 @@ class RepositoryPluginsMixin:
                             (int(user_id), str(plugin_key))).fetchone()
             if row is None:
                 return None
+            if plugin_key == "yupay_reseller":
+                c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key GLOB 'yupay_v2_*'", (int(user_id),))
             c.execute("DELETE FROM plugin_connections WHERE user_id=? AND plugin_key=?", (int(user_id), str(plugin_key)))
             return {"secret_ref": str(row["secret_ref"])}
 

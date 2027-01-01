@@ -1,5 +1,6 @@
 """Normal database/permission/secret store and documented HTTP shapes, mock transport only."""
 from dataclasses import replace
+from datetime import timedelta
 import httpx
 import json
 from tests.test_bot_service import ServiceBase
@@ -22,64 +23,138 @@ class TestManual(ServiceBase):
         record_manual_credit(self.perms,OWNER,dict(seller_telegram_id=A,amount_minor=15000,currency='RUB',payment_id='TEST-A',attestation='external_payment_received_and_checked'))
         self.i=Checkout(ORDER,self.scope(A).user_id,'seller-shop',cid,'operator-1','roblox','us','50 Robux',8000,int(self.now.timestamp())+300)
         self.calls=[];self.failure=False;self.decline=False;self.refund=False
+        self.stock=None; self.charge="0.80"; self.accepted_before_timeout=False; self.revoke_on_profile=False
         self.transport=lambda key:YuPayMerchantTransport(key,transport=httpx.MockTransport(self.handle))
         self.service=ManualPurchase(self.perms,self.secrets,transport_factory=self.transport)
+        self.prepared=self.service.prepare(A,self.i)
+        self.oid=self.prepared["order_id"]
+        self.assertNotEqual(self.oid,ORDER.operation)
+        self.assertEqual(self.calls,[])
     def handle(self,r):
         self.assertEqual(r.url.host,'api.yupay.uz')
         self.assertEqual(r.headers['Authorization'],'Bearer ypk_fixture_owner_key')
         self.calls.append((r.method,r.url.path))
-        if r.url.path.endswith('/me'):return httpx.Response(200,json=PROFILE)
-        if r.url.path.endswith('/vouchers/roblox'):return httpx.Response(200,json={'brand':{'slug':'roblox','region':'us'},'skus':[{'sku_id':ORDER.sku,'name':'50 Robux','price_usd':'0.80','in_stock':True,'fields':None}]})
+        if r.url.path.endswith('/me'):
+            if self.revoke_on_profile:
+                self.service.perms.config=replace(self.config,disabled_features=frozenset({'plugins'}))
+            return httpx.Response(200,json=PROFILE)
+        if r.url.path.endswith('/vouchers/roblox'):return httpx.Response(200,json={'brand':{'slug':'roblox','region':'us'},'skus':[{'sku_id':ORDER.sku,'name':'50 Robux','price_usd':'0.80','in_stock':True,'stock':self.stock,'fields':None}]})
+        stamp=self.now.isoformat(); delivered=(self.now+timedelta(seconds=1)).isoformat()
         if r.method=='POST':
             balance=self.scope(A).procurement_balance()
             self.assertEqual(balance['reserved_minor'],8000)
-            self.assertEqual(json.loads(r.content),ORDER.body())
+            self.assertEqual(json.loads(r.content),replace(ORDER, operation=self.oid).body())
             if self.failure:raise httpx.ReadTimeout('simulated timeout')
             if self.decline:return httpx.Response(422,json={"type":"problem","title":"changed","status":422,"code":"price_changed","current_price":"0.81"})
-            return httpx.Response(201,json=CREATE)
-        if self.refund:return httpx.Response(200,json=READ|dict(status="failed",failure_reason="fulfillment_failed_refunded",refunded_usd="0.77",delivery=None,delivered_at=None))
-        return httpx.Response(200,json=READ)
-    def review(self):return self.service.review(OWNER,self.i,provider_authorized=True,distribution_authorized=True)
+            return httpx.Response(201,json=CREATE|dict(order_id=self.oid,price_usd=self.charge,created_at=stamp))
+        if self.failure and not self.accepted_before_timeout:return httpx.Response(404,json={})
+        if self.refund:return httpx.Response(200,json=READ|dict(order_id=self.oid,price_usd=self.charge,created_at=stamp,paid_at=stamp,status="failed",failure_reason="fulfillment_failed_refunded",refunded_usd=self.charge,delivery=None,delivered_at=None))
+        return httpx.Response(200,json=READ|dict(order_id=self.oid,price_usd=self.charge,created_at=stamp,paid_at=stamp,delivered_at=delivered,delivery=READ["delivery"]|{"delivered_at":delivered}))
+    def review(self):return self.service.review(OWNER,self.oid,provider_authorized=True,distribution_authorized=True)
     def test_actual_shape_manual_order_single_charge_replay_and_secure_code(self):
         consent=self.review()
-        self.assertEqual(self.service.submit(A,self.i,consent_digest=consent),'UNKNOWN')
-        self.assertEqual(self.service.submit(A,self.i,consent_digest=consent),'UNKNOWN')
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),'UNKNOWN')
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),'UNKNOWN')
         self.assertEqual(sum(m=='POST' for m,p in self.calls),1)
         self.service=ManualPurchase(self.perms,self.secrets,transport_factory=self.transport)
-        self.assertEqual(self.service.reconcile(A,self.i),'SUCCESS')
-        self.assertEqual(self.service.retrieve_code(A,self.i),CODE)
+        self.assertEqual(self.service.reconcile(A,self.oid),'SUCCESS')
+        self.assertEqual(self.service.retrieve_code(A,self.oid),CODE)
         balance=self.scope(A).procurement_balance();self.assertEqual((balance['available_minor'],balance['spent_minor'],balance['reserved_minor']),(7000,8000,0))
-        with self.assertRaises(ValueError):self.service.retrieve_code(B,self.i)
+        with self.assertRaises(ValueError):self.service.retrieve_code(B,self.oid)
         with self.db.tx(write=False) as c:
             row=c.execute('SELECT * FROM yupay_live_manual_orders').fetchone();self.assertNotIn(CODE,str(tuple(row)))
     def test_lost_response_does_not_send_again_or_release_hold(self):
         consent=self.review();self.failure=True
-        self.assertEqual(self.service.submit(A,self.i,consent_digest=consent),'UNKNOWN')
-        self.assertEqual(self.service.reconcile(A,self.i),'UNKNOWN')
-        self.assertEqual(self.service.submit(A,self.i,consent_digest=consent),'UNKNOWN')
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),'UNKNOWN')
+        self.assertEqual(self.service.reconcile(A,self.oid),'UNKNOWN')
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),'UNKNOWN')
         self.assertEqual(sum(m=='POST' for m,p in self.calls),1)
         self.assertEqual(self.scope(A).procurement_balance()['reserved_minor'],8000)
     def test_default_off_and_no_review_no_post(self):
-        with self.assertRaises(ValueError):self.service.submit(A,self.i,consent_digest='bad')
-        self.assertEqual(self.service.submit(A,self.i,consent_digest=self.i.purchase().fingerprint),'NOT_STARTED')
-        self.assertFalse(any(m=='POST' for m,p in self.calls))
+        with self.assertRaises(ValueError):self.service.submit(A,self.oid,consent_digest='bad')
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=self.prepared["fingerprint"]),'NOT_STARTED')
+        self.assertEqual(self.calls,[])
         consent=self.review();self.service.perms.config=replace(self.config,yupay_live_purchase=False)
-        with self.assertRaises(ValueError):self.service.submit(A,self.i,consent_digest=consent)
+        with self.assertRaises(ValueError):self.service.submit(A,self.oid,consent_digest=consent)
         self.assertFalse(any(m=='POST' for m,p in self.calls))
 
     def test_definite_refusal_returns_reserved_money(self):
         self.decline=True
         consent=self.review()
-        self.assertEqual(self.service.submit(A,self.i,consent_digest=consent),'DECLINED')
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),'DECLINED')
         view=self.scope(A).procurement_balance()
         self.assertEqual((view['available_minor'],view['reserved_minor'],view['spent_minor']),(15000,0,0))
-        self.assertEqual(self.service.submit(A,self.i,consent_digest=consent),'DECLINED')
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),'DECLINED')
         self.assertEqual(sum(m=='POST' for m,p in self.calls),1)
 
     def test_full_refund_after_pending_releases_once(self):
         consent=self.review();self.refund=True
-        self.assertEqual(self.service.submit(A,self.i,consent_digest=consent),'UNKNOWN')
-        self.assertEqual(self.service.reconcile(A,self.i),'REFUNDED')
-        self.assertEqual(self.service.reconcile(A,self.i),'REFUNDED')
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),'UNKNOWN')
+        self.assertEqual(self.service.reconcile(A,self.oid),'REFUNDED')
+        self.assertEqual(self.service.reconcile(A,self.oid),'REFUNDED')
         view=self.scope(A).procurement_balance()
         self.assertEqual((view['available_minor'],view['reserved_minor'],view['spent_minor']),(15000,0,0))
+
+
+    def test_persisted_intent_is_exact_and_cross_tenant_denied_before_io(self):
+        with self.assertRaises(ValueError):
+            self.service.submit(B,self.oid,consent_digest=self.prepared["fingerprint"])
+        with self.assertRaises(ValueError):
+            self.service.review(OWNER,ORDER.operation,provider_authorized=True,distribution_authorized=True)
+        self.assertEqual(self.calls,[])
+        with self.db.tx(write=False) as c:
+            row=c.execute("SELECT * FROM yupay_live_manual_intents WHERE order_id=?",(self.oid,)).fetchone()
+            self.assertNotIn("50 Robux",str(tuple(row)))
+            self.assertNotIn("ypk_fixture_owner_key",str(tuple(row)))
+            self.assertIn("50 Robux",self.secrets.get(row["payload_ref"],self.scope(A).user_id))
+        # New service needs only the generated ID, not the caller's original terms.
+        self.service=ManualPurchase(self.perms,self.secrets,transport_factory=self.transport)
+        consent=self.review()
+        self.assertEqual(consent,self.prepared["fingerprint"])
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"UNKNOWN")
+        self.assertEqual(self.service.reconcile(A,self.oid),"SUCCESS")
+
+    def test_zero_stock_and_key_revision_block_before_charge(self):
+        self.stock=0
+        with self.assertRaises(ValueError):
+            self.review()
+        self.assertFalse(any(m=="POST" for m,p in self.calls))
+        self.stock=1
+        consent=self.review()
+        self.calls.clear()
+        new_ref=self.secrets.put(self.scope(OWNER).user_id,"ypk_new_synthetic")
+        self.scope(OWNER).save_plugin_connection("yupay_reseller",new_ref)
+        with self.assertRaises(ValueError):
+            self.service.submit(A,self.oid,consent_digest=consent)
+        self.assertEqual(self.calls,[])
+        self.assertEqual(self.scope(A).procurement_balance()["reserved_minor"],0)
+
+    def test_lower_actual_charge_stays_held_not_overcaptured(self):
+        self.charge="0.77"
+        consent=self.review()
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"UNKNOWN")
+        self.assertEqual(self.service.reconcile(A,self.oid),"UNKNOWN")
+        self.assertEqual(self.scope(A).procurement_balance()["reserved_minor"],8000)
+        self.assertEqual(self.scope(A).procurement_balance()["spent_minor"],0)
+        with self.assertRaises(ValueError):
+            self.service.retrieve_code(A,self.oid)
+
+    def test_lost_post_ack_reconciles_exact_order_by_get_after_restart(self):
+        self.failure=True;self.accepted_before_timeout=True
+        consent=self.review()
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"UNKNOWN")
+        self.service=ManualPurchase(self.perms,self.secrets,transport_factory=self.transport)
+        self.assertEqual(self.service.reconcile(A,self.oid),"SUCCESS")
+        self.assertEqual(self.service.retrieve_code(A,self.oid),CODE)
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"SUCCESS")
+        self.assertEqual(sum(m=="POST" for m,p in self.calls),1)
+        self.assertEqual(self.scope(A).procurement_balance()["spent_minor"],8000)
+
+    def test_permission_revoked_during_provider_preflight_never_claims_or_posts(self):
+        from core.permissions import AccessDenied
+        consent=self.review()
+        self.revoke_on_profile=True
+        with self.assertRaises(AccessDenied):
+            self.service.submit(A,self.oid,consent_digest=consent)
+        self.assertFalse(any(m=="POST" for m,p in self.calls))
+        self.assertEqual(self.scope(A).procurement_balance()["reserved_minor"],0)

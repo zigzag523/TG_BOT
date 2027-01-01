@@ -1,7 +1,7 @@
 """Public OpenAPI-shaped fixtures, intentionally no undocumented currency/fields echoes."""
 from dataclasses import replace
 import pytest
-from plugins.yupay_live_contract import Request, created, reconcile, declined_without_charge
+from plugins.yupay_live_contract import Request, created, reconcile, declined_without_charge, status_pin, stamp
 
 SKU = '01a042ce-7bf4-7880-83bc-d9688237c93b'
 T = '2027-01-01T04:00:00Z'
@@ -59,3 +59,12 @@ def test_topup_request_and_delivery_bound_to_same_local_recipient():
     assert reconcile(order,pin,200,receipt).state == 'delivered'
     assert reconcile(replace(order,recipient=(('player_id','54321'),)),pin,200,receipt).state == 'unknown'
     assert reconcile(order,pin,200,receipt | dict(delivery=dict(artifact_kind='topup_receipt',artifact={'status':'completed','player_id':'54321'},delivered_at=D))).state == 'unknown'
+
+
+def test_recover_pin_requires_exact_recent_order():
+    claimed = int(stamp(T).timestamp())
+    assert status_pin(ORDER,200,READ,claimed_at=claimed,now=claimed+30) == created(ORDER,201,CREATE)
+    for status, row, when in ((404,READ,claimed),(200,READ|{"order_id":"wrong"},claimed),
+                              (200,READ,claimed+120),(200,READ|{"created_at":"2027-01-02T04:00:00Z"},claimed)):
+        with pytest.raises(ValueError):
+            status_pin(ORDER,status,row,claimed_at=when,now=when+30)
