@@ -2,14 +2,14 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, esc, makeRequestId, number, pageHeader, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=265";
-import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=265";
+import { api, beginRead, esc, makeRequestId, number, pageHeader, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=266";
+import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=266";
 
-import { mountSteamGifts } from "./steam_gifts.js?v=265";
-import { mountProcurementTest } from "./procurement_test.js?v=265";
-import { bindPriceRefresh } from "./refresh_prices.js?v=265";
-import { initRoster } from "./partner_controls.js?v=265";
-import { partnerFees } from "./supplier_cost.js?v=265";
+import { mountSteamGifts } from "./steam_gifts.js?v=266";
+import { mountProcurementTest } from "./procurement_test.js?v=266";
+import { bindPriceRefresh } from "./refresh_prices.js?v=266";
+import { initRoster } from "./partner_controls.js?v=266";
+import { partnerFees } from "./supplier_cost.js?v=266";
 
 function kosellMaxPrice(value) {
   const cap = String(value || "").trim().replace(",", ".");

@@ -2,13 +2,13 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { comparisonFilters, filterComparisonPairs, renderReferenceOffers, renderTopupRequirements } from "./supplier_reference.js?v=265";
-import { deliveryLabel, regionLabel, topupRouteLabel } from "./supplier_route_label.js?v=265";
-import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=265";
-import { renderItemPanel, sameProduct } from "./supplier_item.js?v=265";
-import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=265";
-import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=265";
-import { activationLabel } from "./partner_controls.js?v=265";
+import { comparisonFilters, filterComparisonPairs, renderReferenceOffers, renderTopupRequirements } from "./supplier_reference.js?v=266";
+import { deliveryLabel, regionLabel, topupRouteLabel } from "./supplier_route_label.js?v=266";
+import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=266";
+import { renderItemPanel, sameProduct } from "./supplier_item.js?v=266";
+import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=266";
+import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state, timestamp } from "../core.js?v=266";
+import { activationLabel } from "./partner_controls.js?v=266";
 
 export async function loadYuPayCatalog(forceRefresh = false) {
   const box = document.getElementById("yupay-catalog-box"); if (!box) return;
@@ -536,16 +536,28 @@ export function renderSupplierComparison() {
       const reason = offerReason(offer, stats[offer.provider], pair);
       const route = topupRouteLabel(offer);
       const extraReason = offer.preview && typeof offer.reason === "string" && offer.reason.trim() !== reason ? offer.reason.trim() : "";
+      const terms = [
+        ["Регион", offer.region ? regionLabel(offer.region) : "Не подтверждён"],
+        ["Выдача", offer.delivery ? deliveryLabel(offer.delivery) : "Не подтверждена"],
+        ["Платформа", [offer.platform === "mobile" ? "Для телефона" : offer.platform, offer.variant].filter(Boolean).join(" · ")],
+        ["Наличие", stockLabel(offer)],
+        ["SKU", !route && offer.source_id],
+        ["Цена API", apiPrice(offer)],
+        ["После пересчёта", !offer.rateIssue && rub(offer.priceRub)],
+        ["Расходы", !offer.rateIssue && Number.isFinite(offer.feeRub) && rub(offer.feeRub)],
+      ].filter(([, value]) => value);
       return `<div class="procurement-row ${isBest ? "compare-offer-best" : ""}">
-        <div class="compare-offer-top"><strong>${esc(offer.provider)}</strong><div class="compare-offer-price">${price}</div></div>
-        <div class="compare-offer-meta">${esc([regionLabel(offer.region), deliveryLabel(offer.delivery), offer.platform === "mobile" ? "Для телефона" : offer.platform,
-          offer.variant, stockLabel(offer)].filter(Boolean).join(" · "))}</div>
+        <div class="compare-offer-top"><strong>${esc(offer.provider)}</strong><div class="compare-offer-price"><small>${pair.confirmed ? "С расходами" : "Справочно"}</small>${price}</div></div>
+        <div class="compare-offer-meta">${esc([regionLabel(offer.region), deliveryLabel(offer.delivery), stockLabel(offer)].join(" · "))}</div>
+        ${offer.source_id && !route ? `<div class="offer-id">SKU: ${esc(offer.source_id)}</div>` : ""}
         ${reason ? `<div class="procurement-note">${esc(reason)}</div>` : ""}
         ${extraReason ? `<div class="procurement-note">${esc(extraReason)}</div>` : ""}
         ${renderTopupRequirements(offer.provider, offer, data.vouchers)}
         ${route && offer.title && offer.title !== (pair.nominal || pair.title) ? `<div class="compare-offer-sub">${esc(offer.title)}</div>` : ""}
         ${route ? `<div class="compare-offer-sub">${esc(route)}</div>` : ""}
-        <details class="compare-offer-details"><summary>Детали цены</summary><div>${esc(offer.title)}</div><div class="compare-offer-sub">${esc(priceCaption)} · ${offer.rateIssue ? esc(offer.rateIssue) : `API ${esc(apiPrice(offer))} · после пересчёта ${rub(offer.priceRub)} · расходы ${rub(offer.feeRub)}`}</div>${offer.category ? `<div class="compare-offer-sub">Категория: ${esc(offer.category)}</div>` : ""}${offer.category_slug ? `<div class="compare-offer-sub">Раздел API: ${esc(offer.category_slug)}</div>` : ""}${offer.priceChange ? `<div class="compare-offer-sub">${esc(priceChangeLabel(offer.priceChange))}</div>` : ""}${offer.platform ? `<div class="compare-offer-sub">Платформа: ${esc(offer.platform)}</div>` : ""}${activationLabel(offer) ? `<div class="compare-offer-sub">${esc(activationLabel(offer))}</div>` : ""}${offer.raw_delivery ? `<div class="compare-offer-sub">Поле выдачи: ${esc(offer.raw_delivery)}</div>` : ""}${offer.delivery_evidence ? `<div class="compare-offer-sub">${esc(offer.delivery_evidence)}</div>` : ""}${skuKindLabel ? `<div class="compare-offer-sub">Модель цены: ${esc(skuKindLabel)} (не способ выдачи)</div>` : ""}${offer.updated_at ? `<div class="compare-offer-sub">Обновлено: ${esc(offer.updated_at)}</div>` : ""}<div class="compare-offer-sub">${offer.cache_loaded_at ? "Снимок: " + esc(offer.cache_loaded_at) : "Время снимка неизвестно"}</div>${offer.source_id && !route ? `<div class="compare-offer-sub">SKU: ${esc(offer.source_id)}</div>` : ""}</details></div>`;
+        <details class="compare-offer-details"><summary>Детали цены и условия</summary>
+          <dl class="offer-terms">${terms.map(([key, value]) => `<div><dt>${key}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>
+          <div>${esc(offer.title)}</div><div class="compare-offer-sub">${esc(priceCaption)} · ${offer.rateIssue ? esc(offer.rateIssue) : esc(apiPrice(offer))}</div>${offer.category ? `<div class="compare-offer-sub">Категория: ${esc(offer.category)}</div>` : ""}${offer.category_slug ? `<div class="compare-offer-sub">Раздел API: ${esc(offer.category_slug)}</div>` : ""}${offer.priceChange ? `<div class="compare-offer-sub">${esc(priceChangeLabel(offer.priceChange))}</div>` : ""}${activationLabel(offer) ? `<div class="compare-offer-sub">${esc(activationLabel(offer))}</div>` : ""}${offer.raw_delivery ? `<div class="compare-offer-sub">Поле выдачи: ${esc(offer.raw_delivery)}</div>` : ""}${offer.delivery_evidence ? `<div class="compare-offer-sub">${esc(offer.delivery_evidence)}</div>` : ""}${skuKindLabel ? `<div class="compare-offer-sub">Модель цены: ${esc(skuKindLabel)} (не способ выдачи)</div>` : ""}${offer.updated_at ? `<div class="compare-offer-sub">Обновлено: ${timestamp(offer.updated_at)}</div>` : ""}<div class="compare-offer-sub">${offer.cache_loaded_at ? "Снимок: " + timestamp(offer.cache_loaded_at) : "Время снимка неизвестно"}</div></details></div>`;
     });
     const label = pair.priceComparable ? (tied
       ? "Одинаковая минимальная цена" : "Выгоднее по расчёту")
@@ -556,7 +568,7 @@ export function renderSupplierComparison() {
       <div class="comparison-card-head"><div class="comparison-sku">${esc(pair.nominal || pair.title)} · ${esc(pair.game || game)}</div></div>
       <div class="procurement-label">${label}${pair.priceComparable ? " · из " + offerCards.length : ""}</div>
       ${offerCards[0]}
-      ${offerCards.length > 1 ? `<details class="procurement-more"><summary>Другие предложения · ${offerCards.length - 1}</summary>${offerCards.slice(1).join("")}</details>` : ""}
+      ${offerCards.length > 1 ? `<details class="procurement-more"${window.innerWidth >= 1001 ? " open" : ""}><summary>Другие предложения · ${offerCards.length - 1}</summary>${offerCards.slice(1).join("")}</details>` : ""}
       ${reasons}</article>`;
   };
 
@@ -581,7 +593,7 @@ export function renderSupplierComparison() {
     return [provider, { unpaired_candidates: total - data.unmatched[provider].length + rows.length }];
   }));
   const reference = renderReferenceOffers({ ...data, unmatched, stats: referenceStats }, filters, { apiPrice, unmatchedPrice, referenceTotal, priceBasis, stockLabel, regionLabel, deliveryLabel, activationLabel });
-  const pager = visiblePairs.length > pageSize ? `<div class="provider-pagination"><button class="btn btn-quiet" id="provider-comparison-prev" ${state.providerComparisonPage <= 1 ? "disabled" : ""}>Назад</button><span class="muted">Страница ${state.providerComparisonPage} из ${pageCount} · показано ${number(visiblePairs.length)} SKU</span><button class="btn btn-quiet" id="provider-comparison-next" ${state.providerComparisonPage >= pageCount ? "disabled" : ""}>Далее</button></div>` : `<div class="muted">Позиций в результате: ${number(visiblePairs.length)}.</div>`;
+  const pager = visiblePairs.length > pageSize ? `<div class="provider-pagination"><button class="btn btn-quiet" id="provider-comparison-prev" ${state.providerComparisonPage <= 1 ? "disabled" : ""}>Назад</button><span class="muted">Страница ${state.providerComparisonPage} из ${pageCount} · показано ${number(visiblePairs.length)} SKU</span><button class="btn btn-quiet" id="provider-comparison-next" ${state.providerComparisonPage >= pageCount ? "disabled" : ""}>Далее</button></div>` : `<div class="muted">Позиций в основном списке: ${number(visiblePairs.length)}.</div>`;
   const typeName = (value) => ({ currency: "Игровая валюта", gift_card: "Подарочные карты", pass: "Пропуски / подписки" }[value] || "Цифровые товары");
   const regionName = (value) => value ? regionLabel(value) : "Регион не подтверждён";
   const deliveryName = (value) => value ? deliveryLabel(value) : "Способ выдачи не подтверждён";
@@ -622,7 +634,7 @@ export function renderSupplierComparison() {
   const failed = Object.values(stats).some(row => row.sync_status === "error" && !row.excluded_reason);
   box.innerHTML = `${failed ? '<div class="procurement-note">Часть источников не ответила. Их цены справочные. Повторите обновление позже.</div>' : ""}
     ${empty ? `<p class="muted">${empty}</p>` : ""}
-    ${list}${pager}${list && reference.hasMatches
+    ${list}${list ? pager : ""}${list && reference.hasMatches
       ? `<details class="comparison-overview"><summary>Справочные цены без пары</summary>${reference.html}</details>`
       : reference.html}
     <details class="comparison-overview"><summary>Как рассчитаны цены</summary>

@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, esc, initData, metric, money, number, pageHeader, pollJob, runAppAction, state, timestamp, toast, view } from "../core.js?v=265";
-import { readWorkflowDraft, mountWorkflowPreview } from "../workflow-preview.js?v=265";
+import { api, beginRead, date, esc, initData, metric, money, number, pageHeader, pollJob, runAppAction, state, timestamp, toast, view } from "../core.js?v=266";
+import { readWorkflowDraft, mountWorkflowPreview } from "../workflow-preview.js?v=266";
 
 export function renderOperations() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -340,7 +340,7 @@ export async function loadAutomations(features) {
       const next = obsolete ? "Запуск заблокирован правилами площадки." : !known || !knownEnabled ? "Запуск не подтверждён." : !enabled ? "Возобновится только после включения."
         : event ? "Срабатывает при новом подходящем событии." : `Следующая проверка: ${task.next_run_at ? timestamp(task.next_run_at) : "время неизвестно"}`;
       const quarantine = task.quarantine_until ? `<div class="muted">Ограничение до ${esc(timestamp(task.quarantine_until))}. Проверьте журнал.</div>` : "";
-      return `<div class="automation-row"><div class="automation-main"><div class="section-head" style="margin:0 0 6px"><strong>${esc(typeName)}</strong><span class="tag ${statusClass}">${status}</span></div>${lines.map(line => `<div class="muted">${esc(line)}</div>`).join("")}${stepsPreview}<div class="muted">${esc(next)}</div>${quarantine}${latest ? `<div class="muted">Последняя проверка: ${esc(latest)}</div>` : ""}<div class="muted">Правило #${number(task.id)}</div></div><div class="automation-actions"><button class="btn btn-quiet" data-task-toggle="${esc(task.id)}" data-enabled="${enabled ? "1" : "0"}" ${!known || !knownEnabled || (obsolete && !enabled) ? "disabled" : ""}>${enabled ? "Пауза" : "Включить"}</button><button class="btn btn-danger" data-task-delete="${esc(task.id)}">Удалить</button></div></div>`;
+      return `<div class="automation-row rule-row"><div class="automation-main"><div class="section-head" style="margin:0 0 6px"><strong>${esc(typeName)}</strong><span class="tag ${statusClass}">${status}</span></div>${lines.map(line => `<div class="muted">${esc(line)}</div>`).join("")}${stepsPreview}<div class="muted">${esc(next)}</div>${quarantine}${latest ? `<div class="muted">Последняя проверка: ${esc(latest)}</div>` : ""}<div class="muted">Правило #${number(task.id)}</div></div><div class="automation-actions"><button class="btn btn-quiet" data-task-toggle="${esc(task.id)}" data-enabled="${enabled ? "1" : "0"}" ${!known || !knownEnabled || (obsolete && !enabled) ? "disabled" : ""}>${enabled ? "Пауза" : "Включить"}</button><button class="btn btn-danger" data-task-delete="${esc(task.id)}">Удалить</button></div></div>`;
     }).join("");
     box.innerHTML = rows || '<div class="empty-state">Правил пока нет. Создайте первое правило ниже: публикация истёкших, снижение цены или уведомление по событию (в зависимости от доступных функций).</div>';
     box.querySelectorAll("[data-task-toggle]").forEach((button) => button.addEventListener("click", async () => {

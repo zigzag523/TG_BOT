@@ -50,9 +50,9 @@ globalThis.window = {
   localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key,value) },
   matchMedia: () => ({ matches: true }), setTimeout, clearTimeout,
 };
-const studio = await import("../../bot/miniapp/static/js/studio.js?v=265");
-const home = await import("../../bot/miniapp/static/js/screens/home.js?v=265");
-const core = await import("../../bot/miniapp/static/js/core.js?v=265");
+const studio = await import("../../bot/miniapp/static/js/studio.js?v=266");
+const home = await import("../../bot/miniapp/static/js/screens/home.js?v=266");
+const core = await import("../../bot/miniapp/static/js/core.js?v=266");
 
 test("theme toggles locally and updates Telegram chrome; no secret state", () => {
   assert.deepEqual(colors, [], "core must not paint a hard-coded dark Telegram header");
@@ -114,6 +114,8 @@ test("graph displays only the seven validated real weekday counts", () => {
   const html = home.renderHomeWeekdays({weekdays});
   assert.match(html,/Подтверждений с датой: <strong>21<\/strong>/);
   assert.equal((html.match(/data-plot-index=/g)||[]).length,7);
+  assert.equal((html.match(/class="weekday-count"/g)||[]).length,7);
+  assert.equal((html.match(/data-peak="true"/g)||[]).length,1);
   assert.match(html,/Вс: 6 подтверждений/);
   assert.doesNotMatch(html,/₽|выручка/i);
   assert.match(home.renderHomeWeekdays({weekdays:weekdays.map(row=>({...row,sales:0}))}),/Нет подтверждений/);
@@ -276,7 +278,7 @@ test("home tap selects the entire weekday and announces the real count", () => {
 });
 
 test("bar charts show actual values by tap without rendering untrusted item names as markup", async () => {
-  const chart = await import("../../bot/miniapp/static/js/chart.js?v=265");
+  const chart = await import("../../bot/miniapp/static/js/chart.js?v=266");
   const rows = [{label:"01",value:12,detail:"<item> · 12 просмотров"},{label:"02",value:0,detail:"0 просмотров"}];
   const html = chart.renderInteractiveBars(rows);
   assert.match(html,/&lt;item&gt;/);
@@ -317,7 +319,7 @@ test("generic choices keep actual select authority, reject removed options and p
 });
 
 test("review pagination deduplicates across pages, filters unpublished reviews and halts cursor loops", async () => {
-  const { reviewPageProgress } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=265");
+  const { reviewPageProgress } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=266");
   const session={items:[],seen:new Set(),total:null};
   reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"hidden",status:"PENDING",rating:1}],has_next:true,end_cursor:"a"},null);
   reviewPageProgress(session,{items:[{id:"a",rating:5},{id:"b",rating:3}],has_next:true,end_cursor:"b"},"a");
@@ -329,7 +331,7 @@ test("review pagination deduplicates across pages, filters unpublished reviews a
 });
 
 test("profit breakdown distinguishes actual commission, net credit and withdrawal estimate",async()=>{
-  const {renderProfitBreakdown}=await import("../../bot/miniapp/static/js/screens/analytics.js?v=265");
+  const {renderProfitBreakdown}=await import("../../bot/miniapp/static/js/screens/analytics.js?v=266");
   const html=renderProfitBreakdown({net_count:2,sales_count:3,actual_fee_count:2,
     revenue_for_net:2000,commission:300,revenue_net:1700,cost_for_net:900,net_profit:800,
     estimated_withdraw_fee:170,withdraw_fee_percent:10,profit_after_withdrawal_estimate:630,missing_cost:1});
@@ -481,7 +483,7 @@ test("all local Mini App module imports agree on their cache version", async () 
 });
 
 test("new supplier expenses survive returning to the comparison screen", async () => {
-  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=265");
+  const { saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=266");
   byId("provider-usd-rub-rate").value = "80";
   byId("provider-ogpixelpay-fee").value = "6.5";
   byId("provider-shop2topup-fixed").value = "12";
@@ -495,7 +497,7 @@ test("new supplier expenses survive returning to the comparison screen", async (
 });
 
 test("supplier comparison shows expired USDT quotes without ranking or USD conversion", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=265");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=266");
   const game = "PUBG Mobile";
   const data = core.state.providerComparisonData;
   const offer = { title: "60 UC", currency: "USDT", price: "0.96", provider: "Game TopUp Distribution",
@@ -516,7 +518,7 @@ test("supplier comparison shows expired USDT quotes without ranking or USD conve
 });
 
 test("supplier comparison preserves opaque Topix units, IDR and gift-card face currency", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=265");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=266");
   const previous = core.state.providerComparisonData;
   const partners = { topix: "Topix", digiflazz: "Digiflazz", reloadly: "Reloadly" };
   const offers = [
@@ -543,8 +545,8 @@ test("supplier comparison preserves opaque Topix units, IDR and gift-card face c
 });
 
 test("supplier rates change the confirmed minimum and expire independently of fees and quotes", async () => {
-  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=265");
-  const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=265");
+  const { renderSupplierComparison, saveProviderComparePrefs } = await import("../../bot/miniapp/static/js/screens/providers.js?v=266");
+  const { setRate, readRates, supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=266");
   const old = core.state.providerComparisonData;
   const now = Date.now();
   const quote = { title: "60 UC", price: "1", stock_known: true, available: true,
@@ -629,8 +631,8 @@ test("supplier interface separates management and comparison while retaining exp
 });
 
 test("reference search filters single offers, adds their countries, and never ranks them", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=265");
-  const { filterReferenceOffers } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=265");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=266");
+  const { filterReferenceOffers } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=266");
   const previous = { ...core.state };
   const regionSelect = byId("provider-comparison-region");
   const previousOptions = regionSelect.options;
@@ -672,7 +674,7 @@ test("reference search filters single offers, adds their countries, and never ra
 });
 
 test("GamesDrop KZT and EUR use distinct explicit rates, never USD parity", async () => {
-  const { supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=265");
+  const { supplierCost } = await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=266");
   const now = Date.now();
   const quote = { price: "450", currency: "KZT", cache_fresh: true, stock_known: true, available: true,
     cache_loaded_at: new Date(now).toISOString() };
@@ -688,7 +690,7 @@ test("GamesDrop KZT and EUR use distinct explicit rates, never USD parity", asyn
 
 
 test("supplier tabs switch panels without re-rendering or refreshing stored credentials", async () => {
-  const { selectSupplierTab } = await import("../../bot/miniapp/static/js/screens/plugins.js?v=265");
+  const { selectSupplierTab } = await import("../../bot/miniapp/static/js/screens/plugins.js?v=266");
   const partnerHost=byId("supplier-partner-controls");
   partnerHost.innerHTML="provider form draft";
   const compare=byId("provider-comparison-panel"), manage=byId("supplier-management");
@@ -704,7 +706,7 @@ test("supplier tabs switch panels without re-rendering or refreshing stored cred
 
 
 test("supplier background refresh only runs in comparison, leaves cached results and game selector usable", async () => {
-  const { bindPriceRefresh } = await import("../../bot/miniapp/static/js/screens/refresh_prices.js?v=265");
+  const { bindPriceRefresh } = await import("../../bot/miniapp/static/js/screens/refresh_prices.js?v=266");
   const button = byId("provider-refresh-prices"), select=byId("provider-compare-game"), panel=byId("provider-comparison-panel");
   const resultBox=byId("provider-comparison-result");
   const previous=core.state.providerComparisonData;
@@ -735,8 +737,8 @@ test("supplier background refresh only runs in comparison, leaves cached results
 });
 
 test("supplier filters use exact structured quantity, availability and same-offer region/delivery", async () => {
-  const { offerMatches, filterReferenceOffers, quantityKey } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=265");
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=265");
+  const { offerMatches, filterReferenceOffers, quantityKey } = await import("../../bot/miniapp/static/js/screens/supplier_reference.js?v=266");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=266");
   const previous = { ...core.state };
   const a = {provider:"Supplier A", game:"Roblox", title:"42 Robux", nominal:"42 Robux", quantity:"42", unit:"robux",
     product_type:"currency", region:"US", delivery:"direct_topup", stock_known:true, available:true, currency:"RUB", price:"42"};
@@ -766,7 +768,7 @@ test("supplier filters use exact structured quantity, availability and same-offe
 });
 
 test("supplier preview cost reason is visible before expanding reference details", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=265");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=266");
   const previous = { ...core.state };
   const reason = "Валюта баланса отличается: итоговое списание зависит от конвертации <test>";
   const offer = {provider:"GamesDrop", game:"PUBG Mobile", title:"60 UC", nominal:"60 UC",
@@ -792,7 +794,7 @@ test("supplier preview cost reason is visible before expanding reference details
 });
 
 test("G2Bulk copy differentiates documented USD from unknown legacy prices", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=265");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=266");
   const source = readFileSync(new URL("../../bot/miniapp/static/js/screens/plugins.js", import.meta.url), "utf8");
   assert.match(source, /Валюта неуточнённых цен G2Bulk/);
   assert.match(source, /Новые номиналы и цены ваучеров за единицу документированы в USD/);
@@ -810,7 +812,7 @@ test("G2Bulk copy differentiates documented USD from unknown legacy prices", asy
 });
 
 test("G2Bulk top-up requirements are visible in comparison and reference rows", async () => {
-  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=265");
+  const { renderSupplierComparison } = await import("../../bot/miniapp/static/js/screens/providers.js?v=266");
   const previous = { ...core.state };
   const offer = {provider:"G2Bulk", game:"PUBG Mobile", title:"60 UC", nominal:"60 UC",
     unit:"UC", quantity:"60", product_type:"currency", delivery:"direct_topup",
@@ -838,4 +840,25 @@ test("G2Bulk top-up requirements are visible in comparison and reference rows", 
     assert.doesNotMatch(voucher.split("<details")[0], /Для пополнения нужны|Требования к пополнению/);
     assert.doesNotMatch(html, /compare-offer-best|<test>/);
   } finally { Object.assign(core.state, previous); }
+});
+
+test("wallet snapshot respects hidden statistics, explicit zero and missing amounts", async () => {
+  const { walletSnapshot } = await import("../../bot/miniapp/static/js/screens/wallet.js?v=266");
+  assert.equal(walletSnapshot({stats_visible:false, sales:{frozen_balance:480}}), "");
+  for (const frozen_balance of [null, undefined, false, -1, "", "x", Infinity]) {
+    assert.equal(walletSnapshot({sales:{frozen_balance}}), "");
+  }
+  assert.match(walletSnapshot({sales:{frozen_balance:0}}), /В заморозке на Playerok[^]*0 ₽/);
+  assert.doesNotMatch(walletSnapshot({sales:{frozen_balance:450, balance_at:"<test>"}}), /<test>|Доступно/);
+});
+
+test("financial chart uses only the matching sample and a common zero for losses", async () => {
+  const { financeScale } = await import("../../bot/miniapp/static/js/screens/analytics.js?v=266");
+  const sample = {net_count:3, revenue_for_net:200, net_profit:50};
+  assert.match(financeScale(sample), /left:0%;width:100%[^]*left:0%;width:25%/);
+  assert.match(financeScale({...sample,net_profit:-50}), /left:50%;width:50%[^]*left:37.5%;width:12.5%/);
+  assert.match(financeScale({...sample,net_profit:0}), /left:0%;width:0%/);
+  for (const override of [{net_count:0},{revenue_for_net:null,revenue:999},{net_profit:null},{net_profit:NaN}]) {
+    assert.equal(financeScale({...sample,...override}), "");
+  }
 });

@@ -2,14 +2,27 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { bindInteractiveBars, renderInteractiveBars } from "../chart.js?v=265";
-import { api, beginRead, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js?v=265";
+import { bindInteractiveBars, renderInteractiveBars } from "../chart.js?v=266";
+import { api, beginRead, bindQuickNav, date, esc, isTransientHttpError, metric, money, number, pageHeader, state, timestamp, toast, view } from "../core.js?v=266";
 
-import { isLowData } from "../display-prefs.js?v=265";
-import { bindCashPlan, cashPlanCard } from "../cash-plan.js?v=265";
+import { isLowData } from "../display-prefs.js?v=266";
+import { bindCashPlan, cashPlanCard } from "../cash-plan.js?v=266";
 
 const MAX_WALLET_PAGES = 10;
 const periods = [[7, "7 дней"], [30, "30 дней"], [90, "90 дней"], [0, "Всё время"]];
+
+export function walletSnapshot(dashboard) {
+  // The dashboard only exposes frozen funds. History may be partial and is never a balance.
+  const sales = dashboard?.stats_visible === false ? null : dashboard?.sales;
+  const raw = sales?.frozen_balance;
+  const amount = typeof raw === "string" || typeof raw === "number" ? walletAmount(raw) : null;
+  if (amount == null || amount < 0) return "";
+  return `<section class="wallet-snapshot" aria-label="Снимок баланса Playerok">
+    <div>В заморозке на Playerok</div>
+    <strong>${money(amount)}</strong>
+    <small>${sales.balance_at ? "Снимок от " + timestamp(sales.balance_at) : "Время снимка неизвестно"}</small>
+  </section>`;
+}
 
 export function renderWallet() {
   const available = state.bootstrap?.dashboard?.wallet_history_available === true;
@@ -18,7 +31,9 @@ export function renderWallet() {
     return;
   }
   view.innerHTML = `${pageHeader("Финансы магазина", "Кошелёк", "Только просмотр операций Playerok: без платежей, вывода и изменения баланса.")}
-    <section class="panel wallet-panel"><div class="section-head wallet-heading"><div class="section-title">Движение средств</div><button id="seller-transactions-refresh" class="btn btn-quiet">Обновить</button></div><p class="section-note wallet-source-note">Операции текущего подключения Playerok</p><div id="seller-transactions-content" aria-live="polite"><div class="loading-inline"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="muted">Подключаемся к истории кошелька Playerok…</div></div></div></section>
+    ${walletSnapshot(state.bootstrap.dashboard)}
+    <section class="panel wallet-panel"><div class="section-head wallet-heading"><div class="section-title">Движение средств</div><button id="seller-transactions-refresh" class="btn btn-quiet">Обновить</button></div><p class="section-note wallet-source-note">Итоги по загруженным подтверждённым операциям</p><div id="seller-transactions-content" aria-live="polite"><div class="loading-inline"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="muted">Подключаемся к истории кошелька Playerok…</div></div></div></section>
+    <button type="button" class="btn btn-quiet" data-go="account">Баланс и состояние аккаунта Playerok</button>
     ${cashPlanCard()}`;
   state.sellerTransactionsLoading = false;
   state.sellerTransactions = [];
@@ -34,6 +49,7 @@ export function renderWallet() {
   state.sellerTransactionsTotal = null;
   const refresh = document.getElementById("seller-transactions-refresh");
   refresh.addEventListener("click", () => loadWalletHistory());
+  bindQuickNav();
   bindCashPlan();
   loadWalletHistory();
 }
@@ -143,9 +159,9 @@ export function renderWalletTransactions() {
   const emptyHtml = loading ? `<div class="loading-inline"><div class="loader"></div><div class="muted">Загружаем историю операций…</div></div>`
     : `<div class="empty-state"><div class="empty-icon">↔</div><strong>${state.sellerTransactionsError ? "История пока недоступна" : "Нет загруженных операций"}</strong><div>${state.sellerTransactionsErrorCode === "playerok_wallet_history_forbidden" ? "Playerok запрещает чтение полного журнала операций для этого аккаунта. Доступный и замороженный баланс запрашиваются отдельно и не заменяют историю." : state.sellerTransactionsError ? "Проверьте подключение Playerok и повторите загрузку." : "Операции отобразятся здесь, когда Playerok вернёт историю."}</div></div>`;
   const summaryHtml = !confirmed.length ? "" : `<div class="kpi-grid wallet-summary-grid">
-    ${metric("Поступило · загружено", hasValue("in") ? money(summary.inflow) : "—", "kpi-green")}
-    ${metric("Списано · загружено", hasValue("out") ? money(summary.outflow) : "—", "kpi-violet")}
-    ${metric("Комиссии · загружено", hasFees ? money(summary.fees) : "—", "kpi-cyan wallet-fees-kpi")}
+    ${metric("Поступило", hasValue("in") ? money(summary.inflow) : "—", "kpi-green")}
+    ${metric("Списано", hasValue("out") ? money(summary.outflow) : "—", "kpi-violet")}
+    ${metric("Комиссии", hasFees ? money(summary.fees) : "—", "kpi-cyan wallet-fees-kpi")}
   </div>`;
   const listHtml = !loaded.length ? emptyHtml : `
     <div class="wallet-list-toolbar"><span>${countText}</span>
@@ -280,8 +296,8 @@ export async function loadDealDeadlines() {
   try {
     const data = await api("/api/seller-tools/deadlines");
     if (!current()) return;
-    const rows = (data.items || []).map((item) => `<div class="metric-row"><div><strong>${esc(item.item_name || "Заказ")}</strong><div class="muted">ID ${esc(item.deal_id)} · срок ${date(item.due_at)}</div><div class="muted">${item.seconds_remaining < 0 ? "Просрочен" : `Осталось ${number(Math.ceil(item.seconds_remaining / 3600))} ч`}</div></div><span class="tag ${item.urgency === "critical" ? "bad" : item.urgency === "high" ? "warn" : "good"}">${esc(({paid: "Оплачен", confirmed: "Подтверждён", shipped: "Отправлен", delivered: "Доставлен", pending: "Ожидает"})[item.stage] || item.stage)}</span></div>`).join("");
-    box.innerHTML = `<div class="kpi-grid">${metric("Оплачено и не отправлено", number(data.active_paid))}${metric("Время подтверждено", number(data.verified), "kpi-cyan")}${metric("Срочные", number(data.urgent), "kpi-violet")}${metric("Просрочено", number(data.overdue), "kpi-green")}</div>${rows || `<div class="empty-state">Нет активных оплаченных заказов с подтверждённым временем оплаты.</div>`}${data.unverified_timestamp ? `<div class="muted">У ${number(data.unverified_timestamp)} старых заказов нет подтверждённого времени оплаты; срок для них не рассчитывается.</div>` : ""}<div class="muted">${esc(data.note)}</div>`;
+    const rows = (data.items || []).map((item) => `<div class="metric-row deadline-line" data-urgent="${item.urgency === "critical" || item.urgency === "high"}"><div><strong>${esc(item.item_name || "Заказ")}</strong><div class="muted">ID ${esc(item.deal_id)} · срок ${date(item.due_at)}</div><div class="muted">${item.seconds_remaining < 0 ? "Просрочен" : `Осталось ${number(Math.ceil(item.seconds_remaining / 3600))} ч`}</div></div><span class="tag ${item.urgency === "critical" ? "bad" : item.urgency === "high" ? "warn" : "good"}">${esc(({paid: "Оплачен", confirmed: "Подтверждён", shipped: "Отправлен", delivered: "Доставлен", pending: "Ожидает"})[item.stage] || item.stage)}</span></div>`).join("");
+    box.innerHTML = `<div class="kpi-grid">${metric("Оплачено и не отправлено", number(data.active_paid))}${metric("Время подтверждено", number(data.verified), "kpi-cyan")}${metric("Срочные", number(data.urgent), "kpi-violet")}${metric("Просрочено", number(data.overdue), data.overdue > 0 ? "deadline-late" : "")}</div>${rows || `<div class="empty-state">Нет активных оплаченных заказов с подтверждённым временем оплаты.</div>`}${data.unverified_timestamp ? `<div class="muted">У ${number(data.unverified_timestamp)} старых заказов нет подтверждённого времени оплаты; срок для них не рассчитывается.</div>` : ""}<div class="muted">${esc(data.note)}</div>`;
   } catch (error) { if (!current()) return; box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
 
