@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from dataclasses import asdict
+import json
 import re
 
 from core.identifiers import is_uuid
@@ -171,6 +172,15 @@ def estimate_catalogue_product(ctx, body, *, now=None, reauthorize=None):
     if (current.user_id != ctx.user_id or current.team_role != ctx.team_role
             or _supplier_revision(current) != revision or _shop_identity(current, body) != shop):
         return _empty(body, "connection_changed")
+    # The durable cache can be replaced with the same credential and timestamp.
+    # Re-read the actual current observation (including sync metadata and payload);
+    # compare JSON types too, since Python equality equates True and 1.
+    current_cache = current.scope.get_provider_catalog_cache(game_cache_key(CATALOGUE_GAME)) or {}
+    if (_supplier_revision(current) != revision or _shop_identity(current, body) != shop):
+        return _empty(body, "connection_changed")
+    if (cached != current_cache
+            or json.dumps(cached, sort_keys=True) != json.dumps(current_cache, sort_keys=True)):
+        return _empty(body, "snapshot_changed")
     if forecast is None:
         return _empty(body, "invalid_assumptions")
     return dict(status="estimate", estimate_only=True, can_submit=False, currency="RUB",
