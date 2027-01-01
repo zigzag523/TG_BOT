@@ -36,6 +36,7 @@ class TestMappingRequestsHTTP(ServiceBase,IsolatedAsyncioTestCase):
         self.raw=RAW|{"attributes":{"options":[{"id":"select-1","field":"region","type":"SELECTOR","value":"us"}]}}
         self.listing_reads=0;self.provider_reads=0
         self.offer_name="50 Robux"
+        self.on_profile=None
         self.offer_price="0.80";self.offer_stock=1;self.deposit="6"
         self.seller_ref=self.secrets.put(self.scope(A).user_id,"ypk_mapping_seller")
         owner_ref=self.secrets.put(self.scope(OWNER).user_id,"ypk_mapping_owner")
@@ -59,6 +60,8 @@ class TestMappingRequestsHTTP(ServiceBase,IsolatedAsyncioTestCase):
             self.assertEqual(request.headers["Authorization"],"Bearer ypk_mapping_owner")
             self.provider_reads+=1
             if request.url.path.endswith("/me"):
+                if self.on_profile:
+                    self.on_profile()
                 return httpx.Response(200,json={"merchant_id":"operator-mapping","status":"active","balance_usd":self.deposit})
             return httpx.Response(200,json={"brand":{"slug":"roblox","region":"us"},"skus":[
                 {"sku_id":SKU,"name":self.offer_name,"price_usd":self.offer_price,"in_stock":self.offer_stock>0,"stock":self.offer_stock,"fields":[]}]})
@@ -284,6 +287,27 @@ class TestMappingRequestsHTTP(ServiceBase,IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError,"deposit_provenance"):
             reader.read(A,draft["rule_id"],proof)
         self.deposit="6"
+        owner=self.scope(OWNER)
+        original=owner.get_plugin_connection("yupay_reseller")
+        # A key can be rotated while SecretStore resolves the previous key.
+        old_get=self.secrets.get
+        def rotate_on_get(ref, user_id):
+            key=old_get(ref,user_id)
+            if user_id==owner.user_id:
+                rotated=self.secrets.put(owner.user_id,"ypk_mapping_rotated")
+                owner.save_plugin_connection("yupay_reseller",rotated)
+            return key
+        prior=self.provider_reads
+        with patch.object(self.secrets,"get",side_effect=rotate_on_get):
+            await self.call(ready_path,status=400)
+        self.assertEqual(self.provider_reads,prior)
+        owner.save_plugin_connection("yupay_reseller",original["secret_ref"])
+        # A seller disconnecting during /me must prevent the next brand GET.
+        self.on_profile=lambda:self.scope(A).delete_plugin_connection("yupay_reseller")
+        prior=self.provider_reads
+        await self.call(ready_path,status=400)
+        self.assertEqual(self.provider_reads,prior+1)
+        self.on_profile=None
         self.scope(A).delete_plugin_connection("yupay_reseller")
         prior=self.provider_reads
         with self.assertRaisesRegex(ValueError,"seller_supplier_changed"):

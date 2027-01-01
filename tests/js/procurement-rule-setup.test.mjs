@@ -39,6 +39,7 @@ test("readiness is a fresh scoped quote and budget, never payment or activation"
   assert.doesNotMatch(ruleCard(row,true),/data-rule-readiness>/);
   const result=readinessMarkup(data,row,100);
   assert.match(result,/В пределах бюджета/);
+  assert.match(result,/Снимок проверки, не гарантия цены или остатка/);
   assert.match(result,/прибыль по сделке неизвестна/);
   assert.match(result,/Автозакупка выключена/);
   const f={planned_sale_minor:15000,commission_minor:3000,withdrawal_minor:960,net_minor:11040,profit_minor:3540,

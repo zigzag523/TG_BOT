@@ -84,24 +84,32 @@ class PaidVoucherOfferReader:
     def read(self, actor, rule_id, listing_proof):
         before = self._snapshot(actor, rule_id, listing_proof)
         rule, owner_id, ref, policy, mappings = before
+        def current():
+            require(self._snapshot(actor, rule_id, listing_proof) == before, "paid_offer_scope_changed")
+
         key = self.secrets.get(ref, owner_id)
+        current()
         start = self._now()
         items = []
         with self.transport_factory(key) as transport:
+            current()
             profile = transport.read_profile()
+            current()
             require(profile["merchant_id"] == policy["merchant_id"], "paid_operator_changed")
             profile_at = self._now()
             brands = {}
             for route, mapped, mapping_expires in mappings:
                 if mapped["brand"] not in brands:
+                    current()
                     data = transport.brand("vouchers", mapped["brand"])
+                    current()
                     brands[mapped["brand"]] = (data, self._now())
                 data, observed = brands[mapped["brand"]]
                 expires = min(observed+60, policy["expires_at"], mapping_expires)
                 price = self._price(data, mapped, route, observed, expires)
                 if price is not None:
                     items.append((route, price))
-        require(self._snapshot(actor, rule_id, listing_proof) == before, "paid_offer_scope_changed")
+        current()
         now = self._now()
         require(0 <= now-start <= 60 and 0 <= now-profile_at <= 60, "paid_offer_stale")
         with self.repo.db.tx(write=False) as c:

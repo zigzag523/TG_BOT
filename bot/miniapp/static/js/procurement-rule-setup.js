@@ -124,7 +124,10 @@ export function readinessMarkup(data,row,now=Math.floor(Date.now()/1000)){
     return `<div class="metric-row"><span>YuPay · стоимость закупки<br><small>${x.budget_ok?"В пределах бюджета":"Недостаточно бюджета или средств"}</small></span><strong>${rubles(x.total_minor)}</strong></div>`+forecast;
   }).join("");
   const balance=data.budget?`<div class="metric-row"><span>Доступно в TG_BOT</span><strong>${rubles(data.budget.available_minor)}</strong></div><p class="muted">За UTC-сутки: ${rubles(data.budget.used_minor)} из ${rubles(data.budget.daily_minor)} · ${data.budget.used_count} из ${data.budget.daily_count} заказов.</p>`:'<p class="muted">Баланс или дневной бюджет не подтверждён.</p>';
-  return (rows||'<p>Нет доступных подтверждённых предложений.</p>')+balance+
+  const until=Math.min(now+60,...data.offers.map(x=>Math.min(x.expires_at,x.forecast?x.forecast.observed_at+60:x.expires_at)));
+  const stamp=new Date(until*1000).toLocaleTimeString("ru-RU");
+  return '<p class="muted">Снимок проверки, не гарантия цены или остатка. Перепроверьте до '+esc(stamp)+'.</p>'+
+    (rows||'<p>Нет доступных подтверждённых предложений.</p>')+balance+
     '<p class="muted">Оплата ещё не проверена, прибыль по сделке неизвестна. Автозакупка выключена, деньги не списаны.</p>';
 }
 function bindReadiness(card,row,still){
@@ -138,7 +141,16 @@ function bindReadiness(card,row,still){
     button.disabled=true;host.textContent="Проверяем актуальную цену и бюджет…";
     try{
       const data=await api(root+"/"+encodeURIComponent(row.rule_id)+"/readiness?revision="+encodeURIComponent(row.revision));
-      if(valid())host.innerHTML=readinessMarkup(data,row);
+      if(valid()){
+        const now=Math.floor(Date.now()/1000);
+        host.innerHTML=readinessMarkup(data,row,now);
+        const offers=Array.isArray(data?.offers)?data.offers:[];
+        const deadlines=offers.flatMap(x=>[x?.expires_at,x?.forecast?.observed_at===undefined?null:x.forecast.observed_at+60])
+          .filter(x=>Number.isSafeInteger(x)&&x>=0);
+        const until=Math.min(now+60,...deadlines);
+        setTimeout(()=>{if(valid())host.textContent="Сведения устарели. Проверьте цену и баланс заново.";},
+          Math.max(0,until*1000-Date.now()));
+      }
     }catch(_){if(valid())host.textContent="Не удалось проверить цену и баланс. Проверьте подключение, условия и финансирование поставщика.";}
     finally{if(valid())button.disabled=false;}
   };
