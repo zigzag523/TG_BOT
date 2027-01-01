@@ -103,42 +103,70 @@ class ManualPurchase:
             require(result.total_minor == i.total_minor, "quote_total_changed")
         return result.total_minor
 
-    def prepare(self, actor, proposal: Checkout, *, price: PriceEvidence, fx: FXEvidence, charges: Charges):
-        """Internal trusted quote adapter only, not a client-supplied checkout route.
+    @staticmethod
+    def _public_intent(i):
+        p=i.purchase()
+        return {"order_id":p.purchase_id,"fingerprint":p.fingerprint,
+                "total_minor":i.total_minor,"expires_at":i.expires_at}
 
-        Generates a new opaque order ID. No transport; a separate system-owner
-        review validates provider facts and the approved exact RUB amount.
-        """
+    @staticmethod
+    def _request_replay(c, user_id, request_key, request_digest):
+        row=c.execute("SELECT order_id,request_digest FROM yupay_live_manual_intents "
+                      "WHERE user_id=? AND request_key=?",(user_id,request_key)).fetchone()
+        if row:
+            require(row["request_digest"] == request_digest,"intent_request_conflict")
+            return row["order_id"]
+        return None
+
+    def prepare(self, actor, proposal: Checkout, *, request_key: str, price: PriceEvidence,
+                fx: FXEvidence, charges: Charges):
+        """Internal trusted quote adapter; seller-bound request replay never creates a second intent."""
         require(type(proposal) is Checkout and proposal.request.section == "vouchers" and not proposal.cost_evidence_json, "voucher_only")
         require(type(price) is PriceEvidence and type(fx) is FXEvidence and type(charges) is Charges, "trusted_quote_required")
         require(self.perms.config.mock_mode is False, "mock_disabled")
+        require(token(request_key) and 16 <= len(request_key) <= 128, "request_key")
+        self._actor(actor,proposal)
         evidence=json.dumps({"price":asdict(price),"fx":asdict(fx),"charges":asdict(charges)},
                             sort_keys=True,separators=(",",":"),default=str)
-        i = replace(proposal, request=replace(proposal.request, operation=uuid.uuid4().hex), cost_evidence_json=evidence)
-        self._actor(actor, i, write=True)
-        p = i.purchase()
-        now = int(self.repo.clock().timestamp())
-        require(now < i.expires_at <= min(now + 300, price.expires_at, fx.expires_at, charges.expires_at), "expired")
-        self._quote(i,now)
-        owner, operator = self._owner_row()
+        # Exclude any caller supplied operation ID: only the server generates it.
+        normalized=replace(proposal,request=replace(proposal.request,operation="prepare-request"),cost_evidence_json=evidence)
+        request_digest=digest(asdict(normalized))
         with self.repo.db.tx(write=False) as c:
-            shop = self._shop(c, i)
-        payload = json.dumps(asdict(i), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        ref = self.secrets.put(i.user_id, payload)
+            prior=self._request_replay(c,proposal.user_id,request_key,request_digest)
+        if prior is not None:
+            return self._public_intent(self._load(actor,prior)[0])
+        i=replace(normalized,request=replace(normalized.request,operation=uuid.uuid4().hex))
+        self._actor(actor,i,write=True)
+        p=i.purchase()
+        now=int(self.repo.clock().timestamp())
+        require(now < i.expires_at <= min(now+300,price.expires_at,fx.expires_at,charges.expires_at),"expired")
+        self._quote(i,now)
+        owner,operator=self._owner_row()
+        with self.repo.db.tx(write=False) as c:
+            shop=self._shop(c,i)
+        payload=json.dumps(asdict(i),ensure_ascii=False,sort_keys=True,separators=(",",":"))
+        ref=self.secrets.put(i.user_id,payload)
         try:
             with self.repo.db.tx(durable=True) as c:
-                require(self._shop(c, i)["seller_key_ref"] == shop["seller_key_ref"], "shop_changed")
-                require(c.execute("SELECT 1 FROM users u JOIN plugin_connections pc ON pc.user_id=u.id "
-                                  "WHERE u.telegram_id=? AND u.status='active' AND pc.plugin_key='yupay_reseller' "
-                                  "AND pc.secret_ref=? AND pc.status='active'", (owner.telegram_id, operator["secret_ref"])).fetchone(), "operator_changed")
-                c.execute("INSERT INTO yupay_live_manual_intents(order_id,user_id,connection_id,account_id,seller_key_ref,"
-                          "owner_telegram_id,merchant_id,operator_key_ref,payload_ref,fingerprint,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                          (p.purchase_id,i.user_id,i.connection_id,i.account_id,shop["seller_key_ref"],owner.telegram_id,
-                           i.merchant_id,operator["secret_ref"],ref,p.fingerprint,i.expires_at))
+                prior=self._request_replay(c,i.user_id,request_key,request_digest)
+                if prior is None:
+                    self._actor(actor,i,write=True,audit=False)
+                    require(self._shop(c,i)["seller_key_ref"] == shop["seller_key_ref"],"shop_changed")
+                    require(c.execute("SELECT 1 FROM users u JOIN plugin_connections pc ON pc.user_id=u.id "
+                                      "WHERE u.telegram_id=? AND u.status='active' AND pc.plugin_key='yupay_reseller' "
+                                      "AND pc.secret_ref=? AND pc.status='active'",(owner.telegram_id,operator["secret_ref"])).fetchone(),"operator_changed")
+                    require(self.repo.clock().timestamp() < i.expires_at,"expired")
+                    c.execute("INSERT INTO yupay_live_manual_intents(order_id,user_id,request_key,request_digest,connection_id,account_id,seller_key_ref,"
+                              "owner_telegram_id,merchant_id,operator_key_ref,payload_ref,fingerprint,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                              (p.purchase_id,i.user_id,request_key,request_digest,i.connection_id,i.account_id,shop["seller_key_ref"],
+                               owner.telegram_id,i.merchant_id,operator["secret_ref"],ref,p.fingerprint,i.expires_at))
         except BaseException:
             self.secrets.delete(ref,i.user_id)
             raise
-        return {"order_id": p.purchase_id, "fingerprint": p.fingerprint, "total_minor": i.total_minor, "expires_at": i.expires_at}
+        if prior is not None:
+            self.secrets.delete(ref,i.user_id)
+            return self._public_intent(self._load(actor,prior)[0])
+        return self._public_intent(i)
 
     def _load(self, actor, order_id, *, admin=False):
         require(token(order_id), "intent")

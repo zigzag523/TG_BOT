@@ -31,7 +31,7 @@ class TestManual(ServiceBase):
         self.price=PriceEvidence("yupay_reseller",ORDER.sku,"0.80","USD","provider_quote",now-1,now+300,True,True,"fixture-price")
         self.fx=FXEvidence("USD","100","verified_funding",now-1,now+300,"fixture-fx")
         self.charges=Charges(0,0,0,True,0,0,"verified_policy",now-1,now+300,"fixture-fees")
-        self.prepared=self.service.prepare(A,self.i,price=self.price,fx=self.fx,charges=self.charges)
+        self.prepared=self.service.prepare(A,self.i,request_key="synthetic-request-1",price=self.price,fx=self.fx,charges=self.charges)
         self.oid=self.prepared["order_id"]
         self.assertNotEqual(self.oid,ORDER.operation)
         self.assertEqual(self.calls,[])
@@ -171,5 +171,27 @@ class TestManual(ServiceBase):
             (self.i,self.price,self.fx,replace(self.charges,funding_minor=100)),
         ):
             with self.assertRaises(ValueError):
-                self.service.prepare(A,proposal,price=price,fx=fx,charges=charges)
+                self.service.prepare(A,proposal,request_key="synthetic-invalid",price=price,fx=fx,charges=charges)
+        self.assertEqual(self.calls,[])
+
+    def test_same_request_key_is_immutable_and_atomic_across_restart(self):
+        from concurrent.futures import ThreadPoolExecutor
+        key="synthetic-race-request"
+        def prepare(_):
+            service=ManualPurchase(self.perms,self.secrets,transport_factory=self.transport)
+            return service.prepare(A,self.i,request_key=key,price=self.price,fx=self.fx,charges=self.charges)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            replies=list(pool.map(prepare,range(4)))
+        self.assertEqual(len({r["order_id"] for r in replies}),1)
+        self.assertEqual(replies[0],replies[-1])
+        self.assertNotEqual(replies[0]["order_id"],self.oid)
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_live_manual_intents WHERE request_key=?",(key,)).fetchone()[0],1)
+        with self.assertRaisesRegex(ValueError,"intent_request_conflict"):
+            self.service.prepare(A,replace(self.i,total_minor=9000),request_key=key,price=self.price,fx=self.fx,charges=self.charges)
+        with self.assertRaises(ValueError):
+            self.service.prepare(B,self.i,request_key=key,price=self.price,fx=self.fx,charges=self.charges)
+        self.now+=timedelta(minutes=6)
+        self.scope(A).set_connection_status(self.i.connection_id,"auth_failed")
+        self.assertEqual(prepare(0),replies[0])
         self.assertEqual(self.calls,[])

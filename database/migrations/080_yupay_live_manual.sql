@@ -2,6 +2,8 @@
 CREATE TABLE yupay_live_manual_intents (
     order_id TEXT PRIMARY KEY NOT NULL,
     user_id INTEGER NOT NULL REFERENCES users(id),
+    request_key TEXT NOT NULL,
+    request_digest TEXT NOT NULL CHECK(length(request_digest)=64),
     connection_id INTEGER NOT NULL,
     account_id TEXT NOT NULL,
     seller_key_ref TEXT NOT NULL,
@@ -11,14 +13,16 @@ CREATE TABLE yupay_live_manual_intents (
     payload_ref TEXT NOT NULL UNIQUE,
     fingerprint TEXT NOT NULL CHECK(length(fingerprint)=64),
     expires_at INTEGER NOT NULL,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id,request_key)
 );
 CREATE TRIGGER yupay_live_intent_fixed BEFORE UPDATE ON yupay_live_manual_intents
 BEGIN SELECT RAISE(ABORT,'immutable checkout intent'); END;
 CREATE TRIGGER yupay_live_intent_keep BEFORE DELETE ON yupay_live_manual_intents
 BEGIN SELECT RAISE(ABORT,'immutable checkout intent'); END;
 CREATE TRIGGER yupay_live_intent_no_replace BEFORE INSERT ON yupay_live_manual_intents
-WHEN EXISTS (SELECT 1 FROM yupay_live_manual_intents WHERE order_id=NEW.order_id OR payload_ref=NEW.payload_ref)
+WHEN EXISTS (SELECT 1 FROM yupay_live_manual_intents WHERE order_id=NEW.order_id OR payload_ref=NEW.payload_ref
+             OR (user_id=NEW.user_id AND request_key=NEW.request_key))
 BEGIN SELECT RAISE(ABORT,'duplicate checkout intent'); END;
 
 -- Normal manual checkout. Only the server may record an owner-reviewed intent.
