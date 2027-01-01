@@ -48,7 +48,7 @@ export async function renderPlugins() {
   state.providerComparisonRequest++;
   view.innerHTML = `${pageHeader("Каталог и подключения", "Поставщики и плагины", "")}
   <section class="panel supplier-nav">
-    <div class="muted procurement-status">Баланс TG_BOT и оплата не подключены</div>
+    <div class="muted procurement-status">Автоматическая оплата закупок отключена.</div>
     <div class="supplier-nav-tabs" role="group" aria-label="Раздел поставщиков">
       <button id="supplier-tab-compare" class="btn" aria-pressed="true">Закупки</button>
       <button id="supplier-tab-orders" class="btn btn-quiet" aria-pressed="false">Заказы</button>

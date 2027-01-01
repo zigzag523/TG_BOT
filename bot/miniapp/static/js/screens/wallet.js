@@ -8,6 +8,9 @@ import { api, beginRead, bindQuickNav, date, esc, isTransientHttpError, metric, 
 import { isLowData } from "../display-prefs.js?v=266";
 import { bindCashPlan, cashPlanCard } from "../cash-plan.js?v=266";
 
+import { mountBalance } from "../procurement-balance.js?v=268";
+import { mountCredit } from "../procurement-credit.js?v=268";
+
 const MAX_WALLET_PAGES = 10;
 const periods = [[7, "7 дней"], [30, "30 дней"], [90, "90 дней"], [0, "Всё время"]];
 
@@ -26,15 +29,22 @@ export function walletSnapshot(dashboard) {
 
 export function renderWallet() {
   const available = state.bootstrap?.dashboard?.wallet_history_available === true;
+  const header = `${pageHeader("Финансы магазина", "Кошелёк", "Только просмотр операций Playerok: без платежей, вывода и изменения баланса.")}
+    <section id="rub-account" class="panel rub-panel" aria-label="Счёт закупок TG_BOT" hidden></section>
+    <details id="rub-admin" class="panel rub-panel" hidden></details>`;
   if (!available) {
-    view.innerHTML = `${pageHeader("Финансы", "Кошелёк", "История пополнений, продаж, списаний и комиссий Playerok.")}<div class="empty-state"><div class="empty-icon">₽</div><strong>Раздел недоступен</strong><div>История кошелька доступна владельцу магазина и оператору при включённой функции статистики продаж.</div></div>`;
+    view.innerHTML = `${header}<div class="empty-state"><div class="empty-icon">₽</div><strong>История Playerok недоступна</strong><div>История кошелька доступна владельцу магазина и оператору при включённой функции статистики продаж.</div></div>`;
+    mountBalance();
+    mountCredit();
     return;
   }
-  view.innerHTML = `${pageHeader("Финансы магазина", "Кошелёк", "Только просмотр операций Playerok: без платежей, вывода и изменения баланса.")}
+  view.innerHTML = `${header}
     ${walletSnapshot(state.bootstrap.dashboard)}
-    <section class="panel wallet-panel"><div class="section-head wallet-heading"><div class="section-title">Движение средств</div><button id="seller-transactions-refresh" class="btn btn-quiet">Обновить</button></div><p class="section-note wallet-source-note">Итоги по загруженным подтверждённым операциям</p><div id="seller-transactions-content" aria-live="polite"><div class="loading-inline"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="muted">Подключаемся к истории кошелька Playerok…</div></div></div></section>
+    <section class="panel wallet-panel"><div class="section-head wallet-heading"><div class="section-title">Движение средств Playerok</div><button id="seller-transactions-refresh" class="btn btn-quiet">Обновить</button></div><p class="section-note wallet-source-note">Итоги по загруженным подтверждённым операциям</p><div id="seller-transactions-content" aria-live="polite"><div class="loading-inline"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="muted">Подключаемся к истории кошелька Playerok…</div></div></div></section>
     <button type="button" class="btn btn-quiet" data-go="account">Баланс и состояние аккаунта Playerok</button>
     ${cashPlanCard()}`;
+  mountBalance();
+  mountCredit();
   state.sellerTransactionsLoading = false;
   state.sellerTransactions = [];
   state.sellerTransactionsCursor = null;

@@ -2632,3 +2632,36 @@ label:has(input[type=checkbox]),label:has(input[type=radio]) { min-height:44px;m
   .view { animation: none; }
   .btn:active:not(:disabled), .quick-action:active, .studio-plot-point:active, .studio-plot-point[aria-pressed=true] .weekday-count { transform: none; }
 }
+
+/* Seller-wide account. Keep the journal apart from Playerok filters and totals. */
+.rub-panel { margin-bottom: 14px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.rub-panel[hidden] { display: none; }
+#rub-account { background: radial-gradient(ellipse at top right, var(--accent-soft), transparent 75%), var(--surface); }
+.rub-panel .section-head, .rub-panel h2 { margin: 0; }
+.rub-panel p { margin: 8px 0 14px; }
+.rub-panel small { display: block; color: var(--text-soft); font-size: 13px; line-height: 1.5; }
+.rub-totals { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+.rub-totals > div:first-child { grid-column: 1/-1; }
+.rub-totals strong { display: block; font-size: 17px; }
+.rub-totals > div:first-child strong { color: var(--accent-ink); font-size: clamp(24px,7vw,32px); }
+.rub-panel summary { min-height: 44px; cursor: pointer; padding-block: 12px; font-weight: 700; color: var(--accent-ink); }
+.rub-panel details { border-top: 1px solid var(--stroke-faint); margin-top: 14px; }
+.rub-panel ol { list-style: none; margin: 0; padding: 0; }
+.rub-panel li { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; border-top: 1px solid var(--stroke-faint); padding: 12px 0; }
+.rub-panel li > div:last-child { text-align: right; }
+#rub-admin { padding-block: 6px; }
+#rub-admin > div { padding-bottom: 10px; max-width: 580px; }
+#rub-admin label { display: grid; gap: 6px; margin: 12px 0; }
+#rub-admin input:not([type=checkbox]) { width: 100%; min-width: 0; font-size: 16px; min-height: 46px; }
+#rub-admin label.rub-confirm { display: flex; gap: 12px; align-items: center; min-height: 48px; cursor: pointer; }
+#rub-admin input[type=checkbox] { flex: none; width: 22px; height: 22px; accent-color: var(--accent); }
+#rub-admin button { margin: 10px 0; width: 100%; min-height: 46px; }
+#rub-admin dl { background: var(--accent-tint); border-radius: 14px; padding: 14px; margin: 8px 0; }
+#rub-admin dt { font-size: 13px; color: var(--text-soft); }
+#rub-admin dd { margin: 2px 0 10px; font-size: 17px; font-weight: 700; }
+#rub-admin dd:last-child { margin: 0; }
+@media (min-width: 760px) {
+  .rub-totals { grid-template-columns: 1.4fr 1fr 1fr; align-items: center; }
+  .rub-totals > div:first-child { grid-column: auto; }
+  .rub-totals strong { font-size: 21px; }
+}
