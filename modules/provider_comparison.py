@@ -1438,12 +1438,15 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         provider_cache_keys[name] = scoped_key(ctx.scope, key)
         diagnostics[name] = {field: 0 for field in diagnostic_fields}
 
+    partner_revisions = {}
     for provider, cache_key in provider_cache_keys.items():
         if provider in PARTNERS.values():
             if selected_game in BRANDS and ctx.team_role is not None:
                 connection, cache = None, {}
             else:
                 connection, cache = snapshot(ctx.scope, cache_key, selected_game)
+                if connection:
+                    partner_revisions[cache_key] = connection
                 _partner_offers(candidates, diagnostics[provider], provider, cache, selected_game)
         else:
             cache = yupay_cache if provider == "YuPay" else (ctx.scope.get_provider_catalog_cache(cache_key) or {})
@@ -1485,7 +1488,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
             "sync_status": cache.get("sync_status", "never"),
             "last_error_code": cache.get("last_error_code"),
             **({"snapshot_game": (cache.get("payload") or {}).get("game"),
-                "last_attempt_at": cache.get("last_attempt_at")}
+                "last_attempt_at": cache.get("last_attempt_at"),
+                "credential_verified": bool(connection and cache.get("last_success_at"))}
                if provider in PARTNERS.values() else {}),
             **({"activation_country": (cache.get("payload") or {}).get("activation_country")}
                if provider == PARTNERS["gamesdrop"] else {}),
@@ -1604,6 +1608,8 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
     if (stats["FoxReload"]["credential_verified"]
             and ctx.scope.get_plugin_connection("foxreload_rest") != fox_before):
         raise ValueError("Подключение FoxReload изменилось. Обновите сравнение.")
+    if any(ctx.scope.get_plugin_connection(key) != revision for key, revision in partner_revisions.items()):
+        raise ValueError("Подключение поставщика изменилось. Обновите сравнение.")
     return {
         "vouchers": selected_game in BRANDS,
         "gamesdrop_country_supported": ctx.team_role is None and selected_game in MOBILE_GAMES,

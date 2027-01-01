@@ -8,13 +8,14 @@ import json
 import re
 
 from core.identifiers import is_uuid
+from core.partner_identity import partner_cache_key
 
 
 class RepositoryPluginsMixin:
     """Внешние плагины, Kosell-маппинги и журнал операций."""
 
     def save_plugin_connection(self, user_id: int, plugin_key: str, secret_ref: str,
-                               config_json: str = "{}", *, expected_ref=...) -> dict:
+                               config_json: str = "{}", *, expected_ref=..., partner_games=None) -> dict:
         plugin_key = str(plugin_key).strip().lower()
         if not re.fullmatch(r"[a-z0-9_]{2,40}", plugin_key):
             raise ValueError("Некорректный ключ плагина.")
@@ -25,11 +26,13 @@ class RepositoryPluginsMixin:
             raise ValueError("Некорректные настройки плагина.")
         now = self.now_iso()
         with self.db.tx() as c:
-            if plugin_key in {"resellcodes_rest", "foxreload_rest"} and expected_ref is not ...:
+            if expected_ref is not ...:
                 current = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key=?",
                                     (int(user_id), plugin_key)).fetchone()
                 if (current["secret_ref"] if current else None) != expected_ref:
                     raise ValueError("connection_changed")
+            if partner_games is not None:
+                self._purge_partner_revision(c, user_id, plugin_key, expected_ref, partner_games)
             if plugin_key in {"resellcodes_rest", "foxreload_rest"}:
                 c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
                           (int(user_id), plugin_key))
@@ -102,12 +105,26 @@ class RepositoryPluginsMixin:
                              "FROM plugin_connections WHERE user_id=? ORDER BY plugin_key", (int(user_id),)).fetchall()
             return [dict(row) for row in rows]
 
-    def delete_plugin_connection(self, user_id: int, plugin_key: str) -> dict | None:
+    @staticmethod
+    def _purge_partner_revision(c, user_id, plugin_key, expected_ref, games):
+        if expected_ref is ...:
+            raise ValueError("Нужна версия подключения поставщика.")
+        if expected_ref is None:
+            return
+        keys = [partner_cache_key(plugin_key, expected_ref, game) for game in (None, *games)]
+        c.executemany("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
+                      [(int(user_id), key) for key in keys])
+
+    def delete_plugin_connection(self, user_id: int, plugin_key: str, *, expected_ref=..., partner_games=None) -> dict | None:
         with self.db.tx() as c:
             row = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key=?",
                             (int(user_id), str(plugin_key))).fetchone()
+            if expected_ref is not ... and (row["secret_ref"] if row else None) != expected_ref:
+                raise ValueError("connection_changed")
             if row is None:
                 return None
+            if partner_games is not None:
+                self._purge_partner_revision(c, user_id, plugin_key, expected_ref, partner_games)
             if plugin_key in {"resellcodes_rest", "foxreload_rest"}:
                 c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
                           (int(user_id), plugin_key))
