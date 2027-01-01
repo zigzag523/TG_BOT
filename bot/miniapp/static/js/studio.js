@@ -1,5 +1,5 @@
 /** Presentation-only controls. Native select values and existing change handlers remain authoritative. */
-import { state, tg } from "./core.js?v=202";
+import { state, tg } from "./core.js?v=265";
 
 export function studioIcon(name) {
   // Only call with internal, constant symbol names.
@@ -11,7 +11,7 @@ export function applyStudioTheme(theme) {
   if (!root || !root.dataset) return;
   const light = theme === "light";
   root.dataset.theme = light ? "light" : "dark";
-  const color = light ? "#f1f3f5" : "#101114";
+  const color = light ? "#eff4fb" : "#080b12";
   try { window.localStorage.setItem("pa.miniapp.theme", root.dataset.theme); } catch (_) { /* private mode */ }
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute("content", color);

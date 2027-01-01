@@ -19,7 +19,7 @@ catalog = dict(shop="7", game="PUBG Mobile", item_scope="mock", groups=[],
 def check(browser, width, height, theme):
     page = browser.new_page(viewport=dict(width=width, height=height), is_mobile=True, has_touch=True)
     page.set_default_timeout(5000)
-    errors, writes = [], []
+    errors, writes, route_changes = [], [], []
     page.on("pageerror", lambda error: errors.append(str(error)))
 
     def route(r):
@@ -32,6 +32,8 @@ def check(browser, width, height, theme):
             return r.fulfill(path=STATIC / url.path[8:])
         if r.request.method != "GET":
             writes.append(url.path)
+        if url.path == "/api/plugins/comparison/item" and "routes" in r.request.post_data_json:
+            route_changes.append(r.request.post_data_json["routes"])
         responses = {
             "/api/bootstrap": {"dashboard": {"connections": [{"id": 7, "active": True}]}},
             "/api/plugins": {"plugins": [], "partner_management": {"shop": "7", "rows": []}},
@@ -40,7 +42,7 @@ def check(browser, width, height, theme):
             "/api/items/cached-search": {"connection_id": "7", "items": [{"id": "p42", "name": "60 UC"}]},
             "/api/plugins/comparison/item": dict(item_id="p42", scope="mock", version="mock-42", price=150,
                                                title="60 UC", status="APPROVED", commission=10, withdrawal=0,
-                                               observed=offer["cache_loaded_at"]),
+                                               observed=offer["cache_loaded_at"], routes=route_changes[-1] if route_changes else []),
         }
         if url.path in responses:
             return r.fulfill(json=responses[url.path])
@@ -79,9 +81,13 @@ def check(browser, width, height, theme):
     assert all("topup:" not in text for text in options)
     select.select_option(label=next(text for text in options if "pubg-beta" in text))
     panel.locator("[data-link]").click()
-    panel.locator(".comparison-diagnostics summary").click()
-    assert "Код игры: pubg-beta" in panel.locator(".comparison-diagnostics").inner_text()
-    assert "Код игры: pubg-beta" in panel.locator(".workflow-step").inner_text()
+    assert not route_changes
+    linked = panel.locator(".workflow-step:not([role])")
+    assert "Код игры: pubg-beta" in linked.inner_text()
+    linked.locator("[data-route]").click()
+    panel.get_by_text("Маршруты для расчёта сохранены.", exact=True).wait_for()
+    assert route_changes == [[b]]
+    assert "Код игры: pubg-beta" in panel.locator(".workflow-step[role=status]").inner_text()
     assert "topup:" not in panel.text_content()
     assert page.evaluate('JSON.parse(localStorage.getItem("pa.supplierLinks.v1.mock-42.PUBG Mobile"))') == [b]
     assert set(writes) <= {"/api/plugins/comparison/item", "/api/plugins/comparison/refresh"}

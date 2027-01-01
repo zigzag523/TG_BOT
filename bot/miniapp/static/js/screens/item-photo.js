@@ -1,5 +1,5 @@
-import { esc } from "../core.js?v=202";
-import { isLowData } from "../display-prefs.js?v=191";
+import { esc } from "../core.js?v=265";
+import { isLowData } from "../display-prefs.js?v=265";
 
 export function productPhotoUrl(item) {
   const url = item.photo_url;

@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, apiUpload, makeRequestId, date, esc, isTransientHttpError, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js?v=202";
-import { bindMultiStoreInbox, multiStoreInboxCard } from "../multi-store-inbox.js?v=203";
+import { api, beginRead, apiUpload, makeRequestId, date, esc, isTransientHttpError, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js?v=265";
+import { bindMultiStoreInbox, multiStoreInboxCard } from "../multi-store-inbox.js?v=265";
 
 export function renderCrm() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -16,7 +16,7 @@ export function renderCrm() {
   }
   view.innerHTML = `
     ${pageHeader("Покупатели", "Клиенты и чаты", "Покупатели, диалоги и автоответы.")}
-    <div class="crm-tabs"><button id="crm-chats-tab" class="btn crm-tab ${state.crmTab === "chats" ? "" : "btn-quiet"}" aria-pressed="${state.crmTab === "chats"}" ${!canChats ? "disabled" : ""}>Чаты</button><button id="crm-buyers-tab" class="btn crm-tab ${state.crmTab === "buyers" ? "" : "btn-quiet"}" aria-pressed="${state.crmTab === "buyers"}" ${!canBuyers ? "disabled" : ""}>Покупатели</button><button id="crm-autoreply-tab" class="btn crm-tab ${state.crmTab === "autoreply" ? "" : "btn-quiet"}" aria-pressed="${state.crmTab === "autoreply"}" ${!canAutoReply ? "disabled" : ""}>Автоответы</button></div>
+    <div class="crm-tabs" role="group" aria-label="Работа с покупателями"><button id="crm-chats-tab" class="btn crm-tab ${state.crmTab === "chats" ? "" : "btn-quiet"}" aria-pressed="${state.crmTab === "chats"}" ${!canChats ? "disabled" : ""}>Чаты</button><button id="crm-buyers-tab" class="btn crm-tab ${state.crmTab === "buyers" ? "" : "btn-quiet"}" aria-pressed="${state.crmTab === "buyers"}" ${!canBuyers ? "disabled" : ""}>Покупатели</button><button id="crm-autoreply-tab" class="btn crm-tab ${state.crmTab === "autoreply" ? "" : "btn-quiet"}" aria-pressed="${state.crmTab === "autoreply"}" ${!canAutoReply ? "disabled" : ""}>Автоответы</button></div>
     <div id="crm-content"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем клиентов</div></section></div>
     ${state.crmTab === "chats" && canChats ? multiStoreInboxCard(state.bootstrap.dashboard) : ""}
 `;

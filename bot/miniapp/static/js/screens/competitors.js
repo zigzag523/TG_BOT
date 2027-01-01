@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, esc, metric, money, number, pageHeader, pollJob, state, timestamp, toast, view } from "../core.js?v=202";
-import { bindPeerPrices } from "../peer-prices.js?v=203";
+import { api, beginRead, date, esc, metric, money, number, pageHeader, pollJob, state, timestamp, toast, view } from "../core.js?v=265";
+import { bindPeerPrices } from "../peer-prices.js?v=265";
 
 export function renderCompetitors() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -12,7 +12,7 @@ export function renderCompetitors() {
     return;
   }
   view.innerHTML = `${pageHeader("Мониторинг рынка", "Конкуренты", "Свяжите публичную карточку конкурента со своим товаром. Получайте рекомендации по цене с защитой минимальной прибыли.")}
-    <div class="section-head"><div class="section-title">Наблюдения и правила</div><button id="competitor-refresh" class="btn btn-quiet">Обновить</button></div>
+    <div class="section-head watch-heading"><div class="section-title">Наблюдения и правила</div><button id="competitor-refresh" class="btn btn-quiet">Обновить</button></div>
     <div id="competitor-peer-prices"></div>
     <div id="competitor-watch-list"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем публичные цены</div></section></div>
     <section class="panel section-spaced"><div class="section-title">Рекомендации цены</div><p class="muted">Только рекомендации. Применение требует отдельного нажатия и проходит через защищённую очередь изменения цены.</p><div id="competitor-recommendations"><div class="loader"></div></div></section>

@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, esc, number, pageHeader, state, toast, view } from "../core.js?v=202";
-import { manualStockPlan } from "../stock-planning.js?v=191";
+import { api, beginRead, date, esc, number, pageHeader, state, toast, view } from "../core.js?v=265";
+import { manualStockPlan } from "../stock-planning.js?v=265";
 
 const variantFields = { platform: "Платформа (STEAM)", region: "Регион (KZ)",
   denomination: "Номинал (4000)", currency: "Валюта номинала (KZT)" };
@@ -23,7 +23,7 @@ export function renderDelivery() {
   view.innerHTML = `${pageHeader("Выполнение заказов", "Автовыдача", "Зашифрованные шаблоны для цифровых товаров и контроль неуспешных отправок.")}
     ${features.has("auto_delivery") ? `
       <div class="section-head"><div class="section-title">Требуют внимания</div><div class="section-note">ошибка, неизвестный исход, отмена</div></div>
-      <section class="panel"><div id="delivery-attention"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>
+      <section class="panel delivery-queue"><div id="delivery-attention"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>
       <div class="section-head"><div class="section-title">Шаблоны</div><button id="delivery-refresh" class="btn btn-quiet">Обновить</button></div>
       <section class="panel"><div id="delivery-templates"><div class="skeleton skeleton-line" aria-hidden="true"></div><div class="skeleton skeleton-line short" aria-hidden="true"></div></div></section>
       <details class="panel studio-card-details" id="delivery-template-setup">

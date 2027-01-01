@@ -1,5 +1,5 @@
 /** Scoped local portability: copy JSON or preview pasted package; no apply. */
-import { api, beginRead, esc, showError, state } from "./core.js?v=202";
+import { api, beginRead, esc, showError, state } from "./core.js?v=265";
 
 export function costPackageCard(data) {
   const store=data?.connections?.find(row=>row.active);

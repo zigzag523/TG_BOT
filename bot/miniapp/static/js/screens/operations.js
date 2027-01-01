@@ -2,8 +2,8 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, date, esc, initData, metric, money, number, pageHeader, pollJob, runAppAction, state, timestamp, toast, view } from "../core.js?v=202";
-import { readWorkflowDraft, mountWorkflowPreview } from "../workflow-preview.js?v=191";
+import { api, beginRead, date, esc, initData, metric, money, number, pageHeader, pollJob, runAppAction, state, timestamp, toast, view } from "../core.js?v=265";
+import { readWorkflowDraft, mountWorkflowPreview } from "../workflow-preview.js?v=265";
 
 export function renderOperations() {
   const features = new Set(state.bootstrap.dashboard.features || []);
@@ -13,8 +13,8 @@ export function renderOperations() {
   const canEdit = features.has("edit_items");
   const canListingRules = features.has("excel_import_listing");
   view.innerHTML = `
-    ${pageHeader("Операции магазина", "Автоматизации", "Состояние очередей, фоновых заданий и журнала операций. Здесь видно, что требуется от вас, и что бот сделает дальше.")}
-    <details class="panel section-spaced studio-other-actions"><summary id="control-summary">Состояние работы бота</summary>
+    ${pageHeader("Операции магазина", "Автоматизации", "Очередь задач, правила и журнал операций.")}
+    <details class="panel section-spaced studio-other-actions control-health"><summary id="control-summary">Состояние работы бота</summary>
       <button id="control-refresh" class="btn btn-quiet">Обновить</button>
       <div id="control-center-state" class="operation-result"></div></details>
     ${canAutomation ? `<section class="panel section-spaced"><div class="section-title">Автоматизации</div><div class="muted">Включайте, приостанавливайте и проверяйте существующие правила.</div><div id="automation-list" class="operation-result"><div class="loader"></div></div>

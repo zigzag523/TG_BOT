@@ -6,10 +6,19 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 
-from playerok.mock_auto import fixture
+from modules.procurement_preview import PRODUCTS, catalog_offers
+from playerok.mock_auto import fixture as item_fixture
 
 STATIC = Path("bot/miniapp/static")
 DEMO = {"demo": True, "currency": "TEST"}
+
+
+def fixture(item):
+    # The registry publishes routes explicitly. An empty snapshot means withdrawal.
+    published = {"mock-a": (120, 1), "mock-b": (100, 1)}
+    now = int(datetime.now(timezone.utc).timestamp())
+    offers = [row for name in PRODUCTS for row in catalog_offers(name, now, published)]
+    return item_fixture(item, offers)
 
 
 def smoke(browser, width, theme, mode):
