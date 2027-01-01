@@ -9,6 +9,7 @@ import { mountSteamGifts } from "./steam_gifts.js?v=266";
 import { mountProcurementTest } from "./procurement_test.js?v=266";
 import { bindPriceRefresh } from "./refresh_prices.js?v=266";
 import { initRoster } from "./partner_controls.js?v=266";
+import { yuPayCheckMarkup, mountYuPayCheck } from "./yupay_check.js?v=269";
 import { partnerFees } from "./supplier_cost.js?v=266";
 
 function kosellMaxPrice(value) {
@@ -31,6 +32,7 @@ function partnerFeeFields() {
 export function selectSupplierTab(compare) {
   const selected = compare === true ? "compare" : compare === false ? "connections" : compare;
   if (selected !== "compare") document.getElementById("steam-gifts")?.dispatchEvent(new Event("steam-gifts-reset"));
+  if (selected !== "connections") document.getElementById("yupay-check")?.dispatchEvent(new Event("yupay-check-reset"));
   for (const [key, id] of Object.entries({
     compare: "provider-comparison-panel", orders: "supplier-orders", connections: "supplier-management"
   })) {
@@ -77,12 +79,14 @@ export async function renderPlugins() {
       <p class="muted">Доступ к общим закупкам пока не подтверждён. Личные ключи остаются в вашем магазине.</p></section>
     <details id="kosell-panel" class="panel section-spaced"><summary class="section-title">KOSell Rentals и Offline · открыть</summary><div class="muted">Внешний поставщик. Запрашивается только по вашему нажатию; каталоги не загружаются при открытии Mini App.</div><section class="panel section-spaced"><div class="section-title">KOSell Rentals</div><p class="muted">Аренда игровых аккаунтов, продление, получение доступа и Steam Guard. Платные действия выполняются только после отдельного подтверждения.</p><div id="kosell-workspace"><div class="muted">Нажмите заголовок KOSell выше, чтобы загрузить инструменты.</div></div></section><section class="panel section-spaced"><div class="section-title">KOSell Offline</div><p class="muted">Каталог офлайн-аккаунтов, подписка реселлера, библиотека и автоматическая выдача после подтверждённой оплаты Playerok.</p><div id="kosell-offline-workspace"><div class="muted">Загрузка отложена до открытия раздела KOSell.</div></div></section></details>
     <section class="panel section-spaced" id="supplier-partners"><div class="section-title">Мои поставщики</div><div id="supplier-partner-controls" role="region" aria-label="Подключения партнёров"><div class="muted">Загружаем сохранённые подключения…</div></div></section>
+    ${yuPayCheckMarkup(state.bootstrap)}
     <details class="panel section-spaced provider-panel" id="provider-yupay"><summary>YuPay Reseller · каталог</summary><div class="provider-panel-body"><p class="muted">Профиль и каталог оптовых цен. Только чтение, заказы отключены.</p><div id="yupay-workspace"><div class="loader"></div></div></div></details>
     <details class="panel section-spaced provider-panel" id="provider-foxreload"><summary>FoxReload REST · каталог</summary><div class="provider-panel-body"><p class="muted">Игровые категории, цены и остатки. Только чтение, заказы отключены.</p><div id="foxreload-workspace"><div class="loader"></div></div></div></details>
     <details class="panel section-spaced provider-panel" id="provider-resellcodes"><summary>ReSellCodes REST · каталог</summary><div class="provider-panel-body"><p class="muted">Сначала выбери игру, затем регион/режим выдачи и конкретный номинал. Загружаются только выбранные подкатегории, а не весь каталог сразу. Только GET-запросы.</p><div id="resellcodes-workspace"><div class="loader"></div></div></div></details>
     <details class="panel section-spaced provider-panel" id="provider-g2bulk"><summary>G2Bulk · публичный каталог</summary><div class="provider-panel-body"><p class="muted">Два каталога: прямые пополнения и ваучеры/коды. Новые номиналы и цены ваучеров за единицу документированы в USD. Старые и другие цены без валюты остаются справочными. Регион и остаток не угадываются.</p><div id="g2bulk-workspace"><div class="loader"></div></div></div></details>
     <details class="panel section-spaced" id="provider-connections"><summary>Состояние подключений</summary>
       <div id="plugin-list" class="operation-result"><div class="loader"></div></div></details></div>`;
+  mountYuPayCheck(document.getElementById("yupay-check"));
   mountSteamGifts(document.getElementById("steam-gifts"));
   void mountProcurementTest(document.getElementById("procurement-test"), document.getElementById("manual-test-orders"),
     document.getElementById("auto-test-orders"), document.getElementById("supplier-orders-note"));
