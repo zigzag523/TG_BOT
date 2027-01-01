@@ -32,10 +32,13 @@ def register_operator_funding(app, config, service, identity, check_write_origin
 
     async def attest(request):
         actor, data = await body_for_owner(request)
-        if set(data) != {f.name for f in fields(FundingAttestation)}:
+        names = {f.name for f in fields(FundingAttestation)}
+        if set(data) != names | {"profile_observed_at", "profile_revision"}:
             raise ValueError("invalid_funding_terms")
-        terms = FundingAttestation(**data)
-        return web.json_response(await asyncio.to_thread(funding().attest, actor, terms))
+        terms = FundingAttestation(**{k: data[k] for k in names})
+        confirmation = (data["profile_observed_at"], data["profile_revision"])
+        return web.json_response(await asyncio.to_thread(funding().attest, actor, terms,
+                                                         profile_confirmation=confirmation))
 
     app.router.add_post("/api/admin/procurement/yupay/operator-profile", profile)
     app.router.add_post("/api/admin/procurement/yupay/funding-attest", attest)

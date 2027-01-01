@@ -32,6 +32,7 @@ class OperatorHTTP(ServiceBase, unittest.IsolatedAsyncioTestCase):
         ref = self.secrets.put(self.scope(OWNER).user_id, "ypk_fixture_only")
         self.scope(OWNER).save_plugin_connection("yupay_reseller", ref)
         self.calls = []
+        self.balance = "6"
         self.http = await self.client()
         self.terms = asdict(FundingAttestation("TEST-RECEIPT", "6", 60000, 0, 0, 0, 0,
             int(self.now.timestamp()) + 3600, "external_funding_received_and_checked_full_deposit"))
@@ -45,7 +46,7 @@ class OperatorHTTP(ServiceBase, unittest.IsolatedAsyncioTestCase):
     def provider(self, request):
         self.calls.append((request.method, request.url.path))
         self.assertEqual(self.calls[-1], ("GET", "/merchant/v2/me"))
-        return httpx.Response(200, json={"merchant_id":"test-merchant", "status":"active","balance_usd":"6"})
+        return httpx.Response(200, json={"merchant_id":"test-merchant", "status":"active","balance_usd":self.balance})
 
     async def post(self, route, data, *, actor=OWNER, origin=None, status=200, client=None):
         http = client or self.http
@@ -71,12 +72,18 @@ class OperatorHTTP(ServiceBase, unittest.IsolatedAsyncioTestCase):
     async def test_funding_no_seller_credit_or_order(self):
         profile = await self.post("operator-profile",PROFILE)
         self.assertEqual((profile["merchant_id"],profile["balance_usd"],profile["can_submit"]),("test-merchant","6",False))
-        data = await self.post("funding-attest",self.terms)
+        terms = dict(self.terms, profile_observed_at=profile["observed_at"],
+                     profile_revision=profile["profile_revision"])
+        await self.post("funding-attest",self.terms,status=400)
+        self.balance = "5"
+        await self.post("funding-attest",terms,status=400)
+        self.balance = "6"
+        data = await self.post("funding-attest",terms)
         self.assertFalse(data["can_submit"])
         self.assertEqual(data["fx_rub_per_usd"],"100.0000000000")
-        self.assertEqual(await self.post("funding-attest",self.terms),data)
-        await self.post("funding-attest",dict(self.terms,paid_rub_minor=True),status=400)
-        await self.post("funding-attest",dict(self.terms,attestation=False),status=400)
+        self.assertEqual(await self.post("funding-attest",terms),data)
+        await self.post("funding-attest",dict(terms,paid_rub_minor=True),status=400)
+        await self.post("funding-attest",dict(terms,attestation=False),status=400)
         with self.db.tx(write=False) as c:
             self.assertEqual(c.execute("SELECT count(*) FROM yupay_operator_funding_policies").fetchone()[0],1)
             self.assertEqual(c.execute("SELECT count(*) FROM procurement_entries").fetchone()[0],0)

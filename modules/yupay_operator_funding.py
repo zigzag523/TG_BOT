@@ -68,16 +68,22 @@ class OperatorFunding:
         with self.transport_factory(key) as transport:
             return transport.read_profile()
 
+    @staticmethod
+    def _profile_revision(owner, ref, profile, observed_at):
+        return digest([owner.id, ref, profile["merchant_id"], profile["balance_usd"], observed_at])
+
     def inspect(self,actor):
         """Explicit owner-only read of saved V2 merchant and USD deposit."""
         owner,ref=self._owner(actor)
         profile=self._profile(owner,ref)
         with self.repo.db.tx(write=False) as c:
             self._current(c,owner,ref)
-        return dict(profile, currency="USD", observed_at=int(self.repo.clock().timestamp()),
+        observed_at=int(self.repo.clock().timestamp())
+        return dict(profile, currency="USD", observed_at=observed_at,
+                    profile_revision=self._profile_revision(owner,ref,profile,observed_at),
                     scope="owner_saved_connection",can_submit=False)
 
-    def attest(self,actor,terms: FundingAttestation):
+    def attest(self,actor,terms: FundingAttestation, *, profile_confirmation=None):
         """Record explicit checked funding evidence; never credit seller money."""
         owner,ref=self._owner(actor)
         require(type(terms) is FundingAttestation,"funding_terms")
@@ -85,6 +91,12 @@ class OperatorFunding:
         now=int(self.repo.clock().timestamp())
         require(now<terms.expires_at<=now+7*86400,"funding_expiry")
         profile=self._profile(owner,ref)
+        if profile_confirmation is not None:
+            observed,revision=profile_confirmation
+            require(type(observed) is int and 0<=now-observed<=300
+                    and type(revision) is str and len(revision)==64
+                    and revision==self._profile_revision(owner,ref,profile,observed),
+                    "profile_changed_or_expired")
         merchant=profile["merchant_id"]
         deposit=usd(profile["balance_usd"],allow_zero=True,cents=False)
         funded=usd(terms.funded_usd,cents=False)
