@@ -143,6 +143,20 @@ class PermissionService:
         membership = self.repo.find_team_member_by_telegram_id(telegram_id)
         return str(membership["role"]) if membership else None
 
+    def _effective_features(self, sub, team_role: str | None) -> frozenset[Feature]:
+        """Context capabilities must be actual grants, not raw subscription flags.
+
+        Recovery and composed operations may authorize one feature and then use
+        another only when it remains enabled under the same policy.
+        """
+        if sub is None:
+            return frozenset()
+        return frozenset(feature for feature in Feature
+                         if feature.value in sub.enabled_features
+                         and sub.plan.rank >= FEATURE_MIN_PLAN[feature].rank
+                         and feature.value not in self.config.disabled_features
+                         and (team_role != "analyst" or self._analyst_feature_allowed(feature)))
+
     def authorize_basic(self, telegram_id: int) -> UserContext:
         """Активный аккаунт продавца или сотрудник его команды; подписка не требуется для UI."""
         user, team_role = self._resolve_identity(telegram_id)
@@ -150,9 +164,7 @@ class PermissionService:
             raise self._deny(user, "access", "blocked", "Доступ заблокирован.")
         owner = self._is_owner(telegram_id)
         sub = None if owner else self.repo.current_subscription(user.id)
-        enabled = frozenset(Feature) if owner else frozenset(
-            Feature(value) for value in (sub.enabled_features if sub else ()) if value in Feature._value2member_map_
-        )
+        enabled = frozenset(Feature) if owner else self._effective_features(sub, team_role)
         return UserContext(user.id, int(telegram_id), Plan.ULTRA if owner else (sub.plan if sub else None),
                            owner, self._scope(user.id), enabled, team_role)
 
@@ -178,7 +190,7 @@ class PermissionService:
                              f"Функция доступна с тарифа {FEATURE_MIN_PLAN[feature].value}.")
         if feature.value not in sub.enabled_features:
             raise deny("feature_not_enabled", "Функция не включена для вашей подписки.")
-        enabled = frozenset(Feature(value) for value in sub.enabled_features if value in Feature._value2member_map_)
+        enabled = self._effective_features(sub, team_role)
         return UserContext(user.id, int(telegram_id), sub.plan, False, self._scope(user.id), enabled, team_role)
 
     def allows(self, ctx: UserContext, feature: Feature) -> bool:

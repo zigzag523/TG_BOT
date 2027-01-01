@@ -20,6 +20,7 @@ class G2BulkFieldsTests(Base):
         self.posts = []
         self.count = 1
         self.region = "GLOBAL"
+        self.platform = "mobile"
         self.game_meta = {}
         self.info = dict(fields=["userid", "serverid", "charname"], notes="", extra="hidden")
         self.failure = None
@@ -45,7 +46,7 @@ class G2BulkFieldsTests(Base):
         else:
             data = dict(game=dict(code=req.url.path.split("/")[-2], name="PUBG Mobile", **self.game_meta),
                         catalogues=[dict(id=1, name="60 UC", amount=0.85, variant="Auto",
-                                         stock=5, region=self.region)])
+                                         stock=5, region=self.region, platform=self.platform)])
         return httpx.Response(200, json=dict(success=True, **data))
 
     def load(self):
@@ -75,7 +76,7 @@ class G2BulkFieldsTests(Base):
                 dict(category_id="pubg", game="PUBG Mobile", name="PUBG Mobile Global Auto",
                      region="GLOBAL", variant="Auto", fulfillment_type="direct_topup")]}},
             "offers_by_category": {"topups:pubg": {"data": {"offers": [
-                dict(offer_id="60_uc", name="60 UC", price_usd="0.9", stock=4)]}}}})
+                dict(offer_id="60_uc", name="60 UC", price_usd="0.9", stock=4, platform="mobile")]}}}})
         for region, note, expected in [("GLOBAL", "", True), (None, "GLOBAL", False),
                                        ("GLOBAL", "Not available for Indonesia users", False),
                                        ("GLOBAL", "Europe", False), ("unknown", "", False)]:
@@ -87,6 +88,12 @@ class G2BulkFieldsTests(Base):
             self.assertEqual(row["topup_info"]["notes"], note)
             if not expected:
                 self.assertNotIn("link_ref", row)
+        # A matching region alone is not evidence of a compatible device.
+        self.region, self.info["notes"], self.platform = "GLOBAL", "", None
+        group, = self.load()["groups"]
+        self.assertFalse(group["confirmed"])
+        self.assertFalse(group["identity_confirmed"])
+        self.assertTrue(any("платформа" in reason for reason in group["reasons"]))
 
     def test_game_region_conflict(self):
         self.game_meta["region"] = "Europe"

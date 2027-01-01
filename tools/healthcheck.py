@@ -7,6 +7,7 @@ from pathlib import Path
 from bootstrap_env import load_env_file
 from config import Config
 from database.engine import MIGRATIONS_DIR, Database
+from core.restore_quarantine import assert_unquarantined, RestoreQuarantined
 
 
 def main() -> int:
@@ -15,6 +16,11 @@ def main() -> int:
     db = Database(config.db_path)
     if not Path(db.path).exists():
         print("FAIL: база не найдена")
+        return 1
+    try:
+        assert_unquarantined(db.path)
+    except RestoreQuarantined as error:
+        print(f"FAIL: {error}")
         return 1
     with db.tx(write=False) as conn:
         done = {r["version"] for r in conn.execute("SELECT version FROM schema_migrations")}

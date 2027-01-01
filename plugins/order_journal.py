@@ -24,6 +24,7 @@ import re
 import sqlite3
 
 from .order_contracts import amount, require, token
+from core.restore_quarantine import RestoreQuarantined, assert_no_sidecar, assert_unquarantined
 
 
 def digest(value) -> str:
@@ -66,7 +67,16 @@ class OrderJournal:
     def _tx(self, *, write=False):
         # Separate connection per transaction. Never hold this lock across I/O
         # with a provider. FULL also syncs a WAL commit before exposing a claim.
+        if write:
+            assert_no_sidecar(self.path)
         with closing(sqlite3.connect(self.path, timeout=30, isolation_level=None)) as db:
+            if write:
+                assert_unquarantined(self.path, db)
+            else:
+                try:
+                    assert_unquarantined(self.path, db)
+                except RestoreQuarantined:
+                    db.execute("PRAGMA query_only=ON")
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA synchronous=FULL")
             with db:

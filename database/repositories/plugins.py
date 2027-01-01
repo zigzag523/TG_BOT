@@ -26,7 +26,7 @@ class RepositoryPluginsMixin:
         now = self.now_iso()
         with self.db.tx() as c:
             if plugin_key == "yupay_reseller":
-                c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key GLOB 'yupay_v2_*'", (int(user_id),))
+                c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND (provider_key='yupay_reseller' OR provider_key GLOB 'yupay_v2_*')", (int(user_id),))
             c.execute("INSERT INTO plugin_connections(user_id,plugin_key,secret_ref,config_json,status,created_at,updated_at) "
                       "VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id,plugin_key) DO UPDATE SET "
                       "secret_ref=excluded.secret_ref,config_json=excluded.config_json,status='active',updated_at=excluded.updated_at",
@@ -34,6 +34,53 @@ class RepositoryPluginsMixin:
             row = c.execute("SELECT id,user_id,plugin_key,config_json,status,created_at,updated_at FROM plugin_connections "
                             "WHERE user_id=? AND plugin_key=?", (int(user_id), plugin_key)).fetchone()
             return dict(row)
+
+    def replace_yupay_connection(self, user_id: int, telegram_id: int, expected_ref: str | None,
+                                 secret_ref: str, catalog: dict) -> dict:
+        """Atomically replace a seller's own key and publish only its verified V1 snapshot."""
+        if not re.fullmatch(r"[0-9a-f]{32}", str(secret_ref)) or not isinstance(catalog, dict):
+            raise ValueError("invalid_yupay_connection")
+        catalog = {**catalog, "credential_bound": True}
+        encoded = json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > 20 * 1024 * 1024:
+            raise ValueError("Каталог поставщика превышает допустимый размер.")
+        now = self.now_iso()
+        with self.db.tx() as c:
+            if not c.execute("SELECT 1 FROM users WHERE id=? AND telegram_id=? AND status='active'",
+                             (int(user_id), int(telegram_id))).fetchone():
+                raise ValueError("owner_changed")
+            row = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key='yupay_reseller'",
+                            (int(user_id),)).fetchone()
+            if (row["secret_ref"] if row else None) != expected_ref:
+                raise ValueError("connection_changed")
+            c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND "
+                      "(provider_key='yupay_reseller' OR provider_key GLOB 'yupay_v2_*')", (int(user_id),))
+            c.execute("INSERT INTO plugin_connections(user_id,plugin_key,secret_ref,config_json,status,created_at,updated_at) "
+                      "VALUES(?,'yupay_reseller',?,'{}','active',?,?) ON CONFLICT(user_id,plugin_key) DO UPDATE SET "
+                      "secret_ref=excluded.secret_ref,config_json=excluded.config_json,status='active',updated_at=excluded.updated_at",
+                      (int(user_id), secret_ref, now, now))
+            c.execute("INSERT INTO provider_catalog_cache(user_id,provider_key,payload_json,sync_status,last_attempt_at,"
+                      "last_success_at,last_error_code,updated_at) VALUES(?,'yupay_reseller',?,'ok',?,?,NULL,?)",
+                      (int(user_id), encoded, now, now, now))
+        return {"payload": catalog, "sync_status": "ok", "last_attempt_at": now,
+                "last_success_at": now, "last_error_code": None}
+
+    def delete_yupay_connection(self, user_id: int, telegram_id: int, expected_ref: str | None) -> dict | None:
+        """Seller-only deletion; don't remove a key that was replaced by another request."""
+        with self.db.tx() as c:
+            if not c.execute("SELECT 1 FROM users WHERE id=? AND telegram_id=? AND status='active'",
+                             (int(user_id), int(telegram_id))).fetchone():
+                raise ValueError("owner_changed")
+            row = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key='yupay_reseller'",
+                            (int(user_id),)).fetchone()
+            if (row["secret_ref"] if row else None) != expected_ref:
+                raise ValueError("connection_changed")
+            if not row:
+                return None
+            c.execute("DELETE FROM plugin_connections WHERE user_id=? AND plugin_key='yupay_reseller'", (int(user_id),))
+            c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND "
+                      "(provider_key='yupay_reseller' OR provider_key GLOB 'yupay_v2_*')", (int(user_id),))
+            return {"secret_ref": str(row["secret_ref"])}
 
     def get_plugin_connection(self, user_id: int, plugin_key: str) -> dict | None:
         with self.db.tx(write=False) as c:
@@ -54,7 +101,7 @@ class RepositoryPluginsMixin:
             if row is None:
                 return None
             if plugin_key == "yupay_reseller":
-                c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key GLOB 'yupay_v2_*'", (int(user_id),))
+                c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND (provider_key='yupay_reseller' OR provider_key GLOB 'yupay_v2_*')", (int(user_id),))
             c.execute("DELETE FROM plugin_connections WHERE user_id=? AND plugin_key=?", (int(user_id), str(plugin_key)))
             return {"secret_ref": str(row["secret_ref"])}
 

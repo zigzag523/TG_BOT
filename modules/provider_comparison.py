@@ -307,6 +307,18 @@ def normalize_region(value: Any) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _yupay_region(*rows: dict[str, Any]) -> str:
+    """Resolve each structured value independently; unknown/conflicting fields are not evidence."""
+    values = [row[key] for row in rows
+              for key in ("region", "region_name", "region_code")
+              if row.get(key) is not None and row.get(key) != ""]
+    regions = {normalize_region(value) if isinstance(value, str)
+               and not re.fullmatch(r"[A-Za-z]{2}(?:\s+[A-Za-z]{2})+", value.strip()) else None
+               for value in values}
+    # Canonical identifiers with underscores need converting back to a known phrase.
+    return next(iter(regions)).replace("_", " ") if len(regions) == 1 and None not in regions else ""
+
+
 def normalize_delivery(value: Any, context: str = "") -> str | None:
     text = f"{str(value or '').casefold()} {str(context or '').casefold()}".replace("-", "_")
     if "login_topup" in text or "login topup" in text or "по логину" in text:
@@ -491,7 +503,12 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
             diagnostic["missing_currency"] += 1
         return
     stock_known, available = _stock(price_row)
-    raw_stock = next((price_row.get(key) for key in ("stock", "quantity", "available", "is_available")
+    if provider == "YuPay" and isinstance(price_row.get("in_stock"), bool):
+        advertised = price_row["in_stock"]
+        # A numeric zero or an explicit negative indication outranks an optimistic flag.
+        stock_known, available = True, advertised and (
+            available or (not stock_known and price_row.get("stock") is None))
+    raw_stock = next((price_row.get(key) for key in ("stock", "quantity", "available", "is_available", "in_stock")
                       if price_row.get(key) is not None and price_row.get(key) != ""), None)
     stock_value = str(raw_stock)[:48] if isinstance(raw_stock, (str, int, float, bool)) else ""
     stock_mode = "reported" if stock_known else "unknown"
@@ -541,19 +558,37 @@ def _pair_reasons(left: dict[str, Any], right: dict[str, Any]) -> list[str]:
     return reasons
 
 
+_SUPPORTED_PLATFORMS = {"mobile", "android", "ios", "pc", "steam", "xbox", "playstation", "switch"}
+
+
 def _same_platform(offers):
     platforms = {row.get("platform") for row in offers}
-    return len(platforms) == 1 and platforms <= {
-        "mobile", "android", "ios", "pc", "steam", "xbox", "playstation", "switch"
-    }
+    if offers and all(row.get("game") in BRANDS for row in offers):
+        return len(platforms) == 1  # Fixed platform vouchers need no device type.
+    return len(platforms) == 1 and platforms <= _SUPPORTED_PLATFORMS
+
+
+def _route_metadata_eligible(row):
+    return (bool(row.get("region") and row.get("delivery"))
+            and (row.get("game") in BRANDS or row.get("platform") in _SUPPORTED_PLATFORMS)
+            and not row.get("preview") and not row.get("currency_assumed")
+            and row.get("stock_mode") != "on_demand"
+            and row.get("country_compatibility") != "blocked"
+            and (not row.get("activation_country") or row.get("country_compatibility") == "allowed"))
+
+
+def _comparison_eligible(row):
+    return (_route_metadata_eligible(row)
+            and row.get("stock_known") is True and row.get("available") is True
+            and row.get("cache_fresh") is True and not row.get("cache_refresh_failed"))
 
 
 def _group_reasons(offers: list[dict[str, Any]]) -> list[str]:
     """Explain which catalogue attributes prevent a safe price comparison."""
     reasons: list[str] = []
+    if not _same_platform(offers):
+        reasons.append("платформа не подтверждена у всех поставщиков")
     if any(row.get("partner") for row in offers):
-        if not _same_platform(offers):
-            reasons.append("платформа не подтверждена у всех поставщиков")
         for row in offers:
             if row["provider"] in (PARTNERS["shop2topup"], PARTNERS["gamesdrop"]) and row.get("reason"):
                 reasons.append(row["provider"] + " — " + row["reason"])
@@ -573,6 +608,13 @@ def _group_reasons(offers: list[dict[str, Any]]) -> list[str]:
         elif len(set(variants)) > 1:
             reasons.append("режим Auto/Fast различается у поставщиков")
     for offer in offers:
+        if offer.get("preview") and not offer.get("partner"):
+            reasons.append(f"{offer['provider']}: предложение справочное")
+        if offer.get("stock_mode") == "on_demand":
+            reasons.append(f"{offer['provider']}: доступность требует подтверждения")
+        if (offer.get("country_compatibility") == "blocked"
+                or offer.get("activation_country") and offer.get("country_compatibility") != "allowed"):
+            reasons.append(f"{offer['provider']}: страна активации не подтверждена")
         if offer.get("cache_refresh_failed") is True:
             reasons.append(f"{offer['provider']}: обновление не удалось; цена справочная")
         elif offer.get("cache_fresh") is False:
@@ -592,9 +634,8 @@ def _identity_confirmed(offers: list[dict[str, Any]]) -> bool:
     """Require identical, explicit region and fulfilment; Auto/Fast if specified."""
     if len(offers) < 2:
         return False
-    if any(row.get("partner") for row in offers):
-        if not _same_platform(offers) or any(row.get("preview") for row in offers):
-            return False
+    if not _same_platform(offers) or any(not _route_metadata_eligible(row) for row in offers):
+        return False
     for field in ("region", "delivery"):
         values = [offer.get(field) for offer in offers]
         if any(value is None for value in values) or len(set(values)) != 1:
@@ -607,12 +648,12 @@ def _identity_confirmed(offers: list[dict[str, Any]]) -> bool:
 
 
 def _metadata_specificity(offer: dict[str, Any]) -> int:
-    return sum(offer.get(field) is not None for field in ("region", "delivery", "variant"))
+    return sum(offer.get(field) is not None for field in ("region", "delivery", "variant", "platform"))
 
 
 def _metadata_similarity(left: dict[str, Any], right: dict[str, Any]) -> int:
     return sum(left.get(field) is not None and left.get(field) == right.get(field)
-               for field in ("region", "delivery", "variant"))
+               for field in ("region", "delivery", "variant", "platform"))
 
 
 def _g2bulk_topup(row):
@@ -694,7 +735,7 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
                     if _g2bulk_topup(offer) or _g2bulk_topup(same_provider):
                         continue
                     same_variant = all(same_provider.get(field) == offer.get(field)
-                                       for field in ("region", "delivery", "variant"))
+                                       for field in ("region", "delivery", "variant", "platform"))
                     explicit_service_match = (
                         same_provider.get("region") is not None
                         and offer.get("region") is not None
@@ -712,7 +753,8 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
                 ))
             if duplicate_cluster is not None:
                 existing = next(row for row in duplicate_cluster if row["provider"] == offer["provider"])
-                if Decimal(offer["price"]) < Decimal(existing["price"]):
+                if (not _comparison_eligible(offer), not _route_metadata_eligible(offer), Decimal(offer["price"])) < (
+                        not _comparison_eligible(existing), not _route_metadata_eligible(existing), Decimal(existing["price"])):
                     duplicate_cluster[duplicate_cluster.index(existing)] = offer
                 continue
             if compatible:
@@ -737,9 +779,7 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
             # Incomplete new sources must not suppress an existing confirmed comparison.
             # They remain visible with prices under unmatched offers.
             if any(row.get("partner") for row in cluster):
-                eligible = [row for row in cluster if not row.get("preview") and row.get("platform")
-                            and row.get("delivery") and row.get("region") and row.get("stock_known")
-                            and row.get("available") and row.get("cache_fresh") and not row.get("currency_assumed")]
+                eligible = [row for row in cluster if _comparison_eligible(row)]
                 legacy = [row for row in cluster if not row.get("partner")]
                 for subset in (eligible, legacy):
                     if _identity_confirmed(subset) and not _group_reasons(subset):
@@ -1137,6 +1177,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                        cache_loaded_at=cached.get("last_success_at"))
 
     from modules.yupay_catalog import game_cache_key
+    yupay_before = ctx.scope.get_plugin_connection("yupay_reseller") or {}
     cached_v2 = ctx.scope.get_provider_catalog_cache(game_cache_key(selected_game)) or {}
     cached = cached_v2 if cached_v2.get("last_success_at") else (ctx.scope.get_provider_catalog_cache("yupay_reseller") or {})
     payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
@@ -1150,7 +1191,11 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         if not isinstance(brand, dict):
             continue
         if selected_game in BRANDS:
-            _yupay_platform_vouchers(candidates, diag, brand, selected_game, {**cached, "last_success_at": brand.get("loaded_at")} if payload.get("catalog_schema_version") == 2 else cached)
+            before_brand = len(candidates)
+            _yupay_platform_vouchers(candidates, diag, brand, selected_game, {**cached, "last_success_at": None if brand.get("last_refresh_failed") else brand.get("loaded_at")} if payload.get("catalog_schema_version") == 2 else cached)
+            if brand.get("last_refresh_failed"):
+                for offer in candidates[before_brand:]:
+                    offer.update(cache_fresh=False, preview=True, cache_refresh_failed=True)
             continue
         brand_text = " ".join(str(value) for value in (brand.get("name"), brand.get("slug")) if value)
         for product in brand.get("products", []) if isinstance(brand.get("products"), list) else []:
@@ -1158,6 +1203,16 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                 continue
             product_text = " ".join(str(value) for value in (product.get("name"), product.get("slug")) if value)
             game_value = normalize_game(brand_text) and brand_text or normalize_game(f"{brand_text} {product_text}") and f"{brand_text} {product_text}"
+            robux_alias = (
+                not game_value and selected_game == "Roblox"
+                and payload.get("catalog_schema_version") == 2
+                and brand.get("section") == "vouchers"
+                and brand.get("category_slug") == "gift-cards"
+                and re.fullmatch(r"robux(?:-[a-z0-9]{1,16}){0,4}", str(brand.get("slug") or ""))
+                and re.match(r"^robux\b", str(brand.get("name") or ""), re.I)
+            )
+            if robux_alias:
+                game_value = "Roblox"
             if normalize_game(game_value) != selected_game:
                 continue
             diag["categories"] += 1
@@ -1194,11 +1249,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                 variant_value = (sku.get("variant") or product.get("variant") or brand.get("variant"))
                 # Region is only taken from dedicated structured fields. Product/brand
                 # names and descriptions are not region evidence.
-                region_context = " ".join(str(value) for value in (
-                    brand.get("region"), product.get("region"), sku.get("region"),
-                    brand.get("region_name"), product.get("region_name"), sku.get("region_name"),
-                    brand.get("region_code"), product.get("region_code"), sku.get("region_code"),
-                ) if value)
+                region_context = _yupay_region(brand, product, sku)
                 context = " ".join(str(value) for value in (
                     brand_text, product_text, category_slug, sku.get("description")
                 ) if value)
@@ -1206,6 +1257,11 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                     _first_text(sku, "name", "title", "sku_name", "sku_code"),
                     _first_text(sku, "description"),
                 ) if value)
+                if robux_alias:
+                    denomination = parse_denomination("Roblox", title, context, delivery=delivery_value)
+                    if category_slug != "gift-cards" or not denomination or denomination[1] != "robux":
+                        continue
+                before_sku = len(candidates)
                 _candidate(candidates, diag, provider="YuPay", game_value=game_value, title=title,
                            price_row=sku, default_currency="USD", region_text=region_context,
                            delivery_value=delivery_value, delivery_context="",
@@ -1218,7 +1274,9 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                            stock_override=((True, True, "по запросу")
                                            if category_slug == "top-ups" and sku.get("stock") is None and not isinstance(sku.get("in_stock"), bool) else None),
                            category_slug=category_slug,
-                           cache_loaded_at=brand.get("loaded_at") if payload.get("catalog_schema_version") == 2 else cached.get("last_success_at"))
+                           cache_loaded_at=(None if brand.get("last_refresh_failed") else brand.get("loaded_at")) if payload.get("catalog_schema_version") == 2 else cached.get("last_success_at"))
+                if brand.get("last_refresh_failed") and len(candidates) > before_sku:
+                    candidates[-1].update(cache_fresh=False, preview=True, cache_refresh_failed=True)
 
     if cached_v2.get("last_success_at") and cached_v2.get("sync_status") == "error":
         for offer in candidates:
@@ -1386,6 +1444,22 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         else:
             cache = yupay_cache if provider == "YuPay" else (ctx.scope.get_provider_catalog_cache(cache_key) or {})
             connection = ctx.scope.get_plugin_connection(cache_key) if cache_key != "g2bulk_public" else None
+        if provider == "YuPay":
+            connection = connection or {}
+            revision_changed = (
+                yupay_before.get("secret_ref") != connection.get("secret_ref")
+                or yupay_before.get("status") != connection.get("status")
+            )
+            # Old V1 cache rows predate atomic credential binding. Even recent
+            # snapshots may belong to the previous merchant; do not make them
+            # eligible just because the current connection is active.
+            legacy_unbound = (not cached_v2.get("last_success_at")
+                              and connection.get("status") == "active"
+                              and yupay_cache.get("payload", {}).get("credential_bound") is not True)
+            if revision_changed or legacy_unbound:
+                for offer in candidates:
+                    if offer["provider"] == "YuPay":
+                        offer.update(preview=True, cache_fresh=False, credential_unverified=True)
         stats[provider] = {
             **diagnostics[provider],
             "loaded": bool(cache.get("last_success_at")),
@@ -1406,6 +1480,9 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
     # consume a peer, receive a link or replace a selectable offer.
     pair_candidates = []
     for offer in selected_candidates:
+        if offer.get("credential_unverified"):
+            # Reference-only: must not consume an eligible peer or receive a ref.
+            continue
         if _g2bulk_topup(offer) and offer["source_id"] in ambiguous_routes:
             offer.update(region=None, preview=True)
         else:
@@ -1414,7 +1491,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
     # The same opaque ID identifies a SKU with or without a comparison peer.
     # No price, client-supplied URL, or guessed currency is part of the identity.
     def link_ref(offer):
-        if (not offer.get("source_id") or not offer.get("region") or not offer.get("delivery")
+        if (offer.get("credential_unverified") or not offer.get("source_id") or not offer.get("region") or not offer.get("delivery")
                 or offer.get("currency_assumed")
                 or (offer["provider"] in ("FoxReload", "ReSellCodes") and not offer.get("catalog_id"))):
             return None
@@ -1447,7 +1524,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         provider = stats[offer["provider"]]
         if (not ref or refs[ref] != 1 or ref in paired_identities or offer.get("preview")
                 or offer.get("product_key", "").startswith("opaque:") or not offer.get("quantity")
-                or not offer.get("unit") or (not offer.get("platform") and offer["game"] not in BRANDS)
+                or not offer.get("unit") or not _route_metadata_eligible(offer)
                 or not (provider["connected"] or provider["available"])):
             continue
         standalone.append({**offer, "link_ref": ref})
@@ -1482,7 +1559,11 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                 **(_shop_preview(row) if provider == PARTNERS["shop2topup"] else
                                    {"reason": row.get("reason") or "Нет подтверждённой пары или не проверены условия цены.",
                                     "preview": bool(row.get("preview"))} if provider == PARTNERS["gamesdrop"] else
-                                   {"reason": "Нет подтверждённой пары или не проверены условия цены."}),
+                                   {"reason": ("Обновите каталог: принадлежность снимка текущему подключению не подтверждена."
+                                               if row.get("credential_unverified") else
+                                               "Обновление каталога не удалось; цена справочная."
+                                               if row.get("cache_refresh_failed") else
+                                               "Нет подтверждённой пары или не проверены условия цены.")}),
                                 **({"topup_info": row["topup_info"], "catalog_id": row["catalog_id"],
                                     "catalog_family": "topups", "preview": bool(row.get("preview"))}
                                    if _g2bulk_topup(row) else {}),
