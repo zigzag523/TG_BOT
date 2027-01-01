@@ -2677,3 +2677,18 @@ label:has(input[type=checkbox]),label:has(input[type=radio]) { min-height:44px;m
 .yupay-check-items li + li {
   margin-block-start: .65rem;
 }
+
+/* Compact, scoped procurement identity and disabled-rule forms. */
+.procurement-form-pair {
+  display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; align-items:end; margin:4px 0;
+}
+.procurement-rule-form .field-label, .procurement-mapping-form .field-label { overflow-wrap:anywhere; }
+.procurement-rule-form .rub-confirm, .procurement-mapping-form .rub-confirm,
+[data-mapping-request] .rub-confirm, [data-auto-rule] .rub-confirm {
+  display:flex; align-items:center; gap:9px; min-height:44px; line-height:1.45; cursor:pointer;
+}
+.procurement-rule-form .rub-confirm input, .procurement-mapping-form .rub-confirm input,
+[data-mapping-request] .rub-confirm input, [data-auto-rule] .rub-confirm input {
+  flex:0 0 22px; width:22px; height:22px; accent-color:var(--accent);
+}
+[data-mapping-request] small, [data-auto-rule] small { overflow-wrap:anywhere; }

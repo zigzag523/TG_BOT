@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from core.permissions import Feature
 from modules.auto_procurement_plan import ProductIdentity, ApprovedRoute, ApprovedRule, _minor, _ref, _revision
+from modules.catalogue_selection import catalogue_binding_digest
 from plugins.order_contracts import require, token
 from plugins.order_journal import digest
 
@@ -121,7 +122,7 @@ class AutoRuleStore:
                 and self._identity(proof)==payload["listing"],"listing_proof_changed")
         self._bound(c,row["user_id"],row["telegram_id"],row["connection_id"],row["account_id"],proof.seller_credential_revision)
 
-    def save_draft(self,actor,proof:ListingProof,terms:RuleTerms,routes:tuple[ApprovedRoute,...],*,request_key):
+    def save_draft(self,actor,proof:ListingProof,terms:RuleTerms,routes:tuple[ApprovedRoute,...],*,request_key,confirm=False,strict_mapping_requests=False):
         ctx=self._seller(actor)
         now=self._now()
         require(type(proof) is ListingProof and proof.valid(now) and ctx.user_id==proof.user_id
@@ -129,7 +130,8 @@ class AutoRuleStore:
                 and type(routes) is tuple and 1<=len(routes)<=32
                 and all(type(x) is ApprovedRoute and x.valid() for x in routes)
                 and len({x.key() for x in routes})==len(routes)
-                and token(request_key) and 16<=len(request_key)<=128,"invalid_rule_draft")
+                and token(request_key) and 16<=len(request_key)<=128 and type(confirm) is bool
+                and type(strict_mapping_requests) is bool,"invalid_rule_draft")
         payload=dict(listing=self._identity(proof),terms=asdict(terms),routes=[asdict(x) for x in routes])
         revision=digest(payload)
         with self.repo.db.tx(durable=True) as c:
@@ -137,11 +139,23 @@ class AutoRuleStore:
             require(current.user_id==ctx.user_id and current.scope.connection_id==proof.connection_id
                     and proof.valid(self._now()),"seller_grants_changed")
             self._bound(c,ctx.user_id,actor,proof.connection_id,proof.account_id,proof.seller_credential_revision)
+            if strict_mapping_requests:
+                owner=self.perms.require_owner(self.perms.config.owner_telegram_id)
+                self._routes_current(c,owner,routes)
+                self._mapping_routes_current(c,dict(user_id=ctx.user_id,connection_id=proof.connection_id,
+                      account_id=proof.account_id,item_id=proof.item_id),payload,routes,strict_requests=True)
             old=c.execute("SELECT * FROM auto_procurement_rule_versions WHERE user_id=? AND request_key=?",
                           (ctx.user_id,request_key)).fetchone()
             if old:
                 require(old["payload_digest"]==revision,"rule_request_conflict")
+                if confirm:
+                    self._current(c,old)
+                    return self._approval(c,old,"seller",actor,"seller-exact-confirmation")
                 return self._public(old)
+            if strict_mapping_requests:
+                count=c.execute("SELECT COUNT(*) FROM auto_procurement_rule_versions WHERE user_id=? AND created_at>?",
+                                (ctx.user_id,self._now()-86400)).fetchone()[0]
+                require(count<50,"rule_draft_capacity")
             version=c.execute("SELECT coalesce(max(version),0)+1 FROM auto_procurement_rule_versions "
                               "WHERE user_id=? AND account_id=? AND item_id=?",
                               (ctx.user_id,proof.account_id,proof.item_id)).fetchone()[0]
@@ -159,6 +173,9 @@ class AutoRuleStore:
             else:
                 c.execute("INSERT INTO auto_procurement_rule_slots(user_id,account_id,item_id,current_rule_id,stopped,stopped_at,stopped_by)"
                           " VALUES(?,?,?,?,1,?,?)",(ctx.user_id,proof.account_id,proof.item_id,rid,now,actor))
+            if confirm:
+                row,_=self._read(c,rid)
+                return self._approval(c,row,"seller",actor,"seller-exact-confirmation")
             return dict(rule_id=rid,version=version,revision=revision,state="disabled",can_submit=False)
 
     def _approval(self,c,row,role,actor,ref):
@@ -193,11 +210,12 @@ class AutoRuleStore:
             require(pc and pc["secret_ref"] and operator_revision(owner.id,route.provider,route.operator_account,pc["secret_ref"])==
                     route.credential_revision,"operator_connection_changed")
 
-    def _mapping_routes_current(self,c,row,payload,routes):
+    def _mapping_routes_current(self,c,row,payload,routes,*,strict_requests=False):
         # Mapped routes must keep their durable source proof intact. Older
         # dormant internal fixture references are not activation authority.
         for route in routes:
             if not route.identity_reference.startswith("mapping:"):
+                require(not strict_requests,"identity_request_required")
                 continue
             mid=route.identity_reference.removeprefix("mapping:")
             m=c.execute("SELECT * FROM auto_procurement_identity_mappings WHERE mapping_id=? AND user_id=? "
@@ -217,8 +235,29 @@ class AutoRuleStore:
                     and terms["provider_authority_ref"]==route.provider_authority_reference
                     and terms["distribution_authority_ref"]==route.distribution_authority_reference,
                     "identity_mapping_changed")
+            # Public rules use seller-consented mapping requests. Legacy
+            # fixture-only mappings remain dormant and cannot enter this path.
+            requests=c.execute("SELECT r.* FROM auto_procurement_mapping_requests r JOIN auto_procurement_mapping_decisions d ON d.request_id=r.request_id "
+                               "WHERE d.mapping_id=? AND d.decision='approved' AND r.user_id=? AND r.connection_id=? AND r.item_id=?",
+                               (mid,row["user_id"],row["connection_id"],row["item_id"])).fetchall()
+            if requests or strict_requests:
+                shop=c.execute("SELECT encrypted_credentials_reference AS ref FROM playerok_connections WHERE user_id=? AND id=?",
+                               (row["user_id"],row["connection_id"])).fetchone()
+                supplier=c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key='yupay_reseller' AND status='active'",
+                                   (row["user_id"],)).fetchone()
+                require(shop and supplier and supplier["secret_ref"],"seller_supplier_changed")
+                binding=catalogue_binding_digest(row["user_id"],row["connection_id"],row["account_id"],shop["ref"],supplier["secret_ref"])
+                verified=False
+                for request in requests:
+                    value=json.loads(request["payload_json"])
+                    if (digest(value)==request["payload_digest"] and value["listing"]==left
+                            and value["product"]==terms["product"] and value["sku"]["id"]==route.sku
+                            and value["sku"]["seller_binding"]==binding):
+                        verified=True
+                        break
+                require(verified,"seller_supplier_changed")
 
-    def review(self,actor,rule_id,revision,proof:ListingProof,route_proofs:tuple[RouteProof,...],*,confirm,review_reference):
+    def review(self,actor,rule_id,revision,proof:ListingProof,route_proofs:tuple[RouteProof,...],*,confirm,review_reference,strict_mapping_requests=False):
         owner=self.perms.require_owner(actor)
         require(confirm is True and _ref(review_reference),"owner_review_required")
         with self.repo.db.tx(durable=True) as c:
@@ -234,7 +273,11 @@ class AutoRuleStore:
                             and type(p.observed_at) is int and 0<=self._now()-p.observed_at<=300 for p in route_proofs)
                     and tuple(p.route for p in route_proofs)==routes,"route_proof_unverified")
             self._routes_current(c,owner,routes)
-            self._mapping_routes_current(c,row,payload,routes)
+            self._mapping_routes_current(c,row,payload,routes,strict_requests=strict_mapping_requests)
+            if strict_mapping_requests:
+                seller=c.execute("SELECT actor_telegram_id,payload_digest FROM auto_procurement_rule_approvals WHERE rule_id=? AND role='seller'",(rule_id,)).fetchone()
+                require(seller and seller["actor_telegram_id"]==row["telegram_id"] and seller["payload_digest"]==revision,
+                        "seller_confirmation_required")
             self.perms.require_owner(actor)
             return self._approval(c,row,"owner",actor,review_reference)
 

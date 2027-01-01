@@ -9,8 +9,8 @@ const node=id=>{
 globalThis.document={getElementById:node};
 globalThis.window={Telegram:{WebApp:{initData:"signed"}},setTimeout,clearTimeout,
   localStorage:{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v)}};
-const {cataloguePreviewOffer,openCataloguePreview}=await import("../../bot/miniapp/static/js/screens/catalogue_listing_preview.js?v=314");
-const {renderItemPanel}=await import("../../bot/miniapp/static/js/screens/supplier_item.js?v=314");
+const {cataloguePreviewOffer,openCataloguePreview}=await import("../../bot/miniapp/static/js/screens/catalogue_listing_preview.js?v=318");
+const {renderItemPanel}=await import("../../bot/miniapp/static/js/screens/supplier_item.js?v=318");
 const {state}=await import("../../bot/miniapp/static/js/core.js?v=266");
 const {setRate,supplierCost}=await import("../../bot/miniapp/static/js/screens/supplier_cost.js?v=266");
 const id="01a042ce-7bf4-7880-83bc-d9688237c93c",ref="v1-"+"a".repeat(64);

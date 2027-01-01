@@ -9,6 +9,8 @@ import asyncio
 import json
 from uuid import UUID, uuid4
 
+from core.permissions import Feature
+
 from modules.auto_procurement_plan import ProductIdentity, ApprovedRoute, _ref, _revision, _minor
 from modules.auto_procurement_rules import AutoRuleStore, ListingProof, RouteProof, seller_revision, operator_revision
 from playerok.ports import ListingObservation, PaidEvidenceAvailability
@@ -64,8 +66,9 @@ class IdentityMappings:
     def _now(self):
         return int(self.repo.clock().timestamp())
 
-    def _seller_connection(self,actor,cid,*,selected):
-        ctx=self.rules._seller(actor)
+    def _seller_connection(self,actor,cid,*,selected,payment=False):
+        ctx=self.perms.authorize(actor,Feature.SALES_STATS,audit=False) if payment else self.rules._seller(actor)
+        require(ctx.team_role is None,"seller_owner_required")
         require(_minor(cid,1) and (not selected or ctx.scope.connection_id==cid),"listing_shop_changed")
         ctx=ctx.for_connection(cid)
         connection=ctx.scope.get_connection(cid)
@@ -89,13 +92,13 @@ class IdentityMappings:
                 "listing_connection_changed")
         return SellerListingRead(ctx.user_id,actor,cid,revision,obs,self._now())
 
-    async def read_paid_evidence(self,actor,cid,deal_id,item_id,*,selected=True):
+    async def read_paid_evidence(self,actor,cid,deal_id,item_id=None,*,selected=True):
         """Read-only missing-field diagnosis, no proof creation or state mutation."""
-        ctx,connection,revision=await asyncio.to_thread(self._seller_connection,actor,cid,selected=selected)
+        ctx,connection,revision=await asyncio.to_thread(self._seller_connection,actor,cid,selected=selected,payment=True)
         client=self.connections.verified_cached_client(ctx,connection)
         report=await asyncio.wait_for(client.get_procurement_paid_evidence_availability(deal_id,
                         expected_item=item_id,expected_account=connection.playerok_account_id),timeout=15)
-        current,conn,newrev=await asyncio.to_thread(self._seller_connection,actor,cid,selected=selected)
+        current,conn,newrev=await asyncio.to_thread(self._seller_connection,actor,cid,selected=selected,payment=True)
         require(current.user_id==ctx.user_id and revision==newrev and
                 self.connections.verified_cached_client(current,conn) is client
                 and type(report) is PaidEvidenceAvailability and report.can_submit is False,
@@ -175,6 +178,10 @@ class IdentityMappings:
         return self._listing_payload(listing),self._operator_payload(operator)
 
     def attest(self,actor,listing,operator,terms: MappingAttestation):
+        with self.repo.db.tx(durable=True) as c:
+            return self._attest_in_transaction(c,actor,listing,operator,terms)
+
+    def _attest_in_transaction(self,c,actor,listing,operator,terms: MappingAttestation):
         owner=self.perms.require_owner(actor)
         left,right=self._evidence(listing,operator)
         now=self._now()
@@ -187,20 +194,19 @@ class IdentityMappings:
                 and right["owner_user_id"]==owner.id and right["owner_telegram_id"]==actor,"identity_attestation_required")
         payload=dict(listing=left,operator=right,attestation=asdict(terms))
         revision=digest(payload)
-        with self.repo.db.tx(durable=True) as c:
-            self._evidence(listing,operator)
-            self._current(c,left,right)
-            prior=c.execute("SELECT mapping_id FROM auto_procurement_identity_mappings WHERE payload_digest=?",(revision,)).fetchone()
-            if prior:
-                require(not c.execute("SELECT 1 FROM auto_procurement_identity_revocations WHERE mapping_id=?",(prior["mapping_id"],)).fetchone(),
-                        "identity_revoked")
-                return prior["mapping_id"]
-            mid=uuid4().hex
-            c.execute("INSERT INTO auto_procurement_identity_mappings(mapping_id,user_id,telegram_id,connection_id,account_id,item_id,"
-                      "owner_user_id,owner_telegram_id,payload_json,payload_digest,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (mid,listing.user_id,listing.telegram_id,listing.connection_id,left["account_id"],left["item_id"],
-                       owner.id,actor,json.dumps(payload,sort_keys=True,separators=(",",":")),revision,now,terms.expires_at))
-            return mid
+        self._evidence(listing,operator)
+        self._current(c,left,right)
+        prior=c.execute("SELECT mapping_id FROM auto_procurement_identity_mappings WHERE payload_digest=?",(revision,)).fetchone()
+        if prior:
+            require(not c.execute("SELECT 1 FROM auto_procurement_identity_revocations WHERE mapping_id=?",(prior["mapping_id"],)).fetchone(),
+                    "identity_revoked")
+            return prior["mapping_id"]
+        mid=uuid4().hex
+        c.execute("INSERT INTO auto_procurement_identity_mappings(mapping_id,user_id,telegram_id,connection_id,account_id,item_id,"
+                  "owner_user_id,owner_telegram_id,payload_json,payload_digest,created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                  (mid,listing.user_id,listing.telegram_id,listing.connection_id,left["account_id"],left["item_id"],
+                   owner.id,actor,json.dumps(payload,sort_keys=True,separators=(",",":")),revision,now,terms.expires_at))
+        return mid
 
     def proofs(self,actor,mapping_id,listing,operator):
         left,right=self._evidence(listing,operator)

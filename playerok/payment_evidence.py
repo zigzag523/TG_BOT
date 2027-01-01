@@ -36,6 +36,8 @@ def _time(x):
 @dataclass(frozen=True)
 class PaidEvidenceAvailability:
     exact_own_out_paid: bool
+    exact_own_out: bool
+    deal_status: str
     has_explicit_paid_at: bool
     has_explicit_currency: bool
     has_transaction_id: bool
@@ -62,8 +64,11 @@ def paid_evidence_availability(raw,*,expected_deal,expected_item,expected_accoun
     own=(raw.get("id")==expected_deal and _id(item)==expected_item and
          type(item) is dict and item.get("__typename")=="MyItem" and raw.get("direction")=="OUT"
          and not explicit_item_owner_conflict(item,expected_account)
-         and raw.get("status")=="PAID" and bool(_id(raw.get("user"))) and bool(_id(raw.get("chat"))))
-    flags=dict(exact_own_out_paid=bool(own),has_explicit_paid_at=_time(raw.get("paidAt")),
+         and bool(_id(raw.get("user"))) and bool(_id(raw.get("chat"))))
+    status=raw.get("status")
+    if status not in ("PENDING","PAID","SENT","CONFIRMED","ROLLED_BACK","FAILED"):
+        status="UNKNOWN"
+    flags=dict(exact_own_out_paid=bool(own and status=="PAID"),exact_own_out=bool(own),has_explicit_paid_at=_time(raw.get("paidAt")),
                has_explicit_currency=tx.get("currency")=="RUB",
                has_transaction_id=bool(_id(tx)),has_transaction_amount=_money(tx.get("value")),
                has_transaction_operation_sell=tx.get("operation")=="SELL",
@@ -71,7 +76,7 @@ def paid_evidence_availability(raw,*,expected_deal,expected_item,expected_accoun
                transaction_status_confirmed=tx.get("status")=="CONFIRMED",
                has_explicit_seller_id=bool(expected_account and _id(item.get("user") if type(item) is dict else None)==expected_account),
                has_explicit_single_quantity="quantity" in raw and raw["quantity"] is None)
-    return PaidEvidenceAvailability(**flags,missing=tuple(k for k,v in flags.items() if not v))
+    return PaidEvidenceAvailability(**flags,deal_status=status,missing=tuple(k for k,v in flags.items() if not v))
 
 
 def with_item_sale(report,page,raw,*,expected_deal):
@@ -89,7 +94,7 @@ def with_item_sale(report,page,raw,*,expected_deal):
     sale=getattr(rows[0],"raw",None)
     buyer=_id(raw.get("user"))
     if (type(sale) is not dict or not buyer or sale.get("id")!=expected_deal
-            or str(sale.get("status","")).upper()!="PAID"
+            or str(sale.get("status","")).upper()!=report.deal_status or report.deal_status not in ("PAID","SENT","CONFIRMED")
             or _id(sale.get("buyer"))!=buyer or "quantity" not in sale or sale["quantity"] is not None):
         return replace(report,item_sale_probe="no_exact_match",item_sale_coverage_partial=partial)
     return replace(report,item_sale_probe="matched",item_sale_exact_join=True,

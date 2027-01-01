@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
-from core.sale_amounts import SaleAmounts, sale_amounts
+from core.sale_amounts import SaleAmounts, sale_amounts, verified_credit
 
 from database.repository import UserScope, iso
 from modules.statistics import _timezone_for
@@ -31,10 +31,25 @@ def net_summary(rows: list[dict], settings: dict, *, estimate_fees: bool = False
     """Costed credits only. Estimates are opt-in for hypothetical gross prices."""
     cost = credit = fees = gross = Decimal(0)
     actual = estimated = net_only = unknown = 0
+    receipt_count = estimated_cost_count = actual_contribution_count = 0
+    actual_contribution = Decimal(0)
     for row in rows:
         if row["cost_price"] is None:
             continue
         price, fee, received = sale_amounts(row)
+        receipt_minor = row.get("receipt_minor")
+        receipt = (row.get("cost_basis") == "receipt" and type(receipt_minor) is int
+                   and 0 <= receipt_minor <= 9999999999)
+        row_cost = Decimal(receipt_minor) / 100 if receipt else Decimal(str(row["cost_price"]))
+        if receipt:
+            receipt_count += 1
+            confirmed_credit = verified_credit(row)
+            # A local send receipt is cost evidence, never refund/settlement proof.
+            if row.get("intact_sale") == 1 and confirmed_credit is not None:
+                actual_contribution += confirmed_credit - row_cost
+                actual_contribution_count += 1
+        else:
+            estimated_cost_count += 1
         if received is None and estimate_fees and price is not None:
             rate = commission_rate(settings, row.get("item_id"))
             if rate is not None:
@@ -52,7 +67,7 @@ def net_summary(rows: list[dict], settings: dict, *, estimate_fees: bool = False
             fees += fee
             gross += price
         credit += received
-        cost += Decimal(str(row["cost_price"]))
+        cost += row_cost
     count = actual + estimated + net_only
     # Gross and fee totals must cover the same sales as the reported credit.
     return {
@@ -63,6 +78,9 @@ def net_summary(rows: list[dict], settings: dict, *, estimate_fees: bool = False
         "cost_for_net": float(cost) if count else None,
         "net_count": count, "no_commission": unknown, "net_only_count": net_only,
         "actual_fee_count": actual, "estimated_fee_count": estimated,
+        "receipt_cost_count": receipt_count, "estimated_cost_count": estimated_cost_count,
+        "actual_contribution_count": actual_contribution_count,
+        "actual_contribution": float(actual_contribution) if actual_contribution_count else None,
     }
 
 
@@ -80,6 +98,11 @@ def profit_net_breakdown(net: dict, settings: dict) -> dict:
         "no_commission": int(net["no_commission"]),
         "actual_fee_count": int(net["actual_fee_count"]),
         "estimated_fee_count": int(net["estimated_fee_count"]),
+        "receipt_cost_count": int(net["receipt_cost_count"]),
+        "estimated_cost_count": int(net["estimated_cost_count"]),
+        "actual_contribution_count": int(net["actual_contribution_count"]),
+        "actual_contribution": (round(net["actual_contribution"], 2)
+                                if net["actual_contribution"] is not None else None),
         "revenue_for_net": round(net["revenue_for_net"], 2) if net["revenue_for_net"] is not None else None,
         "cost_for_net": round(net["cost_for_net"], 2) if count else None,
         "revenue_net": round(net["revenue_net"], 2) if count else None,
@@ -113,6 +136,9 @@ def build_profit_report(scope: UserScope, kind: str, now: datetime) -> str:
         f"📦 Себестоимость указана: {totals['costed_count']} из {totals['sales_count']} "
         f"(всего {_money(totals['recorded_cost'])})",
     ]
+    if totals.get("receipt_cost_count") or totals.get("estimated_cost_count"):
+        lines.append(f"Склад по актам выдачи: {totals.get('receipt_cost_count', 0)}; "
+                     f"ручная/плановая себестоимость (оценка): {totals.get('estimated_cost_count', 0)}.")
     if totals["gross_profit"] is not None:
         lines.append(f"📈 Валовая прибыль по учтённым сделкам: {_money(totals['gross_profit'])}")
     if net["net_count"]:
@@ -121,9 +147,16 @@ def build_profit_report(scope: UserScope, kind: str, now: datetime) -> str:
         else:
             lines.append(f"💸 Комиссия Playerok: {_money(net['commission'])} (по {net['net_count']} сделкам)")
         lines.append(f"Зачислено по {net['net_count']} сделкам: {_money(net['revenue_net'])}")
-        lines.append(f"✅ Чистая прибыль: {_money(net['net_profit'])}")
+        lines.append(f"✅ Чистая прибыль: {_money(net['net_profit'])} (по учтённым затратам, до сверки возвратов)")
         if isinstance(wd_fee, (int, float)) and 0 < wd_fee < 100:
             lines.append(f"🏦 После комиссии вывода {wd_fee:g}% (оценка): ≈{_money(net['net_profit'] - net['revenue_net'] * wd_fee / 100)}")
+    if net["actual_contribution_count"]:
+        lines.append(f"Подтверждённый вклад после комиссии и фактической себестоимости склада: "
+                     f"{_money(net['actual_contribution'])} "
+                     f"({net['actual_contribution_count']} из {totals['sales_count']} продаж)")
+    if totals["sales_count"] and net["actual_contribution_count"] < totals["sales_count"]:
+        lines.append("⚠️ Фактическая прибыль подтверждена не по всем продажам: "
+                     "ручная себестоимость, неизвестное зачисление или возврат не являются точным расчётом.")
     if net["no_commission"]:
         lines.append(f"⚠️ Без подтверждённого зачисления: {net['no_commission']} — чистая прибыль не рассчитана.")
     if totals["missing_cost"]:

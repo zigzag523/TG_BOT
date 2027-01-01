@@ -549,46 +549,6 @@ class ScopeDealsMixin:
                 "SELECT item_name, price, success_at FROM deals WHERE user_id = ? AND (? IS NULL OR connection_id = ?) AND success_at >= ? "
                 "AND success_at < ? ORDER BY success_at LIMIT ?", (self.user_id, *self._cxp, start, end, limit))]
 
-    def period_profit_summary(self, start: str, end: str) -> dict[str, int | float | None]:
-        """Финансовая сводка подтверждённых продаж в [start, end), только текущего пользователя.
-
-        Прибыль рассчитывается только там, где пользователь указал себестоимость.
-        Возвраты не маскируются: их сумма/количество берутся отдельно через period_summary().
-        """
-        with self._db.tx(write=False) as c:
-            r = c.execute(
-                "SELECT COUNT(*) AS sales_count, "
-                "CASE WHEN COUNT(*) = COUNT(CASE WHEN d.transaction_fee IS NOT NULL OR d.amount_basis='gross' "
-                "THEN d.price END) THEN COALESCE(SUM(d.price), 0) END AS revenue, "
-                "COUNT(p.deal_id) AS costed_count, "
-                "COALESCE(SUM(p.cost_price), 0) AS recorded_cost, "
-                "CASE WHEN COUNT(p.profit) = COUNT(CASE WHEN d.transaction_fee IS NOT NULL OR d.amount_basis='gross' "
-                "THEN p.profit END) THEN SUM(p.profit) END AS gross_profit, "
-                "COALESCE(SUM(CASE WHEN d.price IS NOT NULL AND p.deal_id IS NULL THEN 1 ELSE 0 END), 0) AS missing_cost, "
-                "COALESCE(SUM(CASE WHEN d.price IS NULL THEN 1 ELSE 0 END), 0) AS missing_price "
-                "FROM deals d LEFT JOIN profit_records p ON p.user_id = d.user_id AND p.deal_id = d.id "
-                "WHERE d.user_id = ? AND (? IS NULL OR d.connection_id = ?) AND d.success_at >= ? AND d.success_at < ?",
-                (self.user_id, *self._cxp, start, end),
-            ).fetchone()
-            return {
-                "sales_count": int(r["sales_count"]),
-                "revenue": r["revenue"],
-                "costed_count": int(r["costed_count"]),
-                "recorded_cost": float(r["recorded_cost"]),
-                "gross_profit": r["gross_profit"],
-                "missing_cost": int(r["missing_cost"]),
-                "missing_price": int(r["missing_price"]),
-            }
-
-    def period_profit_rows(self, start: str, end: str) -> list[dict]:
-        """Сумма price может быть ценой, зачислением или суммой неизвестного происхождения."""
-        with self._db.tx(write=False) as c:
-            return [dict(r) for r in c.execute(
-                "SELECT d.item_id, d.price, p.cost_price, d.transaction_fee, d.amount_basis "
-                "FROM deals d LEFT JOIN profit_records p ON p.user_id = d.user_id AND p.deal_id = d.id "
-                "WHERE d.user_id = ? AND (? IS NULL OR d.connection_id = ?) AND d.success_at >= ? AND d.success_at < ? AND d.price IS NOT NULL",
-                (self.user_id, *self._cxp, start, end))]
-
     def list_deal_financial_rows(self, start: str, end: str) -> list[dict]:
         """Все сделки с финансовыми полями, у которых событие попало в период пользователя."""
         with self._db.tx(write=False) as c:

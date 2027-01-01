@@ -432,9 +432,9 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="delivery"', body)
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
-        self.assertIn("styles.css?v=269", body)
-        self.assertIn('type="module" src="/static/app.js?v=314"', body)
-        self.assertIn("app.js?v=314", body)
+        self.assertIn("styles.css?v=316", body)
+        self.assertIn('type="module" src="/static/app.js?v=318"', body)
+        self.assertIn("app.js?v=318", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
 

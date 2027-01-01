@@ -222,6 +222,7 @@ class TestPluginManagerStage87(Base):
         connection_id = self.connect_test_account(A, "kosell-auto-fulfill")
         self.repo.save_kosell_mapping(self.ctx.user_id, connection_id, "listing-1", 123, 24, "RUB")
         ctx = self.perms.authorize(A, Feature.PLUGINS).for_connection(connection_id)
+        ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
         ctx.scope.record_deal("deal-1", "PAID", "Rental item", 100, item_id="listing-1",
                               paid_at="2026-12-01T12:00:00Z", buyer_id="buyer-1")
         class Provider:
@@ -234,11 +235,14 @@ class TestPluginManagerStage87(Base):
             async def credentials(self, rental_uid):
                 return {"credentials": {"login": "test-login", "password": "test-password"}}
         provider = Provider()
-        self.plugins._kosell = lambda ctx: provider
+        self.plugins._kosell = lambda ctx, **kwargs: provider
         sent = []
         class Playerok:
+            def verified_account_id(self):
+                return "kosell-auto-fulfill"
+
             async def get_deal(self, deal_id):
-                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+                return dict(deal, id=deal_id)
 
             async def send_message(self, chat_id, text):
                 sent.append((chat_id, text))
@@ -290,23 +294,27 @@ class TestPluginManagerStage87(Base):
         connection_id = self.connect_test_account(A, "kosell-auto-unknown")
         self.repo.save_kosell_mapping(self.ctx.user_id, connection_id, "listing-2", 123, 24, "RUB")
         ctx = self.perms.authorize(A, Feature.PLUGINS).for_connection(connection_id)
+        ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
         ctx.scope.record_deal("deal-2", "PAID", "Rental item", 100, item_id="listing-2",
                               paid_at="2026-12-01T12:00:00Z", buyer_id="buyer-2")
         class Provider:
             async def rent(self, *args): return {"rental_uid": "rental-unknown", "status": "ready"}
             async def delivery(self, *args): return {"status": "ready"}
             async def credentials(self, *args): return {"login": "login", "password": "password"}
-        self.plugins._kosell = lambda ctx: Provider()
+        self.plugins._kosell = lambda ctx, **kwargs: Provider()
         class Playerok:
+            def verified_account_id(self):
+                return "kosell-auto-unknown"
+
             async def get_deal(self, deal_id):
-                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+                return dict(deal, id=deal_id)
 
             calls = 0
             async def send_message(self, chat_id, text):
                 self.calls += 1
                 raise RuntimeError("send result uncertain")
         playerok = Playerok()
-        deal = {"direction": "OUT", "status": "PAID", "item_id": "listing-2", "playerok_deal_id": "deal-2", "chat_id": "chat-2"}
+        deal = {"direction": "OUT", "status": "PAID", "item_id": "listing-2", "playerok_deal_id": "deal-2", "chat_id": "chat-2", "buyer_id": "buyer-2"}
         first = asyncio.run(self.plugins.kosell_auto_fulfill(ctx, playerok, deal))
         second = asyncio.run(self.plugins.kosell_auto_fulfill(ctx, playerok, deal))
         self.assertEqual(first["status"], "unknown")
