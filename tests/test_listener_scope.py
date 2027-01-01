@@ -171,6 +171,66 @@ class ListenerScopeTests(ListenerBase):
         self.lm.plugin_manager.kosell_auto_fulfill.assert_not_awaited()
         self.assertEqual(self.route_claims(), ["fulfillment_local"])
 
+    def legacy_kosell_attempts(self):
+        uid, cid = self.ctx1.user_id, self.source
+        rental = self.repo.save_kosell_mapping(uid, cid, "item", 42, 1, "USD")
+        offline = self.repo.save_kosell_offline_mapping(uid, cid, "item", 43)
+        for status in ("unknown", "started", "sent"):
+            for kind in ("rental", "offline"):
+                deal_id = f"{kind}-{status}"
+                key = (uid, cid, deal_id)
+                if kind == "rental":
+                    self.repo.begin_kosell_fulfillment(*key, "item", "chat", "buyer", rental, deal_id)
+                    self.repo.update_kosell_fulfillment(*key, status, rental_uid="receipt" if status == "sent" else None)
+                else:
+                    self.repo.begin_kosell_offline_fulfillment(*key, "item", "chat", "ref", offline, deal_id)
+                    self.repo.update_kosell_offline_fulfillment(*key, status, issue_id=43 if status == "sent" else None)
+                yield deal_id
+
+    async def test_legacy_journals_hold_on_active_connection(self):
+        event = self.paid_dispatch()
+        ids = list(self.legacy_kosell_attempts())
+        receive, _ = await self.listen()
+        for deal_id in ids:
+            await receive(dict(event, id=deal_id))
+        self.assertEqual(self.route_claims(), ["fulfillment_hold"] * len(ids))
+        self.lm.customer_delivery.handle.assert_not_awaited()
+        self.lm.plugin_manager.kosell_auto_fulfill.assert_not_awaited()
+
+    async def test_legacy_journals_hold_after_readd_with_and_without_mapping(self):
+        event = self.paid_dispatch()
+        ids = list(self.legacy_kosell_attempts())
+        old = self.source
+        await self.mgr.disconnect(self.ctx1, old)
+        self.source = await self.mgr.add_connection_async(self.ctx2, "tokA")
+        self.assertNotEqual(old, self.source)
+        self.ctx1 = self.ctx2.for_connection(self.source)
+        self.client = await self.mgr.get_client(self.ctx1, self.source)
+        self.assertEqual(self.route_claims(), [])
+        receive, _ = await self.listen()
+        self.map_item()
+        for i, deal_id in enumerate(ids):
+            if i == 4:
+                self.repo.delete_kosell_mapping(self.ctx1.user_id, self.source, "item")
+            await receive(dict(event, id=deal_id))
+        self.repo.prune_processed_events_batch("2099-01-01T00:00:00Z")
+        self.assertEqual(self.route_claims(), ["fulfillment_hold"] * len(ids))
+        self.lm.customer_delivery.handle.assert_not_awaited()
+        self.lm.plugin_manager.kosell_auto_fulfill.assert_not_awaited()
+
+    async def test_legacy_journals_do_not_hold_another_verified_account(self):
+        event = self.paid_dispatch()
+        ids = list(self.legacy_kosell_attempts())
+        await self.mgr.disconnect(self.ctx1, self.source)
+        self.source, self.client, self.ctx1 = self.other, self.client2, self.ctx2
+        receive, _ = await self.listen()
+        await receive(dict(event, id=ids[0]))
+        self.map_item()
+        await receive(dict(event, id=ids[1]))
+        self.lm.customer_delivery.handle.assert_awaited_once()
+        self.lm.plugin_manager.kosell_auto_fulfill.assert_awaited_once()
+        self.assertCountEqual(self.route_claims(), ["fulfillment_local", "fulfillment_kosell"])
+
     async def test_prior_local_attempt_blocks_new_provider_and_stale_handler(self):
         event = self.paid_dispatch()
         self.map_item()

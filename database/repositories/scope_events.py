@@ -50,9 +50,16 @@ class ScopeEventsMixin:
                 return "hold"
             # Pre-upgrade attempts already belong to a handler. Do not revive
             # uncertain provider work, or fall through to a newly selected route.
-            if c.execute("SELECT 1 FROM kosell_fulfillments WHERE user_id=? AND connection_id=? AND playerok_deal_id=? "
-                         "UNION ALL SELECT 1 FROM kosell_offline_fulfillments WHERE user_id=? AND connection_id=? "
-                         "AND playerok_deal_id=?", args + args).fetchone():
+            # KOSell journals stay on the original row when the verified
+            # account is added again. Include disabled connections as well.
+            if c.execute(
+                "SELECT 1 FROM playerok_connections pc WHERE pc.user_id=? AND pc.playerok_account_id=? "
+                "AND (EXISTS (SELECT 1 FROM kosell_fulfillments f WHERE f.user_id=pc.user_id "
+                "AND f.connection_id=pc.id AND f.playerok_deal_id=?) "
+                "OR EXISTS (SELECT 1 FROM kosell_offline_fulfillments o WHERE o.user_id=pc.user_id "
+                "AND o.connection_id=pc.id AND o.playerok_deal_id=?))",
+                (self.user_id, binding.playerok_account_id, deal_id, deal_id),
+            ).fetchone():
                 return "hold"
             prior = c.execute("SELECT status FROM customer_deliveries WHERE user_id=? AND connection_id=? "
                               "AND playerok_deal_id=?", args).fetchone()
