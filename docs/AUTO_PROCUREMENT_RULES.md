@@ -186,3 +186,58 @@ Playerok и сделке, независимо от повторного под�
 Это защита от двойного исполнения, не разрешение на запуск автозакупки:
 правило и доказательство оплаты по-прежнему обязательны, активировать
 списание или выдачу этим изменением невозможно.
+
+### Atomic daily rule budget (internal ledger only)
+
+The budget is calculated against the immutable hold journal in RUB, in a UTC
+calendar day, across **all versions of the exact seller/account/card rule**.
+A failed or refunded attempt still counts its original reserved cap and one
+attempt on that day (the actual financial balance is reconciled separately).
+An unresolved older hold continues to reduce available balance. Unattributed raw
+paid holds make the budget unknown; manual/intent purchases affect available
+balance but do not use a card's daily attempt budget.
+
+A future paid executor can use the same durable reservation transaction to
+check the current reviewed rule, its exact seller binding, daily amount/count
+and per-order cap, insert the shared fulfillment marker, reserve seller funds,
+and attribute the hold to that rule and exact destination digest. A competing
+worker cannot spend the same residual budget. A replay with altered attribution
+is rejected. This is an internal accounting guard, not an activation or a
+supplier submission permission. The rules remain stopped; actual payment,
+merchant funding, exact current SKU/price, rights and a separate live activation
+are still required at the production boundary.
+
+### Paid voucher receipt and delivery (YuPay Merchant v2)
+
+A durable paid-sale claim can register a separate provider journal in the **same**
+RUB hold transaction, tied to the original rule, exact SKU, merchant, USD cap,
+target fingerprint and current funding policy. The manual seller reveal path
+cannot load these paid-sale vouchers. The merchant funding checkpoint now
+includes both manual and paid order journals, so an ambiguous order on either
+path blocks a new merchant charge until authenticated reconciliation.
+
+The receipt sink uses the existing exact Merchant v2 authenticated GET, including
+lost POST response recovery by the original operation ID. A 404, unrelated
+merchant/order, partial refund or conflicting evidence remains UNKNOWN. A full
+verified refund releases the hold; a delivered single voucher captures the actual
+verified landed RUB cost (not necessarily the reserved maximum) and stores only
+an encrypted artifact reference and digest.
+
+The internal delivery handoff requires a trusted fresh payment observation,
+the same approved rule, authenticated seller client and exact deal/chat/amount
+and local PAID row. A FULL-synchronous one-time handoff claim is persisted before
+the voucher is read or sent; the capture and absence of reversal are checked
+again. The hold immutably pins the rule slot's monotonic STOP generation.
+Every explicit STOP or rule replacement advances it, even in the same second
+or with a regressing wall clock. The claim and final SDK dispatch require the
+same generation; the actual Playerok adapter rechecks after awaited write
+and rate admission, before invoking the chat SDK. A request already handed to
+the SDK cannot be recalled. An ambiguous send, crash or changed target is never
+automatically retried.
+No buyer or voucher plaintext is stored in the delivery journal. A successful
+chat send is not automatic Playerok deal confirmation; the marketplace status is
+not guessed or mutated by this handoff.
+
+The trusted payment adapter and separately authorized live paid submission gate
+are **not installed**. These internal components are tested with synthetic
+provider receipts and fake Playerok clients, not live orders.

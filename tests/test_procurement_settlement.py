@@ -333,3 +333,30 @@ class Settlement(Base):
         self.assertEqual(self.ledger.status(self.p), results[0])
         with self.db.tx(write=False) as c:
             self.assertEqual(c.execute("SELECT count(*) FROM procurement_entries WHERE kind='capture'").fetchone()[0], 1)
+
+    def test_direct_legacy_journals_and_send_claims_are_durable(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        uid=self.p.user_id
+        original=self.db.tx
+        seen=[]
+        @contextmanager
+        def observe(*args,**kwargs):
+            with original(*args,**kwargs) as c:
+                seen.append(c.execute("PRAGMA synchronous").fetchone()[0])
+                yield c
+        mapping={"kosell_product_id":1,"duration_hours":2,"currency":"USD"}
+        with patch.object(self.db,"tx",side_effect=observe):
+            local,_=self.repo.begin_customer_delivery(uid,"local-check","item","chat","fixture-ref",connection_id=self.cid)
+            self.repo.claim_customer_delivery(local,uid,connection_id=self.cid)
+            self.repo.finish_customer_delivery(local,uid,"abandoned",connection_id=self.cid)
+            owner,_=self.repo.begin_delivery("owner-check","item","buyer","chat","f"*64,"TEST",Plan.PRO,30,"fixture")
+            self.assertIsNotNone(self.repo.claim_delivery_for_send(owner,5))
+            self.repo.finish_delivery(owner,"sent")
+            self.repo.begin_kosell_fulfillment(uid,self.cid,"rent-check","item","chat","buyer",mapping,"op-k")
+            self.repo.update_kosell_fulfillment(uid,self.cid,"rent-check","rented",rental_uid="rental")
+            self.assertTrue(self.repo.claim_kosell_fulfillment_send(uid,self.cid,"rent-check","rental"))
+            self.repo.begin_kosell_offline_fulfillment(uid,self.cid,"offline-check","item","chat","buyer",mapping,"op-o")
+            self.repo.update_kosell_offline_fulfillment(uid,self.cid,"offline-check","issued",issue_id=1)
+            self.assertTrue(self.repo.claim_kosell_offline_fulfillment_send(uid,self.cid,"offline-check",1))
+        self.assertEqual(seen,[2]*12)

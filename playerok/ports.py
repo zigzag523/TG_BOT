@@ -5,7 +5,7 @@
 клиент не расходились снова.
 """
 from __future__ import annotations
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 from playerok.procurement_identity import ListingObservation
 from playerok.payment_evidence import PaidEvidenceAvailability
 
@@ -44,7 +44,7 @@ class PlayerokReadPort(Protocol):
 
 
 class PlayerokWritePort(PlayerokReadPort, Protocol):
-    async def send_message(self, chat_id: str, text: str) -> None: ...
+    async def send_message(self, chat_id: str, text: str, *, before_send: Callable[[], None] | None = None) -> None: ...
     async def send_message_with_image(self, chat_id: str, image_bytes: bytes, text: str | None = None) -> None: ...
     async def purchase_promotion(self, item_id: str, priority_status_id: str) -> dict[str, Any]: ...
     async def edit_item(self, item_id: str, changes: dict[str, Any]) -> dict[str, Any]: ...

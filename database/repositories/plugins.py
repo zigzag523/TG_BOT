@@ -182,7 +182,7 @@ class RepositoryPluginsMixin:
     def begin_kosell_fulfillment(self, user_id: int, connection_id: int, deal_id: str, item_id: str,
                                  chat_id: str, buyer_id: str | None, mapping: dict, operation_key: str) -> tuple[dict, bool]:
         now = self.now_iso()
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             if procurement_exists_for_connection(c,user_id,connection_id,str(deal_id)):
                 raise ValueError("Сделка уже закреплена за закупкой.")
             row = c.execute("SELECT * FROM kosell_fulfillments WHERE user_id=? AND connection_id=? AND playerok_deal_id=?",
@@ -205,7 +205,7 @@ class RepositoryPluginsMixin:
         if status not in allowed:
             raise ValueError("Некорректный статус KOSell fulfillment.")
         safe_error = re.sub(r"[^A-Za-z0-9_.-]", "_", str(error_code))[:80]
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             return c.execute("UPDATE kosell_fulfillments SET status=?,rental_uid=COALESCE(?,rental_uid),error_code=?,updated_at=? "
                              "WHERE user_id=? AND connection_id=? AND playerok_deal_id=?",
                              (status, rental_uid, safe_error, self.now_iso(), int(user_id), int(connection_id), str(deal_id))).rowcount == 1
@@ -213,7 +213,7 @@ class RepositoryPluginsMixin:
     def claim_kosell_fulfillment_send(self, user_id: int, connection_id: int, deal_id: str,
                                       rental_uid: str) -> bool:
         """Atomically allow only one worker to send credentials for a paid deal."""
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             return c.execute(
                 "UPDATE kosell_fulfillments SET status='sending',rental_uid=COALESCE(?,rental_uid),updated_at=? "
                 "WHERE user_id=? AND connection_id=? AND playerok_deal_id=? AND status IN ('rented','waiting')",
@@ -279,7 +279,7 @@ class RepositoryPluginsMixin:
                                          item_id: str, chat_id: str, buyer_ref: str,
                                          mapping: dict, operation_key: str) -> tuple[dict, bool]:
         now = self.now_iso()
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             if procurement_exists_for_connection(c,user_id,connection_id,str(deal_id)):
                 raise ValueError("Сделка уже закреплена за закупкой.")
             row = c.execute("SELECT * FROM kosell_offline_fulfillments WHERE user_id=? AND connection_id=? AND playerok_deal_id=?",
@@ -301,14 +301,14 @@ class RepositoryPluginsMixin:
         if status not in allowed:
             raise ValueError("Некорректный статус KOSell Offline fulfillment.")
         safe_error = re.sub(r"[^A-Za-z0-9_.-]", "_", str(error_code))[:80]
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             return c.execute("UPDATE kosell_offline_fulfillments SET status=?,issue_id=COALESCE(?,issue_id),error_code=?,updated_at=? "
                              "WHERE user_id=? AND connection_id=? AND playerok_deal_id=?",
                              (status, issue_id, safe_error, self.now_iso(), int(user_id), int(connection_id), str(deal_id))).rowcount == 1
 
     def claim_kosell_offline_fulfillment_send(self, user_id: int, connection_id: int, deal_id: str,
                                               issue_id: int) -> bool:
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             return c.execute(
                 "UPDATE kosell_offline_fulfillments SET status='sending',issue_id=COALESCE(?,issue_id),updated_at=? "
                 "WHERE user_id=? AND connection_id=? AND playerok_deal_id=? AND status IN ('issued','waiting')",

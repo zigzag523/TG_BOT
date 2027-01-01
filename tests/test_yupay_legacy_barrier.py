@@ -13,12 +13,15 @@ from tests import test_yupay_manual_purchase as manual
 
 def test_legacy_voucher_is_manual_only_after_real_upgrade():
     # The genuine setup, payment settlement and encrypted code path are reused.
-    # Only the migration set is restricted to the exact pre-081 history.
+    # Keep both disposition/barrier migrations absent. Current Merchant funding
+    # correctly requires the later additive paid journal schema; install its
+    # dependencies without applying 081/083, then exercise that migration on
+    # the genuine pre-disposition voucher. No production fallback to old schema.
     case = manual.TestManual("test_actual_shape_manual_order_single_charge_replay_and_secure_code")
     with TemporaryDirectory() as folder:
         pre = Path(folder)
         for file in engine.MIGRATIONS_DIR.glob("*.sql"):
-            if int(file.name[:3]) <= 80:
+            if int(file.name[:3]) <= 80 or int(file.name[:3]) in (82,86,87):
                 shutil.copyfile(file, pre / file.name)
         with patch.object(engine, "MIGRATIONS_DIR", pre):
             case.setUp()
@@ -26,6 +29,7 @@ def test_legacy_voucher_is_manual_only_after_real_upgrade():
             assert case.service.submit(A, case.oid, consent_digest=case.review()) == "UNKNOWN"
             assert case.service.reconcile(A, case.oid) == "SUCCESS"
             with case.db.tx(write=False) as c:
+                assert not c.execute("SELECT 1 FROM sqlite_master WHERE name IN ('yupay_artifact_dispositions','yupay_legacy_artifact_barrier')").fetchone()
                 row = c.execute("SELECT user_id,fingerprint,artifact_digest FROM yupay_live_manual_orders WHERE order_id=?", (case.oid,)).fetchone()
                 assert row is not None
             calls = list(case.calls)

@@ -26,7 +26,7 @@ class RepositoryDeliveryMixin:
                                 connection_id: int | None = None, *, require_current_template: bool = False,
                                 guard: Callable[[], bool] | None = None,
                                 actor_telegram_id: int | None = None) -> tuple[int, bool]:
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             c.create_function("stock_utc", 0, self.now_iso)
             # BEGIN IMMEDIATE prevents changes while the read-only permission
             # service checks the same database and we reserve the exact source.
@@ -117,7 +117,7 @@ class RepositoryDeliveryMixin:
                                 actor_telegram_id: int | None = None) -> dict | None:
         """Claim only pending or known-unsent failed rows, in the exact queue scope."""
         now = self.now_iso()
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             c.create_function("stock_utc", 0, self.now_iso)
             if guard is not None and not guard():
                 return None
@@ -174,7 +174,7 @@ class RepositoryDeliveryMixin:
         if status not in ("sent", "failed", "unknown", "abandoned"):
             raise ValueError("Недопустимый статус выдачи.")
         now = self.now_iso()
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             # A delayed worker must never replace a recovery decision or a newer claim.
             updated = c.execute(
                 "UPDATE customer_deliveries SET status=?,error=?,next_attempt_at=?,sent_at=?,updated_at=? "
@@ -299,7 +299,7 @@ class RepositoryDeliveryMixin:
     def claim_delivery_for_send(self, delivery_id: int, max_attempts: int) -> dict | None:
         """Атомарно захватывает только однозначно повторяемую выдачу; unknown требует сверки."""
         now = self.now_iso()
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             if c.execute("UPDATE license_deliveries SET status = 'sending', attempts = attempts + 1, updated_at = ? "
                          "WHERE id = ? AND status IN ('pending', 'failed') AND attempts < ? "
                          "AND (next_attempt_at IS NULL OR next_attempt_at <= ?)",
@@ -309,7 +309,7 @@ class RepositoryDeliveryMixin:
 
     def finish_delivery(self, delivery_id: int, status: str, error: str = "", next_attempt_at: str | None = None) -> None:
         now = self.now_iso()
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             c.execute("UPDATE license_deliveries SET status = ?, error = ?, next_attempt_at = ?, updated_at = ?, "
                       "sent_at = CASE WHEN ? = 'sent' THEN ? ELSE sent_at END, "
                       "code_ref = CASE WHEN ? = 'sent' THEN NULL ELSE code_ref END WHERE id = ?",

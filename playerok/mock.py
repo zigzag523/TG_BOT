@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 from database.engine import Database
@@ -447,8 +447,10 @@ class MockPlayerokClient(PlayerokReadPort):
             raise ValueError("Демо-сделка не найдена.")
         return deal
 
-    async def send_message(self, chat_id: str, text: str) -> dict[str, Any]:
+    async def send_message(self, chat_id: str, text: str, *, before_send: Callable[[], None] | None = None) -> dict[str, Any]:
         self._check()
+        if before_send is not None:
+            before_send()
         self.store.send_message(self.user_id, chat_id, text, self._now())
         return {"chat_id": str(chat_id), "status": "SENT"}
 
