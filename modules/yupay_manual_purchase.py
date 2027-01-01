@@ -569,13 +569,40 @@ class ManualPurchase:
         return ledger.reconcile(p,"yupay-live:"+p.purchase_id).status
 
     def retrieve_code(self, actor, order_id):
-        """Internal explicit seller reveal only after durable capture; no logging."""
-        i, _intent = self._load(actor,order_id)
+        """Explicit seller reveal, durably exclusive with future delivery use.
+
+        Same authenticated seller may re-read the same revealed code after
+        restart or lost UI response; never release a code to a different target.
+        No registered HTTP route or automatic send.
+        """
+        i,_intent=self._load(actor,order_id)
         self._actor(actor,i)
         p=i.purchase()
-        current=self._ledger(p,voucher=i.request.section == "vouchers").status(p)
-        require(i.request.section == "vouchers" and current and current.status == "SUCCESS", "not_delivered")
-        with self.repo.db.tx(write=False) as c:
-            row=c.execute("SELECT artifact_ref FROM yupay_live_manual_orders WHERE order_id=? AND fingerprint=? AND user_id=? AND state='delivered'", (p.purchase_id,p.fingerprint,p.user_id)).fetchone()
-        require(row and row["artifact_ref"], "artifact_missing")
-        return self.secrets.get(row["artifact_ref"],i.user_id)
+        require(i.request.section=="vouchers","not_delivered")
+        ledger=self._ledger(p,voucher=True)
+        target=digest(["manual_reveal",i.user_id,actor])
+        with self.repo.db.tx(durable=True) as c:
+            self._actor(actor,i,write=False,audit=False)
+            current=ledger.status(p)
+            require(current and current.status=="SUCCESS" and not current.buyer_reversed,"not_delivered")
+            row=c.execute("SELECT artifact_ref,artifact_digest,pin_json,remote_ref FROM yupay_live_manual_orders "
+                          "WHERE order_id=? AND fingerprint=? AND user_id=? AND state='delivered'",
+                          (p.purchase_id,p.fingerprint,p.user_id)).fetchone()
+            require(row and row["artifact_ref"] and row["artifact_digest"] and row["pin_json"],"artifact_missing")
+            pin=Pin(**json.loads(row["pin_json"]))
+            require(pin.operation==p.purchase_id and pin.sku==i.request.sku and pin.reference==row["remote_ref"]
+                    and pin.request_digest==digest([i.request.section,i.request.body()]),"artifact_mismatch")
+            prior=c.execute("SELECT user_id,fingerprint,artifact_digest,kind,target_digest FROM yupay_artifact_dispositions "
+                            "WHERE order_id=?",(p.purchase_id,)).fetchone()
+            identity=(p.user_id,p.fingerprint,row["artifact_digest"],"manual_reveal",target)
+            require(prior is None or tuple(prior)==identity,"artifact_already_assigned")
+            code=self.secrets.get(row["artifact_ref"],i.user_id)
+            require(type(code) is str and digest([pin.request_digest,pin.reference,code])==row["artifact_digest"],
+                    "artifact_mismatch")
+            self._actor(actor,i,write=False,audit=False)
+            require(c.execute("SELECT 1 FROM users WHERE id=? AND telegram_id=? AND status='active'",
+                              (i.user_id,actor)).fetchone(),"seller_changed")
+            if prior is None:
+                c.execute("INSERT INTO yupay_artifact_dispositions(order_id,user_id,fingerprint,artifact_digest,kind,target_digest) "
+                          "VALUES(?,?,?,?,?,?)",(p.purchase_id,*identity))
+        return code

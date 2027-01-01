@@ -36,6 +36,9 @@ class EvClient:
     async def whoami(self):
         return "acc-" + self.creds
 
+    def verified_account_id(self):
+        return "acc-" + self.creds
+
     async def get_balance(self):
         return {"available": 100, "value": 100}
 
