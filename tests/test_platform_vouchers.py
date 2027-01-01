@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 from core.permissions import Feature
 from modules.plugin_manager import G2BulkClient, ReSellCodesClient
 from modules.provider_comparison import compare_cached_provider_catalogs, normalize_game
+from tests.resellcodes_fixture import save_rsc
 from tests.base import Base, OWNER
 
 
@@ -35,7 +36,7 @@ class PlatformVoucherTests(Base):
                                  title={"PSN": "10$ PSN USA", "Apple iTunes": "Itunes 10$ US GiftCard",
                                         "Google Play": "10 USD Google Play USA"}.get(game, "USD 10.00"),
                                  unit_price=9.15, face_value=10, stock=-1))
-        ctx.scope.save_provider_catalog_cache("resellcodes_rest", dict(categories_by_game=categories,
+        save_rsc(ctx.scope, dict(categories_by_game=categories,
                                                                       offers_by_category=offers))
         for index, (region, title, extra) in enumerate([
                 ("UK", "10 GBP", {}), ("UK", "10 USD", {}), ("US", "10 GBP", {}),

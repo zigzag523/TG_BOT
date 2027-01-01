@@ -1,7 +1,7 @@
 /** Read-only catalogue of exact supplier-specific products. No inferred equivalence or checkout. */
 import { api, beginRead, esc } from "../core.js?v=266";
 import { mountCatalogueListingDraft } from "./catalogue_listing_draft.js?v=278";
-import { alternativeControls, mountCatalogueAlternatives } from "./catalogue_alternatives.js?v=279";
+import { alternativeControls, mountCatalogueAlternatives } from "./catalogue_alternatives.js?v=289";
 import { openCataloguePreview } from "./catalogue_listing_preview.js?v=277";
 
 const PAGE_SIZE = 20;

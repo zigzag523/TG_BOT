@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 from bot.services.plugin_ops import PluginOpsMixin
 from modules.provider_comparison import normalize_game, normalize_region
+from tests.resellcodes_fixture import save_rsc
 from tests.base import Base, OWNER
 
 
@@ -42,7 +43,7 @@ class ComparisonTests(Base):
     def compare(self, game="PUBG Mobile", supplier_game=None, region="GLOBAL", title=None, note=""):
         scope = self.scope(OWNER)
         pack = "60 UC" if game == "PUBG Mobile" else "100 Diamonds"
-        scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(scope, {
             "categories_by_game": {"game": {"categories": [dict(category_id="a", game=game,
                 name=game, note=note, region=region, fulfillment_type="direct_topup")]}},
             "offers_by_category": {"topups:a": {"data": {"offers": [

@@ -13,6 +13,7 @@ from bot.services.plugin_ops import PluginOpsMixin
 from modules.comparison_refresh import _source
 from modules.partner_catalogs import _cache_key, _row, manage_catalog, scoped_key, snapshot
 from modules.provider_comparison import compare_cached_provider_catalogs
+from tests.resellcodes_fixture import save_rsc
 from tests.base import Base, OWNER
 
 
@@ -28,7 +29,7 @@ class PartnerCatalogTests(Base):
         store.get.return_value = self.token
         self.service.plugin_manager = SimpleNamespace(secrets=store)
         self.game = "PUBG Mobile"
-        self.scope(OWNER).save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.scope(OWNER), {
             "categories_by_game": {"pubg": {"categories": [
                 {"category_id": "uc", "game": self.game, "region": "GLOBAL",
                  "fulfillment_type": "direct_topup"}]}},
@@ -239,7 +240,8 @@ class PartnerCatalogTests(Base):
         self.assertIn("конвертации", offer["reason"])
         self.assertEqual(offer["source_id"], "901")
         self.assertEqual(offer["price"], "0.92")
-        self.assertEqual(result["standalone_offers"], [])
+        # Only the credential-bound fixture is eligible outside the unmatched list.
+        self.assertEqual([row["provider"] for row in result["standalone_offers"]], ["ReSellCodes"])
 
     def test_ogpixelpay_debit_without_delivery_is_preview(self):
         calls, group, offer = self.exercise("ogpixelpay", "OGPixelPay", [

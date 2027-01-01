@@ -16,6 +16,7 @@ from modules.provider_comparison import (
     _infer_yupay_delivery,
     _stock,
 )
+from tests.resellcodes_fixture import save_rsc
 from tests.base import Base, OWNER
 
 
@@ -27,7 +28,7 @@ class ProviderComparisonStage102Tests(Base):
         self.ctx = self.perms.authorize(OWNER, Feature.PLUGINS)
 
     def _save_re_sell(self, region: str = "GLOBAL"):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {
                 "topups:PUBG Mobile": {"categories": [{
                     "category_id": "pubg_mobile_auto", "game": "PUBG Mobile",
@@ -220,14 +221,14 @@ class ProviderComparisonStage102Tests(Base):
         cache = self.ctx.scope.get_provider_catalog_cache("resellcodes_rest")
         offer = cache["payload"]["offers_by_category"]["topups:pubg_mobile_auto"]["data"]["offers"][0]
         offer.pop("stock")
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", cache["payload"])
+        save_rsc(self.ctx.scope, cache["payload"])
         result = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")
         self.assertEqual(len(result["groups"]), 1)
         self.assertFalse(result["groups"][0]["confirmed"])
         self.assertTrue(any("остаток" in reason for reason in result["groups"][0]["reasons"]))
 
     def test_comparison_supports_legacy_flat_catalog_snapshots(self):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "currency": "USD",
             "categories": [{"category_id": "old-resell-pubg", "game": "PUBG Mobile",
                             "name": "PUBG Mobile GLOBAL Auto", "region": "GLOBAL",
@@ -289,7 +290,7 @@ class ProviderComparisonStage102Tests(Base):
 
 
     def test_resellcodes_catalog_with_short_pubg_brand_keeps_uc_offers(self):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"topups:PUBG": {"categories": [{
                 "category_id": "pubg-uc-global", "game": "PUBG",
                 "name": "PUBG Global UC Auto", "region": "GLOBAL",
@@ -393,7 +394,7 @@ class ProviderComparisonStage102Tests(Base):
 
 
     def test_uc_wow_coins_and_elite_pass_are_never_cross_matched(self):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"topups:PUBG Mobile": {"categories": [
                 {"category_id": "uc-100", "game": "PUBG Mobile", "name": "PUBG Mobile Global UC",
                  "region": "GLOBAL", "fulfillment_type": "direct_topup"}
@@ -485,7 +486,7 @@ class ProviderComparisonStage102Tests(Base):
         # Mirrors the user's live result: ReSellCodes Global/Auto direct top-up;
         # YuPay fixed-price SKU whose required_fields describe player-ID top-up,
         # but YuPay does not expose a region or Auto/Fast mode for this SKU.
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"topups:PUBG Mobile": {"categories": [{
                 "category_id": "pubg_mobile_auto", "game": "PUBG Mobile",
                 "name": "PUBG Mobile (Auto)", "note": None,
@@ -578,7 +579,7 @@ class ProviderComparisonStage102Tests(Base):
 
 
     def test_resell_slug_can_identify_auto_but_does_not_invent_other_metadata(self):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"topups:PUBG Mobile": {"categories": [{
                 "category_id": "pubg_mobile_auto", "game": "PUBG Mobile",
                 "name": "PUBG Mobile", "region": None, "variant": None,
@@ -604,7 +605,7 @@ class ProviderComparisonStage102Tests(Base):
         self.assertFalse(group["identity_confirmed"])
 
     def test_yupay_category_slug_maps_delivery_but_never_infers_region(self):
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"topups:PUBG Mobile": {"categories": [{
                 "category_id": "pubg_mobile_auto", "game": "PUBG Mobile",
                 "name": "PUBG Mobile (Auto)", "region": None, "variant": None,
@@ -639,7 +640,7 @@ class ProviderComparisonStage102Tests(Base):
             "name": "Roblox", "category_slug": "gift-cards", "products": [{"name": "Roblox Gift Card",
                 "skus": [{"name": "10 USD", "sku_code": "rbx-10", "kind": "fixed", "price_usd": "10.0"}]}]
         }]})
-        self.ctx.scope.save_provider_catalog_cache("resellcodes_rest", {
+        save_rsc(self.ctx.scope, {
             "categories_by_game": {"gift_cards:Roblox": {"categories": [{
                 "category_id": "roblox-usd", "game": "Roblox", "name": "Roblox USD",
                 "region": "GLOBAL", "fulfillment_type": "gift_card_code",
