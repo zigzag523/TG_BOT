@@ -323,3 +323,69 @@ class TestManual(ServiceBase):
         with self.assertRaises(ValueError):
             self.service.prepare_from_consented_preview(B,selection,request_key="consented-request-key",
                 consent=consent,selection_guard=guard)
+
+    def test_voucher_reveal_is_durable_exclusive_and_idempotent(self):
+        import sqlite3
+        from concurrent.futures import ThreadPoolExecutor
+        consent=self.review()
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"UNKNOWN")
+        with self.assertRaisesRegex(ValueError,"not_delivered"):
+            self.service.retrieve_code(A,self.oid)
+        self.assertEqual(self.service.reconcile(A,self.oid),"SUCCESS")
+        def read(_):
+            return ManualPurchase(self.perms,self.secrets,transport_factory=self.transport).retrieve_code(A,self.oid)
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            self.assertEqual(list(workers.map(read,range(4))),[CODE]*4)
+        with self.db.tx(write=False) as c:
+            row=c.execute("SELECT * FROM yupay_artifact_dispositions").fetchone()
+            self.assertEqual((row["order_id"],row["user_id"],row["kind"]),(self.oid,self.scope(A).user_id,"manual_reveal"))
+            self.assertNotIn(CODE,str(tuple(row)))
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_artifact_dispositions").fetchone()[0],1)
+        for sql in (
+            "UPDATE yupay_artifact_dispositions SET kind='delivery_claim'",
+            "DELETE FROM yupay_artifact_dispositions",
+            "INSERT OR REPLACE INTO yupay_artifact_dispositions(order_id,user_id,fingerprint,artifact_digest,kind,target_digest) "
+            "SELECT order_id,user_id,fingerprint,artifact_digest,'delivery_claim',target_digest FROM yupay_artifact_dispositions"):
+            with self.assertRaises(sqlite3.IntegrityError),self.db.tx() as c:
+                c.execute(sql)
+        with self.assertRaises(ValueError):
+            self.service.retrieve_code(B,self.oid)
+
+    def test_other_disposition_and_invalid_artifact_never_reveal(self):
+        from unittest.mock import patch
+        consent=self.review()
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"UNKNOWN")
+        self.assertEqual(self.service.reconcile(A,self.oid),"SUCCESS")
+        with self.db.tx(write=False) as c:
+            row=c.execute("SELECT artifact_ref,artifact_digest,fingerprint,user_id FROM yupay_live_manual_orders "
+                          "WHERE order_id=?",(self.oid,)).fetchone()
+        original=self.secrets.get
+        with patch.object(self.secrets,"get",side_effect=lambda ref,uid:
+                          "SYNTHETIC-INVALID" if ref==row["artifact_ref"] else original(ref,uid)):
+            with self.assertRaisesRegex(ValueError,"artifact_mismatch"):
+                self.service.retrieve_code(A,self.oid)
+        with self.db.tx(durable=True) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_artifact_dispositions").fetchone()[0],0)
+            # Synthetic future disposition claim only: no provider/chat call.
+            c.execute("INSERT INTO yupay_artifact_dispositions(order_id,user_id,fingerprint,artifact_digest,kind,target_digest) "
+                      "VALUES(?,?,?,?,?,?)",(self.oid,row["user_id"],row["fingerprint"],row["artifact_digest"],"delivery_claim","a"*64))
+        with self.assertRaisesRegex(ValueError,"artifact_already_assigned"):
+            self.service.retrieve_code(A,self.oid)
+
+    def test_refund_and_unverified_capture_cannot_claim_artifact(self):
+        import sqlite3
+        from database.procurement_settlement import PurchaseLedger, VerifiedProof, Outcome
+        consent=self.review()
+        self.assertEqual(self.service.submit(A,self.oid,consent_digest=consent),"UNKNOWN")
+        with self.assertRaises(sqlite3.IntegrityError),self.db.tx(durable=True) as c:
+            c.execute("INSERT INTO yupay_artifact_dispositions(order_id,user_id,fingerprint,artifact_digest,kind,target_digest) "
+                      "VALUES(?,?,?,?,?,?)",(self.oid,self.scope(A).user_id,consent,"a"*64,"delivery_claim","b"*64))
+        self.assertEqual(self.service.reconcile(A,self.oid),"SUCCESS")
+        i,_=self.service._load(A,self.oid)
+        p=i.purchase()
+        ledger=PurchaseLedger(self.db,lambda c,ref:VerifiedProof(p,ref,Outcome.REFUNDED,8000))
+        self.assertEqual(ledger.reconcile(p,"synthetic-refund").status,"REFUNDED")
+        with self.assertRaisesRegex(ValueError,"not_delivered"):
+            self.service.retrieve_code(A,self.oid)
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_artifact_dispositions").fetchone()[0],0)
