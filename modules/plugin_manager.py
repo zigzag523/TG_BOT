@@ -18,6 +18,7 @@ import httpx
 
 from core.deal_safety import QUANTITY_REVIEW, requires_manual_delivery
 from core.permissions import UserContext
+from core.provider_owner import supplier_owner_guard
 from core.identifiers import is_uuid
 from core.connections import SecretStore
 from core.secret_store import SecretStoreError
@@ -1797,22 +1798,21 @@ class PluginManager:
                       f"games={catalog.get('game_count', 0)};skus={catalog.get('sku_count', 0)}")
         return {**catalog, "sync": self._foxreload_sync_meta(saved)}
 
-    async def connect_resellcodes(self, ctx: UserContext, api_key: str) -> dict:
+    async def connect_resellcodes(self, ctx: UserContext, api_key: str, *, reauthorize) -> dict:
+        guard = supplier_owner_guard(ctx, reauthorize)
         api_key = str(api_key or "").strip()
         if not re.fullmatch(r"rsc_live_[0-9a-fA-F]{48}", api_key):
             raise ValueError("Некорректный API-ключ ReSellCodes.")
         previous_row = ctx.scope.get_plugin_connection("resellcodes_rest")
         previous = previous_row.get("secret_ref") if previous_row else None
+        profile = await ReSellCodesClient(api_key).me()
+        guard()
+        if str(profile.get("status", "")).upper() != "ACTIVE":
+            raise PluginError("account_inactive", "Аккаунт ReSellCodes не активен.")
         ref = self.secrets.put(ctx.user_id, api_key)
         try:
-            profile = await ReSellCodesClient(self.secrets.get(ref, ctx.user_id)).me()
-            if str(profile.get("status", "")).upper() != "ACTIVE":
-                raise PluginError("account_inactive", "Аккаунт ReSellCodes не активен.")
-        except Exception:
-            self.secrets.delete(ref, ctx.user_id)
-            raise
-        try:
-            ctx.scope.save_plugin_connection("resellcodes_rest", ref, "{}", expected_ref=previous)
+            ctx.scope.save_plugin_connection("resellcodes_rest", ref, "{}", expected_ref=previous,
+                                             reauthorize=guard)
         except Exception:
             self.secrets.delete(ref, ctx.user_id)
             raise
@@ -1964,11 +1964,18 @@ class PluginManager:
                       f"category={category_id};offers={len(offers.get('offers', []))}")
         return {**offers, "category": category_meta, "sync": self._resellcodes_sync_meta(saved)}
 
-    def disconnect(self, ctx: UserContext, plugin_key: str) -> bool:
+    def disconnect(self, ctx: UserContext, plugin_key: str, *, reauthorize=None) -> bool:
         if plugin_key == "yupay_reseller":
             self._require_yupay_owner(ctx)
             previous = ctx.scope.get_plugin_connection(plugin_key)
             row = ctx.scope.delete_yupay_connection(ctx.telegram_id, previous["secret_ref"] if previous else None)
+        elif plugin_key == "resellcodes_rest":
+            if reauthorize is None:
+                raise ValueError("Необходимо проверить права владельца.")
+            guard = supplier_owner_guard(ctx, reauthorize)
+            previous = ctx.scope.get_plugin_connection(plugin_key)
+            row = ctx.scope.delete_plugin_connection(plugin_key,
+                expected_ref=previous["secret_ref"] if previous else None, reauthorize=guard)
         else:
             row = ctx.scope.delete_plugin_connection(plugin_key)
         if row:
