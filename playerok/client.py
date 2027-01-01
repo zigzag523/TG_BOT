@@ -84,6 +84,21 @@ query ListingItemStructure($id: UUID) {
     }
 }
 """
+# Exact documented SDK Item projection, restricted to identity/content only.
+# Do not request private dataFields, reveal info, or masked delivery data.
+_PROCUREMENT_LISTING_QUERY = """
+query ProcurementListingIdentity($id: UUID) {
+    item(id: $id) {
+        __typename id status name description deletedAt
+        user { id }
+        game { id }
+        category { id }
+        obtainingType { id }
+        quantity { minOrder step stepPriceMinor stock unitName }
+        attributes
+    }
+}
+"""
 _STRUCTURE_OPTION_KEYS = ("id", "group", "label", "type", "field", "value", "value_range_limit")
 
 # PlayerokAPI 0.6.1's ItemProfile projection is the safe baseline for items.search.
@@ -1638,6 +1653,18 @@ class PlayerokClient:
             await self.get_item(item_id)
         data = await self._graphql(_RECREATE_EXTRAS_QUERY, item_id, "RecreateItemExtras")
         return _utc_iso(data.get("approvalDate") or data.get("approval_date"))
+
+    async def get_procurement_listing_observation(self, item_id: str, *, expected_account: str):
+        """Current, own exact listing observation; no inferred product identity."""
+        from playerok.procurement_identity import listing_observation
+
+        if (not isinstance(item_id, str) or not _UUID_RE.fullmatch(item_id)
+                or not expected_account or self.verified_account_id() != expected_account):
+            raise ValueError("listing_connection_unverified")
+        raw = await self._graphql(_PROCUREMENT_LISTING_QUERY, item_id, "ProcurementListingIdentity")
+        if self.verified_account_id() != expected_account:
+            raise ValueError("listing_connection_changed")
+        return listing_observation(raw, expected_item=item_id, expected_account=expected_account)
 
     async def get_item_structure(self, item_id: str) -> dict[str, Any]:
         """Читает только публичную структуру карточки; при сбое items.get использует GraphQL fallback.
