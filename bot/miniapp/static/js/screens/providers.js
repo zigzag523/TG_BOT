@@ -5,7 +5,7 @@
 import { comparisonFilters, filterComparisonPairs, renderReferenceOffers, renderTopupRequirements } from "./supplier_reference.js?v=258";
 import { topupRouteLabel } from "./supplier_route_label.js?v=258";
 import { observeSupplierPrices, priceChangeLabel } from "./supplier_price_history.js?v=221";
-import { renderItemPanel } from "./supplier_item.js?v=258";
+import { renderItemPanel, sameProduct } from "./supplier_item.js?v=259";
 import { partnerFees, renderRates, supplierCost } from "./supplier_cost.js?v=221";
 import { api, bindProviderPager, esc, number, providerPage, providerComparePrefs, state } from "../core.js?v=202";
 import { activationLabel } from "./partner_controls.js?v=231";
@@ -389,15 +389,6 @@ export async function loadSupplierComparison(silent = false) {
 
 function sourceReady(row) {
   return row?.sync_status === "ok" && Boolean(row.connected || row.available);
-}
-
-function sameProduct(offers, voucher) {
-  if (new Set(offers.map(row => row.provider)).size !== offers.length) return false;
-  const fields = ["game", "product_type", "unit", "quantity", "region", "delivery"];
-  if (!voucher) fields.push("platform");
-  return fields.every(key => offers[0][key] && offers.every(row => row[key] === offers[0][key]))
-    && offers.every(row => row.variant === offers[0].variant && row.platform === offers[0].platform
-      && row.stock_mode !== "on_demand" && !row.preview && !row.currency_assumed && (!row.activation_country || row.country_compatibility === "allowed") && row.country_compatibility !== "blocked");
 }
 
 function offerReason(row, stats, pair) {

@@ -1,4 +1,4 @@
-/** Explicit, device-local links. Only opaque versioned references are persisted. */
+/** Explicit, device-local links. Preview routes are separately opted in on the server. */
 import { supplierRouteLabel } from "./supplier_route_label.js?v=258";
 import { priceChangeLabel } from "./supplier_price_history.js?v=221";
 import { api, esc, state } from "../core.js?v=202";
@@ -37,9 +37,9 @@ function readLinks(key) {
 
 function createSession(panel, data, redraw, reload) {
   const session = { data, item: null, links: [], request: 0 };
-  panel.innerHTML = `<details><summary>Моя карточка · оценка маржи</summary>
+  panel.innerHTML = `<details><summary>Моя карточка · закупка и маржа</summary>
     <p class="muted">Найдите товар в локальном каталоге. При выборе проверим владельца и цену в Playerok.
-    Привязки сохраняются на этом устройстве.</p>
+    Привязки хранятся на устройстве. Разрешённые для расчёта SKU сохраняются в магазине для этой карточки и игры.</p>
     <div class="toolbar"><input class="field" maxlength="128" placeholder="Название или ID карточки">
     <button class="btn btn-quiet" data-search>Найти мои товары</button></div>
     <div data-results></div><div role="status"></div><div data-estimate></div></details>`;
@@ -48,17 +48,18 @@ function createSession(panel, data, redraw, reload) {
   const current = ticket => state.providerComparisonData === session.data && panel.isConnected
     && sessions.get(panel) === session && ticket === session.request;
 
-  session.verify = async (item_id, refresh) => {
+  session.verify = async (item_id, refresh, changes) => {
     const ticket = ++session.request;
     session.item = null;
     session.links = [];
     panel.querySelector("[data-estimate]").innerHTML = "";
     status.textContent = refresh ? "Обновляем один каталог…" : "Проверяем карточку…";
+    if (changes) status.textContent = "Проверяем карточку и сохраняем маршруты…";
     try {
       const item = await api("/api/plugins/comparison/item", { method: "POST", timeoutMs: 60000,
-        body: { scope: data.item_scope, game: data.game, item_id, refresh } });
+        body: { scope: data.item_scope, game: data.game, item_id, refresh, ...changes } });
       if (!current(ticket) || item.scope !== data.item_scope || item.item_id !== item_id) return;
-      if (refresh) {
+      if (refresh || changes || item.routes?.length) {
         const previous = session.data;
         await reload(true);
         if (!current(ticket)) return;
@@ -66,8 +67,9 @@ function createSession(panel, data, redraw, reload) {
       }
       session.item = item;
       session.key = `pa.supplierLinks.v1.${item.version}.${data.game}`;
-      session.links = readLinks(session.key);
-      status.textContent = item.limited ? "Лимит обновления. Показан сохранённый снимок." : "";
+      session.links = [...new Set([...readLinks(session.key), ...(item.routes || [])])];
+      status.textContent = item.limited ? "Лимит обновления. Показан сохранённый снимок."
+        : changes ? "Маршруты для расчёта сохранены." : "";
       redraw();
     } catch (error) {
       if (current(ticket)) status.textContent = error.message;
@@ -106,25 +108,44 @@ function createSession(panel, data, redraw, reload) {
   return session;
 }
 
-function rulePreview(item, selected) {
-  const candidates = selected.map(entry => {
-    if (!entry) return "<li>Связанный товар недоступен. Проверьте привязку.</li>";
-    const { offer, pair } = entry;
-    const delivery = { direct_topup: "Прямое пополнение", login_topup: "По логину",
-      redeem_code: "Код активации", gift_card_code: "Подарочная карта" };
-    const kind = { currency: "Игровая валюта", gift_card: "Подарочная карта", pass: "Подписка" };
-    const route = supplierRouteLabel(offer, "SKU ");
-    return `<li>${esc([pair.game, kind[offer.product_type] || offer.product_type, offer.title,
-      offer.quantity + " " + offer.unit, offer.region, offer.platform || "Уточните платформу",
-      delivery[offer.delivery] || offer.delivery, offer.variant].filter(Boolean).join(" · "))}
-      <br>${esc(offer.provider)}${route ? " · " + esc(route) : ""}</li>`;
-  }).join("");
-  return `<details class="comparison-diagnostics"><summary>Автозакупка · недоступна</summary>
-    <p>Карточка Playerok · ${esc(item.item_id)}. Привязки ниже используются только для оценки маржи.</p>
-    ${candidates ? `<ul>${candidates}</ul>` : "<p>Сначала сопоставьте карточку с точным товаром.</p>"}
-    <p>Для правила потребуются подтверждённые условия, разрешённый поставщик и SKU, лимит цены и отдельное включение для этой карточки. Источник по умолчанию — общий, личный только по явному выбору.</p>
-    <p>Закупка возможна только после проверки оплаты связанной сделки. Правило не создано.</p>
-  </details>`;
+export function sameProduct(offers, voucher) {
+  if (new Set(offers.map(row => row.provider)).size !== offers.length) return false;
+  const fields = ["game", "product_type", "unit", "quantity", "region", "delivery"];
+  if (!voucher) fields.push("platform");
+  return fields.every(key => offers[0][key] && offers.every(row => row[key] === offers[0][key]))
+    && offers.every(row => row.variant === offers[0].variant && row.platform === offers[0].platform
+      && row.stock_mode !== "on_demand" && !row.preview && !row.currency_assumed && (!row.activation_country || row.country_compatibility === "allowed") && row.country_compatibility !== "blocked");
+}
+
+function routeIssue(entry, data, item, now) {
+  if (!entry) return "SKU исчез или изменился";
+  const { offer, pair } = entry;
+  const stats = data.stats[offer.provider];
+  if (!stats?.connected) return "Нет активного подключения поставщика";
+  if (stats.sync_status !== "ok" || offer.cache_refresh_failed) return "Обновите каталог поставщика";
+  if (!offer.stock_known) return "Остаток неизвестен";
+  if (!offer.available) return "Нет в наличии";
+  if (!offer.fresh) return "Цена устарела или срок неизвестен";
+  if ((!pair.standalone && !pair.identity_confirmed) || !sameProduct([offer], data.vouchers))
+    return "Проверьте платформу, регион, выдачу и условия SKU";
+  return itemEstimate(item, offer, now).issue || "";
+}
+
+function rulePreview(item, routes, data, now) {
+  const ready = routes.filter(entry => !routeIssue(entry, data, item, now));
+  const compatible = ready.length && ready.every(e => e.pair === ready[0].pair)
+    && sameProduct(ready.map(e => e.offer), data.vouchers);
+  const best = compatible && ready.sort((a, b) => a.offer.comparablePrice - b.offer.comparablePrice)[0].offer;
+  const estimate = best && itemEstimate(item, best, now);
+  return `<div class="workflow-step" role="status"><strong>Предпросмотр закупки · доступно ${compatible ? ready.length : 0} из ${routes.length}</strong>
+    ${best ? `<p>${ready.length > 1 ? "Минимальная цена" : "Единственный вариант"} · ${esc(best.provider)} · ${esc(supplierRouteLabel(best, "SKU "))} · ${esc(best.title)}</p>
+      <div>Товар ${rub(best.priceRub)} + расходы ${rub(best.feeRub)} = ${rub(best.comparablePrice)}</div>
+      <div>С комиссией продажи и выводом ${rub(estimate.full)} · маржа ${rub(estimate.margin)}</div>
+      ${estimate.margin <= 0 ? "<strong>Нет прибыли при текущей цене продажи</strong>" : ""}`
+      : !routes.length ? "<p>Привяжите SKU и разрешите его для расчёта.</p>"
+      : ready.length ? "<p>Маршруты больше не совпадают. Проверьте привязки.</p>"
+      : "<p>Нет доступных маршрутов. Причины указаны ниже.</p>"}
+    <p class="muted">Только расчёт по сохранённым ценам. Автозакупка и выдача отключены. Для запуска нужны проверка оплаты сделки, лимиты, защита от повторного списания и подтверждение результата у поставщика.</p></div>`;
 }
 
 export function renderItemPanel(data, pairs, redraw, reload, now) {
@@ -154,10 +175,12 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
     const hits = entries.filter(e => e.offer.link_ref === ref);
     return hits.length === 1 ? hits[0] : null;
   });
+  const allowed = item.routes || [];
+  const routes = allowed.map(ref => selected[links.indexOf(ref)]);
   const compatible = selected.every(e => e && e.pair === selected[0].pair);
   const options = entries.filter(({ pair, offer }) => compatible && (!links.length || pair === selected[0].pair)
-    && !links.includes(offer.link_ref) && pair.confirmed && offer.eligible
-    && active(offer));
+    && !links.includes(offer.link_ref) && offer.eligible && active(offer)
+    && (pair.confirmed || (pair.identity_confirmed && sameProduct([offer], data.vouchers))));
   section.innerHTML = `<h3>${esc(item.title)}</h3><p class="muted">${esc(item.item_id)} · ${date(item.observed)}
     · Продажа ${item.price > 0 ? rub(item.price) : "неизвестна"} · Комиссия ${item.commission ?? "?"}% · Вывод ${item.withdrawal ?? "?"}%
     <button class="btn btn-quiet" data-verify>Проверить заново</button></p>
@@ -170,11 +193,13 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
         offer.delivery, offer.variant, offer.price + " " + offer.currency, pair.standalone ? "Нет сравнимого аналога" : ""].filter(Boolean).join(" · "))}</option>`).join("")}
       </select><button class="btn" data-link>Подтверждаю совпадение и привязываю</button>`
       : !links.length ? '<div class="muted">Нужны свежая карточка, подтверждённый SKU с ID и действующие курсы.</div>' : ""}
-    ${rulePreview(item, selected)}
+    ${rulePreview(item, routes, data, now)}
     ${selected.map((entry, i) => {
       const offer = entry?.offer;
-      const estimate = compatible && entry?.pair.confirmed && active(offer)
-        ? itemEstimate(item, offer, now) : { issue: "Проверьте SKU и условия. Привязка не подтверждена." };
+      const permitted = allowed.includes(links[i]);
+      const issue = routeIssue(entry, data, item, now);
+      const canEstimate = !issue || (!permitted && compatible && entry?.pair.confirmed && active(offer));
+      const estimate = canEstimate ? itemEstimate(item, offer, now) : { issue };
       return `<div class="workflow-step"><strong>${offer ? esc([offer.provider, supplierRouteLabel(offer), offer.title,
         offer.region, offer.delivery, offer.platform, offer.variant].filter(Boolean).join(" · ")) : "SKU исчез или изменился"}</strong>
         ${offer ? `<div>${esc(offer.price)} ${esc(offer.currency)} · ${date(offer.cache_loaded_at)}
@@ -186,7 +211,10 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
             <strong>Оценочная маржа ${rub(estimate.margin)} (${estimate.percent.toFixed(2)}%)</strong>
             <div>Безубыточность от ${rub(estimate.breakEven)} за товар</div>`}
         ${offer && (data.stats[offer.provider]?.connected || data.stats[offer.provider]?.available) ? `<button class="btn btn-quiet" data-refresh="${i}">Обновить этот каталог</button>` : ""}
-        <button class="btn btn-quiet" data-remove="${i}">Отвязать</button></div>`;
+        ${permitted ? `<button class="btn btn-quiet" data-route="${i}">Исключить из расчёта</button>`
+          : `${issue ? (estimate.issue ? "" : `<p class="muted">Для закупки недоступно · ${esc(issue)}</p>`)
+            : `<button class="btn" data-route="${i}">Разрешить для расчёта</button>`}
+          <button class="btn btn-quiet" data-remove="${i}">Отвязать</button>`}</div>`;
     }).join("")}`;
   section.querySelector("[data-verify]").onclick = () => session.verify(item.item_id);
   const link = section.querySelector("[data-link]");
@@ -197,6 +225,13 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
     if (Date.now() >= Math.min(expiry, offer.priceExpiry, offer.rateExpiry)) { redraw(); return; }
     session.save([...links, offer.link_ref]);
   };
+  section.querySelectorAll("[data-route]").forEach(button => {
+    button.onclick = () => {
+      const ref = links[button.dataset.route];
+      const routes = allowed.includes(ref) ? allowed.filter(r => r !== ref) : [...allowed, ref];
+      return session.verify(item.item_id, undefined, { version: item.version, routes });
+    };
+  });
   section.querySelectorAll("[data-remove]").forEach(button => {
     button.onclick = () => session.save(links.filter((_, i) => i !== Number(button.dataset.remove)));
   });
