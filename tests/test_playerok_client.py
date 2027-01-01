@@ -1118,8 +1118,10 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         from playerok.client import PlayerokClient
         from core.connections import ClientAuthError
         read = AsyncMock(side_effect=type("UnauthorizedError", (Exception,), {})())
-        with self.assertRaises(ClientAuthError):
-            await PlayerokClient(object(), None, read_retry_attempts=3)._api_call(read)
+        source = PlayerokClient(object(), None, read_retry_attempts=3)
+        with self.assertRaises(ClientAuthError) as error:
+            await source._api_call(read)
+        self.assertIs(error.exception.source_client, source)
         read.assert_awaited_once()
 
     async def test_rate_limit_retry_after_is_not_forced_to_one_minute(self):

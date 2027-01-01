@@ -717,6 +717,8 @@ class PlayerokClient:
                 except Exception as error:  # noqa: BLE001
 
                     translated = _translate(error)
+                    if isinstance(translated, ClientAuthError):
+                        translated.source_client = self
                     if isinstance(translated, ClientRateLimited):
                         delay = await self._rate_limit(
                             error, retry_on_rate_limit and not rate_limit_retry_used and attempt < max_attempts

@@ -376,9 +376,9 @@ async def main() -> None:
                 try:
                     await listing_schedule.run_due(ctx, client, connection_id, tz)
                 except ClientAuthError:
-                    await manager.on_auth_error(ctx, connection_id)
-                    log.warning("listing rules: Playerok auth rejected; reconnect required user_id=%s connection_id=%s",
-                                ctx.user_id, connection_id)
+                    if await manager.on_auth_error(ctx, connection_id, source_client=client):
+                        log.warning("listing rules: Playerok auth rejected; reconnect required user_id=%s connection_id=%s",
+                                    ctx.user_id, connection_id)
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001
@@ -456,7 +456,7 @@ async def main() -> None:
                     try:
                         await auto_replies.send_buyer_reminder(ctx, client, deal)
                     except ClientAuthError:
-                        await manager.on_auth_error(ctx, connection_id)
+                        await manager.on_auth_error(ctx, connection_id, source_client=client)
                         break
                     except asyncio.CancelledError:
                         raise

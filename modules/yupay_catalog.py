@@ -170,7 +170,8 @@ async def _load(client, game, prior=None):
         rejected += missing
         saved[(section, brand["slug"])] = dict(**brand, section=section, category_slug=category,
             loaded_at=datetime.now(timezone.utc).isoformat(), rejected_skus=missing, products=[
-                dict(name=brand["name"], category_slug=category, fulfillment_type=delivery, skus=skus)])
+                dict(name=brand["name"], category_slug=category, fulfillment_type=delivery, skus=skus,
+                     **({"required_fields": []} if section == "vouchers" else {}))])
         retained_count += len(skus) - previous
         updated += 1
     loaded = list(saved.values())
