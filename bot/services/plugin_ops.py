@@ -212,7 +212,8 @@ class PluginOpsMixin:
             raise ValueError("Магазин изменился. Обновите сравнение.")
         return await manage_catalog(ctx, self.plugin_manager.secrets, body.get("provider"),
                                     body.get("game"), body.get("action"), body.get("token", ""),
-                                    body.get("api_secret", ""), body.get("country_code"))
+                                    body.get("api_secret", ""), body.get("country_code"),
+                                    reauthorize=lambda: self.perms.authorize(telegram_id, Feature.PLUGINS, audit=False))
 
     async def miniapp_refresh_prices(self, telegram_id: int, body: dict) -> dict:
         return await refresh_prices(self, telegram_id, body)

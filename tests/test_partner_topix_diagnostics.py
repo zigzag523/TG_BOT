@@ -11,6 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from cryptography.fernet import Fernet
 from bot.miniapp.server import create_app
 from bot.services.plugin_ops import PluginOpsMixin
+from core.permissions import Feature
 from core.secret_store import EncryptedFileSecretStore
 from modules.partner_catalogs import _topix, scoped_key, snapshot, _cache_key, manage_catalog
 from tests.base import Base, OWNER
@@ -69,7 +70,8 @@ class TestPartnerTopixDiagnostics(Base):
         provider = "topix"
         game = "Free Fire"
         key = scoped_key(scope, provider)
-        asyncio.run(manage_catalog(ctx, store, provider, game, "connect", KEY, ORIGIN))
+        asyncio.run(manage_catalog(ctx, store, provider, game, "connect", KEY, ORIGIN,
+            reauthorize=lambda: self.perms.authorize(OWNER, Feature.PLUGINS, audit=False)))
         before_ref = scope.get_plugin_connection(key)["secret_ref"]
         before_bytes = {p.name: p.read_bytes() for p in directory.glob("*.secret")}
         latest_key = _cache_key(key, scope.get_plugin_connection(key))
