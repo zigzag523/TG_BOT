@@ -48,6 +48,12 @@ class ScopeProviderMixin:
     def save_plugin_connection(self, plugin_key: str, secret_ref: str, config_json: str = "{}") -> dict:
         return self._repo.save_plugin_connection(self.user_id, plugin_key, secret_ref, config_json)
 
+    def replace_yupay_connection(self, telegram_id, expected_ref, secret_ref, catalog):
+        return self._repo.replace_yupay_connection(self.user_id, telegram_id, expected_ref, secret_ref, catalog)
+
+    def delete_yupay_connection(self, telegram_id, expected_ref):
+        return self._repo.delete_yupay_connection(self.user_id, telegram_id, expected_ref)
+
     def delete_plugin_connection(self, plugin_key: str) -> dict | None:
         return self._repo.delete_plugin_connection(self.user_id, plugin_key)
 

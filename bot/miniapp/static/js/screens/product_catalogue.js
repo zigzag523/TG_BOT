@@ -1,6 +1,6 @@
 /** Read-only catalogue of exact supplier-specific products. No inferred equivalence or checkout. */
 import { api, beginRead, esc } from "../core.js?v=266";
-import { mountCatalogueListingDraft } from "./catalogue_listing_draft.js?v=276";
+import { mountCatalogueListingDraft } from "./catalogue_listing_draft.js?v=278";
 import { openCataloguePreview } from "./catalogue_listing_preview.js?v=277";
 
 const PAGE_SIZE = 20;
@@ -36,7 +36,7 @@ export function mountProductCatalogue(host, connected, openConnections) {
   const result = host.querySelector("[data-catalogue-result]");
   const draftHost = host.querySelector("[data-catalogue-listing-draft]");
   const previewNote = host.querySelector("[data-catalogue-preview-note]");
-  let data, page = 1, expiryTimer;
+  let data, page = 1, expiryTimer, draftSku;
   function render() {
     if (!data || host.isConnected === false) return;
     clearTimeout(expiryTimer);
@@ -50,23 +50,32 @@ export function mountProductCatalogue(host, connected, openConnections) {
     result.innerHTML = `<p class="muted">${partial ? "Данные неполные или требуют обновления" : "Загружен весь доступный каталог"} · Бренды ${esc(data.done ?? "—")} из ${esc(data.total ?? "—")} · неподтверждённых SKU: ${esc(data.rejected_skus ?? "—")} · пропущенных брендов: ${esc(data.rejected_brands ?? "—")}</p>${data.limit_hit ? '<p class="muted">Достигнут лимит снимка. Каталог не полный.</p>' : ""}
       ${data.details_status === "unavailable" ? '<p class="muted">Не удалось обновить ни одну карточку бренда. При следующей загрузке проверим остальные.</p>' : ""}
       <p class="muted">Найдено: ${rows.length} из ${all.length} загруженных товаров.</p>
-      <div class="provider-offer-list">${rows.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE).map(row => `<article class="provider-offer-card"><div class="provider-offer-head"><strong>${esc(row.name)}</strong><strong>${row.price === null ? "Цена неизвестна" : (row.status === "unknown" ? "Справочно: " : "") + esc(row.price) + " USD"}</strong></div><div class="provider-offer-meta"><span>${esc(row.brand)}</span><span>${row.section === "topups" ? "Пополнение" : "Подарочная карта"}</span><span>Регион: ${esc(row.region ?? "не указан")}</span></div><details><summary>1 предложение · YuPay · ${row.status === "available" ? "В наличии" : row.status === "out" ? "Нет в наличии" : "Наличие не подтверждено"}</summary><p class="muted">SKU: ${esc(row.id)} · остаток: ${esc(row.stock ?? "не учитывается")} · данные: ${esc(row.loadedAt)}. Цена поставщика без пересчёта комиссий; не означает возможность заказа.</p>${row.status === "available" ? `<button type="button" class="btn btn-quiet" data-catalogue-draft="${esc(row.id)}">Подготовить черновик</button>${row.section === "vouchers" ? ` <button type="button" class="btn btn-quiet" data-catalogue-preview="${esc(row.id)}">Найти мою карточку для расчёта</button>` : '<p class="muted">Платформа и условия для расчёта пока не подтверждены.</p>'}` : ""}</details></article>`).join("") || '<p class="muted">В загруженной части каталога нет подходящих товаров. Проверьте фильтр или загрузите ещё.</p>'}</div>
+      <div class="provider-offer-list">${rows.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE).map(row => `<article class="provider-offer-card"><div class="provider-offer-head"><strong>${esc(row.name)}</strong><strong>${row.price === null ? "Цена неизвестна" : (row.status === "unknown" ? "Справочно: " : "") + esc(row.price) + " USD"}</strong></div><div class="provider-offer-meta"><span>${esc(row.brand)}</span><span>${row.section === "topups" ? "Пополнение" : "Подарочная карта"}</span><span>Регион: ${esc(row.region ?? "не указан")}</span></div><details><summary>1 предложение · YuPay · ${row.status === "available" ? "В наличии" : row.status === "out" ? "Нет в наличии" : "Наличие не подтверждено"}</summary><p class="muted">SKU: ${esc(row.id)} · остаток: ${esc(row.stock ?? "не учитывается")} · данные: ${esc(row.loadedAt)}. Цена поставщика без пересчёта комиссий; не означает возможность заказа.</p>${row.status === "available" ? `<button type="button" class="btn btn-quiet" data-catalogue-draft="${esc(row.id)}">Подготовить черновик</button> <button type="button" class="btn btn-quiet" data-catalogue-estimate="${esc(row.id)}">Оценить прибыль</button>${row.section === "vouchers" ? ` <button type="button" class="btn btn-quiet" data-catalogue-preview="${esc(row.id)}">Найти мою карточку для расчёта</button>` : '<p class="muted">Платформа и условия для расчёта пока не подтверждены.</p>'}` : ""}</details></article>`).join("") || '<p class="muted">В загруженной части каталога нет подходящих товаров. Проверьте фильтр или загрузите ещё.</p>'}</div>
       <div class="provider-pagination"><button class="btn btn-quiet" data-catalogue-prev ${page===1?"disabled":""}>Назад</button><span>${page} / ${pages}</span><button class="btn btn-quiet" data-catalogue-next ${page===pages?"disabled":""}>Далее</button></div>`;
-    for (const button of result.querySelectorAll?.("[data-catalogue-draft]") || []) {
-      button.addEventListener("click", () => {
-        const lookup = id => catalogueRows(data).find(row => row.id === id);
-        const row = lookup(button.dataset.catalogueDraft);
-        if (row?.status !== "available" || !draftHost) return;
-        // Keep the existing draft until seller explicitly closes it.
-        if (!draftHost.hidden) {
-          const note = draftHost.querySelector("[data-draft-note]");
-          if (note) note.textContent = "Черновик уже открыт. Закройте его, прежде чем выбрать другой товар.";
-          draftHost.scrollIntoView?.({block:"nearest"}); return;
-        }
-        mountCatalogueListingDraft(draftHost, row, lookup);
-        draftHost.scrollIntoView?.({block:"nearest"});
-      });
-    }
+    const openDraft = (id, estimateOpen = false) => {
+      const lookup = id => catalogueRows(data).find(row => row.id === id);
+      const row = lookup(id);
+      if (row?.status !== "available" || !draftHost) return;
+      if (!draftHost.hidden && draftSku !== id) {
+        const note = draftHost.querySelector("[data-draft-note]");
+        if (note) note.textContent = "Черновик уже открыт. Закройте его, прежде чем выбрать другой товар.";
+        draftHost.scrollIntoView?.({block:"nearest"}); return;
+      }
+      if (draftHost.hidden) {
+        draftSku = id;
+        mountCatalogueListingDraft(draftHost,row,lookup);
+      }
+      if (estimateOpen) {
+        const estimate = draftHost.querySelector("[data-draft-estimate]");
+        const details = estimate?.querySelector("details");
+        if (details) details.open = true;
+        estimate?.scrollIntoView?.({block:"nearest"});
+      } else draftHost.scrollIntoView?.({block:"nearest"});
+    };
+    for (const button of result.querySelectorAll?.("[data-catalogue-draft]") || [])
+      button.addEventListener("click", () => openDraft(button.dataset.catalogueDraft));
+    for (const button of result.querySelectorAll?.("[data-catalogue-estimate]") || [])
+      button.addEventListener("click", () => openDraft(button.dataset.catalogueEstimate,true));
     for (const button of result.querySelectorAll?.("[data-catalogue-preview]") || []) {
       button.addEventListener("click", () => {
         const row = catalogueRows(data).find(row => row.id === button.dataset.cataloguePreview);
