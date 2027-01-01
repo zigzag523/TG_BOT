@@ -18,6 +18,21 @@ const fields = [
   ["item_sale_explicit_paid_at","Дата оплаты в списке продаж"]
 ];
 
+const probeMessages={
+  unavailable:"Список продаж временно недоступен. Сведения о самой сделке сохранены в результате проверки.",
+  forbidden:"Playerok ограничил доступ к списку продаж. Сведения о самой сделке получены.",
+  rate_limited:"Playerok ограничил частоту запросов к списку продаж. Повторите позже."
+};
+const errorMessages={
+  paid_evidence_deal_unavailable:"Playerok не ответил на запрос сделки. Повторите позже.",
+  paid_evidence_scope_unverified:"Не удалось подтвердить собственную сделку в активном магазине. Проверьте выбранный аккаунт.",
+  playerok_operation_forbidden:"Playerok запретил чтение сделки для подключённого аккаунта.",
+  playerok_key_rejected:"Playerok отклонил авторизацию. Проверьте подключение аккаунта.",
+  playerok_connection_required:"Проверенное подключение Playerok недоступно. Проверьте статус аккаунта.",
+  playerok_rate_limited:"Playerok ограничил частоту запросов. Повторите позже.",
+  access_denied:"Нет права на проверку сделки в этом магазине.",
+  request_timeout:"Проверка заняла слишком много времени. Повторите позже."
+};
 const statusLabels={PENDING:"Ожидает оплаты",PAID:"Оплачена",SENT:"Отправлена",CONFIRMED:"Подтверждена",ROLLED_BACK:"Возвращена",FAILED:"Неуспешна",UNKNOWN:"Неизвестен"};
 
 export function paymentEvidenceMarkup(report) {
@@ -25,6 +40,7 @@ export function paymentEvidenceMarkup(report) {
     return '<p role="alert">Ответ проверки неполный. Автозакупка не разрешена.</p>';
   return '<div class="metric-row"><span>Статус сделки</span><strong>'+esc(statusLabels[report.deal_status])+'</strong></div><div class="muted">Признаки в ответе API, не разрешение на закупку. Прошлые сделки не считаются новым заказом.</div>' +
     fields.map(([key,label]) => `<div class="metric-row"><span>${esc(label)}</span><strong class="${report[key] ? "good" : "muted"}">${report[key] ? "Есть" : "Не подтверждено"}</strong></div>`).join("") +
+    (Object.hasOwn(probeMessages,report.item_sale_probe) ? '<p role="status">'+esc(probeMessages[report.item_sale_probe])+'</p>' : "") +
     (report.item_sale_coverage_partial === true ? '<p class="muted">Проверена только первая строка продаж.</p>' : "") +
     '<p><strong>Автозакупка отключена.</strong> Списаний и выдачи не было.</p>';
 }
@@ -77,8 +93,12 @@ export function mountPaymentEvidence(host, shop, itemId=null, scopeCurrent=()=>t
       const report = await api("/api/procurement/evidence/payment", {method:"POST",timeoutMs:20000,body:{shop,deal_id:dealId,...(itemId===null?{}:{item_id:itemId})}});
       if (!current() || !allowed() || parseDealId(input.value) !== dealId) return;
       result.innerHTML = paymentEvidenceMarkup(report);
-    } catch (_) {
-      if (current() && allowed()) result.textContent = "Не удалось прочитать сведения. Проверьте ID сделки, подключение и права. Списаний не было.";
+    } catch (error) {
+      if (current() && allowed()) {
+        const message=Object.hasOwn(errorMessages,error?.code)?errorMessages[error.code]:
+          "Не удалось связаться с Mini App или прочитать ответ. Повторите позже.";
+        result.textContent=message+" Списаний не было.";
+      }
     } finally {
       if (current() && allowed()) button.disabled = false;
     }
