@@ -109,10 +109,12 @@ class FinalizationCases:
                 raise TimeoutError("test barrier")
 
         @contextmanager
-        def transaction(write=True):
-            with original(write) as db:
+        def transaction(write=True, *, durable=False):
+            with original(write, durable=durable) as db:
                 yield db
                 if running and write and sent.is_set() and not release.is_set():
+                    self.assertTrue(durable, "terminal delivery transaction must be durable")
+                    self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 2)
                     hold()  # Updates executed, COMMIT still pending.
 
         async def send(*args):
