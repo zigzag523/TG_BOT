@@ -8,7 +8,13 @@ const windowMs = 10 * 60 * 1000;
 const rub = value => `${value.toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₽`;
 const date = stamp => Number.isFinite(Date.parse(stamp)) ? new Date(stamp).toLocaleString("ru-RU") : "нет даты";
 
+const compatibilityIssue = item => item.compatibility_status === "conflict"
+  ? item.compatibility_reason || "Карточка не соответствует выбранному товару. Выберите подходящую категорию или карточку."
+  : "";
+
 export function itemEstimate(item, offer, now = Date.now()) {
+  const conflict = compatibilityIssue(item);
+  if (conflict) return { issue: conflict };
   const age = now - Date.parse(item.observed);
   if (!(age >= 0 && age < windowMs)) return { issue: "Обновите цену карточки" };
   if (item.status !== "APPROVED" || !Number.isFinite(item.price) || item.price <= 0)
@@ -118,6 +124,8 @@ export function sameProduct(offers, voucher) {
 }
 
 function routeIssue(entry, data, item, now) {
+  const conflict = compatibilityIssue(item);
+  if (conflict) return conflict;
   if (!entry) return "SKU исчез или изменился";
   const { offer, pair } = entry;
   const stats = data.stats[offer.provider];
@@ -132,6 +140,8 @@ function routeIssue(entry, data, item, now) {
 }
 
 function rulePreview(item, routes, data, now) {
+  if (compatibilityIssue(item)) return `<div class="workflow-step" role="status"><strong>Расчёт недоступен</strong>
+    <p>Выберите подходящую карточку или товар в закупках. Существующие маршруты можно исключить.</p></div>`;
   const ready = routes.filter(entry => !routeIssue(entry, data, item, now));
   const compatible = ready.length && ready.every(e => e.pair === ready[0].pair)
     && sameProduct(ready.map(e => e.offer), data.vouchers);
@@ -181,7 +191,8 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
   const allowed = item.routes || [];
   const routes = allowed.map(ref => selected[links.indexOf(ref)]);
   const compatible = selected.every(e => e && e.pair === selected[0].pair);
-  const options = entries.filter(({ pair, offer }) => compatible && (!links.length || pair === selected[0].pair)
+  const conflict = compatibilityIssue(item);
+  const options = entries.filter(({ pair, offer }) => !conflict && compatible && (!links.length || pair === selected[0].pair)
     && !links.includes(offer.link_ref) && offer.eligible && active(offer)
     && (pair.confirmed || (pair.identity_confirmed && sameProduct([offer], data.vouchers))));
   section.innerHTML = `<h3>${esc(item.title)}</h3><p class="muted">${esc(item.item_id)} · ${date(item.observed)}
@@ -189,18 +200,20 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
     <button class="btn btn-quiet" data-verify>Проверить заново</button></p>
     <p class="muted">Цена карточки действует для оценки 10 минут. Полная себестоимость включает закупку,
     комиссию продажи и вывод с суммы после комиссии. Порог округлён вверх до целого рубля.</p>
-    <p>Подтвердите вручную, что номинал, регион, платформа и выдача совпадают с карточкой.</p>
+    ${conflict ? `<p role="alert">${esc(conflict)} Выберите подходящую карточку или товар.</p>`
+      : `<p class="muted">${esc(item.compatibility_reason || "Совместимость не подтверждена. Только предварительная оценка.")}</p>
+        <p>Проверьте вручную, что номинал, регион, платформа и выдача совпадают с карточкой.</p>`}
     ${options.length && expiry > now ? `<select class="field" aria-label="Точный SKU поставщика"><option value="">Выберите точный SKU</option>
       ${options.map(({ pair, offer }, i) => `<option value="${i}">${esc([offer.provider, supplierRouteLabel(offer),
         pair.game, pair.nominal, offer.title, offerDescription(offer), offer.price + " " + offer.currency, pair.standalone ? "Нет сравнимого аналога" : ""].filter(Boolean).join(" · "))}</option>`).join("")}
       </select><button class="btn" data-link>Подтверждаю совпадение и привязываю</button>`
-      : !links.length ? '<div class="muted">Нужны свежая карточка, подтверждённый SKU с ID и действующие курсы.</div>' : ""}
+      : !conflict && !links.length ? '<div class="muted">Нужны свежая карточка, подтверждённый SKU с ID и действующие курсы.</div>' : ""}
     ${rulePreview(item, routes, data, now)}
     ${selected.map((entry, i) => {
       const offer = entry?.offer;
       const permitted = allowed.includes(links[i]);
       const issue = routeIssue(entry, data, item, now);
-      const canEstimate = !issue || (!permitted && compatible && entry?.pair.confirmed && active(offer));
+      const canEstimate = !conflict && (!issue || (!permitted && compatible && entry?.pair.confirmed && active(offer)));
       const estimate = canEstimate ? itemEstimate(item, offer, now) : { issue };
       return `<div class="workflow-step"><strong>${offer ? esc([offer.provider, supplierRouteLabel(offer), offer.title,
         offerDescription(offer)].filter(Boolean).join(" · ")) : "SKU исчез или изменился"}</strong>
@@ -208,11 +221,11 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
           · ${!offer.stock_known ? "остаток неизвестен" : offer.available ? "в наличии" : "нет в наличии"}</div>
           ${entry.pair.standalone ? '<p class="muted">Нет сравнимого аналога. Это оценка одного предложения, а не лучший поставщик.</p>' : ""}
           ${offer.priceChange ? `<div class="muted">${esc(priceChangeLabel(offer.priceChange))}</div>` : ""}` : ""}
-        ${estimate.issue ? `<p class="muted">Нужно проверить · ${esc(offer?.rateIssue || estimate.issue)}</p>`
+        ${estimate.issue ? `<p class="muted">Нужно проверить · ${esc(conflict || offer?.rateIssue || estimate.issue)}</p>`
           : `<div>Закупка с расходами ${rub(offer.comparablePrice)} · Полная себестоимость ${rub(estimate.full)}</div>
             <strong class="estimate-margin">Оценочная маржа ${rub(estimate.margin)} (${estimate.percent.toFixed(2)}%)</strong>
             <div>Безубыточность от ${rub(estimate.breakEven)} за товар</div>`}
-        ${offer && (data.stats[offer.provider]?.connected || data.stats[offer.provider]?.available) ? `<button class="btn btn-quiet" data-refresh="${i}">Обновить этот каталог</button>` : ""}
+        ${!conflict && offer && (data.stats[offer.provider]?.connected || data.stats[offer.provider]?.available) ? `<button class="btn btn-quiet" data-refresh="${i}">Обновить этот каталог</button>` : ""}
         ${permitted ? `<button class="btn btn-quiet" data-route="${i}">Исключить из расчёта</button>`
           : `${issue ? (estimate.issue ? "" : `<p class="muted">Для закупки недоступно · ${esc(issue)}</p>`)
             : `<button class="btn" data-route="${i}">Разрешить для расчёта</button>`}
@@ -222,7 +235,7 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
   const link = section.querySelector("[data-link]");
   if (link) link.onclick = () => {
     const index = section.querySelector("select").value;
-    if (index === "" || !options[index]) return;
+    if (conflict || index === "" || !options[index]) return;
     const { offer } = options[index];
     if (Date.now() >= Math.min(expiry, offer.priceExpiry, offer.rateExpiry)) { redraw(); return; }
     session.save([...links, offer.link_ref]);
@@ -230,6 +243,7 @@ export function renderItemPanel(data, pairs, redraw, reload, now) {
   section.querySelectorAll("[data-route]").forEach(button => {
     button.onclick = () => {
       const ref = links[button.dataset.route];
+      if (conflict && !allowed.includes(ref)) return;
       const routes = allowed.includes(ref) ? allowed.filter(r => r !== ref) : [...allowed, ref];
       return session.verify(item.item_id, undefined, { version: item.version, routes });
     };
