@@ -674,6 +674,57 @@ class ProviderComparisonStage102Tests(Base):
         self.assertEqual(_stock({"stock": None, "quantity": 7}), (True, True))
         self.assertEqual(_stock({"stock": None, "quantity": 0}), (True, False))
 
+    def test_yupay_duplicate_keeps_available_exact_offer(self):
+        self._save_re_sell()
+        self.ctx.scope.save_provider_catalog_cache("yupay_reseller", {"brands": [{
+            "name": "PUBG Mobile", "region": "GLOBAL", "category_slug": "top-ups",
+            "products": [{"name": "PUBG Mobile Auto", "variant": "Auto",
+                          "skus": [
+                              {"name": "60 UC", "sku_code": "cheap", "price_usd": "0.1", "stock": 1, "in_stock": False},
+                              {"name": "60 UC", "sku_code": "valid", "price_usd": "0.8", "stock": None, "in_stock": True},
+                          ]}]}]})
+        result = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")
+        group, = result["groups"]
+        self.assertTrue(group["confirmed"])
+        offer = next(row for row in group["offers"] if row["provider"] == "YuPay")
+        self.assertEqual(offer["source_id"], "valid")
+        self.assertTrue(offer["available"])
+        self.assertEqual(result["unmatched"]["YuPay"][0]["source_id"], "cheap")
+        self.assertFalse(result["unmatched"]["YuPay"][0]["available"])
+
+    def test_yupay_conflicting_structured_region_cannot_rank(self):
+        self._save_re_sell("USA")
+        self.ctx.scope.save_provider_catalog_cache("yupay_reseller", {"brands": [{
+            "name": "PUBG Mobile", "region": "BR", "category_slug": "top-ups",
+            "products": [{"name": "PUBG Mobile Auto", "variant": "Auto",
+                          "skus": [{"name": "60 UC", "sku_code": "conflict", "price_usd": "0.1",
+                                    "region": "US", "stock": 3, "in_stock": True}]}]}]})
+        result = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")
+        group, = result["groups"]
+        self.assertFalse(group["confirmed"])
+        offer = next(row for row in group["offers"] if row["provider"] == "YuPay")
+        self.assertIsNone(offer["region"])
+
+    def test_yupay_robux_v2_failed_brand_is_reference_only(self):
+        from modules.yupay_catalog import game_cache_key
+        key = game_cache_key("Roblox")
+        brand = {"name": "Robux", "slug": "robux", "section": "vouchers",
+                 "category_slug": "gift-cards", "region": "GLOBAL", "loaded_at": self.now.isoformat(),
+                 "last_refresh_failed": True, "products": [{"name": "Robux", "category_slug": "gift-cards",
+                 "skus": [{"name": "100 Robux", "sku_code": "valid", "price_usd": "1.00",
+                           "kind": "fixed", "stock": None, "in_stock": True},
+                          {"name": "60 UC", "sku_code": "wrong", "price_usd": "1.00",
+                           "kind": "fixed", "stock": 1, "in_stock": True}]}]}
+        self.ctx.scope.save_plugin_connection("yupay_reseller", "a" * 32)
+        self.ctx.scope.save_provider_catalog_cache(key, {"catalog_schema_version": 2, "complete": False,
+            "partial": True, "done": 1, "total": 1, "brands": [brand]}, expected_ref="a" * 32)
+        data = compare_cached_provider_catalogs(self.ctx, "Roblox")
+        self.assertEqual(data["stats"]["YuPay"]["candidates"], 1)
+        row, = data["unmatched"]["YuPay"]
+        self.assertEqual(row["unit"], "robux")
+        self.assertEqual(row["cache_loaded_at"], "")
+        self.assertTrue(row["available"])
+
     def test_stale_catalog_prices_are_not_ranked(self):
         self._save_re_sell()
         self._save_fox()

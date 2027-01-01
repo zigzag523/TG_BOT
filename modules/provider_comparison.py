@@ -307,6 +307,18 @@ def normalize_region(value: Any) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _yupay_region(*rows: dict[str, Any]) -> str:
+    """Resolve each structured value independently; unknown/conflicting fields are not evidence."""
+    values = [row[key] for row in rows
+              for key in ("region", "region_name", "region_code")
+              if row.get(key) is not None and row.get(key) != ""]
+    regions = {normalize_region(value) if isinstance(value, str)
+               and not re.fullmatch(r"[A-Za-z]{2}(?:\s+[A-Za-z]{2})+", value.strip()) else None
+               for value in values}
+    # Canonical identifiers with underscores need converting back to a known phrase.
+    return next(iter(regions)).replace("_", " ") if len(regions) == 1 and None not in regions else ""
+
+
 def normalize_delivery(value: Any, context: str = "") -> str | None:
     text = f"{str(value or '').casefold()} {str(context or '').casefold()}".replace("-", "_")
     if "login_topup" in text or "login topup" in text or "по логину" in text:
@@ -491,7 +503,12 @@ def _candidate(out: list[dict[str, Any]], diagnostic: dict[str, int], *, provide
             diagnostic["missing_currency"] += 1
         return
     stock_known, available = _stock(price_row)
-    raw_stock = next((price_row.get(key) for key in ("stock", "quantity", "available", "is_available")
+    if provider == "YuPay" and isinstance(price_row.get("in_stock"), bool):
+        advertised = price_row["in_stock"]
+        # A numeric zero or an explicit negative indication outranks an optimistic flag.
+        stock_known, available = True, advertised and (
+            available or (not stock_known and price_row.get("stock") is None))
+    raw_stock = next((price_row.get(key) for key in ("stock", "quantity", "available", "is_available", "in_stock")
                       if price_row.get(key) is not None and price_row.get(key) != ""), None)
     stock_value = str(raw_stock)[:48] if isinstance(raw_stock, (str, int, float, bool)) else ""
     stock_mode = "reported" if stock_known else "unknown"
@@ -712,7 +729,12 @@ def _build_pairs(candidates: list[dict[str, Any]]) -> tuple[list[dict[str, Any]]
                 ))
             if duplicate_cluster is not None:
                 existing = next(row for row in duplicate_cluster if row["provider"] == offer["provider"])
-                if Decimal(offer["price"]) < Decimal(existing["price"]):
+                def eligibility(row):
+                    return (row.get("stock_known") is True and row.get("available") is True
+                            and row.get("cache_fresh") is True and not row.get("preview")
+                            and not row.get("currency_assumed") and not row.get("cache_refresh_failed"))
+                if (not eligibility(offer), Decimal(offer["price"])) < (
+                        not eligibility(existing), Decimal(existing["price"])):
                     duplicate_cluster[duplicate_cluster.index(existing)] = offer
                 continue
             if compatible:
@@ -1150,7 +1172,11 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
         if not isinstance(brand, dict):
             continue
         if selected_game in BRANDS:
-            _yupay_platform_vouchers(candidates, diag, brand, selected_game, {**cached, "last_success_at": brand.get("loaded_at")} if payload.get("catalog_schema_version") == 2 else cached)
+            before_brand = len(candidates)
+            _yupay_platform_vouchers(candidates, diag, brand, selected_game, {**cached, "last_success_at": None if brand.get("last_refresh_failed") else brand.get("loaded_at")} if payload.get("catalog_schema_version") == 2 else cached)
+            if brand.get("last_refresh_failed"):
+                for offer in candidates[before_brand:]:
+                    offer.update(cache_fresh=False, preview=True, cache_refresh_failed=True)
             continue
         brand_text = " ".join(str(value) for value in (brand.get("name"), brand.get("slug")) if value)
         for product in brand.get("products", []) if isinstance(brand.get("products"), list) else []:
@@ -1158,6 +1184,16 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                 continue
             product_text = " ".join(str(value) for value in (product.get("name"), product.get("slug")) if value)
             game_value = normalize_game(brand_text) and brand_text or normalize_game(f"{brand_text} {product_text}") and f"{brand_text} {product_text}"
+            robux_alias = (
+                not game_value and selected_game == "Roblox"
+                and payload.get("catalog_schema_version") == 2
+                and brand.get("section") == "vouchers"
+                and brand.get("category_slug") == "gift-cards"
+                and re.fullmatch(r"robux(?:-[a-z0-9]{1,16}){0,4}", str(brand.get("slug") or ""))
+                and re.match(r"^robux\b", str(brand.get("name") or ""), re.I)
+            )
+            if robux_alias:
+                game_value = "Roblox"
             if normalize_game(game_value) != selected_game:
                 continue
             diag["categories"] += 1
@@ -1194,11 +1230,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                 variant_value = (sku.get("variant") or product.get("variant") or brand.get("variant"))
                 # Region is only taken from dedicated structured fields. Product/brand
                 # names and descriptions are not region evidence.
-                region_context = " ".join(str(value) for value in (
-                    brand.get("region"), product.get("region"), sku.get("region"),
-                    brand.get("region_name"), product.get("region_name"), sku.get("region_name"),
-                    brand.get("region_code"), product.get("region_code"), sku.get("region_code"),
-                ) if value)
+                region_context = _yupay_region(brand, product, sku)
                 context = " ".join(str(value) for value in (
                     brand_text, product_text, category_slug, sku.get("description")
                 ) if value)
@@ -1206,6 +1238,11 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                     _first_text(sku, "name", "title", "sku_name", "sku_code"),
                     _first_text(sku, "description"),
                 ) if value)
+                if robux_alias:
+                    denomination = parse_denomination("Roblox", title, context, delivery=delivery_value)
+                    if category_slug != "gift-cards" or not denomination or denomination[1] != "robux":
+                        continue
+                before_sku = len(candidates)
                 _candidate(candidates, diag, provider="YuPay", game_value=game_value, title=title,
                            price_row=sku, default_currency="USD", region_text=region_context,
                            delivery_value=delivery_value, delivery_context="",
@@ -1218,7 +1255,9 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                            stock_override=((True, True, "по запросу")
                                            if category_slug == "top-ups" and sku.get("stock") is None and not isinstance(sku.get("in_stock"), bool) else None),
                            category_slug=category_slug,
-                           cache_loaded_at=brand.get("loaded_at") if payload.get("catalog_schema_version") == 2 else cached.get("last_success_at"))
+                           cache_loaded_at=(None if brand.get("last_refresh_failed") else brand.get("loaded_at")) if payload.get("catalog_schema_version") == 2 else cached.get("last_success_at"))
+                if brand.get("last_refresh_failed") and len(candidates) > before_sku:
+                    candidates[-1].update(cache_fresh=False, preview=True, cache_refresh_failed=True)
 
     if cached_v2.get("last_success_at") and cached_v2.get("sync_status") == "error":
         for offer in candidates:
@@ -1482,7 +1521,9 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                 **(_shop_preview(row) if provider == PARTNERS["shop2topup"] else
                                    {"reason": row.get("reason") or "Нет подтверждённой пары или не проверены условия цены.",
                                     "preview": bool(row.get("preview"))} if provider == PARTNERS["gamesdrop"] else
-                                   {"reason": "Нет подтверждённой пары или не проверены условия цены."}),
+                                   {"reason": ("Обновление каталога не удалось; цена справочная."
+                                               if row.get("cache_refresh_failed") else
+                                               "Нет подтверждённой пары или не проверены условия цены.")}),
                                 **({"topup_info": row["topup_info"], "catalog_id": row["catalog_id"],
                                     "catalog_family": "topups", "preview": bool(row.get("preview"))}
                                    if _g2bulk_topup(row) else {}),
