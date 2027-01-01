@@ -154,6 +154,21 @@ query DealWithUpdatedAt($id: UUID!) {{
 }}
 """
 
+# Subset of the pinned SDK DealsMethods.get projection: no updatedAt,
+# testimonial, buyer comments or unrelated data. No undocumented paidAt/currency.
+_PROCUREMENT_DEAL_EVIDENCE_QUERY = """
+query Deal($id: UUID!) {
+    deal(id: $id) {
+        id status direction
+        quantity { quantity }
+        item { __typename id }
+        user { id }
+        chat { id }
+        transaction { id value status operation }
+    }
+}
+"""
+
 def _value(obj: Any, key: str, default: Any = None) -> Any:
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
 
@@ -2178,6 +2193,7 @@ class PlayerokClient:
 
     async def get_procurement_paid_evidence_availability(self, deal_id: str, *, expected_item: str | None, expected_account: str):
         """Inspect own outgoing deal's documented projection; no invented fields."""
+        from dataclasses import replace
         from playerok.payment_evidence import paid_evidence_availability,with_item_sale,explicit_item_owner_conflict
 
         if (not isinstance(deal_id,str) or not _UUID_RE.fullmatch(deal_id)
@@ -2188,8 +2204,9 @@ class PlayerokClient:
         execute=getattr(graphql,"execute",None)
         if not callable(execute):
             raise ValueError("paid_evidence_unavailable")
-        result=await self._api_call(execute,_DEAL_WITH_UPDATED_AT_QUERY,{"id":deal_id},
-                                    operation_name="DealWithUpdatedAt",auth=True)
+        # Keep enough of the outer 15s diagnostic budget for the optional sale lookup.
+        result=await asyncio.wait_for(self._api_call(execute,_PROCUREMENT_DEAL_EVIDENCE_QUERY,{"id":deal_id},
+                                    operation_name="Deal",auth=True),timeout=10)
         raw=result.get("deal") if isinstance(result,dict) else None
         item=raw.get("item") if isinstance(raw,dict) else None
         if (self.verified_account_id()!=expected_account or not isinstance(raw,dict)
@@ -2206,10 +2223,25 @@ class PlayerokClient:
         # diagnostic corroboration only, not a PAID trigger or settlement proof.
         sales=getattr(getattr(self._account,"items",None),"sales",None)
         if report.exact_own_out and report.deal_status in ("PAID","SENT","CONFIRMED") and report.has_explicit_single_quantity and callable(sales):
-            page=await self._api_call(sales,resolved_item,report.deal_status,limit=1)
+            # A second read must not erase already authenticated facts. Never
+            # retry the optional probe repeatedly or suppress authentication errors.
+            probe=None
+            try:
+                page=await asyncio.wait_for(
+                    self._api_call(sales,resolved_item,report.deal_status,limit=1,_max_attempts=1),
+                    timeout=3)
+            except ClientForbidden:
+                probe="forbidden"
+            except ClientRateLimited:
+                probe="rate_limited"
+            except (ClientTransientError,ClientValidationError,TimeoutError):
+                probe="unavailable"
             if self.verified_account_id()!=expected_account:
                 raise ValueError("paid_evidence_scope")
-            report=with_item_sale(report,page,raw,expected_deal=deal_id)
+            if probe is not None:
+                report=replace(report,item_sale_probe=probe)
+            else:
+                report=with_item_sale(report,page,raw,expected_deal=deal_id)
         return report
 
     async def get_deal(self, deal_id: str) -> dict:

@@ -9,6 +9,7 @@ from aiohttp.test_utils import TestClient,TestServer
 
 from bot.miniapp.server import create_app
 from database.models import Plan
+from core.connections import ClientTransientError, ClientForbidden, ClientRateLimited, ClientAuthError
 from playerok.client import PlayerokClient
 from tests.base import A,B
 from tests.test_bot_service import ServiceBase
@@ -29,13 +30,22 @@ class TestSignedEvidence(ServiceBase,IsolatedAsyncioTestCase):
         self.calls=0
         self.sales_calls=0
         self.rotate=False
+        self.deal_error=None
+        self.sale_error=None
+        self.rotate_on_sale=False
         self.raw={"id":DEAL,"status":"PAID","direction":"OUT",
                   "item":{"__typename":"MyItem","id":ITEM},"user":{"id":"private-buyer"},
                   "chat":{"id":"private-chat"},"quantity":None,
                   "transaction":{"id":"private-tx","value":"80","operation":"SELL"}}
         async def execute(query,variables,operation_name=None,auth=False):
             self.assertTrue(auth);self.assertEqual(variables,{"id":DEAL})
+            self.assertEqual(operation_name,"Deal")
+            self.assertIn("item { __typename id }",query)
+            for unnecessary in ("updatedAt","commentFromBuyer","testimonial","paidAt","currency"):
+                self.assertNotIn(unnecessary,query)
             self.calls+=1
+            if self.deal_error:
+                raise self.deal_error
             if self.rotate:
                 row=self.scope(A).get_connection(self.cid)
                 self.scope(A).replace_connection_credentials_ref(self.cid,row.credentials_ref,"rotated",verified_id=ACCOUNT)
@@ -43,6 +53,11 @@ class TestSignedEvidence(ServiceBase,IsolatedAsyncioTestCase):
         async def sales(item_id,status,*,limit):
             self.assertEqual((item_id,status,limit),(ITEM,self.raw["status"],1))
             self.sales_calls+=1
+            if self.rotate_on_sale:
+                row=self.scope(A).get_connection(self.cid)
+                self.scope(A).replace_connection_credentials_ref(self.cid,row.credentials_ref,"rotated",verified_id=ACCOUNT)
+            if self.sale_error:
+                raise self.sale_error
             return SimpleNamespace(items=[],has_next_page=False)
         model=PlayerokClient(SimpleNamespace(graphql=SimpleNamespace(execute=execute),items=SimpleNamespace(sales=sales)),None)
         self.cache_delivery_client(self.mgr,self.perms.authorize_basic(A),model)
@@ -122,6 +137,34 @@ class TestSignedEvidence(ServiceBase,IsolatedAsyncioTestCase):
         self.assertEqual((await self.post(body=body))["deal_status"],"CONFIRMED")
         self.repo.set_subscription_features(self.scope(A).user_id,[])
         await self.post(body=body,status=403)
+    async def test_transient_primary_failure_has_safe_stage(self):
+        self.deal_error=ClientTransientError("private-buyer")
+        result=await self.post(body=dict(shop=self.cid,deal_id=DEAL),status=502)
+        self.assertEqual(result["error"],"paid_evidence_deal_unavailable")
+        self.assertEqual(self.sales_calls,0)
+
+    async def test_optional_sales_failure_retains_authenticated_base_flags(self):
+        for failure,probe in ((ClientTransientError("private-buyer"),"unavailable"),
+                              (ClientForbidden(),"forbidden"),(ClientRateLimited(),"rate_limited")):
+            with self.subTest(probe=probe):
+                self.sale_error=failure
+                self.raw["status"]="CONFIRMED"
+                result=await self.post(body=dict(shop=self.cid,deal_id=DEAL))
+                self.assertTrue(result["exact_own_out"])
+                self.assertFalse(result["exact_own_out_paid"])
+                self.assertTrue(result["has_transaction_id"])
+                self.assertEqual(result["item_sale_probe"],probe)
+                self.assertFalse(result["item_sale_exact_join"])
+                self.assertFalse(result["item_sale_explicit_paid_at"])
+                self.assertFalse(result["can_submit"])
+
+    async def test_sales_auth_error_and_scope_change_do_not_return_partial_report(self):
+        self.sale_error=ClientAuthError("private-buyer")
+        await self.post(body=dict(shop=self.cid,deal_id=DEAL),status=401)
+        self.sale_error=ClientTransientError("private-buyer")
+        self.rotate_on_sale=True
+        await self.post(body=dict(shop=self.cid,deal_id=DEAL),status=400)
+
     async def test_revoke_credential_during_read(self):
         self.rotate=True
         await self.post(status=400)

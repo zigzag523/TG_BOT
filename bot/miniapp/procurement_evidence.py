@@ -5,6 +5,7 @@ from uuid import UUID
 from aiohttp import web
 
 from modules.auto_procurement_identity import IdentityMappings
+from core.connections import ClientForbidden, ClientTransientError
 
 
 def _uuid(value):
@@ -32,8 +33,20 @@ def register_procurement_evidence(app,config,service,identity,check_write_origin
         if (repo is None or connections is None or getattr(perms,"config",None) is not config
                 or getattr(perms,"repo",None) is not repo or getattr(connections,"secrets",None) is None):
             raise web.HTTPServiceUnavailable(reason="Procurement context unavailable")
-        report=await IdentityMappings(perms,connections,connections.secrets).read_paid_evidence(
-            actor,body["shop"],body["deal_id"],body.get("item_id"))
+        try:
+            report=await IdentityMappings(perms,connections,connections.secrets).read_paid_evidence(
+                actor,body["shop"],body["deal_id"],body.get("item_id"))
+        except ClientForbidden:
+            raise
+        except (ClientTransientError,TimeoutError):
+            return web.json_response({"error":"paid_evidence_deal_unavailable",
+                "message":"Playerok не ответил на запрос сделки. Повторите позже."},status=502)
+        except ValueError as error:
+            if str(error) in {"paid_evidence_scope","paid_evidence_scope_changed","listing_shop_changed",
+                              "listing_connection_unverified","seller_owner_required","paid_evidence_unavailable"}:
+                return web.json_response({"error":"paid_evidence_scope_unverified",
+                    "message":"Не удалось подтвердить доступ к собственной сделке в активном магазине."},status=400)
+            raise
         # Only the field-presence report, no raw values or permission to spend.
         return web.json_response(asdict(report))
 
