@@ -114,7 +114,8 @@ def _listing_hint(title):
     return {}
 
 
-def _check_listing_hint(hint, rows):
+def _listing_conflict(hint, rows):
+    """Return the first positively established mismatch, never an approval."""
     # Region/product and quantity are independent of the current listed sale price.
     # No structure/categories or description text are treated as approved identity.
     for row in rows:
@@ -124,7 +125,26 @@ def _check_listing_hint(hint, rows):
                 continue
             different = Decimal(selected) != Decimal(known) if field == "quantity" else selected != known
             if different:
-                raise ValueError("Выбранный SKU противоречит названию карточки. Проверьте товар и номинал.")
+                label = {"game": "игра", "unit": "единица товара", "region": "регион",
+                         "quantity": "номинал"}[field]
+                return f"Выбранный SKU противоречит названию карточки: {label} не совпадает. Проверьте товар."
+    return None
+
+
+def _stored_listing_conflict(ctx, game, hint, refs):
+    # The stored route is a preview hint, not approval. Only current unique
+    # opaque refs resolve; vanished/ambiguous refs remain unverified/removable.
+    if not hint or not refs:
+        return None
+    data = compare_cached_provider_catalogs(ctx, game)
+    offers = [offer for group in data["groups"] for offer in group["offers"]]
+    offers.extend(data.get("standalone_offers", []))
+    rows = []
+    for ref in refs:
+        matching = [offer for offer in offers if offer.get("link_ref") == ref]
+        if len(matching) == 1:
+            rows.append(matching[0])
+    return _listing_conflict(hint, rows)
 
 
 def _validate_routes(ctx, game, refs):
@@ -192,6 +212,7 @@ async def comparison_item(service, actor, body):
         price = None
     version = _digest(expected, item_id, item["name"], item.get("description"))
     hint = _listing_hint(item["name"])
+    checked = False
     if refs is not None:
         if version != body["version"]:
             raise ValueError("Карточка изменилась. Проверьте привязки заново.")
@@ -199,18 +220,21 @@ async def comparison_item(service, actor, body):
         # Removing even a disappeared SKU must remain possible.
         if not set(refs).issubset(previous):
             rows = _validate_routes(ctx, body["game"], refs)
-            _check_listing_hint(hint, rows)
+            mismatch = _listing_conflict(hint, rows)
+            if mismatch:
+                raise ValueError(mismatch)
+            checked = True
     routes = ctx.scope.card_preview_routes(item_id, body["game"], version, refs)
     withdrawal = settings.get("withdraw_fee_percent")
-    game_conflict = hint.get("game") not in (None, body["game"])
+    conflict = ("Название противоречит выбранной игре."
+                if hint.get("game") not in (None, body["game"]) else
+                None if checked else _stored_listing_conflict(ctx, body["game"], hint, routes))
     return {
         "scope": expected, "item_id": item_id, "title": item["name"][:180], "status": item.get("status"),
         "version": version, "routes": routes, "can_submit": False,
-        "compatibility_status": "conflict" if game_conflict else "unverified",
-        "compatibility_reason": (
-            "Название противоречит выбранной игре." if game_conflict
-            else "Совместимость товара не подтверждена; привязка предназначена только для предварительного расчёта."
-        ),
+        "compatibility_status": "conflict" if conflict else "unverified",
+        "compatibility_reason": (conflict or
+            "Совместимость товара не подтверждена; привязка предназначена только для предварительного расчёта."),
         "price": price if price and math.isfinite(price) and price > 0 else None,
         "commission": commission_rate(settings, item_id),
         "withdrawal": withdrawal if type(withdrawal) in (int, float) and 0 <= withdrawal < 100 else None,

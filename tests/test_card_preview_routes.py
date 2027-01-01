@@ -128,3 +128,27 @@ class CardRoutes(ServiceBase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.post())["routes"], self.refs)
         self.assertEqual((await self.post(version=card["version"], routes=[]))["routes"], [])
         await self.post(400, version=card["version"], routes=self.refs)
+
+
+    async def test_historical_same_game_wrong_nominal_or_region_is_conflict_on_read(self):
+        absent = "v1-" + "0" * 64
+        for title, reason in (("PUBG Mobile 100 UC", "номинал"),
+                              ("PUBG Mobile 60 WOW Coins", "единица товара"),
+                              ("PUBG Mobile 60 UC Europe", "регион")):
+            with self.subTest(title=title):
+                self.item["name"] = title
+                card = await self.post()
+                refs = [*self.refs, absent]
+                self.ctx.scope.card_preview_routes(self.item["id"], "PUBG Mobile", card["version"], refs)
+                current = await self.post()
+                self.assertEqual(current["compatibility_status"], "conflict")
+                self.assertIn(reason, current["compatibility_reason"])
+                self.assertEqual(current["routes"], refs)
+                self.assertFalse(current["can_submit"])
+                # Removal remains possible even if a historical ref no longer resolves.
+                current = await self.post(version=card["version"], routes=[absent])
+                self.assertEqual(current["compatibility_status"], "unverified")
+                self.assertEqual(current["routes"], [absent])
+                self.assertFalse(current["can_submit"])
+                cleared = await self.post(version=card["version"], routes=[])
+                self.assertEqual(cleared["routes"], [])
