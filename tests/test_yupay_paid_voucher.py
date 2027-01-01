@@ -1,0 +1,250 @@
+"""Normal ledger and actual Merchant v2 HTTP adapter, synthetic responses only."""
+from dataclasses import replace
+from datetime import datetime, timezone, timedelta
+import httpx
+import sqlite3
+
+from tests.test_bot_service import ServiceBase
+from tests.base import A,B,OWNER
+from tests.test_yupay_live_contract import ORDER,READ,CODE
+from tests.test_yupay_merchant_transport import PROFILE
+from database.models import Plan
+from database.procurement_budget import PaidRuleClaim
+from database.procurement_credit import record_manual_credit
+from modules.auto_procurement_plan import ProductIdentity, ApprovedRoute
+from modules.auto_procurement_rules import AutoRuleStore, ListingProof, RouteProof, RuleTerms, seller_revision, operator_revision
+from modules.procurement_quote import PriceEvidence
+from modules.yupay_operator_funding import OperatorFunding,FundingAttestation
+from modules.yupay_paid_voucher import PaidVoucherReceipts,PaidVoucherTerms
+from modules.yupay_manual_purchase import ManualPurchase
+from plugins.yupay_merchant_transport import YuPayMerchantTransport
+
+
+class TestPaidVoucher(ServiceBase):
+    config_overrides={"manual_procurement_credit":True,"yupay_live_purchase":False}
+
+    def setUp(self):
+        super().setUp()
+        self.now=datetime.now(timezone.utc).replace(microsecond=0)
+        self.give(A,Plan.ULTRA);self.give(B,Plan.ULTRA)
+        cid=self.connect_test_account(A,"seller-shop")
+        uid=self.scope(A).user_id
+        owner=self.scope(OWNER).user_id
+        self.key_ref=self.secrets.put(owner,"ypk_fixture_owner_key")
+        self.scope(OWNER).save_plugin_connection("yupay_reseller",self.key_ref)
+        record_manual_credit(self.perms,OWNER,dict(seller_telegram_id=A,amount_minor=30000,currency="RUB",
+                             payment_id="TEST-PAID",attestation="external_payment_received_and_checked"))
+        self.calls=[];self.deposit="10.00";self.response={};self.http_status=200;self.operator="operator-1"
+        self.transport=lambda key:YuPayMerchantTransport(key,transport=httpx.MockTransport(self.handle))
+        self.service=PaidVoucherReceipts(self.perms,self.secrets,transport_factory=self.transport)
+        self.funding=OperatorFunding(self.perms,self.secrets,transport_factory=self.transport)
+        now=int(self.now.timestamp())
+        policy=self.funding.attest(OWNER,FundingAttestation("TEST-FUNDING","10.00",100000,0,0,0,0,
+                    now+300,"external_funding_received_and_checked_full_deposit"))
+        product=ProductIdentity("Roblox","gift_card","50","Robux","US","Roblox","voucher_code","standard","US")
+        conn=self.scope(A).get_connection(cid)
+        proof=ListingProof(uid,cid,"seller-shop","card","a"*64,seller_revision(uid,cid,"seller-shop",conn.credentials_ref),
+                           product,now,"authenticated_listing_detail",False)
+        route=ApprovedRoute("yupay_reseller","operator-1",ORDER.sku,operator_revision(owner,"yupay_reseller","operator-1",self.key_ref),
+                            "identity-evidence","provider-authority","distribution-authority")
+        route_proof=RouteProof(route,product,owner,now,"verified_supplier_contract_and_distribution")
+        rules=AutoRuleStore(self.perms)
+        draft=rules.save_draft(A,proof,RuleTerms(10000,100,20000,3,3600,"STOP"),(route,),request_key="paid-rule-request-1")
+        rules.acknowledge(A,draft["rule_id"],draft["revision"],proof,confirm=True)
+        rules.review(OWNER,draft["rule_id"],draft["revision"],proof,(route_proof,),confirm=True,review_reference="test-review")
+        self.proof=proof
+        self.rule=rules.reviewed(A,draft["rule_id"],proof)
+        self.claim=PaidRuleClaim(draft["rule_id"],draft["revision"],"b"*64)
+        self.terms=PaidVoucherTerms("paid-fixture-1",uid,"seller-shop","paid-deal-1",8000,self.claim,"operator-1",policy["policy_id"],
+                  PriceEvidence("yupay_reseller",ORDER.sku,"0.80","USD","provider_quote",now-1,now+300,True,True,"test-price"))
+        self.calls.clear()
+
+    def handle(self,request):
+        self.assertEqual(request.url.host,"api.yupay.uz")
+        self.calls.append((request.method,request.url.path))
+        self.assertEqual(request.method,"GET")
+        if request.url.path.endswith("/me"):
+            return httpx.Response(200,json=PROFILE|{"merchant_id":self.operator,"balance_usd":self.deposit})
+        stamp=self.now.isoformat()
+        delivered=(self.now+timedelta(seconds=1)).isoformat()
+        result=READ|dict(order_id=self.terms.order_id,created_at=stamp,paid_at=stamp,delivered_at=delivered,
+                         delivery=READ["delivery"]|{"delivered_at":delivered})
+        return httpx.Response(self.http_status,json=result|self.response)
+
+    def claim_hold(self,terms=None):
+        terms=terms or self.terms
+        p=terms.purchase()
+        ledger=self.service._ledger(p)
+        def register(c):
+            self.assertEqual(c.execute("PRAGMA synchronous").fetchone()[0],2)
+            self.service.register(c,terms,self.deposit)
+        result=ledger.reserve(p,paid_rule=terms.claim,after_paid_hold=register)
+        with self.db.tx(write=False) as c:
+            claimed=c.execute("SELECT claimed_at FROM procurement_paid_claims WHERE purchase_id=?",(p.purchase_id,)).fetchone()[0]
+        self.now=datetime.fromtimestamp(claimed,timezone.utc)
+        return result
+
+    def balance(self):
+        v=self.scope(A).procurement_balance()
+        return v["available_minor"],v["reserved_minor"],v["spent_minor"]
+
+    def test_same_ledger_exact_paid_receipt_and_no_manual_reveal(self):
+        self.assertTrue(self.claim_hold()[1])
+        self.assertEqual(self.balance(),(22000,8000,0))
+        self.assertFalse(self.claim_hold()[1])
+        self.assertEqual(self.calls,[])
+        with self.assertRaises(ValueError):
+            self.service.reconcile(B,self.terms.order_id)
+        self.assertEqual(self.calls,[])
+        # Unknown paid order blocks the same merchant's ordinary manual path.
+        with self.db.tx(write=False) as c:
+            with self.assertRaisesRegex(ValueError,"merchant_order_unresolved"):
+                OperatorFunding.verify_deposit(c,self.funding.current(),self.deposit)
+        self.service=PaidVoucherReceipts(self.perms,self.secrets,transport_factory=self.transport)
+        self.assertEqual(self.service.reconcile(A,self.terms.order_id),"SUCCESS")
+        self.assertEqual(self.service.reconcile(A,self.terms.order_id),"SUCCESS")
+        self.assertEqual(self.balance(),(22300,0,7700))
+        self.assertEqual(len(self.calls),2)
+        with self.assertRaises(ValueError):
+            ManualPurchase(self.perms,self.secrets,transport_factory=self.transport).retrieve_code(A,self.terms.order_id)
+        with self.db.tx(write=False) as c:
+            row=c.execute("SELECT * FROM yupay_paid_voucher_orders").fetchone()
+            self.assertNotIn(CODE,str(tuple(row)))
+            self.assertEqual(self.secrets.get(row["artifact_ref"],self.terms.user_id),CODE)
+            self.assertEqual(c.execute("SELECT count(*) FROM procurement_proofs").fetchone()[0],1)
+            # Exact charge is accounted in merchant funding, not the reserved cap.
+            OperatorFunding.verify_deposit(c,self.funding.current(),"9.23")
+            with self.assertRaisesRegex(ValueError,"deposit_provenance"):
+                OperatorFunding.verify_deposit(c,self.funding.current(),"10.00")
+
+    def test_wrong_route_or_funding_rolls_back_whole_hold(self):
+        for bad in (replace(self.terms,merchant_id="wrong"),
+                    replace(self.terms,price=replace(self.terms.price,sku="01a042ce-7bf4-7880-83bc-d9688237c93c")),
+                    replace(self.terms,amount_minor=9000)):
+            with self.assertRaises(ValueError):
+                self.claim_hold(bad)
+        self.assertEqual(self.balance(),(30000,0,0))
+        with self.db.tx(write=False) as c:
+            for table in ("procurement_paid_claims","procurement_purchases","yupay_paid_voucher_orders","processed_events"):
+                self.assertEqual(c.execute("SELECT count(*) FROM "+table).fetchone()[0],0)
+        self.assertEqual(self.calls,[])
+
+    def test_ambiguous_receipt_remains_held_and_refund_once(self):
+        self.claim_hold()
+        self.http_status=404
+        self.assertEqual(self.service.reconcile(A,self.terms.order_id),"UNKNOWN")
+        self.assertEqual(self.balance(),(22000,8000,0))
+        self.http_status=200
+        self.response={"order_id":"not-my-order"}
+        self.assertEqual(self.service.reconcile(A,self.terms.order_id),"UNKNOWN")
+        self.response={"status":"failed","delivery":None,"delivered_at":None,"failure_reason":"fulfillment_failed_refunded",
+                       "refunded_usd":"0.10"}
+        self.assertEqual(self.service.reconcile(A,self.terms.order_id),"UNKNOWN")
+        self.response["refunded_usd"]="0.77"
+        self.assertEqual(self.service.reconcile(A,self.terms.order_id),"REFUNDED")
+        self.assertEqual(self.service.reconcile(A,self.terms.order_id),"REFUNDED")
+        self.assertEqual(self.balance(),(30000,0,0))
+        self.assertTrue(all(method=="GET" for method,_ in self.calls))
+
+    def test_wrong_merchant_or_tampered_journal_does_not_debit(self):
+        self.claim_hold()
+        self.operator="another"
+        self.assertEqual(self.service.reconcile(A,self.terms.order_id),"UNKNOWN")
+        self.assertEqual(self.balance(),(22000,8000,0))
+        with self.assertRaises(sqlite3.IntegrityError),self.db.tx() as c:
+            c.execute("UPDATE yupay_paid_voucher_orders SET sku='forged'")
+        self.assertEqual(len(self.calls),1)
+
+    def _delivery_fixture(self):
+        from unittest.mock import AsyncMock,Mock
+        from modules.auto_procurement_plan import PaidObservation,_paid_sale
+        from modules.yupay_paid_delivery import PaidVoucherDelivery
+        from core.permissions import Feature
+        rule=self.rule
+        paid_at=self.now.isoformat()
+        raw=dict(id=self.terms.deal_id,item_id=rule.item_id,buyer_id="buyer-a",chat_id="chat-a",seller_id=rule.account_id,
+                 direction="OUT",status="PAID",quantity=None,paid_at=paid_at,item_price="150.00",transaction_fee="30.00",
+                 currency="RUB",payment_transaction_id="transaction-a",transaction_operation="SELL",payment_verified=True)
+        stored=dict(playerok_deal_id=raw["id"],user_id=rule.user_id,connection_id=rule.connection_id,
+                    item_id=rule.item_id,buyer_id=raw["buyer_id"],status="PAID",price="150.00",transaction_fee="30.00",
+                    paid_at=paid_at,paid_at_verified=1,paid_at_source="explicit_paid_at",currency="RUB",
+                    payment_transaction_id="transaction-a",payment_evidence_source="authenticated_verified_payment_record")
+        paid=PaidObservation(rule.user_id,A,rule.connection_id,rule.account_id,rule.seller_credential_revision,
+                             rule.listing_revision,rule.rule_revision,int(self.now.timestamp()),True,"RUB",raw,stored)
+        result=_paid_sale(rule,paid,int(self.now.timestamp()))
+        self.assertIsNotNone(result)
+        self.terms=replace(self.terms,claim=replace(self.claim,target_digest=result[2]))
+        self.scope(A).record_deal(raw["id"],"PAID",price=150,item_id=rule.item_id,paid_at=paid_at,
+                                 buyer_id=raw["buyer_id"],transaction_fee=30,amount_basis="gross")
+        self.claim_hold()
+        self.assertEqual(self.service.reconcile(A,self.terms.order_id),"SUCCESS")
+        client=AsyncMock()
+        client.verified_account_id=Mock(return_value=rule.account_id)
+        client.get_deal.return_value=raw
+        self.cache_delivery_client(self.mgr,self.perms.authorize(A,Feature.AUTO_DELIVERY).for_connection(rule.connection_id),client)
+        reader=AsyncMock(return_value=paid)
+        service=PaidVoucherDelivery(self.perms,self.mgr,self.secrets)
+        return service,client,reader
+
+    def test_voucher_delivery_claim_before_send_and_no_replay(self):
+        import asyncio
+        service,client,reader=self._delivery_fixture()
+        async def send(chat,code):
+            self.assertEqual((chat,code),("chat-a",CODE))
+            with self.db.tx(write=False) as c:
+                self.assertEqual(c.execute("SELECT state FROM yupay_paid_voucher_deliveries").fetchone()[0],"sending")
+        client.send_message.side_effect=send
+        async def run():
+            self.assertEqual(await service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader),"SENT")
+            self.assertEqual(await service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader),"SENT")
+        asyncio.run(run())
+        client.send_message.assert_awaited_once()
+        with self.db.tx(write=False) as c:
+            self.assertNotIn(CODE,str(tuple(c.execute("SELECT * FROM yupay_paid_voucher_deliveries").fetchone())))
+        self.assertEqual(self.balance(),(22300,0,7700))
+
+    def test_voucher_delivery_wrong_target_and_lost_send_never_retries(self):
+        import asyncio
+        service,client,reader=self._delivery_fixture()
+        client.get_deal.return_value=reader.return_value.current_deal|{"chat_id":"foreign"}
+        with self.assertRaises(ValueError):
+            asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader))
+        client.send_message.assert_not_awaited()
+        client.get_deal.return_value=reader.return_value.current_deal
+        client.send_message.side_effect=TimeoutError("synthetic unknown")
+        self.assertEqual(asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader)),"UNKNOWN")
+        self.assertEqual(asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader)),"UNKNOWN")
+        client.send_message.assert_awaited_once()
+        with self.assertRaises(sqlite3.IntegrityError),self.db.tx() as c:
+            c.execute("DELETE FROM yupay_paid_voucher_deliveries")
+
+    def test_parallel_delivery_and_reversal_fence(self):
+        import asyncio
+        from database.procurement_settlement import PurchaseLedger,VerifiedProof,Outcome
+        service,client,reader=self._delivery_fixture()
+        p=self.terms.purchase()
+        ledger=PurchaseLedger(self.db,lambda c,ref:VerifiedProof(p,ref,Outcome.BUYER_REVERSED))
+        self.assertTrue(ledger.reconcile(p,"buyer-reversed").buyer_reversed)
+        with self.assertRaises(sqlite3.IntegrityError):
+            asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader))
+        client.send_message.assert_not_awaited()
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM yupay_paid_voucher_deliveries").fetchone()[0],0)
+
+    def test_two_delivery_workers_send_one_message(self):
+        import asyncio
+        service,client,reader=self._delivery_fixture()
+        async def run():
+            gate=asyncio.Event()
+            started=asyncio.Event()
+            async def send(*args):
+                started.set()
+                await gate.wait()
+            client.send_message.side_effect=send
+            first=asyncio.create_task(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader))
+            await asyncio.wait_for(started.wait(),5)
+            self.assertEqual(await service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader),"SENDING")
+            gate.set()
+            self.assertEqual(await first,"SENT")
+        asyncio.run(run())
+        client.send_message.assert_awaited_once()

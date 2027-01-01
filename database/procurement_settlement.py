@@ -6,6 +6,7 @@ from sqlite3 import Connection
 from typing import Callable
 
 from database.engine import Database
+from database.procurement_budget import PaidRuleClaim, check_budget, attribute
 from database.fulfillment_fence import existing_claims, fulfillment_key, legacy_delivery_exists
 from database.repositories.scope_procurement import MAX_MINOR, seller_balance
 
@@ -132,7 +133,8 @@ class PurchaseLedger:
             events = _events(c, p)
             return None if events is None else _result(p, events)
 
-    def reserve(self, p: Purchase, *, guard=None, fulfillment_claim: int | None = None) -> tuple[Result, bool]:
+    def reserve(self, p: Purchase, *, guard=None, fulfillment_claim: int | None = None,
+                paid_rule: PaidRuleClaim | None = None, after_paid_hold=None) -> tuple[Result, bool]:
         """Atomically hold funds and fence the exact paid-sale route.
 
         Manual and offline intent namespaces stay independent. A future verified
@@ -143,9 +145,18 @@ class PurchaseLedger:
         paid_route = not p.deal_id.startswith(("manual:", "intent:"))
         if fulfillment_claim is not None and (not paid_route or type(fulfillment_claim) is not int or fulfillment_claim <= 0):
             raise ValueError("invalid fulfillment claim")
+        if paid_rule is not None and (not paid_route or type(paid_rule) is not PaidRuleClaim or not paid_rule.valid()):
+            raise ValueError("invalid paid rule claim")
+        if after_paid_hold is not None and (paid_rule is None or not callable(after_paid_hold)):
+            raise ValueError("invalid paid journal callback")
         with self.db.tx(durable=True) as c:
             events = _events(c, p)
             if events is not None:
+                if paid_rule is not None:
+                    prior=c.execute("SELECT rule_id,rule_revision,target_digest FROM procurement_paid_claims "
+                                    "WHERE purchase_id=?",(p.purchase_id,)).fetchone()
+                    if prior is None or tuple(prior)!=(paid_rule.rule_id,paid_rule.rule_revision,paid_rule.target_digest):
+                        raise Conflict
                 return _result(p, events), False
             if not c.execute(
                 "SELECT 1 FROM playerok_connections pc JOIN users u ON u.id=pc.user_id "
@@ -170,6 +181,7 @@ class PurchaseLedger:
                 raise Conflict
             if guard is not None:
                 guard(c)
+            claimed_at=check_budget(c,paid_rule,p) if paid_rule is not None else None
             if paid_route:
                 key = fulfillment_key(p.account_id, p.deal_id)
                 if fulfillment_claim is None:
@@ -183,6 +195,10 @@ class PurchaseLedger:
             hold = _post(c, p, "hold")
             c.execute("INSERT INTO procurement_purchases(purchase_id,user_id,account_id,deal_id,fingerprint,"
                       "amount_minor,currency,hold_id) VALUES(?,?,?,?,?,?,?,?)", (*astuple(p), hold))
+            if paid_rule is not None:
+                attribute(c,paid_rule,p.purchase_id,claimed_at)
+                if after_paid_hold is not None:
+                    after_paid_hold(c)
             return _result(p, {}), True
 
     def reconcile(self, p: Purchase, proof_ref: str) -> Result:

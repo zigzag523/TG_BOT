@@ -111,6 +111,12 @@ class OperatorFunding:
         return c.execute("SELECT coalesce(max(rowid),0) FROM yupay_live_manual_orders").fetchone()[0]
 
     @staticmethod
+    def _paid_checkpoint(c):
+        require(not c.execute("SELECT 1 FROM yupay_paid_voucher_orders WHERE state IN ('unknown','pending') LIMIT 1").fetchone(),
+                "merchant_order_unresolved")
+        return c.execute("SELECT coalesce(max(rowid),0) FROM yupay_paid_voucher_orders").fetchone()[0]
+
+    @staticmethod
     def verify_deposit(c, policy, actual_balance):
         """Block unknown external activity and simultaneous claims on the same merchant.
 
@@ -120,9 +126,14 @@ class OperatorFunding:
         require(not c.execute("SELECT 1 FROM yupay_live_manual_orders WHERE merchant_id=? "
                               "AND state IN ('unknown','pending') LIMIT 1",(policy["merchant_id"],)).fetchone(),
                 "merchant_order_unresolved")
+        require(not c.execute("SELECT 1 FROM yupay_paid_voucher_orders WHERE merchant_id=? "
+                              "AND state IN ('unknown','pending') LIMIT 1",(policy["merchant_id"],)).fetchone(),
+                "merchant_order_unresolved")
         expected=usd(policy["opening_balance_usd"],allow_zero=True,cents=False)
         rows=c.execute("SELECT pin_json FROM yupay_live_manual_orders WHERE merchant_id=? AND rowid>? "
                        "AND state='delivered'",(policy["merchant_id"],policy["order_checkpoint"])).fetchall()
+        rows+=c.execute("SELECT pin_json FROM yupay_paid_voucher_orders WHERE merchant_id=? AND rowid>? "
+                        "AND state='delivered'",(policy["merchant_id"],policy["paid_order_checkpoint"])).fetchall()
         for row in rows:
             try:
                 charged=usd(json.loads(row["pin_json"])["charged_usd"])
@@ -141,6 +152,7 @@ class OperatorFunding:
         with self.repo.db.tx(write=False) as c:
             self._current(c,owner,ref)
             checkpoint=self._checkpoint(c)
+            paid_checkpoint=self._paid_checkpoint(c)
         profile=self._profile(owner,ref)
         if profile_confirmation is not None:
             observed,revision=profile_confirmation
@@ -154,11 +166,14 @@ class OperatorFunding:
         require(0<deposit<=funded,"deposit_provenance")
         canonical=format(funded.normalize(),"f")
         opening=format(deposit.normalize(),"f")
-        fingerprint=digest([owner.id,ref,merchant,opening,checkpoint,asdict(terms)|{"funded_usd":canonical}])
+        identity=[owner.id,ref,merchant,opening,checkpoint,asdict(terms)|{"funded_usd":canonical}]
+        if paid_checkpoint:
+            identity.append(["paid_order_checkpoint",paid_checkpoint])
+        fingerprint=digest(identity)
         policy_id=uuid.uuid4().hex
         with self.repo.db.tx(durable=True) as c:
             self._current(c,owner,ref)
-            require(self._checkpoint(c)==checkpoint,"merchant_orders_changed")
+            require(self._checkpoint(c)==checkpoint and self._paid_checkpoint(c)==paid_checkpoint,"merchant_orders_changed")
             require(self.repo.clock().timestamp()<terms.expires_at,"funding_expiry")
             prior=c.execute("SELECT * FROM yupay_operator_funding_policies "
                             "WHERE owner_user_id=? AND receipt_id=? ORDER BY observed_at DESC,rowid DESC LIMIT 1",
@@ -179,9 +194,9 @@ class OperatorFunding:
             else:
                 c.execute("INSERT INTO yupay_operator_funding_policies(policy_id,owner_user_id,owner_telegram_id,merchant_id,"
                           "operator_key_ref,receipt_id,funded_usd,opening_balance_usd,order_checkpoint,paid_rub_minor,fx_rub_per_usd,supplier_minor,supplier_bps,"
-                          "markup_minor,markup_bps,observed_at,expires_at,fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          "markup_minor,markup_bps,observed_at,expires_at,fingerprint,paid_order_checkpoint) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                           (policy_id,owner.id,owner.telegram_id,merchant,ref,terms.receipt_id,canonical,opening,checkpoint,terms.paid_rub_minor,
-                           rate,terms.supplier_minor,terms.supplier_bps,terms.markup_minor,terms.markup_bps,now,terms.expires_at,fingerprint))
+                           rate,terms.supplier_minor,terms.supplier_bps,terms.markup_minor,terms.markup_bps,now,terms.expires_at,fingerprint,paid_checkpoint))
         return {"policy_id":policy_id,"merchant_id":merchant,"fx_rub_per_usd":rate,"expires_at":terms.expires_at,
                 "source":"owner_attested_external_funding","can_submit":False}
 
