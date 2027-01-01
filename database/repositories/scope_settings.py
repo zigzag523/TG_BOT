@@ -17,7 +17,8 @@ from .support import (
 
 # Old user-wide snapshots have no trustworthy shop ID. Never migrate them
 # to the first connected shop via migrate_account_settings.
-_SCOPED_KEYS = ACCOUNT_KEYS + ("seller_transactions_cache", "seller_reviews_cache", "relist_limit")
+_SCOPED_KEYS = ACCOUNT_KEYS + ("seller_transactions_cache", "seller_reviews_cache", "relist_limit",
+                               "sales_recent_observation")
 
 # These settings require explicit opt-in for a verified shop. Keep separate
 # from ACCOUNT_KEYS: migrate_account_settings must never assign a legacy
@@ -73,7 +74,7 @@ class ScopeSettingsMixin:
                         account.pop(key, None)
         return data
 
-    def update_settings(self, patch: dict) -> dict:
+    def update_settings(self, patch: dict, *, guard=None) -> dict | None:
         """Сливает patch с текущими настройками; значение None удаляет ключ."""
         if not isinstance(patch, dict) or not all(isinstance(k, str) for k in patch):
             raise ValueError("Настройки должны быть словарём со строковыми ключами.")
@@ -82,6 +83,8 @@ class ScopeSettingsMixin:
         if "accounts" in patch:
             raise ValueError("Настройки аккаунтов изменяются только через привязанный аккаунт.")
         with self._db.tx() as c:
+            if guard is not None and not guard():
+                return None
             if any(key in _EXPLICIT_STORE_KEYS for key in patch):
                 if not self._has_explicit_store(c):
                     raise ValueError(_STORE_SETTING_ERROR)
