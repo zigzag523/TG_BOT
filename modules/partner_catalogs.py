@@ -16,6 +16,7 @@ import httpx
 
 from core.secret_store import SecretStoreError
 from core.partner_identity import partner_cache_key
+from core.provider_owner import supplier_owner_guard
 from plugins.registry import COMPARISON_PROVIDERS
 
 PROVIDERS = {spec.key: spec.title for spec in COMPARISON_PROVIDERS}
@@ -740,12 +741,16 @@ _READERS = {"ogpixelpay": _ogpixelpay, "shop2topup": _shop2topup, "gamesdrop": _
             "topix": _topix, "digiflazz": _digiflazz, "reloadly": _reloadly}
 
 
-async def manage_catalog(ctx, secrets, provider, game, action, token="", api_secret="", country_code=None):
+async def manage_catalog(ctx, secrets, provider, game, action, token="", api_secret="", country_code=None, *, reauthorize=None):
     from modules.platform_vouchers import BRANDS
     from modules.provider_comparison import MOBILE_GAMES
 
     scope = ctx.scope
     key = scoped_key(scope, provider)
+    if action in ("connect", "disconnect"):
+        if reauthorize is None:
+            raise ValueError("Необходимо проверить права владельца.")
+        guard = supplier_owner_guard(ctx, reauthorize)
     voucher_allowed = (isinstance(game, str) and game in BRANDS
                        and provider == "reloadly" and ctx.team_role is None)
     if (game not in MOBILE_GAMES and not voucher_allowed) or action not in ("connect", "refresh", "disconnect"):
@@ -772,12 +777,12 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
                 raise ValueError("Укажите зарегистрированный Origin в формате https://example.org.")
             ref = secrets.put(ctx.user_id, json.dumps(parts) if provider in _PAIRED else token)
             try:
-                scope.save_plugin_connection(key, ref, expected_ref=expected, partner_games=games)
+                scope.save_plugin_connection(key, ref, expected_ref=expected, partner_games=games, reauthorize=guard)
             except Exception:
                 secrets.delete(ref, ctx.user_id)
                 raise
         else:
-            previous = scope.delete_plugin_connection(key, expected_ref=expected, partner_games=games)
+            previous = scope.delete_plugin_connection(key, expected_ref=expected, partner_games=games, reauthorize=guard)
         if previous:
             try:
                 secrets.delete(previous["secret_ref"], ctx.user_id)

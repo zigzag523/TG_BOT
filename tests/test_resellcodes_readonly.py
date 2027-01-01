@@ -120,7 +120,7 @@ def test_resellcodes_connect_uses_encrypted_user_scoped_secret_and_disconnects(m
         manager = PluginManager(case.repo, secrets)
         ctx = case.perms.authorize(A, Feature.PLUGINS)
         _patch_client(monkeypatch)
-        result = asyncio.run(manager.connect_resellcodes(ctx, API_KEY))
+        result = asyncio.run(manager.connect_resellcodes(ctx, API_KEY, reauthorize=lambda: case.perms.authorize(A, Feature.PLUGINS, audit=False)))
         assert result["connected"] is True
         row = case.repo.get_plugin_connection(ctx.user_id, "resellcodes_rest")
         assert row is not None
@@ -128,7 +128,7 @@ def test_resellcodes_connect_uses_encrypted_user_scoped_secret_and_disconnects(m
         other_user = case.repo.find_user_by_telegram_id(B)
         assert other_user is not None
         assert case.repo.get_plugin_connection(other_user.id, "resellcodes_rest") is None
-        assert manager.disconnect(ctx, "resellcodes_rest") is True
+        assert manager.disconnect(ctx, "resellcodes_rest", reauthorize=lambda: case.perms.authorize(A, Feature.PLUGINS, audit=False)) is True
         with pytest.raises(SecretNotFound):
             secrets.get(row["secret_ref"], ctx.user_id)
     finally:
@@ -214,7 +214,7 @@ def test_resellcodes_manager_caches_categories_and_selected_offers_per_user(monk
         manager = PluginManager(case.repo, secrets)
         ctx = case.perms.authorize(A, Feature.PLUGINS)
         _patch_client(monkeypatch)
-        asyncio.run(manager.connect_resellcodes(ctx, API_KEY))
+        asyncio.run(manager.connect_resellcodes(ctx, API_KEY, reauthorize=lambda: case.perms.authorize(A, Feature.PLUGINS, audit=False)))
 
         games = asyncio.run(manager.resellcodes_catalog(ctx))
         assert games["supported_games"] == ["PUBG Mobile", "Mobile Legends", "Free Fire", "Roblox", "Genshin Impact"]

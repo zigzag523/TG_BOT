@@ -57,9 +57,9 @@ class PartnerGeneration(ServiceBase, unittest.IsolatedAsyncioTestCase):
         return {"Authorization": "tma " + signed_init_data(actor),
                 "Origin": str(self.http.make_url("/").origin())}
 
-    async def action(self, action, expected=200, **extra):
-        response = await self.http.post("/api/plugins/comparison/catalog", headers=self.headers(),
-            json=dict(provider=PROVIDER, game=GAME, action=action, shop=str(self.shop), **extra))
+    async def action(self, action, expected=200, actor=OWNER, shop=None, **extra):
+        response = await self.http.post("/api/plugins/comparison/catalog", headers=self.headers(actor),
+            json=dict(provider=PROVIDER, game=GAME, action=action, shop=str(self.shop if shop is None else shop), **extra))
         raw = await response.text()
         for secret in (OLD, NEW, "secret_ref"):
             self.assertNotIn(secret, raw)
@@ -174,3 +174,37 @@ class PartnerGeneration(ServiceBase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(retained["payload"],old["payload"])
         self.assertEqual(retained["last_success_at"],old["last_success_at"])
         self.assertEqual(retained["sync_status"],"error")
+
+
+    async def test_delegated_roles_cannot_mutate_partner_credentials(self):
+        old=self.seller.get_plugin_connection(self.key)
+        old_cache=self.seller.get_provider_catalog_cache(self.old_keys[0])
+        with patch.object(self.secrets,"put",wraps=self.secrets.put) as put:
+            for actor,role in ((981234,"operator"),(981235,"analyst")):
+                self.seller.team_member_add(actor,role)
+                self.accept_team_invite(actor)
+                await self.action("connect",expected=403,actor=actor,token=NEW)
+                await self.action("disconnect",expected=403,actor=actor)
+            put.assert_not_called()
+        self.assertEqual(self.seller.get_plugin_connection(self.key),old)
+        self.assertEqual(self.seller.get_provider_catalog_cache(self.old_keys[0]),old_cache)
+        self.assertEqual(self.secrets.get(old["secret_ref"],self.seller.user_id),OLD)
+
+    async def test_grant_revoked_between_secret_storage_and_locked_cas(self):
+        other=self.scope(A)
+        key=scoped_key(other,PROVIDER)
+        await self.action("connect",actor=A,shop=self.other_shop,token=OLD)
+        await self.action("refresh",actor=A,shop=self.other_shop)
+        old=other.get_plugin_connection(key)
+        cache_key=_cache_key(key,old)
+        previous_cache=other.get_provider_catalog_cache(cache_key)
+        put=self.secrets.put
+        def revoke(uid,value):
+            ref=put(uid,value)
+            self.repo.set_subscription_features(uid,[])
+            return ref
+        with patch.object(self.secrets,"put",side_effect=revoke):
+            await self.action("connect",expected=403,actor=A,shop=self.other_shop,token=NEW)
+        self.assertEqual(other.get_plugin_connection(key),old)
+        self.assertEqual(other.get_provider_catalog_cache(cache_key),previous_cache)
+        self.assertEqual(self.secrets.get(old["secret_ref"],other.user_id),OLD)

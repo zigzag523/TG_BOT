@@ -15,7 +15,7 @@ class RepositoryPluginsMixin:
     """Внешние плагины, Kosell-маппинги и журнал операций."""
 
     def save_plugin_connection(self, user_id: int, plugin_key: str, secret_ref: str,
-                               config_json: str = "{}", *, expected_ref=..., partner_games=None) -> dict:
+                               config_json: str = "{}", *, expected_ref=..., partner_games=None, reauthorize=None) -> dict:
         plugin_key = str(plugin_key).strip().lower()
         if not re.fullmatch(r"[a-z0-9_]{2,40}", plugin_key):
             raise ValueError("Некорректный ключ плагина.")
@@ -26,6 +26,8 @@ class RepositoryPluginsMixin:
             raise ValueError("Некорректные настройки плагина.")
         now = self.now_iso()
         with self.db.tx() as c:
+            if reauthorize is not None:
+                reauthorize()
             if expected_ref is not ...:
                 current = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key=?",
                                     (int(user_id), plugin_key)).fetchone()
@@ -115,8 +117,10 @@ class RepositoryPluginsMixin:
         c.executemany("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
                       [(int(user_id), key) for key in keys])
 
-    def delete_plugin_connection(self, user_id: int, plugin_key: str, *, expected_ref=..., partner_games=None) -> dict | None:
+    def delete_plugin_connection(self, user_id: int, plugin_key: str, *, expected_ref=..., partner_games=None, reauthorize=None) -> dict | None:
         with self.db.tx() as c:
+            if reauthorize is not None:
+                reauthorize()
             row = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key=?",
                             (int(user_id), str(plugin_key))).fetchone()
             if expected_ref is not ... and (row["secret_ref"] if row else None) != expected_ref:

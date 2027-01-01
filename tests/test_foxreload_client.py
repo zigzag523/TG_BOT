@@ -160,7 +160,7 @@ def test_foxreload_manager_connects_with_encrypted_user_scoped_secret_and_discon
 
         from unittest.mock import patch
         with patch("modules.plugin_manager.FoxReloadClient.me", fake_me):
-            result = asyncio.run(manager.connect_foxreload(ctx, "foxreload-private-key-123"))
+            result = asyncio.run(manager.connect_foxreload(ctx, "foxreload-private-key-123", reauthorize=lambda: case.perms.authorize(A, Feature.PLUGINS, audit=False)))
         assert result["connected"] is True
         row = case.repo.get_plugin_connection(ctx.user_id, "foxreload_rest")
         assert row is not None
@@ -168,7 +168,7 @@ def test_foxreload_manager_connects_with_encrypted_user_scoped_secret_and_discon
         other_user = case.repo.find_user_by_telegram_id(B)
         assert other_user is not None
         assert case.repo.get_plugin_connection(other_user.id, "foxreload_rest") is None
-        assert manager.disconnect(ctx, "foxreload_rest") is True
+        assert manager.disconnect(ctx, "foxreload_rest", reauthorize=lambda: case.perms.authorize(A, Feature.PLUGINS, audit=False)) is True
         with pytest.raises(SecretNotFound):
             secrets.get(row["secret_ref"], ctx.user_id)
     finally:
@@ -271,7 +271,7 @@ def test_foxreload_manager_caches_category_tree_and_selected_products() -> None:
                                   "_pa_category": category_name}], "product_count": 1}
 
         with patch("modules.plugin_manager.FoxReloadClient.me", fake_me):
-            asyncio.run(manager.connect_foxreload(ctx, "fox_private_api_key_123"))
+            asyncio.run(manager.connect_foxreload(ctx, "fox_private_api_key_123", reauthorize=lambda: case.perms.authorize(A, Feature.PLUGINS, audit=False)))
         from datetime import datetime, timezone
         fresh = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         # Simulate Stage103 caches: recent timestamps, but no normalized tree metadata version.
