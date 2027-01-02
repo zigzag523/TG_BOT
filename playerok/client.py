@@ -169,6 +169,14 @@ query Deal($id: UUID!) {
 }
 """
 
+# Minimal subset of authenticated SDK ItemsMethods.get (Item.user.id).
+# Keep this separate: Deal.item's documented projection lacks seller identity.
+_PROCUREMENT_ITEM_OWNER_QUERY = """
+query Item($id: UUID) {
+    item(id: $id) { __typename id user { id } }
+}
+"""
+
 def _value(obj: Any, key: str, default: Any = None) -> Any:
     return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
 
@@ -2208,7 +2216,7 @@ class PlayerokClient:
         """Inspect own outgoing deal's documented projection; no invented fields."""
         from dataclasses import replace
         from playerok.payment_evidence import (paid_evidence_availability,with_item_sale,
-                                              with_transaction_detail,explicit_item_owner_conflict,ITEM_SALE_PAGE_LIMIT)
+                                              with_transaction_detail,with_listing_owner,explicit_item_owner_conflict,ITEM_SALE_PAGE_LIMIT)
 
         if (not isinstance(deal_id,str) or not _UUID_RE.fullmatch(deal_id)
                 or (expected_item is not None and (not isinstance(expected_item,str) or not _UUID_RE.fullmatch(expected_item)))
@@ -2232,7 +2240,7 @@ class PlayerokClient:
             raise ValueError("paid_evidence_scope")
         resolved_item=item["id"]  # only from this authenticated own MyItem
         report=paid_evidence_availability(raw,expected_deal=deal_id,expected_item=resolved_item,expected_account=expected_account)
-        # Two bounded optional documented reads. Keep the primary report if
+        # Bounded parallel optional documented reads. Keep the primary report if
         # either is temporarily unavailable; authorization failures abort all.
         # Direct documented SDK REST transport: one page only, without SDK collect()
         # silently requesting additional pages to reach a target row count.
@@ -2240,10 +2248,10 @@ class PlayerokClient:
         tx_read=getattr(getattr(self._account,"transactions",None),"get",None)
         tx=raw.get("transaction")
         tx_id=tx.get("id") if type(tx) is dict else None
-        async def optional(method,*args,**kwargs):
+        async def optional(method,*args,_timeout=3,**kwargs):
             try:
                 return await asyncio.wait_for(self._api_call(method,*args,_max_attempts=1,
-                    _before_read=before_read,**kwargs),timeout=3),None
+                    _before_read=before_read,**kwargs),timeout=_timeout),None
             except ClientForbidden:
                 return None,"forbidden"
             except ClientRateLimited:
@@ -2277,6 +2285,13 @@ class PlayerokClient:
                 tasks["sale"]=asyncio.create_task(optional_sales())
             if callable(tx_read) and isinstance(tx_id,str) and _UUID_RE.fullmatch(tx_id) and report.has_transaction_operation_sell:
                 tasks["transaction"]=asyncio.create_task(optional(tx_read,tx_id))
+        # Use only the exact item from the verified outgoing deal. Check the
+        # SDK exposes Item GET; request just its documented owner fields, not
+        # the full listing or private delivery data.
+        if (report.exact_own_out and not report.has_explicit_seller_id
+                and callable(getattr(getattr(self._account,"items",None),"get",None))):
+            tasks["listing"]=asyncio.create_task(optional(execute,_PROCUREMENT_ITEM_OWNER_QUERY,
+                {"id":resolved_item},operation_name="Item",auth=True,_timeout=4))
         if tasks:
             try:
                 await asyncio.gather(*tasks.values())
@@ -2290,6 +2305,10 @@ class PlayerokClient:
                     detail,probe=tasks["transaction"].result()
                     report=(replace(report,transaction_detail_probe=probe) if probe else
                             with_transaction_detail(report,detail,raw,expected_account=expected_account))
+                if "listing" in tasks:
+                    detail,probe=tasks["listing"].result()
+                    report=(replace(report,listing_owner_probe=probe) if probe else
+                            with_listing_owner(report,detail,expected_item=resolved_item,expected_account=expected_account))
             finally:
                 for task in tasks.values():
                     if not task.done():

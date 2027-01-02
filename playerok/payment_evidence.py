@@ -58,6 +58,8 @@ class PaidEvidenceAvailability:
     transaction_detail_owner_match: bool=False
     transaction_detail_fee_present: bool=False
     transaction_detail_explicit_currency: bool=False
+    listing_owner_probe: str="not_checked"
+    listing_owner_exact_match: bool=False
 
 
 def paid_evidence_availability(raw,*,expected_deal,expected_item,expected_account):
@@ -132,3 +134,23 @@ def with_transaction_detail(report,transaction,raw,*,expected_account):
                    transaction_detail_owner_match=owner==expected_account,
                    transaction_detail_fee_present=_money(row.get("fee")),
                    transaction_detail_explicit_currency=row.get("currency")=="RUB")
+
+
+def with_listing_owner(report,response,*,expected_item,expected_account):
+    """Separate exact authenticated Item corroboration; never infer deal fields.
+
+    A contradictory explicit owner or ID invalidates the diagnostic. Missing
+    or masked data remains unknown. Do not expose raw listing or account IDs.
+    """
+    item=response.get("item") if type(response) is dict else None
+    if type(item) is not dict:
+        return replace(report,listing_owner_probe="invalid_response")
+    item_id=_id(item)
+    owner=_id(item.get("user"))
+    if item_id and item_id!=expected_item or owner and owner!=expected_account:
+        raise ValueError("paid_evidence_scope")
+    if item_id!=expected_item or item.get("__typename")!="MyItem":
+        return replace(report,listing_owner_probe="no_exact_match")
+    if not owner:
+        return replace(report,listing_owner_probe="missing_owner")
+    return replace(report,listing_owner_probe="matched",listing_owner_exact_match=True)

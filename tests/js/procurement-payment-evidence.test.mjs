@@ -4,7 +4,7 @@ import {test} from "node:test";
 globalThis.window={Telegram:{WebApp:{initData:"fixture-signed"}},setTimeout,clearTimeout};
 globalThis.document={getElementById:()=>null};
 const {state}=await import("../../bot/miniapp/static/js/core.js?v=266");
-const {mountPaymentEvidence,paymentEvidenceMarkup,parseDealId}=await import("../../bot/miniapp/static/js/screens/procurement_payment_evidence.js?v=330");
+const {mountPaymentEvidence,paymentEvidenceMarkup,parseDealId}=await import("../../bot/miniapp/static/js/screens/procurement_payment_evidence.js?v=331");
 const ITEM="00000000-0000-4000-8000-000000000001";
 const DEAL="00000000-0000-4000-8000-000000000002";
 const report={can_submit:false,exact_own_out:true,exact_own_out_paid:true,deal_status:"PAID",has_explicit_paid_at:false,has_explicit_currency:false,
@@ -98,4 +98,14 @@ test("transaction corroboration is optional, explicit and never a paid authoriza
   assert.match(html,/Валюта RUB указана явно/);
   assert.match(html,/Автозакупка отключена/);
   assert.match(paymentEvidenceMarkup({...detail,transaction_detail_probe:"unavailable"}),/Детали транзакции временно недоступны/);
+});
+
+test("exact listing owner evidence stays distinct from payment and raw data",()=>{
+  const html=paymentEvidenceMarkup({...report,listing_owner_probe:"matched",listing_owner_exact_match:true});
+  assert.match(html,/Явный ID продавца в сделке/);
+  assert.match(html,/Владелец точной карточки совпадает/);
+  assert.match(html,/Автозакупка отключена/);
+  assert.doesNotMatch(html,/SECRET/);
+  assert.match(paymentEvidenceMarkup({...report,listing_owner_probe:"missing_owner",listing_owner_exact_match:false}),/ID владельца в карточке не указан/);
+  assert.doesNotMatch(paymentEvidenceMarkup({...report,listing_owner_probe:"not_checked",listing_owner_exact_match:false}),/Владелец точной карточки совпадает/);
 });
