@@ -118,7 +118,8 @@ class TestConnections(Base, unittest.IsolatedAsyncioTestCase):
     async def test_user_cannot_reach_foreign_connection(self):
         await self.mgr.connect(self.ctx_a, self.ca.id)
         calls_before = list(self.factory.calls)
-        for action in (self.mgr.connect, self.mgr.reconnect, self.mgr.check, self.mgr.on_auth_error,
+        self.assertFalse(await self.mgr.on_auth_error(self.ctx_b, self.ca.id, source_client=self.factory.clients[0]))
+        for action in (self.mgr.connect, self.mgr.reconnect, self.mgr.check,
                        self.mgr.disconnect, self.mgr.get_client):
             with self.assertRaises(ConnectionNotFound):
                 await action(self.ctx_b, self.ca.id)
@@ -140,9 +141,33 @@ class TestConnections(Base, unittest.IsolatedAsyncioTestCase):
     async def test_on_auth_error_closes_only_that_client(self):
         ca = await self.mgr.connect(self.ctx_a, self.ca.id)
         cb = await self.mgr.connect(self.ctx_b, self.cb.id)
-        await self.mgr.on_auth_error(self.ctx_a, self.ca.id)
+        await self.mgr.on_auth_error(self.ctx_a, self.ca.id, source_client=ca)
         self.assertTrue(ca.closed)
         self.assertFalse(cb.closed)
+        self.assertEqual(self.ctx_a.scope.get_connection(self.ca.id).status, "auth_failed")
+
+    async def test_delayed_old_auth_error_cannot_invalidate_new_verified_client(self):
+        old = await self.mgr.connect(self.ctx_a, self.ca.id)
+        started, finish = asyncio.Event(), asyncio.Event()
+        async def delayed_auth():
+            started.set()
+            await finish.wait()
+            raise ClientAuthError("synthetic rejected old key")
+        old.whoami = delayed_auth
+        checking = asyncio.create_task(self.mgr.check(self.ctx_a, self.ca.id))
+        await asyncio.wait_for(started.wait(), 2)
+        await self.mgr.verify_and_save(self.ctx_a, "tokA", self.ca.id)
+        new = self.factory.clients[-1]
+        self.assertIsNot(old, new)
+        finish.set()
+        self.assertFalse(await checking)
+        self.assertFalse(new.closed)
+        self.assertEqual(self.ctx_a.scope.get_connection(self.ca.id).status, "active")
+        self.assertFalse(await self.mgr.on_source_auth_error(self.ctx_a, old))
+        self.assertFalse(await self.mgr.on_source_auth_error(self.ctx_b, new))
+        self.assertFalse(await self.mgr.on_source_auth_error(self.ctx_a, None))
+        self.assertTrue(await self.mgr.on_source_auth_error(self.ctx_a, new))
+        self.assertTrue(new.closed)
         self.assertEqual(self.ctx_a.scope.get_connection(self.ca.id).status, "auth_failed")
 
     async def test_same_playerok_account_cannot_serve_two_users(self):

@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from bot.service import BotService
-from core.permissions import Feature
+from core.listing_safety import ListingPolicyError
+from core.permissions import AccessDenied, Feature
 from database.models import Plan
 from modules.listing_rules import build_visual_rule, expand_rule
 from modules.listing_schedule import ListingScheduleService
@@ -77,7 +78,7 @@ class TestMiniAppStage79Builder(unittest.IsolatedAsyncioTestCase):
         service.listing_schedule = ListingSchedule()
         return service, connection, calls
 
-    async def test_preview_and_confirm_are_single_use_and_account_bound(self):
+    async def test_preview_is_sample_only_and_legacy_confirmation_cannot_apply(self):
         service, _connection, calls = self.make_service()
         preview = await service.miniapp_listing_preview(A, {
             "key": "visual-1", "name": "Item {n}", "category_id": "cat-1",
@@ -85,21 +86,21 @@ class TestMiniAppStage79Builder(unittest.IsolatedAsyncioTestCase):
             "description": "Batch {run}", "publish": False,
         })
         self.assertEqual(preview["sample_names"], ["Item 1", "Item 2"])
-        result = await service.miniapp_listing_confirm(A, preview["confirmation_token"])
-        self.assertTrue(result["created"])
-        self.assertEqual(calls[-1], ("apply", 10, 5, "visual-1"))
-        with self.assertRaises(ValueError):
-            await service.miniapp_listing_confirm(A, preview["confirmation_token"])
+        self.assertFalse(preview["can_confirm"])
+        self.assertNotIn("confirmation_token", preview)
+        self.assertEqual(service._miniapp_listing_pending, {})
+        with self.assertRaises(ListingPolicyError):
+            await service.miniapp_listing_confirm(A, "legacy-confirmation-token")
+        self.assertEqual(calls, [("check", 10, "visual-1")])
 
     async def test_preview_cannot_be_confirmed_after_account_switch(self):
         service, connection, calls = self.make_service()
-        preview = await service.miniapp_listing_preview(A, {
-            "key": "visual-2", "name": "Item {n}", "category_id": "cat-1",
-            "obtaining_id": "method-1", "price": 120, "quantity": 1,
-        })
+        token = "legacy-confirmation-token"
+        service._miniapp_listing_pending[A] = {"user_id": 10, "connection_id": 5, "token": token}
         connection["id"] = 8
-        with self.assertRaises(ValueError):
-            await service.miniapp_listing_confirm(A, preview["confirmation_token"])
+        with self.assertRaises(AccessDenied):
+            await service.miniapp_listing_confirm(A, token)
+        self.assertEqual(service._miniapp_listing_pending[A]["token"], token)
         self.assertFalse(any(call[0] == "apply" for call in calls))
 
     async def test_rule_listing_is_connection_scoped_and_does_not_expose_secret_ref(self):
@@ -122,9 +123,8 @@ class TestMiniAppStage79Builder(unittest.IsolatedAsyncioTestCase):
 
 
 class TestMiniAppStage79Persistence(Base):
-    def test_confirm_persists_rule_through_listing_schedule_and_secret_store(self):
+    def test_confirm_cannot_persist_rule_or_secret(self):
         import asyncio
-        import json
 
         self.give(A, Plan.ULTRA)
         connection_id = self.connect_test_account(A, "stage79-account")
@@ -162,14 +162,9 @@ class TestMiniAppStage79Persistence(Base):
             "obtaining_id": "method-1", "price": 275, "quantity": 2,
             "description": "Created from Mini App", "publish": False,
         }))
-        saved = asyncio.run(service.miniapp_listing_confirm(A, preview["confirmation_token"]))
-        self.assertTrue(saved["created"])
-        tasks = self.repo.scope(ctx.user_id, connection_id).list_tasks()
-        task = next(task for task in tasks if task.task_type == "listing_rule")
-        self.assertEqual(task.settings["rule_key"], "panel-rule")
-        self.assertNotIn("Created from Mini App", str(task.settings))
-        self.assertNotIn("category-1", str(task.settings))
-        self.assertEqual(len(secrets_store.values), 1)
-        stored = json.loads(next(iter(secrets_store.values.values()))[1])
-        self.assertEqual(stored["name"], "Panel item {n:02}")
-
+        self.assertEqual(preview["sample_names"], ["Panel item 01", "Panel item 02"])
+        self.assertNotIn("confirmation_token", preview)
+        with self.assertRaisesRegex(ListingPolicyError, "вручную"):
+            asyncio.run(service.miniapp_listing_confirm(A, "legacy-confirmation-token"))
+        self.assertEqual(self.repo.scope(ctx.user_id, connection_id).list_tasks(), [])
+        self.assertEqual(secrets_store.values, {})

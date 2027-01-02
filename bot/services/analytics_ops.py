@@ -7,17 +7,26 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from bot.replies import DENIED_OWNER, Reply
-from bot.safe_value import safe_metric_int as _safe_metric_int
+from bot.safe_value import safe_observed_counter as _safe_metric_int
 from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited
 from core.permissions import AccessDenied, Feature
 from database.repository import iso
 from modules.statistics import build_report
+from modules.item_sync import enrich_missing_metric_pairs
 
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
+
+
+_ACCOUNT_READ_TIMEOUT = 8.0
+_ACCOUNT_WORKERS = 2
+_ACCOUNT_READ_POOL = ThreadPoolExecutor(max_workers=_ACCOUNT_WORKERS, thread_name_prefix="account-analytics")
+_ACCOUNT_READ_SLOTS = threading.BoundedSemaphore(_ACCOUNT_WORKERS)
 
 
 class AnalyticsOpsMixin:
@@ -39,6 +48,84 @@ class AnalyticsOpsMixin:
         except Exception as error:  # noqa: BLE001 — a local preview is optional
             log.debug("dashboard_metrics: %s", type(error).__name__)
             return None
+
+    def _dashboard_data_coverage(self, telegram_id, ctx, active, settings, now):
+        """Expose only authorized metadata from the same verified shop."""
+        if (active is None or getattr(ctx.scope, "connection_id", None) != active.id
+                or not getattr(active, "credentials_ref", None)
+                or not str(getattr(active, "playerok_account_id", None) or "").strip()):
+            return []
+        domains = set()
+        for feature, names in (
+            (Feature.ITEMS_LIST, {"catalog"}),
+            (Feature.SALES_STATS, {"sales", "reviews", "wallet"}),
+            (Feature.NEW_SALES, {"buyers"}),
+        ):
+            try:
+                authorized = self.perms.authorize(telegram_id, feature, audit=False)
+            except AccessDenied:
+                continue
+            if (authorized.user_id != ctx.user_id or authorized.team_role != ctx.team_role
+                    or authorized.scope.connection_id != active.id):
+                # The selected store/identity changed while the dashboard was built.
+                return []
+            if feature == Feature.SALES_STATS:
+                names = set(names)
+                if settings.get("stats_visible", True) is False:
+                    names.discard("sales")
+                if authorized.team_role not in (None, "operator"):
+                    names.discard("wallet")
+            domains.update(names)
+        # Scope and entitlement may have changed since the first settings read.
+        try:
+            latest = self.perms.authorize_basic(telegram_id)
+        except AccessDenied:
+            return []
+        if (latest.user_id != ctx.user_id or latest.team_role != ctx.team_role
+                or latest.scope.connection_id != active.id):
+            return []
+        current = next((row for row in latest.scope.list_connections() if row.id == active.id), None)
+        if (current is None or current.playerok_account_id != active.playerok_account_id
+                or current.credentials_ref != active.credentials_ref):
+            return []
+        for feature, names in (
+            (Feature.ITEMS_LIST, {"catalog"}),
+            (Feature.SALES_STATS, {"sales", "reviews", "wallet"}),
+            (Feature.NEW_SALES, {"buyers"}),
+        ):
+            if not self.perms.allows(latest, feature):
+                domains.difference_update(names)
+        from modules.data_coverage import build_data_coverage
+        return build_data_coverage(settings, now, domains, current.status)
+
+    async def miniapp_support_snapshot(self, telegram_id: int, connection_id: int) -> dict:
+        """Owner-only manual diagnostic snapshot, no upstream call or raw log."""
+        if type(connection_id) is not int or connection_id <= 0:
+            raise ValueError("invalid_connection_id")
+        import secrets
+        from bot.version import BOT_VERSION
+        from modules.support_snapshot import support_snapshot
+
+        def binding():
+            ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST, audit=False)
+            active = ctx.scope.get_connection(connection_id)
+            if (ctx.team_role is not None or ctx.scope.connection_id != connection_id
+                    or active is None or not active.playerok_account_id or not active.credentials_ref):
+                raise AccessDenied("support_scope_changed", "Выберите ранее подтверждённый собственный магазин.")
+            return ctx, active, (ctx.user_id, ctx.team_role, ctx.plan, active.status,
+                                 active.playerok_account_id, active.credentials_ref, connection_id)
+
+        def read():
+            ctx, active, original = binding()
+            settings = ctx.scope.get_settings()
+            now = self.repo.clock()
+            rows = self._dashboard_data_coverage(telegram_id, ctx, active, settings, now)
+            _, latest_store, latest = binding()
+            if latest != original or not any(row.get("domain") == "catalog" for row in rows):
+                raise AccessDenied("support_scope_changed", "Аккаунт или права изменились. Повторите проверку.")
+            text = support_snapshot(now, secrets.token_hex(6), latest_store.status, rows, BOT_VERSION)
+            return {"connection_id": connection_id, "text": text, "schema": 1}
+        return await asyncio.to_thread(read)
 
     async def miniapp_analytics(self, telegram_id: int) -> dict:
         """Live-метрики карточек и финансовая история активного аккаунта пользователя."""
@@ -96,25 +183,10 @@ class AnalyticsOpsMixin:
             await asyncio.wait_for(ready.wait(), timeout=30)
         if items is None:
             items = await self._fetch_all_items(client, None)
-        # SDK list profiles can omit counters. Use a bounded number of owned
-        # details, taking both values from one response, never from local sales.
-        detail = getattr(client, "get_item", None)
-        if callable(detail):
-            missing = [item for item in items if item.get("id") and any(
-                _safe_metric_int(item.get(key)) is None for key in ("views_counter", "deals_counter")
-            )]
-            try:
-                async with asyncio.timeout(12):
-                    for item in missing[:8]:
-                        fresh = await detail(str(item["id"]))
-                        if str(fresh.get("id")) != str(item["id"]):
-                            continue
-                        views = _safe_metric_int(fresh.get("views_counter"))
-                        deals = _safe_metric_int(fresh.get("deals_counter"))
-                        if views is not None and deals is not None:
-                            item.update(views_counter=views, deals_counter=deals)
-            except Exception as error:  # noqa: BLE001 — partial coverage is still useful
-                log.debug("analytics_item_details: %s", type(error).__name__)
+        # Only enrich a fresh observation batch. A cached batch must remain
+        # internally consistent and opening it must not spend new API quota.
+        if catalog_source != "snapshot_cache":
+            await enrich_missing_metric_pairs(client, items)
         history = await asyncio.to_thread(ctx.scope.item_metric_history, 1000)
         local_sales_by_item = await asyncio.to_thread(ctx.scope.item_success_counts)
         if catalog_source == "snapshot_cache":
@@ -155,7 +227,7 @@ class AnalyticsOpsMixin:
             delta = None
             if old and old.get("views") is not None and views is not None:
                 old_views = _safe_metric_int(old.get("views"))
-                delta = views - old_views if old_views is not None else None
+                delta = views - old_views if old_views is not None and views >= old_views else None
             published_at = item.get("approval_date")
             created_at = item.get("created_at")
             age_source = "published" if published_at else "created" if created_at else None
@@ -172,6 +244,7 @@ class AnalyticsOpsMixin:
             top_items.append({
                 "id": str(item.get("id") or "")[:128],
                 "name": str(item.get("name") or "Без названия")[:180],
+                "photo_url": item.get("photo_url"),
                 "status": str(item.get("status") or "UNKNOWN")[:40].upper(),
                 "views": views,
                 "deals": deals if deals is not None else local_sales_by_item.get(str(item.get("id") or "")),
@@ -247,25 +320,33 @@ class AnalyticsOpsMixin:
         profit = None
         profit_ctx = self._optional_feature_context(telegram_id, Feature.PROFIT)
         if profit_ctx is not None:
-            await asyncio.to_thread(self._apply_costs, profit_ctx)
             summary = await asyncio.to_thread(profit_ctx.scope.period_profit_summary, start_iso, end_iso)
             profit = {
-                "gross_profit": round(float(summary["gross_profit"]), 2),
+                "gross_profit": round(summary["gross_profit"], 2) if summary["gross_profit"] is not None else None,
                 "missing_cost": int(summary["missing_cost"]),
                 "costed_count": int(summary["costed_count"]),
+                "receipt_cost_count": int(summary.get("receipt_cost_count", 0)),
+                "estimated_cost_count": int(summary.get("estimated_cost_count", summary["costed_count"])),
+                "nonintact_count": int(summary.get("nonintact_count", 0)),
             }
             if all_time is not None:
                 all_summary = await asyncio.to_thread(
                     profit_ctx.scope.period_profit_summary, "0001-01-01T00:00:00Z", iso(now_utc + timedelta(seconds=1)))
                 all_rows = await asyncio.to_thread(
                     profit_ctx.scope.period_profit_rows, "0001-01-01T00:00:00Z", iso(now_utc + timedelta(seconds=1)))
-                from modules.profit import net_summary
-                net = net_summary(all_rows, await asyncio.to_thread(profit_ctx.scope.get_settings))
+                from modules.profit import net_summary, profit_net_breakdown
+                all_settings = await asyncio.to_thread(profit_ctx.scope.get_settings)
+                net = net_summary(all_rows, all_settings)
+                breakdown = profit_net_breakdown(net, all_settings)
                 all_time.update({
-                    "gross_profit": round(float(all_summary["gross_profit"]), 2),
-                    "net_profit": round(float(net["net_profit"]), 2),
+                    "gross_profit": round(all_summary["gross_profit"], 2) if all_summary["gross_profit"] is not None else None,
+                    **breakdown,
                     "missing_cost": int(all_summary["missing_cost"]),
                     "costed_count": int(all_summary["costed_count"]),
+                    "profit_sales_count": int(all_summary["sales_count"]),
+                    "receipt_cost_count": int(all_summary.get("receipt_cost_count", 0)),
+                    "estimated_cost_count": int(all_summary.get("estimated_cost_count", all_summary["costed_count"])),
+                    "nonintact_count": int(all_summary.get("nonintact_count", 0)),
                 })
 
         # Mini App тоже собирает контрольную точку, но не чаще раза в 15 минут.
@@ -377,28 +458,29 @@ class AnalyticsOpsMixin:
         )
         profit = None
         if profit_ctx is not None:
-            await asyncio.to_thread(self._apply_costs, profit_ctx)
             summary = await asyncio.to_thread(
                 profit_ctx.scope.period_profit_summary, start_iso, end_iso
             )
-            from modules.profit import net_summary
+            from modules.profit import net_summary, profit_net_breakdown
             profit_rows = await asyncio.to_thread(
                 profit_ctx.scope.period_profit_rows, start_iso, end_iso
             )
             profit_settings = await asyncio.to_thread(profit_ctx.scope.get_settings)
             net = net_summary(profit_rows, profit_settings)
+            if sales is not None and summary["revenue"] is None:
+                sales["revenue"] = None
             profit = {
                 "sales_count": int(summary["sales_count"]),
-                "revenue": round(float(summary["revenue"]), 2),
+                "revenue": round(summary["revenue"], 2) if summary["revenue"] is not None else None,
                 "recorded_cost": round(float(summary["recorded_cost"]), 2),
-                "gross_profit": round(float(summary["gross_profit"]), 2),
+                "gross_profit": round(summary["gross_profit"], 2) if summary["gross_profit"] is not None else None,
                 "costed_count": int(summary["costed_count"]),
                 "missing_cost": int(summary["missing_cost"]),
                 "missing_price": int(summary["missing_price"]),
-                "commission": round(float(net["commission"]), 2),
-                "net_profit": round(float(net["net_profit"]), 2),
-                "net_count": int(net["net_count"]),
-                "no_commission": int(net["no_commission"]),
+                **profit_net_breakdown(net, profit_settings),
+                "receipt_cost_count": int(summary.get("receipt_cost_count", 0)),
+                "estimated_cost_count": int(summary.get("estimated_cost_count", summary["costed_count"])),
+                "nonintact_count": int(summary.get("nonintact_count", 0)),
             }
         return {
             "period_days": days,
@@ -410,37 +492,246 @@ class AnalyticsOpsMixin:
             "cancellations": cancellations,
             "profit": profit,
         }
+    async def miniapp_sku_economics(self, telegram_id: int, period_days: int, connection_id: int, *, compare: bool = False) -> dict:
+        """Local read only, with exact current actor/store binding before and after reading."""
+        if type(period_days) is not int or period_days not in (7, 30, 90) or type(compare) is not bool:
+            raise ValueError("invalid_period")
+        if type(connection_id) is not int or connection_id <= 0:
+            raise ValueError("invalid_connection_id")
+        from modules.sku_economics import MAX_SOURCE_ROWS, sku_economics
+        from modules.statistics import _timezone_for
+
+        def binding():
+            ctx = self.perms.authorize(telegram_id, Feature.PROFIT, audit=False)
+            store = ctx.scope.get_connection(connection_id)
+            if (ctx.scope.connection_id != connection_id or store is None or store.status != "active"
+                    or not store.playerok_account_id or not store.credentials_ref):
+                raise AccessDenied("sku_connection_changed", "Выберите подтверждённый магазин.")
+            return ctx, (ctx.user_id, ctx.team_role, ctx.plan, store.playerok_account_id,
+                         store.credentials_ref, connection_id)
+
+        def read():
+            ctx, original = binding()
+            tz, tz_name = _timezone_for(ctx.scope)
+            end = self.repo.clock().astimezone(tz)
+            start = end - timedelta(days=period_days)
+            start_iso, end_iso = iso(start), iso(end)
+            prior_iso = iso(start - timedelta(days=period_days)) if compare else None
+            # One bounded SQLite snapshot covers both adjacent periods; no
+            # second read can see a different cost revision midway.
+            rows = ctx.scope.sku_period_rows(prior_iso or start_iso, end_iso, MAX_SOURCE_ROWS + 1)
+            result = sku_economics(rows, start_iso, end_iso,
+                                   prior_rows=rows if compare else None, prior_start=prior_iso)
+            _, latest = binding()
+            if original != latest:
+                raise AccessDenied("sku_connection_changed", "Активный магазин изменился.")
+            return {**result, "connection_id": connection_id, "period_days": period_days,
+                    "start_at": start_iso, "end_at": end_iso, "timezone": str(tz_name)[:64],
+                    "coverage": "local_history_only", "currency": "RUB"}
+
+        return await asyncio.to_thread(read)
+
+    async def miniapp_owner_portfolio(self, telegram_id: int, period_days: int) -> dict:
+        """Owner-only exact-store local comparison. Legacy team portfolio remains unchanged."""
+        if type(period_days) is not int or period_days not in (7, 30, 90):
+            raise ValueError("unsupported_period")
+        from modules.statistics import _timezone_for
+        from modules.sku_economics import MAX_SOURCE_ROWS
+        from modules.portfolio_coverage import portfolio_observation, summarize_portfolio
+
+        def actor_binding(feature):
+            ctx = self.perms.authorize(telegram_id, feature, audit=False)
+            if ctx.team_role is not None or ctx.telegram_id != telegram_id or ctx.scope.user_id != ctx.user_id:
+                raise AccessDenied("portfolio_owner_only", "Сравнение магазинов доступно только владельцу.")
+            return ctx
+
+        def fingerprint(ctx):
+            return ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.plan, ctx.enabled_features
+
+        def verified(row):
+            return (row is not None and row.status == "active"
+                    and isinstance(row.credentials_ref, str) and bool(row.credentials_ref.strip())
+                    and isinstance(row.playerok_account_id, str) and bool(row.playerok_account_id.strip())
+                    and row.playerok_account_id == row.playerok_account_id.strip())
+
+        def read():
+            base = actor_binding(Feature.SALES_STATS)
+            owner = fingerprint(base)
+
+            def current_actor():
+                latest = actor_binding(Feature.SALES_STATS)
+                if fingerprint(latest) != owner:
+                    raise AccessDenied("portfolio_scope_changed", "Права изменились. Откройте отчёт заново.")
+                return latest
+
+            def profit_access():
+                try:
+                    allowed = actor_binding(Feature.PROFIT)
+                except AccessDenied:
+                    return False
+                if fingerprint(allowed) != owner:
+                    raise AccessDenied("portfolio_scope_changed", "Права изменились. Откройте отчёт заново.")
+                return True
+
+            include_cost = profit_access()
+            tz, tz_name = _timezone_for(base.scope)
+            end_at = self.repo.clock().astimezone(tz)
+            start, end = iso(end_at - timedelta(days=period_days)), iso(end_at)
+            connections = base.scope.list_connections()
+            # Maximum configured live connections is 20; historical excess
+            # remains explicitly outside this bounded projection.
+            selected = connections[:20]
+            truncated = len(connections) > len(selected)
+            accounts = []
+
+            def bound_store(connection, latest):
+                scoped = latest.for_connection(connection.id).scope
+                if scoped.connection_id != connection.id or scoped.user_id != base.user_id:
+                    return None, "changed"
+                row = scoped.get_connection(connection.id)
+                if (row is None or row.id != connection.id or row.user_id != base.user_id
+                        or row.status != connection.status or row.playerok_account_id != connection.playerok_account_id
+                        or row.credentials_ref != connection.credentials_ref):
+                    return None, "changed"
+                if not verified(row):
+                    return None, "unverified"
+                if scoped.get_settings().get("stats_visible", True) is False:
+                    return None, "hidden"
+                return scoped, "observed"
+
+            for index, connection in enumerate(selected, 1):
+                account = {"connection_id": connection.id, "label": f"Аккаунт {index}",
+                           "status": "unavailable", "observation": None}
+                try:
+                    latest = current_actor()
+                    if profit_access() != include_cost:
+                        raise AccessDenied("portfolio_scope_changed", "Права изменились. Откройте отчёт заново.")
+                    scope, status = bound_store(connection, latest)
+                    account["status"] = status
+                    if scope is not None:
+                        rows = scope.portfolio_period_rows(start, end, MAX_SOURCE_ROWS + 1, include_cost=include_cost)
+                        observed = portfolio_observation(rows, start, end, include_cost=include_cost)
+                        _, status = bound_store(connection, current_actor())
+                        if status == "observed":
+                            account["status"] = "observed" if observed is not None else "period_too_large"
+                            account["observation"] = observed
+                        else:
+                            account["status"] = status
+                except AccessDenied:
+                    raise
+                except Exception as error:  # a store failure is not a zero sale count
+                    log.warning("portfolio store read: %s", type(error).__name__)
+                    account["status"], account["observation"] = "unavailable", None
+                accounts.append(account)
+
+            latest = current_actor()
+            if profit_access() != include_cost:
+                raise AccessDenied("portfolio_scope_changed", "Права изменились. Откройте отчёт заново.")
+            if [row.id for row in latest.scope.list_connections()] != [row.id for row in connections]:
+                truncated = True
+            for connection, account in zip(selected, accounts):
+                if account["observation"] is not None:
+                    try:
+                        _, status = bound_store(connection, latest)
+                    except Exception:  # don't expose a failed final binding
+                        status = "unavailable"
+                    if status != "observed":
+                        account["status"], account["observation"] = status, None
+            # The comparison is local-only; current authorization is rechecked before return.
+            current_actor()
+            if profit_access() != include_cost:
+                raise AccessDenied("portfolio_scope_changed", "Права изменились. Откройте отчёт заново.")
+            return {"version": 1, "source": "local_deals", "coverage": "observed_only",
+                    "currency": "RUB", "currency_basis": "local_model", "period_days": period_days,
+                    "start_at": start, "end_at": end, "timezone": str(tz_name)[:64],
+                    "profit_available": include_cost, "truncated": truncated,
+                    "accounts": accounts, "aggregate": summarize_portfolio(accounts, truncated=truncated)}
+
+        return await asyncio.to_thread(read)
+
     async def miniapp_accounts_analytics(self, telegram_id: int, period_days: int = 30) -> dict:
         """Сводка по собственным подключениям пользователя; только локально сохранённые сделки."""
         if isinstance(period_days, bool) or int(period_days) not in {7, 30, 90}:
             raise ValueError("unsupported_period")
         days = int(period_days)
-        base = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)
+        # SQLite's busy timeout may outlive the HTTP request. No unbounded
+        # executor queue, and a cancelled waiter cannot recycle a running slot.
+        slots = _ACCOUNT_READ_SLOTS
+        if not slots.acquire(blocking=False):
+            raise TimeoutError
+        stopped = threading.Event()
+        try:
+            future = _ACCOUNT_READ_POOL.submit(self._read_accounts, telegram_id, days, stopped)
+        except BaseException:
+            slots.release()
+            raise
+        future.add_done_callback(lambda _: slots.release())
+        try:
+            async with asyncio.timeout(_ACCOUNT_READ_TIMEOUT):
+                return await asyncio.wrap_future(future)
+        finally:
+            stopped.set()
+
+    def _accounts_binding(self, telegram_id: int, checkpoint):
+        checkpoint()
+        base = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
+        if base.telegram_id != telegram_id or base.scope.user_id != base.user_id:
+            raise AccessDenied("accounts_scope_changed", "Откройте отчёт заново.")
+        membership = None
+        if base.team_role is not None:
+            membership = next((row for row in base.scope.team_members_list()
+                               if row["member_telegram_id"] == telegram_id and row["consent_status"] == "accepted"
+                               and row["role"] == base.team_role), None)
+            if not membership:
+                raise AccessDenied("accounts_scope_changed", "Права доступа изменились.")
+        connections = base.scope.list_connections()
+        settings = {}
+        for store in connections:
+            checkpoint()
+            settings[store.id] = base.for_connection(store.id).scope.get_settings()
+        checkpoint()
+        # Connection snapshots include status, verified account and credential reference.
+        # Preserve the existing multi-store scope, including hidden rows with null totals.
+        revision = (base.user_id, base.telegram_id, base.team_role, base.is_owner, base.plan,
+                    base.enabled_features, base.scope.connection_id, membership,
+                    base.scope.current_subscription(), connections,
+                    tuple(row.get("stats_visible", True) is not False for row in settings.values()))
+        return base, connections, settings, revision
+
+    def _read_accounts(self, telegram_id: int, days: int, stopped: threading.Event) -> dict:
+        def checkpoint():
+            if stopped.is_set():
+                raise TimeoutError
+
+        base, connections, by_store, original = self._accounts_binding(telegram_id, checkpoint)
         now = self.repo.clock().astimezone(timezone.utc)
         start = iso(now - timedelta(days=days))
         end = iso(now + timedelta(seconds=1))
-        connections = await asyncio.to_thread(base.scope.list_connections)
         rows: list[dict] = []
         for index, connection in enumerate(connections, 1):
+            checkpoint()
             scoped = base.for_connection(connection.id)
-            settings = await asyncio.to_thread(scoped.scope.get_settings)
+            settings = by_store[connection.id]
             if settings.get("stats_visible", True) is False:
                 rows.append({"connection_id": connection.id, "label": f"Аккаунт {index}", "visible": False,
                              "sales_count": None, "revenue": None, "refund_count": None, "refund_amount": None,
                              "profit": None})
                 continue
-            sales_count, revenue, missing = await asyncio.to_thread(
-                scoped.scope.period_summary, "success_at", start, end)
-            refund_count, refund_amount, _ = await asyncio.to_thread(
-                scoped.scope.period_summary, "refund_at", start, end)
+            sales_count, revenue, missing = scoped.scope.period_summary("success_at", start, end)
+            checkpoint()
+            refund_count, refund_amount, _ = scoped.scope.period_summary("refund_at", start, end)
             profit = None
             if Feature.PROFIT in base.enabled_features:
-                await asyncio.to_thread(self._apply_costs, scoped)
-                summary = await asyncio.to_thread(scoped.scope.period_profit_summary, start, end)
-                profit_rows = await asyncio.to_thread(scoped.scope.period_profit_rows, start, end)
+                checkpoint()
+                summary = scoped.scope.period_profit_summary(start, end)
+                checkpoint()
+                profit_rows = scoped.scope.period_profit_rows(start, end)
                 from modules.profit import net_summary
+                checkpoint()
                 net = net_summary(profit_rows, settings)
-                profit = round(float(net.get("net_profit") or 0), 2)
+                # The portfolio shows total profit, not a partial costed subset.
+                if net["net_count"] and net["net_count"] == summary["sales_count"]:
+                    profit = round(float(net["net_profit"]), 2)
             rows.append({"connection_id": connection.id, "label": f"Аккаунт {index}", "visible": True,
                          "sales_count": int(sales_count), "revenue": round(float(revenue), 2),
                          "missing_price": int(missing), "refund_count": int(refund_count),
@@ -454,9 +745,15 @@ class AnalyticsOpsMixin:
             "profit": (round(sum(row["profit"] or 0 for row in visible), 2)
                        if visible and all(row["profit"] is not None for row in visible) else None),
         }
+        _, _, _, latest = self._accounts_binding(telegram_id, checkpoint)
+        if latest != original:
+            raise AccessDenied("accounts_scope_changed", "Права или аккаунты изменились. Откройте отчёт заново.")
         return {"period_days": days, "start_at": start, "end_at": end, "accounts": rows,
                 "aggregate": aggregate,
-                "note": "Данные только из локальной истории сделок подключений. Отсутствующие и не синхронизированные сделки не учитываются."}
+                "note": ("Данные только из локальной истории сделок подключений. Отсутствующие и не синхронизированные сделки "
+                         "не учитываются. Итоговая прибыль доступна только при расчёте по всем продажам видимых аккаунтов; "
+                         "себестоимость при просмотре не проставляется.")}
+
     async def miniapp_seller_account(self, telegram_id: int) -> dict:
         """Свежий профиль собственного аккаунта и доступный баланс."""
         self._ctx(telegram_id)
@@ -541,7 +838,16 @@ class AnalyticsOpsMixin:
                     return {**cached, "stale": True, "cache_age_seconds": age, "warning": warning}
             raise
         page_data = page if isinstance(page, dict) else {}
-        items = [dict(row) for row in (page_data.get("items") or []) if isinstance(row, dict)]
+        items = []
+        seen = set()
+        for row in page_data.get("items") or []:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("id") or "").strip()
+            if key and key in seen:
+                continue
+            seen.add(key)
+            items.append(dict(row))
         # Реквизиты/props уже удалены в PlayerokClient; здесь оставляем только ленту и агрегаты страницы.
         inflow = Decimal("0")
         outflow = Decimal("0")
@@ -564,6 +870,8 @@ class AnalyticsOpsMixin:
                     amount = None
                 if amount is None or not amount.is_finite():
                     row[field] = None
+                    if field == "fee":
+                        row["invalid_fee"] = True
                     invalid_amounts += 1
                     parsed[field] = None
                 else:
@@ -579,7 +887,10 @@ class AnalyticsOpsMixin:
             if fee is not None:
                 fees += abs(fee)
         end_cursor = page_data.get("end_cursor")
-        result = {"items": items, "has_next": bool(page_data.get("has_next") and end_cursor and end_cursor != cursor),
+        can_continue = bool(page_data.get("has_next") and items and isinstance(end_cursor, str)
+                            and end_cursor.strip() and len(end_cursor) <= 512 and end_cursor != cursor)
+        result = {"items": items, "has_next": can_continue,
+                  "incomplete": bool(page_data.get("incomplete") or (page_data.get("has_next") and not can_continue)),
                   "end_cursor": end_cursor, "total": page_data.get("total"),
                   "page_summary": {"inflow": str(inflow), "outflow": str(outflow), "fees": str(fees)},
                   "invalid_amount_count": invalid_amounts, "stale": False}
@@ -630,6 +941,7 @@ class AnalyticsOpsMixin:
         try:
             ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
             items = await self._fetch_all_items(client, None)
+            await enrich_missing_metric_pairs(client, items)
             history = await asyncio.to_thread(ctx.scope.item_metric_history, 500)
             previous: dict[str, dict] = {}
             for row in history:
@@ -654,8 +966,8 @@ class AnalyticsOpsMixin:
             lines = ["📊 АНАЛИТИКА КАРТОЧЕК", f"Карточек в выборке: {len(items)}",
                      f"Просмотры суммарно: {total_views if total_views is not None else 'нет данных (Playerok не вернул счётчики по всем карточкам)'}",
                      f"Сделки суммарно: {total_deals if total_deals is not None else 'нет данных (Playerok не вернул счётчики по всем карточкам)'}",
-                     f"Отношение сделок к просмотрам: {ratio:.2f}% (ориентировочно)" if ratio is not None
-                     else "Отношение сделок к просмотрам: нет данных",
+                     f"Наблюдаемых сделок на 100 просмотров: {ratio:.2f} (соотношение счётчиков)" if ratio is not None
+                     else "Наблюдаемых сделок на 100 просмотров: нет данных",
                      f"Дата создания доступна: {dates_known}/{len(items)} карточек",
                      "\nТОП ПО ПРОСМОТРАМ"]
             ranked = sorted(metric_rows, key=lambda row: row[1] if row[1] is not None else -1, reverse=True)
@@ -663,9 +975,9 @@ class AnalyticsOpsMixin:
                 old = previous.get(str(item.get("id")))
                 trend = ""
                 old_views = _safe_metric_int(old.get("views")) if old else None
-                if views is not None and old_views is not None:
+                if views is not None and old_views is not None and views >= old_views:
                     delta = views - old_views
-                    trend = f" · просмотры {delta:+d} с прошлого замера"
+                    trend = f" · разница показаний {delta:+d}"
                 views_label = str(views) if views is not None else "—"
                 deals_label = str(deals) if deals is not None else "—"
                 lines.append(f"• {str(item.get('name') or 'Без названия')[:46]} — {views_label} просмотров, {deals_label} сделок{trend}")
@@ -673,14 +985,14 @@ class AnalyticsOpsMixin:
                 lines.append("Товаров не найдено.")
             lines.append("\n🧠 РЕКОМЕНДАЦИИ")
             if high_views_no_deals:
-                lines.append(f"• У {len(high_views_no_deals)} карточек 30+ просмотров и пока нет сделок. Проверьте цену, первые строки описания и соответствие предложения спросу.")
+                lines.append(f"• У {len(high_views_no_deals)} карточек 30+ наблюдаемых просмотров при нулевом счётчике сделок. Можно проверить карточки вручную; период и смысл счётчиков не подтверждены.")
             if expired_count:
                 lines.append(f"• Истекло {expired_count} карточек. Перед перевыставлением проверьте актуальность цены и наличие товара.")
             if dates_known < len(items):
                 lines.append(f"• Для {len(items) - dates_known} карточек Playerok не вернул дату создания. Не используйте возраст этих карточек для автоматических решений.")
             if not high_views_no_deals and not expired_count and dates_known == len(items):
                 lines.append("• Явных проблем по доступным счётчикам не найдено. Продолжайте собирать контрольные точки.")
-            lines.append("\nПовторное открытие экрана собирает следующую контрольную точку для сравнения динамики. Рекомендации основаны только на счётчиках и статусах Playerok.")
+            lines.append("\nПовторное открытие экрана собирает следующую контрольную точку для сравнения динамики. Счётчики не доказывают уникальную конверсию или эффект продвижения.")
             return Reply("\n".join(lines)[:3900])
         except Exception as error:
             return await self._api_error(telegram_id, error)

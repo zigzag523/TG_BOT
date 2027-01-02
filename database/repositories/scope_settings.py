@@ -17,7 +17,14 @@ from .support import (
 
 # Old user-wide snapshots have no trustworthy shop ID. Never migrate them
 # to the first connected shop via migrate_account_settings.
-_SCOPED_KEYS = ACCOUNT_KEYS + ("seller_transactions_cache", "seller_reviews_cache", "relist_limit")
+_SCOPED_KEYS = ACCOUNT_KEYS + ("seller_transactions_cache", "seller_reviews_cache", "relist_limit",
+                               "sales_recent_observation")
+
+# These settings require explicit opt-in for a verified shop. Keep separate
+# from ACCOUNT_KEYS: migrate_account_settings must never assign a legacy
+# user-wide opt-in to the current or first connection.
+_EXPLICIT_STORE_KEYS = ("auto_confirm_enabled",)
+_STORE_SETTING_ERROR = "Выберите подключённый аккаунт Playerok для изменения настройки."
 
 
 class ScopeSettingsMixin:
@@ -29,28 +36,66 @@ class ScopeSettingsMixin:
     def claim_trial(self, account_id: str, days: int) -> Subscription | None:
         return self._repo.claim_trial(self.user_id, account_id, days)
 
+    def _has_explicit_store(self, c: sqlite3.Connection) -> bool:
+        """Require an exact owned, verified, active connection; no fallback."""
+        if self.connection_id is None:
+            return False
+        return c.execute(
+            "SELECT 1 FROM playerok_connections WHERE user_id=? AND id=? "
+            "AND connection_status='active' AND playerok_account_id IS NOT NULL "
+            "AND playerok_account_id<>''",
+            (self.user_id, self.connection_id),
+        ).fetchone() is not None
+
     def get_settings(self) -> dict:
         with self._db.tx(write=False) as c:
             r = c.execute("SELECT settings_json FROM user_settings WHERE user_id = ?", (self.user_id,)).fetchone()
             data = json.loads(r["settings_json"]) if r else {}
+            accounts = data.get("accounts") or {}
+            bucket = (accounts.get(str(self.connection_id)) or {}) if isinstance(accounts, dict) else {}
+            explicit_store = (isinstance(bucket, dict)
+                              and any(key in bucket for key in _EXPLICIT_STORE_KEYS)
+                              and self._has_explicit_store(c))
         if self.connection_id is not None:      # баланс и ход загрузки истории — свои у каждого аккаунта
-            bucket = (data.get("accounts") or {}).get(str(self.connection_id)) or {}
             for key in _SCOPED_KEYS:
                 data.pop(key, None)
                 if key in bucket:
                     data[key] = bucket[key]
+        # Never expose an ambiguous legacy global opt-in or a different shop's
+        # nested opt-in. Other account settings retain their existing semantics.
+        for key in _EXPLICIT_STORE_KEYS:
+            data.pop(key, None)
+            if explicit_store and isinstance(bucket, dict) and isinstance(bucket.get(key), bool):
+                data[key] = bucket[key]
+        if isinstance(accounts, dict):
+            for account in accounts.values():
+                if isinstance(account, dict):
+                    for key in _EXPLICIT_STORE_KEYS:
+                        account.pop(key, None)
         return data
 
-    def update_settings(self, patch: dict) -> dict:
+    def update_settings(self, patch: dict, *, guard=None) -> dict | None:
         """Сливает patch с текущими настройками; значение None удаляет ключ."""
         if not isinstance(patch, dict) or not all(isinstance(k, str) for k in patch):
             raise ValueError("Настройки должны быть словарём со строковыми ключами.")
+        # Account buckets are internal, not a public settings patch target.
+        # Otherwise a raw map could forge a per-shop opt-in.
+        if "accounts" in patch:
+            raise ValueError("Настройки аккаунтов изменяются только через привязанный аккаунт.")
         with self._db.tx() as c:
+            if guard is not None and not guard():
+                return None
+            if any(key in _EXPLICIT_STORE_KEYS for key in patch):
+                if not self._has_explicit_store(c):
+                    raise ValueError(_STORE_SETTING_ERROR)
+                for key in _EXPLICIT_STORE_KEYS:
+                    if key in patch and patch[key] is not None and not isinstance(patch[key], bool):
+                        raise ValueError("Настройка аккаунта должна быть логическим значением.")
             r = c.execute("SELECT settings_json FROM user_settings WHERE user_id = ?", (self.user_id,)).fetchone()
             current = json.loads(r["settings_json"]) if r else {}
             for key, value in patch.items():
                 target = current
-                if key in _SCOPED_KEYS and self.connection_id is not None:
+                if key in _EXPLICIT_STORE_KEYS or (key in _SCOPED_KEYS and self.connection_id is not None):
                     target = current.setdefault("accounts", {}).setdefault(str(self.connection_id), {})
                 if value is None:
                     target.pop(key, None)
@@ -63,7 +108,7 @@ class ScopeSettingsMixin:
                 "INSERT INTO user_settings(user_id, settings_json) VALUES (?, ?) "
                 "ON CONFLICT(user_id) DO UPDATE SET settings_json = excluded.settings_json",
                 (self.user_id, text))
-        return self.get_settings() if self.connection_id is not None else current
+        return self.get_settings()
 
     def mutate_excel_pending_refs(self, mutate):
         """Atomically update only the user-wide Excel confirmation map.

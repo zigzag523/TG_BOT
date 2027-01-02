@@ -30,8 +30,11 @@ from .repositories.scope_competitors import ScopeCompetitorsMixin
 from .repositories.scope_connections import ScopeConnectionsMixin
 from .repositories.scope_customer_delivery import ScopeCustomerDeliveryMixin
 from .repositories.scope_deals import ScopeDealsMixin
+from .repositories.scope_deal_reports import ScopeDealReportsMixin
+from .repositories.scope_procurement import ScopeProcurementMixin
 from .repositories.scope_events import ScopeEventsMixin
 from .repositories.scope_health import ScopeHealthMixin
+from .repositories.scope_key_lifecycle import ScopeKeyLifecycleMixin
 from .repositories.scope_listing import ScopeListingMixin
 from .repositories.scope_metrics import ScopeMetricsMixin
 from .repositories.scope_operations import ScopeOperationsMixin
@@ -39,6 +42,9 @@ from .repositories.scope_profit import ScopeProfitMixin
 from .repositories.scope_provider import ScopeProviderMixin
 from .repositories.scope_recovery import ScopeRecoveryMixin
 from .repositories.scope_reviews import ScopeReviewsMixin
+from .repositories.scope_saved_views import ScopeSavedViewsMixin
+from .repositories.scope_event_calendar import ScopeEventCalendarMixin
+from .repositories.scope_sku_review_journal import ScopeSkuReviewJournalMixin
 from .repositories.scope_settings import ScopeSettingsMixin
 from .repositories.scope_tasks import ScopeTasksMixin
 from .repositories.system_users import RepositoryUsersMixin
@@ -49,7 +55,9 @@ from .repositories.support import (  # noqa: F401  публичный API databa
     ConnectionConflictError,
     ConnectionLimitError,
     DealNotFound,
+    DealCostScopeChanged,
     DeliveryStockEmpty,
+    DeliveryBindingChanged,
     DeliveryTemplateChanged,
     LicenseAlreadyUsed,
     LicenseError,
@@ -97,12 +105,18 @@ class UserScope(
     ScopeSettingsMixin,
     ScopeReviewsMixin,
     ScopeDealsMixin,
+    ScopeDealReportsMixin,
+    ScopeProcurementMixin,
     ScopeEventsMixin,
     ScopeProfitMixin,
     ScopeCatalogMixin,
+    ScopeSavedViewsMixin,
+    ScopeEventCalendarMixin,
+    ScopeSkuReviewJournalMixin,
     ScopeCustomerDeliveryMixin,
     ScopeTasksMixin,
     ScopeConnectionsMixin,
+    ScopeKeyLifecycleMixin,
     ScopeOperationsMixin,
     ScopeProviderMixin,
     ScopeHealthMixin,

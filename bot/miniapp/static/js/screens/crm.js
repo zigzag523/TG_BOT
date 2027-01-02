@@ -2,20 +2,33 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, apiUpload, makeRequestId, date, esc, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js?v=144";
+import { api, beginRead, apiUpload, makeRequestId, date, esc, isTransientHttpError, money, number, pageHeader, pollJob, showError, state, toast, view } from "../core.js?v=266";
+import { bindMultiStoreInbox, multiStoreInboxCard } from "../multi-store-inbox.js?v=266";
 
 export function renderCrm() {
   const features = new Set(state.bootstrap.dashboard.features || []);
   const canBuyers = features.has("new_sales");
   const canChats = features.has("new_messages");
   const canAutoReply = features.has("autoreply");
+  const availableTabs = {chats: canChats, buyers: canBuyers, autoreply: canAutoReply};
+  if (!availableTabs[state.crmTab]) {
+    state.crmTab = canChats ? "chats" : canBuyers ? "buyers" : canAutoReply ? "autoreply" : "chats";
+  }
   view.innerHTML = `
     ${pageHeader("Покупатели", "Клиенты и чаты", "Покупатели, диалоги и автоответы.")}
-    <div class="crm-tabs"><button id="crm-buyers-tab" class="btn crm-tab ${state.crmTab === "buyers" ? "" : "btn-quiet"}" ${!canBuyers ? "disabled" : ""}>Покупатели</button><button id="crm-chats-tab" class="btn crm-tab ${state.crmTab === "chats" ? "" : "btn-quiet"}" ${!canChats ? "disabled" : ""}>Чаты</button><button id="crm-autoreply-tab" class="btn crm-tab ${state.crmTab === "autoreply" ? "" : "btn-quiet"}" ${!canAutoReply ? "disabled" : ""}>Автоответы</button></div>
-    <div id="crm-content"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем клиентов</div></section></div>`;
-  document.getElementById("crm-buyers-tab").addEventListener("click", () => { state.crmTab = "buyers"; renderCrm(); });
-  document.getElementById("crm-chats-tab").addEventListener("click", () => { state.crmTab = "chats"; renderCrm(); });
-  document.getElementById("crm-autoreply-tab").addEventListener("click", () => { state.crmTab = "autoreply"; renderCrm(); });
+    <div class="crm-tabs" role="group" aria-label="Работа с покупателями"><button id="crm-chats-tab" class="btn crm-tab ${state.crmTab === "chats" ? "" : "btn-quiet"}" aria-pressed="${state.crmTab === "chats"}" ${!canChats ? "disabled" : ""}>Чаты</button><button id="crm-buyers-tab" class="btn crm-tab ${state.crmTab === "buyers" ? "" : "btn-quiet"}" aria-pressed="${state.crmTab === "buyers"}" ${!canBuyers ? "disabled" : ""}>Покупатели</button><button id="crm-autoreply-tab" class="btn crm-tab ${state.crmTab === "autoreply" ? "" : "btn-quiet"}" aria-pressed="${state.crmTab === "autoreply"}" ${!canAutoReply ? "disabled" : ""}>Автоответы</button></div>
+    <div id="crm-content"><section class="panel loading-card"><div class="skeleton-stack" aria-hidden="true"><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div></div><div class="loading-title">Загружаем клиентов</div></section></div>
+    ${state.crmTab === "chats" && canChats ? multiStoreInboxCard(state.bootstrap.dashboard) : ""}
+`;
+  for (const tab of Object.keys(availableTabs)) {
+    const id = `crm-${tab}-tab`;
+    document.getElementById(id).addEventListener("click", () => {
+      state.crmTab = tab;
+      renderCrm();
+      document.getElementById(id)?.focus?.({ preventScroll: true });
+    });
+  }
+  if (state.crmTab === "chats" && canChats) bindMultiStoreInbox(state.bootstrap.dashboard);
   if (state.crmTab === "buyers" && canBuyers) loadBuyerCRM();
   else if (state.crmTab === "chats" && canChats) loadChatInbox();
   else if (state.crmTab === "autoreply" && canAutoReply) loadAutoReplies();
@@ -24,6 +37,19 @@ export function renderCrm() {
 
 const SEGMENT_LABELS = {regular: "Обычный", vip: "VIP", watch: "Внимание", blocked: "Чёрный список"};
 const SEGMENT_BADGES = {regular: "", vip: "good", watch: "warn", blocked: "bad"};
+
+function buyerSearchMatches(buyer, query) {
+  if (!query) return true;
+  if (!buyer) return false;
+  const username = typeof buyer.buyer_username === "string" ? buyer.buyer_username.trim().replace(/^@/, "") : "";
+  // Search known fields, never the card's shared form options, action labels
+  // or an expanded private conversation rendered inside the same element.
+  const fields = [buyer.buyer_display_name, username, username ? "@" + username : "",
+    buyer.buyer_id, buyer.note, SEGMENT_LABELS[buyer.segment],
+    buyer.repeat_buyer === true ? "Повторный покупатель" : "",
+    ...(Array.isArray(buyer.tags) ? buyer.tags : [])];
+  return fields.some(value => typeof value === "string" && value.toLocaleLowerCase("ru-RU").includes(query));
+}
 
 export function applyBuyerProfileUpdate(buyers, buyerId, updated, card) {
   const index = buyers.findIndex((row) => row.buyer_id === buyerId);
@@ -41,15 +67,113 @@ export function applyBuyerProfileUpdate(buyers, buyerId, updated, card) {
     if (badge) {
       badge.textContent = SEGMENT_LABELS[buyer.segment] || buyer.segment;
       badge.className = `tag ${SEGMENT_BADGES[buyer.segment] || ""}`.trim();
+      badge.hidden = buyer.segment === "regular";
     }
   }
   return true;
+}
+
+const cohortWindows = [7, 30, 60, 90];
+const cohortCount = value => Number.isSafeInteger(value) && value >= 0 ? String(value) : "";
+const cohortDecimal = value => Number.isFinite(value) && value >= 0 ? String(value) : "";
+const cohortMoney = value => typeof value === "string" && /^[0-9]{1,315}\.[0-9]{2}$/.test(value) ? value : "";
+
+export function buyerCohortCsv(data) {
+  if (data?.status !== "observed" || !data.summary) return null;
+  const headings = ["coverage","cohort_utc","observed_buyers","repeat_buyers","median_repeat_days",
+    ...cohortWindows.flatMap(days => [`mature_${days}d`,`repeat_${days}d`,`repeat_pct_${days}d`]),
+    "sample_sales","known_credit_rows","unknown_credit_rows","known_credit_rub",
+    "complete_credit_buyers","median_complete_buyer_credit_rub","older_cohorts_omitted"];
+  const rows = [];
+  const build = (name, entry, total) => {
+    const money = data.monetary || {};
+    return ["partial",name,cohortCount(entry.buyers),cohortCount(entry.observed_repeat_buyers),cohortDecimal(entry.median_repeat_days),
+      ...cohortWindows.flatMap(days => {
+        const value = Array.isArray(entry.windows) ? entry.windows.find(w => w.days === days) : null;
+        return [cohortCount(value?.mature_buyers),cohortCount(value?.repeat_buyers),cohortDecimal(value?.repeat_percent)];
+      }),
+      ...(total ? [cohortCount(data.sample_sales),cohortCount(money.known_credit_rows),cohortCount(money.unknown_credit_rows),
+        money.currency === "RUB" ? cohortMoney(money.known_credit_total) : "",
+        cohortCount(money.complete_credit_buyers),
+        money.currency === "RUB" ? cohortMoney(money.median_complete_buyer_credit) : "",
+        cohortCount(data.older_cohorts_omitted)] : Array(7).fill(""))].join(";");
+  };
+  rows.push(build("total", data.summary, true));
+  for (const entry of Array.isArray(data.cohorts) ? data.cohorts.slice(0,12) : []) {
+    if (typeof entry?.month === "string" && /^[0-9]{4}-(0[1-9]|1[0-2])$/.test(entry.month))
+      rows.push(build(entry.month, entry, false));
+  }
+  // Every nonliteral field is a validated month or nonnegative number.
+  return "\ufeff" + [headings.join(";"), ...rows].join("\r\n") + "\r\n";
+}
+
+function downloadBuyerCohorts(data) {
+  const csv = buyerCohortCsv(data);
+  if (csv === null) return;
+  let url;
+  try {
+    url = URL.createObjectURL(new Blob([csv], {type:"text/csv;charset=utf-8"}));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "buyer-cohorts-observed.csv";
+    document.body.appendChild(anchor);
+    try { anchor.click(); } finally { anchor.remove(); }
+  } catch (_) { toast("В этом клиенте не удалось сохранить CSV."); }
+  finally { if (url) URL.revokeObjectURL(url); }
+}
+
+export function buyerCohortCard(data) {
+  if (data?.status === "history_too_large") return '<p class="muted">История превышает предел расчёта; неполную выборку не выдаём за результат.</p>';
+  if (data?.status !== "observed" || !data.summary) return '<p class="muted">Расчёт недоступен.</p>';
+  const count = value => Number.isSafeInteger(value) && value >= 0 ? esc(number(value)) : "—";
+  const decimal = value => esc(new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 }).format(value));
+  const metric = row => Number.isFinite(row?.repeat_percent) && row.repeat_percent >= 0 && row.repeat_percent <= 100
+    ? `${decimal(row.repeat_percent)}%` : "—";
+  const row = (label, entry) => `<tr><td>${esc(label)}</td><td>${count(entry.buyers)}</td>${[7,30,60,90].map(days => {
+      const value = entry.windows?.find(w => w.days === days);
+      return `<td>${metric(value)}<br><small class="muted">n=${count(value?.mature_buyers)}</small></td>`;
+    }).join("")}</tr>`;
+  const median = Number.isFinite(data.summary.median_repeat_days) && data.summary.median_repeat_days >= 0
+    ? `${decimal(data.summary.median_repeat_days)} дн.` : "—";
+  return `<p class="muted">Только наблюдаемые подтверждённые сделки с доказанной датой оплаты. Первая дата в выборке не означает первую покупку за всё время. История может быть неполной; проценты относятся только к выборке.</p>
+    <p>Сделок: ${count(data.confirmed_count)} · Без покупателя: ${count(data.missing_buyer_count)} · Без подтверждённой даты оплаты: ${count(data.missing_paid_count)} · Покупателей исключено из-за недатированных сделок: ${count(data.excluded_undated_buyers)}</p>
+    <p>В выборке ${count(data.sample_sales)} покупок, ${count(data.sample_buyers)} покупателей; повторных — ${count(data.summary.observed_repeat_buyers)}. Медиана до второй покупки: ${median}.</p>
+    ${data.cadence ? `<p>Медиана с последней наблюдаемой покупки: ${Number.isFinite(data.cadence.median_recency_days) ? decimal(data.cadence.median_recency_days) + " дн." : "—"} · Покупок на покупателя (медиана): ${Number.isFinite(data.cadence.median_observed_purchases) ? decimal(data.cadence.median_observed_purchases) : "—"}.</p>
+      <p class="muted">${Number.isSafeInteger(data.cadence.review_after_days) ? `Среди ${count(data.cadence.repeat_buyer_sample)} наблюдаемых повторных покупателей у ${count(data.cadence.repeat_buyers_without_observed_purchase)} нет следующей наблюдаемой покупки ≥ ${count(data.cadence.review_after_days)} дн. Порог — 2× типичный интервал повторных покупок, минимум 7 дней. Это ориентир для ручной оценки, не факт оттока.` : "Для оценки паузы повторных покупок пока недостаточно данных."}</p>` : ""}
+    ${data.monetary?.currency === "RUB" ? `<p>Известные поступления продавцу: ${cohortMoney(data.monetary.known_credit_total) ? esc(data.monetary.known_credit_total) + " ₽" : "—"} · С известным поступлением: ${count(data.monetary.known_credit_rows)} · Неизвестно: ${count(data.monetary.unknown_credit_rows)}.</p>
+    <p class="muted">Медиана поступлений по покупателю: ${cohortMoney(data.monetary.median_complete_buyer_credit) ? esc(data.monetary.median_complete_buyer_credit) + " ₽" : "—"}; покупателей со всеми известными суммами: ${count(data.monetary.complete_credit_buyers)}. Только сумма после комиссии в валюте учёта, не расходы покупателя, прибыль или остаток кошелька.</p>` : ""}
+    <p class="muted">n — число покупателей, у которых уже прошло соответствующее число дней с первой наблюдаемой оплаты. Для n &lt; ${count(data.min_sample)} процент скрыт.</p>
+    <div class="table-wrap"><table><thead><tr><th>Когорта (UTC)</th><th>Покупатели</th><th>7д</th><th>30д</th><th>60д</th><th>90д</th></tr></thead><tbody>${row("Всего", data.summary)}${(Array.isArray(data.cohorts) ? data.cohorts : []).map(entry => row(entry.month, entry)).join("")}</tbody></table></div>
+    ${data.older_cohorts_omitted ? `<p class="muted">Более ранние когорты: ${count(data.older_cohorts_omitted)}. В строке «Всего» они учтены.</p>` : ""}<button type="button" id="buyer-cohorts-export" class="btn btn-quiet">Скачать CSV (без данных покупателей)</button>`;
+}
+
+async function loadBuyerCohorts(connectionId, node, button) {
+  if (!Number.isSafeInteger(connectionId) || connectionId <= 0 || !node) return;
+  const current = beginRead(node);
+  if (button) button.disabled = true;
+  node.textContent = "Считаем по локальной истории…";
+  try {
+    const data = await api(`/api/buyers/cohorts?connection_id=${connectionId}`);
+    if (!current() || state.buyerConnection !== connectionId || data.connection_id !== connectionId) return;
+    node.innerHTML = buyerCohortCard(data);
+    node.querySelector("#buyer-cohorts-export")?.addEventListener("click", () => {
+      if (current() && state.buyerConnection === connectionId) downloadBuyerCohorts(data);
+    });
+  } catch (_error) {
+    if (current() && state.buyerConnection === connectionId) node.textContent = "Не удалось получить расчёт. Проверьте выбранный магазин.";
+  } finally {
+    if (current() && button) button.disabled = false;
+  }
 }
 
 export async function loadBuyerCRM(append = false) {
   const box = document.getElementById("crm-content");
   if (!box) return;
   const current = beginRead(box);
+  if (append) {
+    const warning = document.getElementById("buyer-load-warning");
+    if (warning) warning.textContent = "";
+  }
   try {
     const offset = append ? state.buyers.length : 0;
     const data = await api(`/api/buyers?limit=50&offset=${offset}&sort=${encodeURIComponent(state.buyerSort)}`);
@@ -66,12 +190,12 @@ export async function loadBuyerCRM(append = false) {
       const buyerHandle = buyer.buyer_username && buyer.buyer_display_name ? `@${buyer.buyer_username}` : "";
       return `
       <article class="crm-card" data-buyer-card="${esc(buyer.buyer_id)}" data-sales="${Number(buyer.purchase_count ?? buyer.sales_count) || 0}" data-spent="${Number(buyer.spent_total) || 0}" data-last="${esc(buyer.last_seen_at || "")}">
-        <div class="crm-head studio-person-head"><span class="studio-contact-avatar" aria-hidden="true">${esc(String(buyerTitle).replace(/^@/, "").slice(0, 2).toLocaleUpperCase("ru-RU"))}</span><div><div class="crm-id">${esc(buyerTitle)}</div><div class="muted">${esc(buyerHandle || (buyer.buyer_username ? "@" + buyer.buyer_username : "Покупатель Playerok"))}</div></div><span class="tag ${buyer.segment === "vip" ? "good" : buyer.segment === "blocked" ? "bad" : buyer.segment === "watch" ? "warn" : ""}">${esc(({regular:"Обычный",vip:"VIP",watch:"Внимание",blocked:"Чёрный список"})[buyer.segment] || buyer.segment)}</span></div>
+        <div class="crm-head studio-person-head"><span class="studio-contact-avatar" aria-hidden="true">${esc(String(buyerTitle).replace(/^@/, "").slice(0, 2).toLocaleUpperCase("ru-RU"))}</span><div><div class="crm-id">${esc(buyerTitle)}</div><div class="muted">${esc(buyerHandle || (buyer.buyer_username ? "@" + buyer.buyer_username : "Покупатель Playerok"))}</div></div><span ${buyer.segment === "regular" ? "hidden" : ""} class="tag ${buyer.segment === "vip" ? "good" : buyer.segment === "blocked" ? "bad" : buyer.segment === "watch" ? "warn" : ""}">${esc(({regular:"Обычный",vip:"VIP",watch:"Внимание",blocked:"Чёрный список"})[buyer.segment] || buyer.segment)}</span></div>
         <div class="crm-stats studio-crm-head-metrics"><div class="crm-stat"><strong>${number(buyer.purchase_count ?? buyer.sales_count)}</strong><span>Покупок</span></div><div class="crm-stat"><strong>${money(buyer.spent_total)}</strong><span>Сумма покупок</span></div></div>
-        ${buyer.repeat_buyer ? `<span class="tag good">Повторный покупатель</span>` : ""}<details class="studio-card-details"><summary>Карточка покупателя и сегмент</summary><div class="muted">Первая покупка: ${date(buyer.first_seen_at)} · Последняя активность: ${date(buyer.last_seen_at)}</div><div class="crm-stats"><div class="crm-stat"><strong>${money(buyer.average_order_value)}</strong><span>Средний чек</span></div><div class="crm-stat"><strong>${number(buyer.refunds_count)}</strong><span>Возвратов</span></div></div><div class="muted">Playerok ID: ${esc(buyer.buyer_id)}</div>
+        ${buyer.repeat_buyer ? `<span class="tag good">Повторный покупатель</span>` : ""}<details class="studio-card-details"><summary>Детали покупателя · заметки и группы</summary><p class="muted">Необязательно: отметьте постоянных покупателей или добавьте личное напоминание. Группы и теги видны только вам.</p><div class="muted">Первая покупка: ${date(buyer.first_seen_at)} · Последняя активность: ${date(buyer.last_seen_at)}</div><div class="crm-stats"><div class="crm-stat"><strong>${money(buyer.average_order_value)}</strong><span>Средний чек</span></div><div class="crm-stat"><strong>${number(buyer.refunds_count)}</strong><span>Возвратов</span></div></div><div class="muted">Playerok ID: ${esc(buyer.buyer_id)}</div>
         <div class="muted">Рекомендованный сегмент: <strong>${esc(({regular:"Обычный",vip:"VIP",watch:"Внимание"})[buyer.suggested_segment] || buyer.suggested_segment)}</strong> · ${esc(buyer.segment_reason || "")}</div>
         ${buyer.suggested_segment && buyer.suggested_segment !== buyer.segment ? `<button class="btn btn-quiet" data-buyer-apply-suggestion="${esc(buyer.buyer_id)}" data-segment="${esc(buyer.suggested_segment)}">Применить рекомендацию</button>` : ""}
-        <div class="bulk-form"><select class="field select-field" data-buyer-segment><option value="regular" ${buyer.segment === "regular" ? "selected" : ""}>Обычный</option><option value="vip" ${buyer.segment === "vip" ? "selected" : ""}>VIP</option><option value="watch" ${buyer.segment === "watch" ? "selected" : ""}>Внимание</option><option value="blocked" ${buyer.segment === "blocked" ? "selected" : ""}>Чёрный список (метка)</option></select><input class="field" data-buyer-tags value="${esc((buyer.tags || []).join(", "))}" placeholder="Теги через запятую" maxlength="320"></div>
+        <div class="bulk-form"><select class="field select-field" data-buyer-segment><option value="regular" ${buyer.segment === "regular" ? "selected" : ""}>Обычный</option><option value="vip" ${buyer.segment === "vip" ? "selected" : ""}>VIP</option><option value="watch" ${buyer.segment === "watch" ? "selected" : ""}>Внимание</option><option value="blocked" ${buyer.segment === "blocked" ? "selected" : ""}>Чёрный список (метка)</option></select><input class="field" data-buyer-tags value="${esc((buyer.tags || []).join(", "))}" placeholder="Метки (необязательно, через запятую)" maxlength="320"></div>
         <textarea class="field" data-buyer-note rows="2" maxlength="500" placeholder="Заметка о покупателе">${esc(buyer.note || "")}</textarea>
         <div class="action-row"><button class="btn" data-buyer-save="${esc(buyer.buyer_id)}">Сохранить карточку</button></div></details>
         ${state.bootstrap.dashboard.features.includes("new_messages") ? `<div class="action-row"><button class="btn btn-quiet" data-open-buyer-chat="${esc(buyer.buyer_id)}">История и ответ</button></div>` : ""}
@@ -79,7 +203,10 @@ export async function loadBuyerCRM(append = false) {
         ${state.bootstrap.dashboard.features.includes("autoreply") ? `<div class="action-row"><button class="btn btn-quiet" data-open-buyer-paid-reply>Автоответ после оплаты</button></div><div data-buyer-paid-reply></div>` : ""}
       </article>`;
     }).join("");
-    box.innerHTML = `<section class="panel"><div class="section-title">База покупателей</div><details class="studio-card-details"><summary>Как считаются данные и сегменты</summary><p class="muted">Список собирается из покупателей в сделках текущего аккаунта. VIP, «Обычный» и «Внимание» — ваши группы для сортировки, теги и заметка видны только вам, а «Чёрный список» — личная метка, которая не блокирует покупателя на Playerok. Загружено ${number(state.buyers.length)} из ${number(state.buyersTotal)}; кнопка «Показать ещё 50» добавит следующую страницу. Рекомендация — подсказка по локальной истории.</p><div class="muted">Уникальных покупателей: ${number(state.buyers.length)} из ${number(state.buyersTotal)} · Сделок в истории: ${number(data.coverage?.deals_total)} · С найденным покупателем: ${number(data.coverage?.with_buyer)} · Без ID покупателя: ${number(data.coverage?.without_buyer)} · восстановлено ID за этот запрос: ${number(data.backfilled)}</div></details><div class="toolbar studio-crm-toolbar" style="margin-top:12px"><input id="buyer-search" class="field" type="search" maxlength="100" placeholder="${state.buyersTotal > state.buyers.length ? `Поиск по загруженным (${state.buyers.length} из ${state.buyersTotal})` : "Поиск покупателя"}" value="${esc(state.buyerSearch)}"><select id="buyer-segment-filter" class="field select-field"><option value="all">Все сегменты</option><option value="vip">VIP</option><option value="regular">Обычные</option><option value="watch">Внимание</option><option value="blocked">Чёрный список</option></select><select id="buyer-sort" class="field select-field"><option value="spent">Сумма покупок</option><option value="sales">Количество покупок</option><option value="recent">Последняя активность</option><option value="average">Средний чек</option></select></div>${state.buyersTotal > state.buyers.length ? `<div class="muted" style="margin-top:8px">Поиск и фильтры применяются к загруженным ${state.buyers.length} из ${state.buyersTotal} покупателей. Нажмите «Показать ещё 50», чтобы загрузить следующую страницу.</div>` : ""}<div class="muted" id="buyer-filter-count"></div></section><div id="buyer-cards">${cards || `<div class="empty-state">Покупатели отображаются по уникальному Playerok ID. Старые сделки без ID учитываются отдельно в покрытии базы. Приватные контакты сюда не попадают.</div>`}</div>${state.buyerHasMore ? `<button id="buyers-more" class="btn btn-quiet">Показать ещё 50 покупателей</button>` : ""}<button id="buyers-refresh" class="btn btn-quiet">↻ Обновить покупателей</button>`;
+    box.innerHTML = `<section class="panel"><div class="section-title">База покупателей</div><details class="studio-card-details"><summary>Как считаются данные и сегменты</summary><p class="muted">Список собирается из покупателей в сделках текущего аккаунта. VIP, «Обычный» и «Внимание» — ваши группы для сортировки, теги и заметка видны только вам, а «Чёрный список» — личная метка, которая не блокирует покупателя на Playerok. Загружено ${number(state.buyers.length)} из ${number(state.buyersTotal)}; кнопка «Показать ещё 50» добавит следующую страницу. Рекомендация — подсказка по локальной истории.</p><div class="muted">Уникальных покупателей: ${number(state.buyers.length)} из ${number(state.buyersTotal)} · Сделок в истории: ${number(data.coverage?.deals_total)} · С найденным покупателем: ${number(data.coverage?.with_buyer)} · Без ID покупателя: ${number(data.coverage?.without_buyer)} · восстановлено ID за этот запрос: ${number(data.backfilled)}</div></details><div class="toolbar studio-crm-toolbar" style="margin-top:12px"><input id="buyer-search" class="field" type="search" maxlength="100" aria-label="Имя, ник, ID, заметка или метка покупателя" placeholder="${state.buyersTotal > state.buyers.length ? `Поиск по загруженным (${state.buyers.length} из ${state.buyersTotal})` : "Поиск покупателя"}" value="${esc(state.buyerSearch)}"><select id="buyer-segment-filter" class="field select-field"><option value="all">Все сегменты</option><option value="vip">VIP</option><option value="regular">Обычные</option><option value="watch">Внимание</option><option value="blocked">Чёрный список</option></select><select id="buyer-sort" class="field select-field"><option value="spent">Сумма покупок</option><option value="sales">Количество покупок</option><option value="recent">Последняя активность</option><option value="average">Средний чек</option></select></div>${state.buyersTotal > state.buyers.length ? `<div class="muted" style="margin-top:8px">Поиск и фильтры применяются к загруженным ${state.buyers.length} из ${state.buyersTotal} покупателей. Нажмите «Показать ещё 50», чтобы загрузить следующую страницу.</div>` : ""}<div class="muted" id="buyer-filter-count"></div></section><div class="muted" id="buyer-load-warning" role="status" aria-live="polite"></div><div id="buyer-cards">${cards || `<div class="empty-state">Покупатели отображаются по уникальному Playerok ID. Старые сделки без ID учитываются отдельно в покрытии базы. Приватные контакты сюда не попадают.</div>`}</div>${state.buyerHasMore ? `<button id="buyers-more" class="btn btn-quiet">Показать ещё 50 покупателей</button>` : ""}<button id="buyers-refresh" class="btn btn-quiet">↻ Обновить покупателей</button>${Number.isSafeInteger(data.connection_id) && data.connection_id > 0 ? `<details class="panel studio-card-details"><summary class="section-title">Повторные покупки</summary><p class="muted">Расчёт по датам оплаты в локальной истории текущего магазина.</p><button id="buyer-cohorts-load" class="btn btn-quiet">Рассчитать когорты</button><div id="buyer-cohorts-result" role="status" aria-live="polite"></div></details>` : ""}`;
+    const cohortButton = document.getElementById("buyer-cohorts-load");
+    if (cohortButton) cohortButton.addEventListener("click", () =>
+      loadBuyerCohorts(data.connection_id, document.getElementById("buyer-cohorts-result"), cohortButton));
     const searchInput = document.getElementById("buyer-search");
     const segmentSelect = document.getElementById("buyer-segment-filter");
     const sortSelect = document.getElementById("buyer-sort");
@@ -92,12 +219,11 @@ export async function loadBuyerCRM(append = false) {
       const query = state.buyerSearch.trim().toLocaleLowerCase("ru-RU");
       const cardsBox = document.getElementById("buyer-cards");
       const cards = Array.from(cardsBox.querySelectorAll("[data-buyer-card]"));
+      const buyersById = new Map(state.buyers.map(row => [String(row.buyer_id),row]));
       const matched = cards.filter((card) => {
-        const buyer = state.buyers.find((row) => row.buyer_id === card.dataset.buyerCard);
+        const buyer = buyersById.get(card.dataset.buyerCard);
         const segmentOk = state.buyerSegmentFilter === "all" || (buyer && buyer.segment === state.buyerSegmentFilter);
-        const searchable = [card.textContent, buyer?.buyer_display_name, buyer?.buyer_username,
-          buyer?.buyer_id, buyer?.note, ...(buyer?.tags || [])].filter(Boolean).join(" ").toLocaleLowerCase("ru-RU");
-        const queryOk = !query || searchable.includes(query);
+        const queryOk = buyerSearchMatches(buyer,query);
         card.hidden = !(segmentOk && queryOk);
         return segmentOk && queryOk;
       });
@@ -158,7 +284,23 @@ export async function loadBuyerCRM(append = false) {
       }
     }));
     document.getElementById("buyers-more")?.addEventListener("click", (event) => { event.currentTarget.disabled = true; loadBuyerCRM(true); });
-  } catch (error) { if (!current()) return; showError(box, error.message); }
+  } catch (error) {
+    if (!current()) return;
+    if (error.status === 401 || error.status === 403) {
+      state.buyers = [];
+      state.buyersTotal = 0;
+      state.buyerConnection = null;
+      state.buyerHasMore = false;
+    } else if (append && state.buyers.length && (error.status === 429 || !error.status || isTransientHttpError(error))) {
+      const warning = document.getElementById("buyer-load-warning");
+      if (warning) warning.textContent = "Не удалось загрузить следующую страницу. Ранее загруженные покупатели сохранены. " +
+        (error.status === 429 ? "Достигнут лимит запросов, повторите позже." : "Повторите загрузку.");
+      const more = document.getElementById("buyers-more");
+      if (more) more.disabled = false;
+      return;
+    }
+    showError(box, error.message);
+  }
 }
 
 async function openBuyerPaidReply(box, buyer, connection) {
@@ -216,11 +358,48 @@ async function openBuyerPaidReply(box, buyer, connection) {
   }
 }
 
+// Local drafts only: no buyer identifiers, promises or automatic sends.
+const buyerDraftKinds = Object.freeze({
+  clarify: "Уточнить вопрос",
+  status: "Уточнить состояние заказа",
+  instructions: "Помочь с инструкцией",
+  problem: "Разобрать проблему",
+  receipt: "Проверить получение",
+});
+
+function safeDraftItem(value) {
+  if (typeof value !== "string") return "";
+  const name = value.trim();
+  // A marketplace title can itself contain a link, token, credential or phone.
+  // Never put those into a suggested message; keep a neutral generic draft.
+  if (!name || name.length > 100 || !/^[\p{L}\p{N} .,+()«»_–-]+$/u.test(name)
+      || /(?:www\.|\b(?:https?|t\.me)\b|[A-Za-z0-9_-]{24,}|\d[\d .()+-]{8,}\d)/i.test(name)) return "";
+  return name;
+}
+
+export function makeBuyerDraft(kind, order = null) {
+  const label = safeDraftItem(order?.item_name);
+  const subject = label ? ` по товару «${label}»` : " по вашей покупке";
+  switch (kind) {
+    case "clarify": return `Здравствуйте! Подскажите, пожалуйста, какой вопрос${subject} нужно уточнить?`;
+    case "status": return `Здравствуйте! Уточню состояние заказа${subject} и напишу вам здесь.`;
+    case "instructions": return `Здравствуйте! На каком шаге${subject} возник вопрос? Подскажу, что делать дальше.`;
+    case "problem": return `Здравствуйте! Опишите, пожалуйста, что именно не получилось${subject}. Не отправляйте пароли или другие конфиденциальные данные.`;
+    case "receipt":
+      if (!["SENT", "CONFIRMED"].includes(String(order?.status || "").toUpperCase())) return null;
+      return `Здравствуйте! Подскажите, пожалуйста, всё ли получилось${subject}?`;
+    default: return null;
+  }
+}
+
 export async function openBuyerConversation(box, buyer, connection) {
+  const current = beginRead(box);
   box.textContent = "Проверяем переписку…";
   try {
     const data = await api(`/api/buyers/${encodeURIComponent(buyer)}/conversation?connection_id=${connection}`);
-    const history = data.history.map(row =>
+    if (!current()) return;
+    const orders = Array.isArray(data.history) ? data.history.slice(0, 20) : [];
+    const history = orders.map(row =>
       `<div>${esc(date(row.occurred_at))} · ${esc(row.item_name)} · ${esc(row.status)}</div>`).join("");
     const messages = (data.messages || []).map(row =>
       `<p><strong>${row.buyer ? "Покупатель" : "Вы"}</strong> · ${esc(row.text)}</p>`).join("");
@@ -229,7 +408,13 @@ export async function openBuyerConversation(box, buyer, connection) {
       box.innerHTML += `<p class="muted">${data.chat_id ? "Нет подтверждённого разрешения на ответ." : "Личный чат не подтверждён. Проверьте переписку в Playerok."}</p>`;
       return;
     }
-    box.innerHTML += `<textarea class="field" maxlength="2000" placeholder="Ответ покупателю"></textarea>
+    box.innerHTML += `<details class="panel studio-other-actions"><summary class="section-title">Быстрый ответ</summary>
+      <p class="muted">Выберите ситуацию и, если нужно, одну из сделок этого покупателя. Шаблон только заполняет черновик.</p>
+      <label class="muted">Ситуация<select class="field select-field" data-draft-kind>${Object.entries(buyerDraftKinds).map(([key, title]) => `<option value="${key}">${esc(title)}</option>`).join("")}</select></label>
+      <label class="muted">Сделка<select class="field select-field" data-draft-order><option value="">Без указания товара</option>${orders.map((row, index) => `<option value="${index}">${esc(safeDraftItem(row.item_name) || "Товар без названия")} · ${esc(date(row.occurred_at))}</option>`).join("")}</select></label>
+      <button type="button" class="btn btn-quiet" data-insert-draft>Вставить черновик</button><div data-draft-note aria-live="polite" class="muted"></div>
+      </details>
+      <textarea class="field" maxlength="2000" placeholder="Ответ покупателю"></textarea>
       <button class="btn btn-quiet" data-preview>Предпросмотр</button>
       <div data-result aria-live="polite"></div><button class="btn" data-confirm hidden>Подтвердить отправку</button>`;
     const field = box.querySelector("textarea");
@@ -237,11 +422,35 @@ export async function openBuyerConversation(box, buyer, connection) {
     const confirm = box.querySelector("[data-confirm]");
     const result = box.querySelector("[data-result]");
     let text = "", requestId = "";
-    field.addEventListener("input", () => {
+    function invalidatePreview() {
       confirm.hidden = true;
       result.textContent = "";
+    }
+    field.addEventListener("input", invalidatePreview);
+    const chooseDraft = box.querySelector("[data-insert-draft]");
+    chooseDraft?.addEventListener("click", () => {
+      if (!current() || field.disabled) return;
+      const note = box.querySelector("[data-draft-note]");
+      // Do not overwrite a seller's existing text or an uncertain send.
+      if (field.value.trim()) {
+        note.textContent = "Сначала сохраните или очистите текущий черновик.";
+        return;
+      }
+      const kind = box.querySelector("[data-draft-kind]").value;
+      const index = box.querySelector("[data-draft-order]").value;
+      const order = /^\d+$/.test(index) ? orders[Number(index)] || null : null;
+      const draft = makeBuyerDraft(kind, order);
+      if (!draft) {
+        note.textContent = "Выберите сделку с подтверждённой выдачей или другую ситуацию.";
+        return;
+      }
+      field.value = draft;
+      invalidatePreview();
+      note.textContent = "Черновик вставлен. Проверьте текст перед предпросмотром.";
+      field.focus();
     });
     preview.addEventListener("click", () => {
+      if (!current()) return;
       const draft = field.value.trim();
       if (!draft) { result.textContent = "Введите сообщение."; return; }
       if (draft !== text) requestId = makeRequestId();
@@ -250,7 +459,7 @@ export async function openBuyerConversation(box, buyer, connection) {
       confirm.hidden = false;
     });
     confirm.addEventListener("click", async () => {
-      if (confirm.hidden || confirm.disabled || !text || field.value.trim() !== text) return;
+      if (!current() || confirm.hidden || confirm.disabled || !text || field.value.trim() !== text) return;
       confirm.disabled = preview.disabled = field.disabled = true;
       try {
         const reply = await api(`/api/chats/${encodeURIComponent(data.chat_id)}/messages`, {
@@ -270,7 +479,7 @@ export async function openBuyerConversation(box, buyer, connection) {
       }
     });
   } catch {
-    box.textContent = "Не удалось проверить чат. Обновите список покупателей и повторите проверку.";
+    if (current()) box.textContent = "Не удалось проверить чат. Обновите список покупателей и повторите проверку.";
   }
 }
 
@@ -289,7 +498,7 @@ export async function loadAutoReplies() {
       const config = eventReplyConfig[key] || {};
       return `<div class="crm-card"><strong>${esc(label)}</strong><label class="item-select"><input type="checkbox" data-event-reply-enabled="${key}" ${config.enabled ? "checked" : ""}> Отправлять ответ</label><textarea class="field" data-event-reply-text="${key}" rows="2" maxlength="1500" placeholder="Текст сообщения покупателю">${esc(config.text || "")}</textarea></div>`;
     }).join("");
-    box.innerHTML = `<section class="panel"><div class="section-head"><div class="section-title">Автоответы</div><span class="tag ${data.enabled ? "good" : "warn"}">${data.enabled ? "Включены" : "Выключены"}</span></div><label class="item-select"><input id="auto-reply-enabled" type="checkbox" ${data.enabled ? "checked" : ""}> Включить правила автоответов</label><p class="muted">Условия: содержит, точное совпадение, начинается с. Переменные: {buyer_name} — имя покупателя, {buyer_username} — ник, {buyer_id} — ID в Playerok. Одно правило срабатывает один раз на событие.</p></section><section class="panel"><div class="section-title">Новое правило автоответа</div><p class="muted">Когда покупатель отправит сообщение, бот проверит условие ниже и при совпадении отправит заданный текст. «Содержит» подходит для фразы внутри сообщения, «Точное совпадение» — только для полного текста, «Начинается с» — для первых слов. Одно правило срабатывает не более одного раза на одно событие; перед включением проверьте текст ответа.</p><input id="auto-reply-match" class="field" maxlength="120" placeholder="Текст входящего сообщения / слово"><select id="auto-reply-type" class="field select-field"><option value="contains">Содержит текст</option><option value="equals">Точное совпадение</option><option value="starts_with">Начинается с</option></select><textarea id="auto-reply-text" class="field" maxlength="1500" rows="3" placeholder="Текст ответа. Можно использовать {buyer_name}, {buyer_username} и {buyer_id}."></textarea><button id="auto-reply-add" class="btn">Добавить правило</button></section><section class="panel"><div class="section-title">Правила (${number(rules.length)})</div>${rules || `<div class="empty-state">Правил пока нет.</div>`}</section><section class="panel"><div class="section-title">Ответ после оплаты</div><textarea id="paid-reply-text" class="field" maxlength="1500" rows="3" placeholder="Сообщение после подтверждённой оплаты">${esc(data.paid_reply_text || "")}</textarea><label class="item-select"><input id="paid-reply-enabled" type="checkbox" ${data.paid_reply_enabled ? "checked" : ""}> Включить ответ после оплаты</label><button id="paid-reply-save" class="btn">Сохранить ответ после оплаты</button></section><section class="panel"><div class="section-title">Ответы на другие события сделки</div><p class="muted">Сообщение отправляется один раз на событие после повторной проверки статуса Playerok. {buyer_name} подставляет имя покупателя, {buyer_username} — ник, {buyer_id} — ID. Чат ID не показывается и используется только внутри бота.</p>${eventReplyMarkup}<p class="muted">Ответы на отзывы отправляются, когда Playerok передаёт отзыв в обновлении сделки. Если площадка не прислала событие/обновление, бот не отправит повторный запрос по таймеру.</p><button id="deal-event-replies-save" class="btn">Сохранить ответы на события</button></section><section class="panel"><div class="section-title">Напоминание молчащему покупателю</div><p class="muted">Если товар передан (SENT), покупатель не написал после этого и не подтвердил заказ, бот один раз напомнит ему через заданный интервал. При ответе покупателя или смене статуса сообщение не отправляется.</p><label class="item-select"><input id="buyer-reminder-enabled" type="checkbox" ${data.buyer_reminder_enabled ? "checked" : ""}> Включить напоминание</label><label class="field-label" for="buyer-reminder-hours">Интервал ожидания, часов</label><input id="buyer-reminder-hours" class="field" type="number" min="1" max="168" step="1" value="${Math.max(1, Math.min(168, Math.round(Number(data.buyer_reminder_interval_minutes || 1440) / 60)))}"><label class="field-label" for="buyer-reminder-text">Текст напоминания</label><textarea id="buyer-reminder-text" class="field" rows="3" maxlength="1500" placeholder="Здравствуйте! Всё ли получилось с получением товара?">${esc(data.buyer_reminder_text || "")}</textarea><p class="muted">Переменная: {item_name}. Отправляется не чаще одного раза на сделку.</p><button id="buyer-reminder-save" class="btn">Сохранить напоминание</button></section>`;
+    box.innerHTML = `<section class="panel"><div class="section-head"><div class="section-title">Автоответы</div><span class="tag ${data.enabled ? "good" : "warn"}">${data.enabled ? "Включены" : "Выключены"}</span></div><label class="item-select"><input id="auto-reply-enabled" type="checkbox" ${data.enabled ? "checked" : ""}> Включить правила автоответов</label><p class="muted">Условия: содержит, точное совпадение, начинается с. Переменные: {buyer_name} — имя покупателя, {buyer_username} — ник, {buyer_id} — ID в Playerok. Одно правило срабатывает один раз на событие.</p></section><section class="panel"><div class="section-title">Правила (${number(rules.length)})</div>${rules || `<div class="empty-state">Правил пока нет.</div>`}</section><details class="panel studio-card-details"><summary class="section-title">Новое правило автоответа</summary><p class="muted">Когда покупатель отправит сообщение, бот проверит условие ниже и при совпадении отправит заданный текст. «Содержит» подходит для фразы внутри сообщения, «Точное совпадение» — только для полного текста, «Начинается с» — для первых слов. Одно правило срабатывает не более одного раза на одно событие; перед включением проверьте текст ответа.</p><input id="auto-reply-match" class="field" maxlength="120" placeholder="Текст входящего сообщения / слово"><select id="auto-reply-type" class="field select-field"><option value="contains">Содержит текст</option><option value="equals">Точное совпадение</option><option value="starts_with">Начинается с</option></select><textarea id="auto-reply-text" class="field" maxlength="1500" rows="3" placeholder="Текст ответа. Можно использовать {buyer_name}, {buyer_username} и {buyer_id}."></textarea><button id="auto-reply-add" class="btn">Добавить правило</button></details><section class="panel"><div class="section-title">Ответ после оплаты</div><textarea id="paid-reply-text" class="field" maxlength="1500" rows="3" placeholder="Сообщение после подтверждённой оплаты">${esc(data.paid_reply_text || "")}</textarea><label class="item-select"><input id="paid-reply-enabled" type="checkbox" ${data.paid_reply_enabled ? "checked" : ""}> Включить ответ после оплаты</label><button id="paid-reply-save" class="btn">Сохранить ответ после оплаты</button></section><details class="panel studio-card-details"><summary class="section-title">Ответы на другие события сделки</summary><p class="muted">Сообщение отправляется один раз на событие после повторной проверки статуса Playerok. {buyer_name} подставляет имя покупателя, {buyer_username} — ник, {buyer_id} — ID. Чат ID не показывается и используется только внутри бота.</p>${eventReplyMarkup}<p class="muted">Ответы на отзывы отправляются, когда Playerok передаёт отзыв в обновлении сделки. Если площадка не прислала событие/обновление, бот не отправит повторный запрос по таймеру.</p><button id="deal-event-replies-save" class="btn">Сохранить ответы на события</button></details><details class="panel studio-card-details"><summary class="section-title">Напоминание молчащему покупателю · ${data.buyer_reminder_enabled ? "включено" : "выключено"}</summary><p class="muted">Если товар передан (SENT), покупатель не написал после этого и не подтвердил заказ, бот один раз напомнит ему через заданный интервал. При ответе покупателя или смене статуса сообщение не отправляется.</p><label class="item-select"><input id="buyer-reminder-enabled" type="checkbox" ${data.buyer_reminder_enabled ? "checked" : ""}> Включить напоминание</label><label class="field-label" for="buyer-reminder-hours">Интервал ожидания, часов</label><input id="buyer-reminder-hours" class="field" type="number" min="1" max="168" step="1" value="${Math.max(1, Math.min(168, Math.round(Number(data.buyer_reminder_interval_minutes || 1440) / 60)))}"><label class="field-label" for="buyer-reminder-text">Текст напоминания</label><textarea id="buyer-reminder-text" class="field" rows="3" maxlength="1500" placeholder="Здравствуйте! Всё ли получилось с получением товара?">${esc(data.buyer_reminder_text || "")}</textarea><p class="muted">Переменная: {item_name}. Отправляется не чаще одного раза на сделку.</p><button id="buyer-reminder-save" class="btn">Сохранить напоминание</button></details>`;
     document.getElementById("auto-reply-enabled").addEventListener("change", async (event) => { try { await api("/api/auto-replies/toggle", { method: "POST", body: { enabled: event.target.checked } }); toast("Настройка обновлена."); } catch (error) { event.target.checked = !event.target.checked; toast(error.message); } });
     document.getElementById("auto-reply-add").addEventListener("click", async () => { const button = document.getElementById("auto-reply-add"); button.disabled = true; try { await api("/api/auto-replies", { method: "POST", body: { contains: document.getElementById("auto-reply-match").value, match_type: document.getElementById("auto-reply-type").value, reply: document.getElementById("auto-reply-text").value } }); toast("Правило добавлено."); loadAutoReplies(); } catch (error) { toast(error.message); } finally { button.disabled = false; } });
     box.querySelectorAll("[data-auto-rule-toggle]").forEach((button) => button.addEventListener("click", async () => { try { await api(`/api/auto-replies/${button.dataset.autoRuleToggle}`, { method: "PATCH", body: { enabled: button.dataset.enabled !== "1" } }); loadAutoReplies(); } catch (error) { toast(error.message); } }));
@@ -317,6 +526,19 @@ export async function loadAutoReplies() {
   } catch (error) { if (!current()) return; showError(box, error.message); }
 }
 
+// The platform's explicit dialogue kind takes precedence over CRM labels.
+export function chatDisplayTitle(chat) {
+  if (chat.chat_type === "NOTIFICATIONS") return "Уведомления Playerok";
+  if (chat.chat_type === "SUPPORT") return "Поддержка Playerok";
+  const names = (chat.participants || []).map(person => person.label).filter(Boolean);
+  return names.join(", ") || "Собеседник не определён";
+}
+
+export function chatSenderTitle(message, participantsById) {
+  if (message.system_message === true) return "Системное сообщение Playerok";
+  return participantsById.get(String(message.sender_id || "")) || "Отправитель не определён";
+}
+
 export async function loadChatInbox(cursor = null, append = false) {
   const box = document.getElementById("crm-content");
   if (!box) return;
@@ -331,12 +553,11 @@ export async function loadChatInbox(cursor = null, append = false) {
     state.chatCursor = data.end_cursor || null;
     state.chatHasNext = Boolean(data.has_next && state.chatCursor && state.chatCursor !== cursor);
     const rows = state.chats.map((chat) => {
-      const names = (chat.participants || []).map((person) => person.label).filter(Boolean);
-      const participantText = names.length ? names.join(", ") : "Покупатель не определён";
+      const participantText = chatDisplayTitle(chat);
       const dealCount = (chat.deal_ids || []).length;
-      return `<div class="chat-row"><div><div class="crm-id">${esc(participantText)}</div><div class="muted">Диалог · Сделок: ${number(dealCount)}</div></div><div style="display:grid;gap:6px;justify-items:end"><span class="tag ${chat.unread ? "warn" : ""}">Непрочитано: ${number(chat.unread)}</span><button class="btn btn-quiet" data-chat-open="${esc(chat.id)}">Открыть</button></div></div>`;
+      return `<div class="chat-row" data-unread="${Number(chat.unread) > 0}"><span class="studio-contact-avatar" aria-hidden="true">${esc(Array.from(participantText)[0] || "·")}</span><div><div class="crm-id">${esc(participantText)}</div><div class="muted">Диалог · Сделок: ${number(dealCount)}</div></div><div class="chat-actions">${chat.unread ? `<span class="studio-count"><span class="sr-only">Непрочитано: </span>${number(chat.unread)}</span>` : ""}<button class="btn btn-quiet" aria-label="Открыть чат · ${esc(participantText)}" data-chat-open="${esc(chat.id)}">Открыть</button></div></div>`;
     }).join("");
-    box.innerHTML = `<div class="chat-layout"><section class="panel"><div class="section-head"><div><div class="section-title">Входящие чаты</div><div class="section-note">Непрочитанных чатов: ${number(data.unread_chats)}</div></div><button id="chat-refresh" class="btn btn-quiet" type="button" aria-label="Обновить список чатов">↻</button></div>${data.unread_chats !== 0 ? `<button id="chat-mark-all-read" class="btn btn-quiet">Отметить все прочитанными</button>` : ""}${rows || `<div class="empty-state">Playerok не вернул чаты для текущего аккаунта.</div>`}${state.chatHasNext ? `<button id="chat-more" class="btn btn-quiet">Загрузить ещё</button>` : ""}</section><section class="panel"><div id="chat-detail"><div class="empty-state">Выберите чат слева, чтобы открыть переписку.</div></div></section></div>`;
+    box.innerHTML = `<div class="chat-layout"><section class="panel"><div class="section-head"><div><div class="section-title">Входящие чаты</div><div class="section-note">Непрочитанных чатов: ${number(data.unread_chats)}</div></div><button id="chat-refresh" class="btn btn-quiet" type="button" aria-label="Обновить список чатов">↻</button></div>${data.unread_chats !== 0 ? `<button id="chat-mark-all-read" class="btn btn-quiet">Отметить все прочитанными</button>` : ""}${rows || `<div class="empty-state">Playerok не вернул чаты для текущего аккаунта.</div>`}${state.chatHasNext ? `<button id="chat-more" class="btn btn-quiet">Загрузить ещё</button>` : ""}</section><section class="panel" id="chat-detail-panel" aria-label="Переписка"><div id="chat-back-row" hidden><button id="chat-back" class="btn btn-quiet" type="button" style="margin-bottom:10px">К списку чатов</button></div><div id="chat-detail"><div class="empty-state">Выберите чат в списке, чтобы открыть переписку.</div></div></section></div>`;
     document.getElementById("chat-refresh").addEventListener("click", () => { state.selectedChat = ""; loadChatInbox(); });
     const markAll = document.getElementById("chat-mark-all-read");
     if (markAll) markAll.addEventListener("click", async () => {
@@ -346,27 +567,48 @@ export async function loadChatInbox(cursor = null, append = false) {
       catch (error) { toast(error.message); markAll.disabled = false; }
     });
     const more = document.getElementById("chat-more"); if (more) more.addEventListener("click", () => { more.disabled = true; loadChatInbox(state.chatCursor, true); });
-    box.querySelectorAll("[data-chat-open]").forEach((button) => button.addEventListener("click", () => openChat(button.dataset.chatOpen)));
+    document.getElementById("chat-back")?.addEventListener("click", () => {
+      const selected = Array.from(box.querySelectorAll("[data-chat-open]"))
+        .find(button => button.dataset.chatOpen === state.selectedChat);
+      const target = selected || document.getElementById("chat-refresh");
+      target?.focus?.({preventScroll: true});
+      target?.scrollIntoView?.({block: "center", behavior: "auto"});
+    });
+    box.querySelectorAll("[data-chat-open]").forEach((button) => button.addEventListener("click", () => openChat(button.dataset.chatOpen, {navigate: true})));
     if (state.selectedChat) openChat(state.selectedChat);
   } catch (error) { if (!current()) return; showError(box, error.message); }
 }
 
-export async function openChat(chatId) {
+// Scroll only on an explicit chat selection on narrow screens. Re-rendering an
+// existing chat (refresh/pagination) must never steal focus or jump the page.
+export function revealChatDetail(navigate = false) {
+  const back = document.getElementById("chat-back");
+  const row = document.getElementById("chat-back-row");
+  if (row) row.hidden = false;
+  if (!navigate || !window.matchMedia?.("(max-width: 760px)")?.matches) return;
+  back?.focus?.({preventScroll: true});
+  const panel = document.getElementById("chat-detail-panel");
+  if (panel?.style) panel.style.scrollMarginTop = `${(document.querySelector?.(".topbar")?.offsetHeight || 64) + 12}px`;
+  panel?.scrollIntoView?.({block: "start", behavior: "auto"});
+}
+
+export async function openChat(chatId, {navigate = false} = {}) {
   state.selectedChat = chatId;
   const detail = document.getElementById("chat-detail");
   if (!detail) return;
   const current = beginRead(detail);
   detail.innerHTML = `<div class="muted">Проверяем чат в Playerok…</div>`;
+  revealChatDetail(navigate);
   try {
     const chat = await api(`/api/chats/${encodeURIComponent(chatId)}`);
     if (!current()) return;
     const participants = Array.isArray(chat.participants) ? chat.participants : [];
     const participantsById = new Map(participants.map((person) => [String(person.id), person.label]));
-    const participantTitle = participants.map((person) => person.label).filter(Boolean).join(", ") || "Покупатель не определён";
-    const messages = (chat.messages || []).map((message) => `<article class="chat-message"><div class="muted">${esc(participantsById.get(String(message.sender_id || "")) || "Участник")} · ${esc(date(message.created_at))}</div><div>${esc(message.text)}</div></article>`).join("");
+    const participantTitle = chatDisplayTitle(chat);
+    const messages = (chat.messages || []).map((message) => `<article class="chat-message"><div class="muted">${esc(chatSenderTitle(message, participantsById))} · ${esc(date(message.created_at))}</div><div>${esc(message.text)}</div></article>`).join("");
     const dealIds = (chat.deal_ids || []).filter((id) => id && String(id).length <= 128);
     const dealTools = dealIds.length ? `<div class="action-row" style="margin:10px 0">${dealIds.map((id, index) => `<button class="btn btn-quiet" data-deal-problem="${esc(id)}">Обращение по сделке #${index + 1}</button>`).join("")}</div><div id="deal-problem-area"></div>` : "";
-    detail.innerHTML = `<div class="section-title">${esc(participantTitle)}</div><div class="muted">Диалог · Сделок: ${number(dealIds.length)}</div>${dealTools}${chat.messages_available ? `<div class="chat-messages">${messages || `<div class="empty-state">Сообщений в доступной истории нет.</div>`}</div>` : `<div class="empty-state">Текущая версия Playerok SDK не предоставила историю сообщений в ответе get_chat. Для просмотра истории откройте чат в Playerok.</div>`}<div class="chat-compose"><textarea id="chat-message-text" class="field" maxlength="2000" placeholder="Напишите покупателю…"></textarea><label class="muted" style="display:block;margin-top:8px">Изображение (JPEG / PNG / WEBP, до 4 МБ)<input id="chat-image-file" class="field" style="margin-top:5px" type="file" accept="image/jpeg,image/png,image/webp"></label><div class="action-row"><button id="chat-send" class="btn">Отправить текст</button><button id="chat-send-image" class="btn btn-quiet">Отправить изображение</button><button id="chat-mark-read" class="btn btn-quiet">Отметить прочитанным</button></div><div id="chat-send-result" class="muted"></div></div>`;
+    detail.innerHTML = `<div class="section-title">${esc(participantTitle)}</div><div class="muted">Диалог · Сделок: ${number(dealIds.length)}</div>${dealTools}${chat.messages_available ? `<div class="chat-messages">${messages || `<div class="empty-state">Сообщений в доступной истории нет.</div>`}</div>` : `<div class="empty-state">Текущая версия Playerok SDK не предоставила историю сообщений в ответе get_chat. Для просмотра истории откройте чат в Playerok.</div>`}<div class="chat-compose"><textarea id="chat-message-text" class="field" maxlength="2000" placeholder="Напишите сообщение…"></textarea><label class="muted" style="display:block;margin-top:8px">Изображение (JPEG / PNG / WEBP, до 4 МБ)<input id="chat-image-file" class="field" style="margin-top:5px" type="file" accept="image/jpeg,image/png,image/webp"></label><div class="action-row"><button id="chat-send" class="btn">Отправить текст</button><button id="chat-send-image" class="btn btn-quiet">Отправить изображение</button><button id="chat-mark-read" class="btn btn-quiet">Отметить прочитанным</button></div><div id="chat-send-result" class="muted"></div></div>`;
     if (chat.texting_allowed === false) {
       for (const id of ["chat-send", "chat-send-image", "chat-message-text", "chat-image-file"]) {
         document.getElementById(id).disabled = true;

@@ -127,12 +127,35 @@ class TestTermux(ServiceBase, unittest.IsolatedAsyncioTestCase):
                 patch.object(client, "create_recreated_item", side_effect=ClientNotSent("offline")) as create, \
                 patch.object(client, "remove_item") as remove:
             preview = await self.svc.miniapp_recreate_preview(A)
-            self.assertTrue(preview["can_confirm"], preview["message"])
+            self.assertFalse(preview["can_confirm"])
+            self.assertFalse(preview["confirmation_token"])
+            self.svc._api.assert_not_called()
+            self.assertEqual(ops, [])
             result = await self.svc.miniapp_recreate_confirm(A, preview["confirmation_token"])
             self.assertFalse(result["success"])
             remove.assert_not_called()
-            self.assertEqual(create.await_count, 1, (ops, result))
-            self.assertEqual(create.await_args.args[0]["category_id"], "cat")
+            create.assert_not_called()
+            self.assertIn("вручную", result["message"])
+
+    async def test_dashboard_metric_coverage_does_not_substitute_partial_counter(self):
+        scope = self.ctx.scope
+        scope.save_item_metric_snapshots([
+            {"id": "one", "views_counter": 80, "deals_counter": None},
+            {"id": "two", "views_counter": 20, "deals_counter": 3},
+        ])
+        snap = self.svc.miniapp_dashboard(A)["analytics_snapshot"]
+        self.assertEqual(snap["items"], 2)
+        self.assertEqual(snap["views"], 100)
+        self.assertIsNone(snap["deals"])
+        self.assertEqual(snap["deals_known_count"], 1)
+        self.assertEqual(snap["deals_observed_sum"], 3)
+        self.now += timedelta(seconds=1)
+        scope.save_item_metric_snapshots([{"id": "three", "views_counter": 0, "deals_counter": 0}])
+        snap = self.svc.miniapp_dashboard(A)["analytics_snapshot"]
+        self.assertEqual(snap["items"], 1)
+        self.assertEqual(snap["deals"], 0)
+        self.assertEqual(snap["deals_known_count"], 1)
+        self.assertEqual(snap["deals_observed_sum"], 0)
 
     async def test_analytics_during_startup(self):
         scope = self.ctx.scope
@@ -229,13 +252,13 @@ class TestTermux(ServiceBase, unittest.IsolatedAsyncioTestCase):
             return {"id": key, "status": "APPROVED", "approval_date": "2026-11-03T00:00:00Z",
                     "name": "Listing", "description": "Description", "price": 100}
 
-        for old, created, expected in (("one", "two", "done"), ("same", "same", "failed"),
-                                       ("changed", None, "skipped")):
+        for old, created in (("one", "two"), ("same", "same"), ("changed", None)):
             with self.subTest(old=old):
                 client = SimpleNamespace(get_recreate_snapshot=snapshot, get_item=snapshot,
                                          remove_item=AsyncMock(return_value=True),
                                          create_recreated_item=AsyncMock(return_value=await snapshot(created),
                                              side_effect=None if created else QuantityItemError()))
                 outcome, _ = await service._recreate_old_one(self.ctx, client, old)
-                self.assertEqual(outcome, expected)
-                self.assertEqual(client.remove_item.await_count, int(expected == "done"))
+                self.assertEqual(outcome, "blocked")
+                client.create_recreated_item.assert_not_called()
+                client.remove_item.assert_not_called()

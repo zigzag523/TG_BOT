@@ -2,19 +2,105 @@
  *
  * Вынесено из монолитного app.js (P1-05); поведение не менялось.
  */
-import { api, beginRead, esc, makeRequestId, number, pageHeader, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=144";
-import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=144";
+import { api, beginRead, esc, makeRequestId, number, pageHeader, pollJob, providerComparePrefs, state, toast, view } from "../core.js?v=266";
+import { loadFoxReloadCatalog, loadFoxReloadCategories, loadG2BulkCatalog, loadReSellCodesCategories, loadReSellCodesOffers, loadSupplierComparison, loadYuPayCatalog, renderFoxReloadCatalog, renderG2BulkCatalog, renderSupplierComparison, renderYuPayCatalog, saveProviderComparePrefs } from "./providers.js?v=318";
+
+import { mountSteamGifts } from "./steam_gifts.js?v=266";
+import { mountProcurementTest } from "./procurement_test.js?v=266";
+import { bindPriceRefresh } from "./refresh_prices.js?v=270";
+import { initRoster } from "./partner_controls.js?v=304";
+import { mountProcurementCatalogue } from "./product_catalogue.js?v=329";
+import { yuPayCheckMarkup, mountYuPayCheck } from "./yupay_check.js?v=270";
+import { partnerFees } from "./supplier_cost.js?v=266";
+import { partnerFeeFields } from "./supplier_fee_fields.js?v=276";
+import { closeProcurementOrders, mountProcurementOrders, procurementOrdersMarkup } from "../procurement-orders.js?v=330";
+
+function kosellMaxPrice(value) {
+  const cap = String(value || "").trim().replace(",", ".");
+  if (!/^[0-9]{1,12}(?:\.[0-9]{1,4})?$/.test(cap) || !(Number(cap) > 0)) {
+    toast("Введите максимальную сумму списания (до 4 десятичных знаков).");
+    return null;
+  }
+  return cap;
+}
+
+export function selectSupplierTab(compare) {
+  const selected = compare === true ? "compare" : compare === false ? "connections" : compare;
+  if (selected !== "compare") document.getElementById("steam-gifts")?.dispatchEvent(new Event("steam-gifts-reset"));
+  if (selected !== "orders") closeProcurementOrders();
+  if (selected !== "connections") document.getElementById("yupay-check")?.dispatchEvent(new Event("yupay-check-reset"));
+  for (const [key, id] of Object.entries({
+    compare: "provider-comparison-panel", orders: "supplier-orders", connections: "supplier-management"
+  })) {
+    const panel = document.getElementById(id);
+    if (panel) panel.hidden = key !== selected;
+    const button = document.getElementById("supplier-tab-" + key);
+    button?.setAttribute("aria-pressed", String(key === selected));
+    button?.classList.toggle("btn-quiet", key !== selected);
+  }
+}
 
 export async function renderPlugins() {
-  view.innerHTML = `${pageHeader("Поставщики и подключения", "Поставщики и плагины", "Внешние сервисы с отдельным подключением, защищёнными секретами и контролем платных операций.")}
-    <section class="panel"><div class="section-title">Подключённые сервисы</div><div class="muted">Подключения изолированы по пользователю. API-ключи хранятся в защищённом хранилище, не показываются после сохранения и не попадают в историю.</div><div id="plugin-list" class="operation-result"><div class="loader"></div></div></section>
+  const inManagement = document.getElementById("supplier-management")?.hidden === false;
+  state.providerComparisonData = null;
+  state.providerComparisonRequest++;
+  view.innerHTML = `${pageHeader("Каталог и подключения", "Поставщики и плагины", "")}
+  <section class="panel supplier-nav">
+    <div class="muted procurement-status">Автоматическая оплата закупок отключена.</div>
+    <div class="supplier-nav-tabs" role="group" aria-label="Раздел поставщиков">
+      <button id="supplier-tab-compare" class="btn" aria-pressed="true">Закупки</button>
+      <button id="supplier-tab-orders" class="btn btn-quiet" aria-pressed="false">Заказы</button>
+      <button id="supplier-tab-connections" class="btn btn-quiet" aria-pressed="false">Подключения</button>
+    </div>
+    <div id="supplier-orders" hidden><h3>Заказы поставщикам</h3>
+      ${procurementOrdersMarkup()}
+      <details id="manual-test-orders" class="comparison-diagnostics" hidden></details>
+      <details id="auto-test-orders" class="comparison-diagnostics" hidden></details>
+      <button id="supplier-show-tools" class="btn btn-quiet">Открыть KOSell Rentals и Offline</button>
+    </div>
+    <div id="provider-comparison-panel">
+    <details id="procurement-test" class="comparison-diagnostics" hidden></details>
+    <div id="product-first-catalogue" class="section-spaced"></div>
+    <details class="comparison-diagnostics"><summary>Сравнение по играм и платформам</summary>
+    <div class="procurement-game"><label class="field-label"><span class="sr-only">Игра или платформа</span><select id="provider-compare-game" class="field select-field"><option>PUBG Mobile</option><option>Mobile Legends</option><option>Free Fire</option><option>Roblox</option><option>Genshin Impact</option><option>Steam</option><option>PSN</option><option>Xbox</option><option>Nintendo eShop</option><option>Apple iTunes</option><option>Google Play</option></select></label><button id="provider-refresh-prices" class="btn btn-quiet">Обновить цены</button></div>
+    <div class="comparison-filterbar procurement-search"><label class="field-label"><span class="sr-only">Поиск в каталоге</span><input type="search" id="provider-comparison-filter" enterkeyhint="search" class="field" maxlength="100" placeholder="Поиск по каталогу"></label><button id="provider-comparison-filter-apply" class="btn btn-quiet">Найти</button></div><div class="comparison-filterbar comparison-quick-filters"><label class="field-label">Номинал<select id="provider-comparison-quantity" class="field"><option value="all">Все номиналы</option></select></label><label class="field-label">Регион<select id="provider-comparison-region" class="field"><option value="all">Все регионы</option><option value="GLOBAL">Глобальный</option><option value="EUROPE">Европа</option><option value="TURKEY">Турция</option><option value="USA">США</option><option value="RUSSIA">Россия</option><option value="CIS">СНГ</option><option value="ASIA">Азия</option><option value="MENA">Ближний Восток</option><option value="unknown">Не указан</option></select></label></div><div class="comparison-options"><details class="comparison-diagnostics" id="provider-advanced-filters"><summary>Дополнительные фильтры</summary><div class="comparison-filterbar"><label class="field-label">Поставщик<select id="provider-comparison-provider" class="field"><option value="all">Все поставщики</option></select></label><label class="field-label">Наличие<select id="provider-comparison-stock" class="field"><option value="all">Любое наличие</option><option value="available">В наличии</option><option value="on_demand">По запросу</option><option value="out">Нет в наличии</option><option value="unknown">Неизвестно</option></select></label><label class="field-label">Тип результата<select id="provider-comparison-status" class="field"><option value="all">Все совпадения</option><option value="confirmed">Только подтверждённые</option><option value="preview">Только предварительные</option></select></label><label class="field-label">Тип товара<select id="provider-comparison-type" class="field"><option value="all">Все типы</option><option value="currency">Игровая валюта</option><option value="gift_card">Подарочные карты</option><option value="pass">Пропуски и подписки</option></select></label><label class="field-label">Способ выдачи<select id="provider-comparison-delivery" class="field"><option value="all">Все способы</option><option value="direct_topup">Прямое пополнение</option><option value="login_topup">По логину</option><option value="redeem_code">Код активации</option><option value="gift_card_code">Подарочная карта</option><option value="esim">eSIM-код</option><option value="banking_card">Банковская карта</option><option value="banking_card_topup">Пополнение банковской карты</option><option value="unknown">Не указан</option></select></label><label class="field-label">Разделять результаты<select id="provider-comparison-group" class="field"><option value="none">Без группировки</option><option value="type_region_delivery">Тип + регион + выдача</option><option value="region_delivery">Регион + выдача</option><option value="region">Регион</option><option value="delivery">Способ выдачи</option><option value="variant">Режим Auto/Fast</option></select></label></div><button id="provider-comparison-reset" class="btn btn-quiet">Сбросить фильтры</button></details>
+    <div id="supplier-item-panel" class="operation-result"></div></div>
+    <div id="provider-comparison-result" class="operation-result"><div class="muted">Загружаем сохранённые цены…</div></div>
+    <details id="steam-gifts" class="comparison-diagnostics steam-catalog"></details>
+    <div id="provider-refresh-report" role="status" aria-live="polite"></div>
+    <div class="supplier-nav-actions"><button id="provider-compare-run" class="btn btn-quiet">Из сохранённых цен</button><button id="provider-open-connections" class="btn btn-quiet">Подключения</button></div>
+    <div id="supplier-rate-controls"></div>
+    <details class="comparison-diagnostics" id="provider-extra-costs"><summary>Комиссии и расходы поставщиков</summary><div class="muted">Укажите только расходы сверх цены API и курса. Процент начисляется на цену после пересчёта, фиксированная сумма добавляется один раз за товар.</div><div class="workflow-grid provider-fee-grid"><div class="workflow-step"><strong>ReSellCodes · USD</strong><label class="field-label">Доп. расходы, %<input id="provider-resellcodes-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.resell)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-resellcodes-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.resell)}"></label></div><div class="workflow-step"><strong>FoxReload · RUB</strong><label class="field-label">Доп. расходы, %<input id="provider-foxreload-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.fox)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-foxreload-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.fox)}"></label></div><div class="workflow-step"><strong>YuPay · USD</strong><label class="field-label">Доп. расходы, %<input id="provider-yupay-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.yupay)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-yupay-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.yupay)}"></label></div><div class="workflow-step"><strong>G2Bulk · публичная цена</strong><label class="field-label">Валюта неуточнённых цен G2Bulk<select id="provider-g2bulk-currency" class="field"><option value="" ${providerComparePrefs.g2bulkCurrency ? "" : "selected"}>Не задана</option><option value="USD" ${providerComparePrefs.g2bulkCurrency === "USD" ? "selected" : ""}>USD</option><option value="RUB" ${providerComparePrefs.g2bulkCurrency === "RUB" ? "selected" : ""}>RUB</option></select></label><div class="muted">Ручной выбор применяется только к строкам без валюты. Такие цены останутся справочными.</div><label class="field-label">Доп. расходы, %<input id="provider-g2bulk-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.g2bulk)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-g2bulk-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.g2bulk)}"></label></div></div><details><summary>Дополнительные расходы партнёров</summary><div class="bulk-form">${partnerFeeFields()}</div></details></details>
+    </details></div></section>
+    <div id="supplier-management" hidden>
+    <section class="panel section-spaced"><div class="section-title">Общие поставщики TG_BOT</div>
+      <p class="muted">Доступ к общим закупкам пока не подтверждён. Личные ключи остаются в вашем магазине.</p></section>
     <details id="kosell-panel" class="panel section-spaced"><summary class="section-title">KOSell Rentals и Offline · открыть</summary><div class="muted">Внешний поставщик. Запрашивается только по вашему нажатию; каталоги не загружаются при открытии Mini App.</div><section class="panel section-spaced"><div class="section-title">KOSell Rentals</div><p class="muted">Аренда игровых аккаунтов, продление, получение доступа и Steam Guard. Платные действия выполняются только после отдельного подтверждения.</p><div id="kosell-workspace"><div class="muted">Нажмите заголовок KOSell выше, чтобы загрузить инструменты.</div></div></section><section class="panel section-spaced"><div class="section-title">KOSell Offline</div><p class="muted">Каталог офлайн-аккаунтов, подписка реселлера, библиотека и автоматическая выдача после подтверждённой оплаты Playerok.</p><div id="kosell-offline-workspace"><div class="muted">Загрузка отложена до открытия раздела KOSell.</div></div></section></details>
-    <section class="panel section-spaced" id="provider-comparison-panel"><div class="section-title">Сравнение цен поставщиков</div><p class="muted">Показывает подтверждённые совпадения и предварительные пары. Неизвестный регион, способ выдачи или остаток не скрывает цену — вместо этого пара помечается для проверки. Автоматических закупок нет.</p><div class="bulk-form"><label class="field-label">Игра для сравнения<select id="provider-compare-game" class="field select-field"><option>PUBG Mobile</option><option>Mobile Legends</option><option>Free Fire</option><option>Roblox</option><option>Genshin Impact</option></select></label><label class="field-label">USD → RUB · ориентир ЦБ РФ 12.12.2026<input id="provider-usd-rub-rate" class="field" type="number" min="0.0001" step="0.0001" value="${esc(providerComparePrefs.rate)}"></label><button id="provider-compare-run" class="btn">Пересчитать сравнение по сохранённым каталогам</button></div><div class="muted">Стартовый курс 1 USD = ${esc(providerComparePrefs.rate)} RUB — официальный курс Банка России на 12 декабря 2026 года. Измени его на курс своего банка или обменника; значение сохранится на устройстве.</div><div class="section-title" style="margin-top:14px">Комиссии и дополнительные расходы</div><div class="muted">Задай процентные расходы (комиссия, пополнение, конвертация) и фиксированную сумму в RUB на один товар. Все расходы будут включены в предварительную себестоимость.</div><div class="workflow-grid provider-fee-grid"><div class="workflow-step"><strong>ReSellCodes · USD</strong><label class="field-label">Доп. расходы, %<input id="provider-resellcodes-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.resell)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-resellcodes-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.resell)}"></label></div><div class="workflow-step"><strong>FoxReload · RUB</strong><label class="field-label">Доп. расходы, %<input id="provider-foxreload-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.fox)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-foxreload-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.fox)}"></label></div><div class="workflow-step"><strong>YuPay · USD</strong><label class="field-label">Доп. расходы, %<input id="provider-yupay-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.yupay)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-yupay-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.yupay)}"></label></div><div class="workflow-step"><strong>G2Bulk · публичная цена</strong><label class="field-label">Валюта цены, если API её не вернул<select id="provider-g2bulk-currency" class="field"><option value="" ${providerComparePrefs.g2bulkCurrency ? "" : "selected"}>Не задана</option><option value="USD" ${providerComparePrefs.g2bulkCurrency === "USD" ? "selected" : ""}>USD</option><option value="RUB" ${providerComparePrefs.g2bulkCurrency === "RUB" ? "selected" : ""}>RUB</option></select></label><div class="muted">Ручное допущение. Такие цены всегда помечаются как предварительные.</div><label class="field-label">Доп. расходы, %<input id="provider-g2bulk-fee" class="field" type="number" min="0" max="1000" step="0.01" value="${esc(providerComparePrefs.fees.g2bulk)}"></label><label class="field-label">Фикс. расходы, ₽<input id="provider-g2bulk-fixed" class="field" type="number" min="0" max="100000" step="0.01" value="${esc(providerComparePrefs.fixed.g2bulk)}"></label></div></div><div class="comparison-filterbar"><label class="field-label">Поиск по номиналу / региону / поставщику<input id="provider-comparison-filter" class="field" maxlength="100" placeholder="Например: 60 UC, GLOBAL, FoxReload"></label><label class="field-label">Тип результата<select id="provider-comparison-status" class="field"><option value="all">Все совпадения</option><option value="confirmed">Только подтверждённые</option><option value="preview">Только предварительные</option></select></label><label class="field-label">Тип товара<select id="provider-comparison-type" class="field"><option value="all">Все типы</option><option value="currency">Игровая валюта</option><option value="gift_card">Подарочные карты</option><option value="pass">Пропуски и подписки</option></select></label><label class="field-label">Регион<select id="provider-comparison-region" class="field"><option value="all">Все регионы</option><option value="GLOBAL">Глобальный</option><option value="EUROPE">Европа</option><option value="TURKEY">Турция</option><option value="USA">США</option><option value="RUSSIA">Россия</option><option value="CIS">СНГ</option><option value="ASIA">Азия</option><option value="MENA">Ближний Восток</option><option value="unknown">Не указан</option></select></label><label class="field-label">Способ выдачи<select id="provider-comparison-delivery" class="field"><option value="all">Все способы</option><option value="direct_topup">Прямое пополнение</option><option value="login_topup">По логину</option><option value="redeem_code">Код активации</option><option value="gift_card_code">Подарочная карта</option><option value="esim">eSIM-код</option><option value="banking_card">Банковская карта</option><option value="banking_card_topup">Пополнение банковской карты</option><option value="unknown">Не указан</option></select></label><label class="field-label">Разделять результаты<select id="provider-comparison-group" class="field"><option value="type_region_delivery">Тип + регион + выдача</option><option value="region_delivery">Регион + выдача</option><option value="region">Регион</option><option value="delivery">Способ выдачи</option><option value="variant">Режим Auto/Fast</option><option value="none">Без группировки</option></select></label><button id="provider-comparison-filter-apply" class="btn btn-quiet">Применить фильтр</button></div><div id="provider-comparison-result" class="operation-result"><div class="muted">Сравнение загружается из сохранённых каталогов.</div></div></section>
+    <section class="panel section-spaced" id="supplier-partners"><div class="section-title">Мои поставщики</div><div id="supplier-partner-controls" role="region" aria-label="Подключения партнёров"><div class="muted">Загружаем сохранённые подключения…</div></div></section>
+    ${yuPayCheckMarkup(state.bootstrap)}
     <details class="panel section-spaced provider-panel" id="provider-yupay"><summary>YuPay Reseller · каталог</summary><div class="provider-panel-body"><p class="muted">Профиль и каталог оптовых цен. Только чтение, заказы отключены.</p><div id="yupay-workspace"><div class="loader"></div></div></div></details>
     <details class="panel section-spaced provider-panel" id="provider-foxreload"><summary>FoxReload REST · каталог</summary><div class="provider-panel-body"><p class="muted">Игровые категории, цены и остатки. Только чтение, заказы отключены.</p><div id="foxreload-workspace"><div class="loader"></div></div></div></details>
     <details class="panel section-spaced provider-panel" id="provider-resellcodes"><summary>ReSellCodes REST · каталог</summary><div class="provider-panel-body"><p class="muted">Сначала выбери игру, затем регион/режим выдачи и конкретный номинал. Загружаются только выбранные подкатегории, а не весь каталог сразу. Только GET-запросы.</p><div id="resellcodes-workspace"><div class="loader"></div></div></div></details>
-    <details class="panel section-spaced provider-panel" id="provider-g2bulk"><summary>G2Bulk · публичный каталог</summary><div class="provider-panel-body"><p class="muted">Два независимых каталога: прямые пополнения по играм и ваучеры/коды. У ваучеров API передаёт цену и остаток; у игровых номиналов часть полей (валюта, регион, остаток) в схеме не заявлена. Неизвестные поля не подменяются догадками.</p><div id="g2bulk-workspace"><div class="loader"></div></div></div></details>`;
+    <details class="panel section-spaced provider-panel" id="provider-g2bulk"><summary>G2Bulk · публичный каталог</summary><div class="provider-panel-body"><p class="muted">Два каталога: прямые пополнения и ваучеры/коды. Новые номиналы и цены ваучеров за единицу документированы в USD. Старые и другие цены без валюты остаются справочными. Регион и остаток не угадываются.</p><div id="g2bulk-workspace"><div class="loader"></div></div></div></details>
+    <details class="panel section-spaced" id="provider-connections"><summary>Состояние подключений</summary>
+      <div id="plugin-list" class="operation-result"><div class="loader"></div></div></details></div>`;
+  mountProcurementOrders();
+  mountYuPayCheck(document.getElementById("yupay-check"));
+  mountSteamGifts(document.getElementById("steam-gifts"));
+  void mountProcurementTest(document.getElementById("procurement-test"), document.getElementById("manual-test-orders"),
+    document.getElementById("auto-test-orders"), document.getElementById("supplier-orders-note"));
+  if (inManagement) selectSupplierTab(false);
+  document.getElementById("supplier-tab-orders")?.addEventListener("click", () => selectSupplierTab("orders"));
+  document.getElementById("supplier-show-tools")?.addEventListener("click", () => {
+    selectSupplierTab(false);
+    kosellPanel.open = true;
+    kosellPanel.scrollIntoView({ block: "nearest" });
+  });
   const list = document.getElementById("plugin-list"); const workspace = document.getElementById("kosell-workspace");
+  let autoRefreshComparison = () => {};
+  document.getElementById("supplier-tab-connections")?.addEventListener("click", () => selectSupplierTab(false));
+  document.getElementById("supplier-tab-compare")?.addEventListener("click", () => { selectSupplierTab(true); autoRefreshComparison(); });
+  document.getElementById("provider-open-connections")?.addEventListener("click", () => selectSupplierTab(false));
   if (!list || !workspace) return;
   const current = beginRead(list);
   const kosellPanel = document.getElementById("kosell-panel");
@@ -36,11 +122,29 @@ export async function renderPlugins() {
     let pluginAccessError = null;
     try { data = await api("/api/plugins"); } catch (error) { pluginAccessError = error; }
     if (!current()) return;
-    list.innerHTML = (pluginAccessError ? `<div class="muted">Каталог подключаемых сервисов доступен на ULTRA.</div>` : (data.plugins || []).map((plugin) => `<div class="metric-row"><span><strong>${esc(plugin.title)}</strong><br><span class="muted">${esc(plugin.description)}</span></span><span class="tag ${plugin.connected ? "good" : "warn"}">${plugin.connected ? "Подключён" : "Не подключён"}</span></div>`).join(""));
+    const partnerHost = document.getElementById("supplier-partner-controls");
+    if (pluginAccessError) {
+      partnerHost.textContent = "Не удалось проверить доступ. Откройте раздел повторно. Ключи не изменены.";
+      document.getElementById("provider-comparison-panel").innerHTML =
+        '<p>Каталог недоступен. Проверьте подключение и доступ к плагинам.</p><button class="btn" id="supplier-retry">Повторить</button>';
+      document.getElementById("supplier-retry").onclick = () => renderPlugins();
+    } else {
+      initRoster(partnerHost, data, loadSupplierComparison);
+    }
+    list.innerHTML = pluginAccessError
+      ? '<p class="muted">Не удалось прочитать подключения. Ключи не изменены.</p>'
+      : (data.plugins || []).slice().sort((a,b) => Number(b.connected)-Number(a.connected)).map(plugin => {
+        const next = plugin.connected && plugin.procurement_readiness?.next_step;
+        return `<div class="metric-row"><span><strong>${esc(plugin.title)}</strong>
+          <br><span class="muted">${esc(plugin.description)}</span>
+          ${next ? `<br><span class="muted">${esc(next)}</span>` : ""}</span>
+          <span class="tag ${plugin.connected && plugin.status !== "public_read_only" ? "good" : "warn"}">${plugin.status === "public_read_only" ? "Публичный · справочно" : plugin.connected ? "Подключён" : "Не подключён"}</span></div>`;
+      }).join("") || '<p class="muted">Список подключений недоступен.</p>';
     const kosell = (data.plugins || []).find((plugin) => plugin.key === "kosell_rentals");
     kosellCanAccess = !pluginAccessError;
     kosellIsConnected = Boolean(kosell && kosell.connected);
     const yupay = (data.plugins || []).find((plugin) => plugin.key === "yupay_reseller");
+    if (!pluginAccessError) mountProcurementCatalogue(document.getElementById("product-first-catalogue"), data, () => selectSupplierTab(false));
     const foxreload = (data.plugins || []).find((plugin) => plugin.key === "foxreload_rest");
     const resellcodes = (data.plugins || []).find((plugin) => plugin.key === "resellcodes_rest");
     const g2bulk = (data.plugins || []).find((plugin) => plugin.key === "g2bulk_public");
@@ -49,17 +153,25 @@ export async function renderPlugins() {
     const resellcodesWorkspace = document.getElementById("resellcodes-workspace");
     const yupayWorkspace = document.getElementById("yupay-workspace");
     yupayWorkspace.innerHTML = pluginAccessError ? `<div class="muted">Внешние интеграции требуют доступа к разделу плагинов.</div>` : yupay && yupay.connected
-      ? `<div class="section-head"><span class="tag good">YuPay подключён</span><button id="yupay-refresh" class="btn">Обновить каталог</button><button id="yupay-me" class="btn btn-quiet">Профиль</button><button id="yupay-disconnect" class="btn btn-quiet">Отключить</button></div><div id="yupay-profile" class="operation-result"></div><div class="toolbar"><select id="yupay-game" class="field select-field"><option value="">Все игры</option></select><select id="yupay-product" class="field select-field" disabled><option value="">Сначала выбери игру</option></select></div><label class="muted">Поиск по выбранной игре / подкатегории<input id="yupay-filter" class="field" maxlength="80" placeholder="Номинал, регион, способ выдачи…"></label><div id="yupay-catalog-box" class="operation-result"><div class="loader"></div></div>`
+      ? `<div class="section-head"><span class="tag good">YuPay подключён</span><button id="yupay-refresh" class="btn">Обновить каталог</button><button id="yupay-me" class="btn btn-quiet">Профиль</button><button id="yupay-disconnect" class="btn btn-quiet">Отключить</button></div><div id="yupay-profile" class="operation-result"></div><div class="toolbar"><select id="yupay-game" class="field select-field" aria-label="Игра YuPay"><option value="Roblox">Roblox</option><option value="PUBG Mobile">PUBG Mobile</option><option value="Mobile Legends">Mobile Legends</option><option value="Free Fire">Free Fire</option><option value="Genshin Impact">Genshin Impact</option><option value="">Все игры (старый каталог)</option></select><select id="yupay-product" class="field select-field" disabled><option value="">Сначала выбери игру</option></select></div><label class="muted">Поиск по выбранной игре / подкатегории<input id="yupay-filter" class="field" maxlength="80" placeholder="Номинал, регион, способ выдачи…"></label><div id="yupay-catalog-box" class="operation-result"><div class="loader"></div></div>`
       : `<label class="muted">Новый API-ключ YuPay (ypk_)<input id="yupay-api-key" class="field" type="password" autocomplete="off" maxlength="512" placeholder="Вставьте API-ключ YuPay"></label><button id="yupay-connect" class="btn">Проверить и подключить</button><div id="yupay-connect-result" class="operation-result"></div>`;
     foxreloadWorkspace.innerHTML = pluginAccessError ? `<div class="muted">Внешние интеграции требуют доступа к разделу плагинов.</div>` : foxreload && foxreload.connected
       ? `<div class="section-head"><span class="tag good">FoxReload подключён · только GET</span><button id="foxreload-me" class="btn btn-quiet">Профиль</button><button id="foxreload-disconnect" class="btn btn-quiet">Отключить</button></div><div id="foxreload-profile" class="operation-result"></div><div class="toolbar"><select id="foxreload-game" class="field select-field"><option value="">Выбери игру…</option><option>PUBG Mobile</option><option>Mobile Legends</option><option>Free Fire</option><option>Roblox</option><option>Genshin Impact</option></select><select id="foxreload-category" class="field select-field" disabled><option value="">Сначала выбери игру</option></select><button id="foxreload-refresh" class="btn btn-quiet" disabled>Обновить</button></div><label class="muted">Поиск в выбранной категории<input id="foxreload-filter" class="field" maxlength="80" placeholder="Номинал, регион, способ выдачи…"></label><div id="foxreload-catalog-box" class="operation-result"><div class="muted">Выбери игру, затем категорию. Товары загружаются только для выбранной категории.</div></div>`
       : `<label class="muted">API-ключ FoxReload<input id="foxreload-api-key" class="field" type="password" autocomplete="off" maxlength="512" placeholder="Вставьте API-ключ из кабинета FoxReload"></label><button id="foxreload-connect" class="btn">Проверить и подключить</button><div id="foxreload-connect-result" class="operation-result"></div>`;
     resellcodesWorkspace.innerHTML = pluginAccessError ? `<div class="muted">Внешние интеграции требуют доступа к разделу плагинов.</div>` : resellcodes && resellcodes.connected
-      ? `<div class="section-head"><span class="tag good">ReSellCodes подключён · только GET</span><button id="resellcodes-me" class="btn btn-quiet">Профиль</button><button id="resellcodes-disconnect" class="btn btn-quiet">Отключить</button></div><div id="resellcodes-profile" class="operation-result"></div><div class="toolbar"><select id="resellcodes-family" class="field select-field"><option value="topups">Игровые пополнения</option><option value="gift_cards">Подарочные карты</option></select><select id="resellcodes-game" class="field select-field"><option value="">Выбери игру…</option><option>PUBG Mobile</option><option>Mobile Legends</option><option>Free Fire</option><option>Roblox</option><option>Genshin Impact</option></select></div><div class="toolbar"><select id="resellcodes-category" class="field select-field" disabled><option value="">Сначала выбери игру</option></select><button id="resellcodes-refresh" class="btn btn-quiet" disabled>Обновить</button></div><div id="resellcodes-catalog-box" class="operation-result"><div class="muted">Выбери игру — покажу её категории и подкатегории. Номиналы загрузятся отдельно после выбора категории.</div></div>`
+      ? `<div class="section-head"><span class="tag good">ReSellCodes подключён · только GET</span><button id="resellcodes-me" class="btn btn-quiet">Профиль</button><button id="resellcodes-disconnect" class="btn btn-quiet">Отключить</button></div><div id="resellcodes-profile" class="operation-result"></div><div class="toolbar"><select id="resellcodes-family" class="field select-field"><option value="topups">Игровые пополнения</option><option value="gift_cards">Подарочные карты</option></select><select id="resellcodes-game" class="field select-field"><option value="">Выбери игру…</option><option>PUBG Mobile</option><option>Mobile Legends</option><option>Free Fire</option><option>Roblox</option><option>Genshin Impact</option><option data-card disabled hidden>Steam</option><option data-card disabled hidden>PSN</option><option data-card disabled hidden>Xbox</option><option data-card disabled hidden>Nintendo eShop</option></select></div><div class="toolbar"><select id="resellcodes-category" class="field select-field" disabled><option value="">Сначала выбери игру</option></select><button id="resellcodes-refresh" class="btn btn-quiet" disabled>Обновить</button></div><div id="resellcodes-catalog-box" class="operation-result"><div class="muted">Выбери игру — покажу её категории и подкатегории. Номиналы загрузятся отдельно после выбора категории.</div></div>`
       : `<label class="muted">API-ключ ReSellCodes (rsc_live_)<input id="resellcodes-api-key" class="field" type="password" autocomplete="off" maxlength="64" placeholder="rsc_live_ + 48 hex-символов"></label><button id="resellcodes-connect" class="btn">Проверить и подключить</button><div class="muted">Ключ выдаётся в личном кабинете, раздел API. По документации для первого API-вызова нужно пополнить баланс минимум на $3 USDT. Не отправляй ключ в чат.</div><div id="resellcodes-connect-result" class="operation-result"></div>`;
-    g2bulkWorkspace.innerHTML = pluginAccessError ? `<div class="muted">Внешние интеграции требуют доступа к разделу плагинов.</div>` : g2bulk && g2bulk.connected
-      ? `<div class="section-head"><span class="tag good">Публичный каталог · без ключа</span><button id="g2bulk-refresh" class="btn">Обновить каталог</button></div><label class="muted">Фильтр по игре или номиналу<input id="g2bulk-filter" class="field" maxlength="80" placeholder="PUBG Mobile, MLBB, Free Fire…"></label><div id="g2bulk-catalog-box" class="operation-result"><div class="loader"></div></div>`
+    g2bulkWorkspace.innerHTML = pluginAccessError ? `<div class="muted">Внешние интеграции требуют доступа к разделу плагинов.</div>` : g2bulk?.status === "public_read_only"
+      ? `<div class="section-head"><span class="tag warn">Справочный каталог · без ключа</span><button id="g2bulk-refresh" class="btn">Обновить каталог</button></div><label class="muted">Фильтр по игре или номиналу<input id="g2bulk-filter" class="field" maxlength="80" placeholder="PUBG Mobile, MLBB, Free Fire…"></label><div id="g2bulk-catalog-box" class="operation-result"><div class="loader"></div></div>`
       : `<div class="muted">Публичный каталог недоступен в текущей конфигурации.</div>`;
+    if (!pluginAccessError) {
+      for (const [panel, link] of [[yupayWorkspace, "https://reseller.yupay.uz/docs/reference"],
+        [foxreloadWorkspace, "https://foxreload.com/ru/docs/api"],
+        [resellcodesWorkspace, "https://resell.codes/en/api"],
+        [g2bulkWorkspace, "https://api.g2bulk.com/docs"]]) {
+        if (panel) panel.innerHTML += `<p class="muted"><a href="${link}" target="_blank" rel="noopener noreferrer">Официальная документация API</a></p>`;
+      }
+    }
     workspace.innerHTML = pluginAccessError ? `<div class="muted">Подключение KOSell и управление внешними плагинами требуют тарифа ULTRA.</div>` : kosell && kosell.connected ? `<div class="section-head"><span class="tag good">KOSell подключён</span><button id="kosell-balance" class="btn btn-quiet">Баланс</button><button id="kosell-rentals" class="btn btn-quiet">Мои аренды</button><button id="kosell-operations" class="btn btn-quiet">История операций</button><button id="kosell-disconnect" class="btn btn-quiet">Отключить</button></div><div id="kosell-balance-box" class="operation-result"></div><div class="toolbar"><input id="kosell-search" class="field" maxlength="100" placeholder="Поиск игры / товара в каталоге"><select id="kosell-currency" class="field select-field"><option value="RUB">RUB</option><option value="USD">USD</option></select><input id="kosell-rent-hours" class="field" type="number" min="1" max="720" value="24" aria-label="Часы аренды"><button id="kosell-catalog" class="btn">Загрузить</button><button id="kosell-catalog-refresh" class="btn btn-quiet">Обновить</button></div><div class="toolbar"><select id="kosell-category" class="field select-field"><option value="">Все категории</option></select></div><div id="kosell-catalog-box" class="operation-result"></div><div id="kosell-rentals-box" class="operation-result"></div><section class="panel section-spaced"><div class="section-title">Автовыдача KOSell по сделкам Playerok</div><p class="muted">Привяжите ID своего объявления Playerok к игре KOSell. После новой исходящей сделки PAID бот оформит аренду, дождётся готовности и отправит данные доступа покупателю. Аренда списывает ваш баланс KOSell. Сначала тестируйте на отдельном товаре.</p><div class="toolbar"><input id="kosell-mapping-item" class="field" maxlength="128" placeholder="ID объявления Playerok"><input id="kosell-mapping-product" class="field" type="number" min="1" placeholder="ID игры KOSell"><input id="kosell-mapping-hours" class="field" type="number" min="1" max="720" value="24" placeholder="Часы"><select id="kosell-mapping-currency" class="field select-field"><option value="RUB">RUB</option><option value="USD">USD</option></select><button id="kosell-mapping-save" class="btn">Сохранить mapping</button></div><div id="kosell-mappings-box" class="operation-result"></div></section>` : `<label class="muted">API ключ KOSell<input id="kosell-api-key" class="field" type="password" autocomplete="off" maxlength="512" placeholder="Вставьте ключ из профиля KOSell"></label><button id="kosell-connect" class="btn">Проверить и подключить</button><div id="kosell-connect-result" class="operation-result"></div>`;
     if (pluginAccessError) {
       const offlineBox = document.getElementById("kosell-offline-workspace");
@@ -84,7 +196,7 @@ export async function renderPlugins() {
       document.getElementById("kosell-category")?.addEventListener("change", (event) => { state.kosellCategory = event.currentTarget.value; state.kosellCatalogPage = 1; renderKosellCatalog(); });
       document.getElementById("kosell-currency")?.addEventListener("change", () => loadKosellCatalog(false));
       document.getElementById("kosell-rentals").addEventListener("click", loadKosellRentals);
-      document.getElementById("kosell-operations").addEventListener("click", async () => { const box = document.getElementById("kosell-rentals-box"); box.textContent = "Загружаем журнал…"; try { const data = await api("/api/plugins/operations"); box.innerHTML = `<div class="section-title">Последние операции</div>${(data.operations || []).map((row) => `<div class="metric-row"><span>${esc(row.action)}<br><span class="muted">${esc(row.created_at)}</span></span><span class="tag ${row.status === "succeeded" ? "good" : row.status === "unknown" || row.status === "started" ? "warn" : "bad"}">${esc(row.status)}</span>${row.action.startsWith("rent:") && ["unknown", "started"].includes(row.status) ? `<button class="btn btn-quiet" data-kosell-op-retry="${esc(row.operation_key)}">Сверить с KOSell</button>` : ""}</div>`).join("") || `<div class="empty-state">Операций пока нет.</div>`}`; } catch (error) { box.textContent = error.message; } });
+      document.getElementById("kosell-operations").addEventListener("click", async () => { const box = document.getElementById("kosell-rentals-box"); box.textContent = "Загружаем журнал…"; try { const data = await api("/api/plugins/operations"); box.innerHTML = `<div class="section-title">Последние операции</div>${(data.operations || []).map((row) => `<div class="metric-row"><span>${esc(row.action)}${row.max_price ? ` · лимит ${esc(row.max_price)}` : ""}<br><span class="muted">${esc(row.created_at)}</span></span><span class="tag ${row.status === "succeeded" ? "good" : row.status === "unknown" || row.status === "started" ? "warn" : "bad"}">${esc(row.status)}</span>${row.retryable === true ? `<button class="btn btn-quiet" data-kosell-op-retry="${esc(row.operation_key)}">Сверить с KOSell</button>` : row.action.startsWith("rent:") && ["unknown", "started"].includes(row.status) ? `<span class="muted">Сверьте в KOSell вручную</span>` : ""}</div>`).join("") || `<div class="empty-state">Операций пока нет.</div>`}`; } catch (error) { box.textContent = error.message; } });
       document.getElementById("kosell-disconnect").addEventListener("click", async (event) => { if (!confirm("Отключить KOSell? Аренды у поставщика продолжат действовать.")) return; event.currentTarget.disabled = true; try { await api("/api/plugins/kosell/disconnect", { method: "POST", body: {} }); await renderPlugins(); } catch (error) { toast(error.message); } });
       document.getElementById("kosell-mapping-save").addEventListener("click", async (event) => { const button = event.currentTarget; button.disabled = true; try { const body = { playerok_item_id: document.getElementById("kosell-mapping-item").value.trim(), kosell_product_id: Number(document.getElementById("kosell-mapping-product").value), duration_hours: Number(document.getElementById("kosell-mapping-hours").value), currency: document.getElementById("kosell-mapping-currency").value }; await api("/api/plugins/kosell/mappings", { method: "POST", body }); toast("Mapping сохранён. Автовыдача включена для новых PAID сделок."); await loadKosellMappings(); } catch (error) { toast(error.message); } finally { button.disabled = false; } });
       loadKosellWorkspaceOnce();
@@ -102,7 +214,7 @@ export async function renderPlugins() {
       } else {
         document.getElementById("yupay-refresh")?.addEventListener("click", () => loadYuPayCatalog(true));
         document.getElementById("yupay-filter")?.addEventListener("input", renderYuPayCatalog);
-        document.getElementById("yupay-game")?.addEventListener("change", (event) => { state.yupayGame = event.currentTarget.value; state.yupayProduct = ""; renderYuPayCatalog(); });
+        document.getElementById("yupay-game")?.addEventListener("change", (event) => { state.yupayV2Game = event.currentTarget.value; state.yupayProduct = ""; state.providerPages.yupay = 1; void loadYuPayCatalog(); });
         document.getElementById("yupay-product")?.addEventListener("change", (event) => { state.yupayProduct = event.currentTarget.value; renderYuPayCatalog(); });
         document.getElementById("yupay-me")?.addEventListener("click", async () => { const box = document.getElementById("yupay-profile"); box.textContent = "Загружаем профиль…"; try { box.innerHTML = `<pre>${esc(JSON.stringify(await api("/api/plugins/yupay/me"), null, 2))}</pre>`; } catch (error) { box.textContent = error.message; } });
         document.getElementById("yupay-disconnect")?.addEventListener("click", async (event) => { if (!confirm("Отключить YuPay?")) return; event.currentTarget.disabled = true; try { await api("/api/plugins/yupay/disconnect", { method: "POST", body: {} }); await renderPlugins(); } catch (error) { toast(error.message); } });
@@ -157,12 +269,12 @@ export async function renderPlugins() {
         const reloadCategories = () => loadReSellCodesCategories(false);
         gameSelect?.addEventListener("change", reloadCategories);
         familySelect?.addEventListener("change", () => {
-          if (familySelect.value === "gift_cards") {
-            gameSelect.value = "Roblox";
-            Array.from(gameSelect.options).forEach(option => { option.disabled = option.value !== "" && option.value !== "Roblox"; });
-          } else {
-            Array.from(gameSelect.options).forEach(option => { option.disabled = false; });
+          const cards = familySelect.value === "gift_cards";
+          for (const option of gameSelect.options) {
+            const unavailable = option.value && option.value !== "Roblox" && cards !== option.hasAttribute("data-card");
+            option.disabled = option.hidden = Boolean(unavailable);
           }
+          gameSelect.value = cards ? "Roblox" : "";
           state.resellcodesCategories = [];
           state.resellcodesOffers = null;
           categorySelect.innerHTML = `<option value="">Сначала загрузи категории</option>`;
@@ -182,13 +294,14 @@ export async function renderPlugins() {
         document.getElementById("resellcodes-me")?.addEventListener("click", async () => { const box = document.getElementById("resellcodes-profile"); box.textContent = "Загружаем профиль…"; try { const profile = await api("/api/plugins/resellcodes/me"); box.innerHTML = `<div class="metric-row"><span>Аккаунт</span><strong>${esc(profile.nickname || "ReSellCodes")}</strong></div><div class="metric-row"><span>Статус</span><strong>${esc(profile.status || "—")}</strong></div><div class="metric-row"><span>Баланс USD</span><strong>${esc(profile.balance_usd ?? "—")}</strong></div>`; } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; } });
         document.getElementById("resellcodes-disconnect")?.addEventListener("click", async (event) => { if (!confirm("Отключить ReSellCodes?")) return; event.currentTarget.disabled = true; try { await api("/api/plugins/resellcodes/disconnect", { method: "POST", body: {} }); await renderPlugins(); } catch (error) { toast(error.message); } });
       }
-      if (g2bulk && g2bulk.connected) {
+      if (g2bulk?.status === "public_read_only") {
         document.getElementById("g2bulk-refresh")?.addEventListener("click", () => loadG2BulkCatalog(true));
         document.getElementById("g2bulk-filter")?.addEventListener("input", renderG2BulkCatalog);
         document.getElementById("provider-g2bulk")?.addEventListener("toggle", (event) => {
           if (event.currentTarget.open && !state.g2bulkCatalog) loadG2BulkCatalog();
         });
       }
+      autoRefreshComparison = bindPriceRefresh(loadSupplierComparison);
       document.getElementById("provider-compare-run")?.addEventListener("click", () => loadSupplierComparison(false));
       const applyComparisonFilter = () => {
         state.providerComparisonSearch = (document.getElementById("provider-comparison-filter")?.value || "").trim().toLocaleLowerCase();
@@ -196,24 +309,46 @@ export async function renderPlugins() {
         state.providerComparisonType = document.getElementById("provider-comparison-type")?.value || "all";
         state.providerComparisonDelivery = document.getElementById("provider-comparison-delivery")?.value || "all";
         state.providerComparisonRegion = document.getElementById("provider-comparison-region")?.value || "all";
-        state.providerComparisonGroupBy = document.getElementById("provider-comparison-group")?.value || "type_region_delivery";
+        state.providerComparisonGroupBy = document.getElementById("provider-comparison-group")?.value || "none";
+        state.providerComparisonQuantity = document.getElementById("provider-comparison-quantity")?.value || "all";
+        state.providerComparisonProvider = document.getElementById("provider-comparison-provider")?.value || "all";
+        state.providerComparisonStock = document.getElementById("provider-comparison-stock")?.value || "all";
         state.providerComparisonPage = 1;
         renderSupplierComparison();
       };
       document.getElementById("provider-comparison-filter-apply")?.addEventListener("click", applyComparisonFilter);
+      document.getElementById("provider-comparison-reset")?.addEventListener("click", () => {
+        for (const id of ["provider-comparison-status", "provider-comparison-type", "provider-comparison-region",
+          "provider-comparison-delivery", "provider-comparison-quantity", "provider-comparison-provider", "provider-comparison-stock"]) {
+          const select = document.getElementById(id); if (select) select.value = "all";
+        }
+        const input = document.getElementById("provider-comparison-filter"); if (input) input.value = "";
+        const group = document.getElementById("provider-comparison-group"); if (group) group.value = "none";
+        applyComparisonFilter();
+      });
       document.getElementById("provider-comparison-filter")?.addEventListener("keydown", (event) => {
         if (event.key === "Enter") { event.preventDefault(); applyComparisonFilter(); }
       });
-      ["provider-comparison-status", "provider-comparison-type", "provider-comparison-delivery", "provider-comparison-region", "provider-comparison-group"].forEach((id) => document.getElementById(id)?.addEventListener("change", applyComparisonFilter));
+      document.getElementById("provider-comparison-filter")?.addEventListener("input", event => {
+        if (!event.target.value) applyComparisonFilter();
+      });
+      ["provider-comparison-status", "provider-comparison-type", "provider-comparison-delivery", "provider-comparison-region", "provider-comparison-group", "provider-comparison-quantity", "provider-comparison-provider", "provider-comparison-stock"].forEach((id) => document.getElementById(id)?.addEventListener("change", applyComparisonFilter));
       document.getElementById("provider-g2bulk-currency")?.addEventListener("change", () => {
         saveProviderComparePrefs(); loadSupplierComparison(false);
       });
-      const compareInputs = ["provider-usd-rub-rate", "provider-resellcodes-fee", "provider-foxreload-fee", "provider-yupay-fee", "provider-g2bulk-fee", "provider-resellcodes-fixed", "provider-foxreload-fixed", "provider-yupay-fixed", "provider-g2bulk-fixed"];
+      const compareInputs = [...Object.keys(partnerFees).flatMap(key => [`provider-${key}-fee`, `provider-${key}-fixed`]),
+        "provider-resellcodes-fee", "provider-foxreload-fee", "provider-yupay-fee", "provider-g2bulk-fee", "provider-resellcodes-fixed", "provider-foxreload-fixed", "provider-yupay-fixed", "provider-g2bulk-fixed"];
       compareInputs.forEach((id) => document.getElementById(id)?.addEventListener("input", () => {
         saveProviderComparePrefs(); renderSupplierComparison();
       }));
-      document.getElementById("provider-compare-game")?.addEventListener("change", () => loadSupplierComparison(false));
-      loadSupplierComparison(true);
+      document.getElementById("provider-compare-game")?.addEventListener("change", async () => {
+        state.providerComparisonPage = 1;
+        await loadSupplierComparison(false);
+        autoRefreshComparison();
+      });
+      applyComparisonFilter();
+      await loadSupplierComparison(true);
+      autoRefreshComparison();
     }
   } catch (error) { if (!current()) return; list.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; workspace.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
@@ -495,12 +630,13 @@ export function renderKosellCatalog() {
       const currency = document.getElementById("kosell-currency")?.value || "RUB";
       const preview = await api("/api/plugins/kosell/rent/preview", { method: "POST", body: { product_id: productId, hours, currency } });
       const target = document.getElementById("kosell-rentals-box");
-      target.innerHTML = `<div class="success-panel">Расчёт аренды ${hours}ч: <pre>${esc(JSON.stringify(preview.quote ?? preview, null, 2))}</pre></div><button id="kosell-rent-confirm" class="btn">Подтвердить аренду</button><div class="muted">Списание баланса KOSell произойдёт только после отдельного подтверждения; если цена изменится, операция остановится.</div>`;
+      target.innerHTML = `<div class="success-panel">Расчёт аренды ${hours}ч: <pre>${esc(JSON.stringify(preview.quote ?? preview, null, 2))}</pre></div><label class="field-label">Максимум списания, ${esc(currency)}<input id="kosell-rent-cap" class="field" inputmode="decimal" maxlength="18" placeholder="Введите максимальную сумму"></label><button id="kosell-rent-confirm" class="btn">Подтвердить аренду с лимитом</button><div class="muted">Запрос уйдёт только с жёстким лимитом. Если цена превышает его, по контракту KOSell списания нет.</div>`;
       document.getElementById("kosell-rent-confirm").addEventListener("click", async (event) => {
         const confirmButton = event.currentTarget;
-        if (!confirm(`Оформить аренду на ${hours} часов в KOSell? Будет списан баланс поставщика.`)) return;
+        const maxPrice = kosellMaxPrice(document.getElementById("kosell-rent-cap")?.value);
+        if (!maxPrice || !confirm(`Оформить аренду на ${hours} часов? Максимум списания: ${maxPrice} ${currency}.`)) return;
         confirmButton.disabled = true; const requestId = makeRequestId();
-        try { const job = await api("/api/plugins/kosell/rent", { method: "POST", body: { confirmation_token: preview.confirmation_token, request_id: requestId } }); await pollJob(job.job_id, target, "Аренда KOSell"); }
+        try { const job = await api("/api/plugins/kosell/rent", { method: "POST", body: { confirmation_token: preview.confirmation_token, request_id: requestId, max_price: maxPrice } }); await pollJob(job.job_id, target, "Аренда KOSell"); }
         catch (error) { toast(error.message); confirmButton.disabled = false; }
       });
     } catch (error) { toast(error.message); } finally { button.disabled = false; }
@@ -514,7 +650,7 @@ export async function loadKosellMappings() {
     const mappings = data.mappings || [], fulfillments = data.fulfillments || [];
     box.innerHTML = `<div class="section-title">Привязки (${number(mappings.length)})</div>${mappings.map((row) => `<div class="metric-row"><span><strong>Playerok ${esc(row.playerok_item_id)}</strong><br><span class="muted">KOSell ${number(row.kosell_product_id)} · ${number(row.duration_hours)}ч · ${esc(row.currency)}</span></span><button class="btn btn-quiet" data-kosell-mapping-remove="${esc(row.playerok_item_id)}">Удалить</button></div>`).join("") || `<div class="empty-state">Привязок нет. Автовыдача пока выключена.</div>`}<div class="section-title" style="margin-top:12px">Последние автоматические выдачи</div>${fulfillments.map((row) => `<div class="metric-row"><span><strong>Сделка ${esc(row.playerok_deal_id)}</strong><br><span class="muted">Товар ${esc(row.playerok_item_id)} · аренда ${esc(row.rental_uid || "не назначена")}</span></span><span class="tag ${row.status === "sent" ? "good" : row.status === "waiting" || row.status === "unknown" ? "warn" : "bad"}">${esc(row.status)}</span>${row.status === "waiting" ? `<button class="btn btn-quiet" data-kosell-fulfillment-retry="${esc(row.playerok_deal_id)}">Проверить готовность</button>` : ""}</div>`).join("") || `<div class="muted">Автоматических выдач ещё не было.</div>`}`;
     box.querySelectorAll("[data-kosell-mapping-remove]").forEach((button) => button.addEventListener("click", async () => { if (!confirm("Удалить привязку? Новые сделки больше не будут автоматически арендовать аккаунт.")) return; button.disabled = true; try { await api(`/api/plugins/kosell/mappings/${encodeURIComponent(button.dataset.kosellMappingRemove)}`, { method: "DELETE" }); await loadKosellMappings(); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
-    box.querySelectorAll("[data-kosell-op-retry]").forEach((button) => button.addEventListener("click", async () => { if (!confirm("Сверить аренду с KOSell по прежнему UUID? Используется прежний idempotency key.")) return; button.disabled = true; try { const key = button.dataset.kosellOpRetry; const job = await api(`/api/plugins/operations/${encodeURIComponent(key)}/retry`, { method: "POST", body: { confirm: true } }); await pollJob(job.job_id, box, "Сверка аренды KOSell"); await loadKosellMappings(); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
+    box.querySelectorAll("[data-kosell-op-retry]").forEach((button) => button.addEventListener("click", async () => { if (!confirm("Сверить аренду по прежнему UUID и прежнему лимиту? Если предыдущий запрос не был выполнен, возможна оплата в пределах лимита.")) return; button.disabled = true; try { const key = button.dataset.kosellOpRetry; const job = await api(`/api/plugins/operations/${encodeURIComponent(key)}/retry`, { method: "POST", body: { confirm: true } }); await pollJob(job.job_id, box, "Сверка аренды KOSell"); await loadKosellMappings(); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
     box.querySelectorAll("[data-kosell-fulfillment-retry]").forEach((button) => button.addEventListener("click", async () => { if (!confirm("Проверить готовность аренды и продолжить выдачу? Повторное списание не запускается.")) return; button.disabled = true; try { const dealId = button.dataset.kosellFulfillmentRetry; const job = await api(`/api/plugins/kosell/fulfillments/${encodeURIComponent(dealId)}/retry`, { method: "POST", body: { confirm: true } }); await pollJob(job.job_id, box, "Проверка автовыдачи KOSell"); await loadKosellMappings(); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
   } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }
@@ -531,7 +667,30 @@ export async function loadKosellRentals() {
     box.querySelectorAll("[data-kosell-rotate-status]").forEach((button) => button.addEventListener("click", async () => { button.disabled = true; try { const result = await api(`/api/plugins/kosell/${encodeURIComponent(button.dataset.kosellRotateStatus)}/rotate-password/status`); box.insertAdjacentHTML("beforeend", `<div class="success-panel">Статус смены пароля: <pre>${esc(JSON.stringify(result, null, 2))}</pre></div>`); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
     box.querySelectorAll("[data-kosell-full-logout]").forEach((button) => button.addEventListener("click", async () => { if (!confirm("Сбросить все сессии аккаунта? Аренда останется активной, но текущие входы завершатся.")) return; button.disabled = true; try { const requestId = makeRequestId(); const job = await api(`/api/plugins/kosell/${encodeURIComponent(button.dataset.kosellFullLogout)}/full-logout`, { method: "POST", body: { request_id: requestId, confirm: true } }); await pollJob(job.job_id, box, "Сброс сессий KOSell"); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
     box.querySelectorAll("[data-kosell-full-logout-status]").forEach((button) => button.addEventListener("click", async () => { button.disabled = true; try { const result = await api(`/api/plugins/kosell/${encodeURIComponent(button.dataset.kosellFullLogoutStatus)}/full-logout/status`); box.insertAdjacentHTML("beforeend", `<div class="success-panel">Статус сброса сессий: <pre>${esc(JSON.stringify(result, null, 2))}</pre></div>`); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
-    box.querySelectorAll("[data-kosell-extend]").forEach((button) => button.addEventListener("click", async () => { button.disabled = true; const uid = button.dataset.kosellExtend; try { const currency = document.getElementById("kosell-currency")?.value || "RUB"; const preview = await api(`/api/plugins/kosell/${encodeURIComponent(uid)}/extend/preview`, { method: "POST", body: { hours: 1, currency } }); if (!confirm(`Продлить аренду на 1 час? ${JSON.stringify(preview.quote ?? preview)}`)) return; const requestId = makeRequestId(); const job = await api(`/api/plugins/kosell/${encodeURIComponent(uid)}/extend`, { method: "POST", body: { confirmation_token: preview.confirmation_token, request_id: requestId } }); await pollJob(job.job_id, box, "Продление KOSell"); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
+    box.querySelectorAll("[data-kosell-extend]").forEach(button => button.addEventListener("click", async () => {
+      button.disabled = true;
+      const uid = button.dataset.kosellExtend;
+      try {
+        const currency = document.getElementById("kosell-currency")?.value || "RUB";
+        const preview = await api(`/api/plugins/kosell/${encodeURIComponent(uid)}/extend/preview`, { method: "POST", body: { hours: 1, currency } });
+        if (!box.isConnected) return;
+        box.querySelector("[data-kosell-extend-preview]")?.remove();
+        const panel = document.createElement("div");
+        panel.dataset.kosellExtendPreview = "1"; panel.className = "panel";
+        panel.innerHTML = `<div class="section-title">Продление на 1 час</div><pre>${esc(JSON.stringify(preview.quote ?? preview, null, 2))}</pre><label class="field-label">Максимум списания, ${esc(currency)}<input class="field" inputmode="decimal" maxlength="18" placeholder="Введите максимальную сумму"></label><button class="btn" type="button">Подтвердить с лимитом</button>`;
+        box.append(panel); panel.scrollIntoView?.({ block: "nearest" });
+        panel.querySelector("button").addEventListener("click", async event => {
+          const maxPrice = kosellMaxPrice(panel.querySelector("input")?.value);
+          if (!maxPrice || !confirm(`Продлить на 1 час? Максимум списания: ${maxPrice} ${currency}.`)) return;
+          event.currentTarget.disabled = true;
+          try {
+            const job = await api(`/api/plugins/kosell/${encodeURIComponent(uid)}/extend`, { method: "POST", body: { confirmation_token: preview.confirmation_token, request_id: makeRequestId(), max_price: maxPrice } });
+            await pollJob(job.job_id, box, "Продление KOSell");
+          } catch (error) { toast(error.message); }
+        });
+      } catch (error) { toast(error.message); } finally { button.disabled = false; }
+    }));
+
     box.querySelectorAll("[data-kosell-terminate]").forEach((button) => button.addEventListener("click", async () => { button.disabled = true; const uid = button.dataset.kosellTerminate; try { if (!confirm("Завершить аренду? Поставщик не возвращает деньги за завершение.")) return; const requestId = makeRequestId(); const job = await api(`/api/plugins/kosell/${encodeURIComponent(uid)}/terminate`, { method: "POST", body: { request_id: requestId, confirm: true } }); await pollJob(job.job_id, box, "Завершение аренды KOSell"); } catch (error) { toast(error.message); } finally { button.disabled = false; } }));
   } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
 }

@@ -143,6 +143,26 @@ async def demo(message: Message, command: CommandObject, service: BotService) ->
         await _send(message, await _run(service.demo, message.from_user.id, reset))
 
 
+@router.message(Command("smoke_notice"))
+async def smoke_notice(message: Message, service: BotService) -> None:
+    """Explicit synthetic WebView test; the service verifies its capability."""
+    from bot.notification_buttons import notification_deal_button
+
+    if not message.from_user:
+        return
+    try:
+        target = await service.smoke_notice_target(message.from_user.id)
+        if target:
+            button = notification_deal_button("Открыть тестовую сделку", target[0], target[1], True)
+            if button:
+                await answer_text(message, "Синтетическая сделка: только просмотр, без Playerok.",
+                                  reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]))
+                return
+    except Exception as error:
+        log.debug("smoke notification unavailable: %s", type(error).__name__)
+    await answer_text(message, "Команда доступна только владельцу изолированного тестового бота после готовности HTTPS Mini App.")
+
+
 @router.message(Command("disconnect"))
 async def disconnect(message: Message, service: BotService) -> None:
     if not message.from_user:
@@ -839,7 +859,7 @@ async def excel_write_confirm(message: Message, command: CommandObject, service:
         await answer_text(message, "Укажите TOKEN из предпросмотра.")
         return
     reply = await _tracked_reply(
-        message, "Проверяю и применяю изменения",
+        message, "Проверяю подтверждение",
         lambda progress: service.excel_write_confirm(message.from_user.id, token, progress=progress),
     )
     await _send(message, reply)
@@ -908,10 +928,7 @@ async def recreate_old(message: Message, command: CommandObject, service: BotSer
     if not message.from_user:
         return
     try:
-        reply = await _tracked_reply(
-            message, "Ищу старые активные карточки",
-            lambda progress: service.recreate_old_preview(message.from_user.id, command.args or 1, progress=progress),
-        )
+        reply = await service.recreate_old_preview(message.from_user.id, command.args or 1)
     except Exception as error:   # noqa: BLE001 — раньше необработанное исключение давало тишину
         log.error("recreate_old: %s", type(error).__name__)
         reply = Reply(GENERIC_ERROR)
@@ -921,10 +938,7 @@ async def recreate_old(message: Message, command: CommandObject, service: BotSer
 @router.message(Command("recreate_old_confirm"))
 async def recreate_old_confirm(message: Message, service: BotService) -> None:
     if message.from_user:
-        reply = await _tracked_reply(
-            message, "Пересоздаю карточки",
-            lambda _progress: service.recreate_old_confirm(message.from_user.id),
-        )
+        reply = await service.recreate_old_confirm(message.from_user.id)
         await _send(message, reply)
 
 
@@ -1041,6 +1055,9 @@ async def stats_toggle(message: Message, command: CommandObject, service: BotSer
 async def cost_default(message: Message, command: CommandObject, service: BotService) -> None:
     if message.from_user:
         if not command.args:
-            await answer_text(message, "Формат: /cost_default ЧИСЛО (общая себестоимость) или /cost_default off")
+            await answer_text(message, "Защитная цена для всех магазинов: /cost_default 150 или /cost_default off.\n"
+                              "Для новых продаж выберите магазин в /accounts, затем /cost_default sales 150 "
+                              "или /cost_default sales off. Себестоимость товара имеет приоритет. "
+                              "Если она удалена, сумма останется неизвестной.")
             return
         await _send(message, await asyncio.to_thread(service.set_default_cost, message.from_user.id, command.args))

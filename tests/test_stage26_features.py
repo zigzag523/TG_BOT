@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 from cryptography.fernet import Fernet
 
-from core.permissions import Feature
+from core.connections import ClientAuthError, ClientNotSent
+from core.permissions import Feature, PermissionService
 from core.secret_store import EncryptedFileSecretStore
-from database.repository import iso
+from database.repository import Repository, iso
 from modules.auto_confirm import AutoConfirm
 from modules.auto_replies import AutoReplies
 from modules.automation import AutomationRunner
@@ -151,6 +153,65 @@ class TestStage26Features(Base):
             self.assertEqual(self.client.messages, [])
         asyncio.run(scenario())
 
+    def _reminder_fixture(self, deal_id):
+        ctx = self.perms.authorize(A, Feature.AUTOREPLY)
+        self.client.deals[deal_id] = {"id": deal_id, "direction": "OUT", "status": "SENT",
+                                      "chat_id": "chat-1", "buyer_id": "buyer-1"}
+        ctx.scope.update_settings({"buyer_reminder_enabled": True})
+        self.client.chat_messages = [{"sender_id": "seller-1", "created_at": "2026-12-12T10:00:00Z"}]
+        return ctx, {"playerok_deal_id": deal_id, "buyer_id": "buyer-1"}
+
+    def test_buyer_reminder_ack_loss_retains_unknown_across_restart_and_cleanup(self):
+        async def scenario():
+            original_send = self.client.send_message
+            for index, error in enumerate((TimeoutError("lost ACK"), asyncio.CancelledError(), ClientAuthError("auth"))):
+                with self.subTest(error=type(error).__name__):
+                    deal_id = f"reminder-{index}"
+                    ctx, deal = self._reminder_fixture(deal_id)
+                    async def accepted_then_failed(chat_id, text):
+                        await original_send(chat_id, text)
+                        raise error
+                    count = len(self.client.messages)
+                    with patch.object(self.client, "send_message", accepted_then_failed):
+                        if isinstance(error, (asyncio.CancelledError, ClientAuthError)):
+                            with self.assertRaises(type(error)):
+                                await AutoReplies().send_buyer_reminder(ctx, self.client, deal)
+                        else:
+                            self.assertEqual(await AutoReplies().send_buyer_reminder(ctx, self.client, deal), "unknown")
+                    self.assertEqual(len(self.client.messages), count + 1)
+                    self.assertTrue(ctx.scope.has_event("buyer_silence_reminder", deal_id))
+                    logs = [log for log in ctx.scope.list_logs() if log["operation"] == "buyer_silence_reminder"]
+                    # The legacy CHECK-limited audit table stores unknown as fail + marker.
+                    self.assertEqual(logs[0]["result"], "fail")
+                    self.assertTrue(logs[0]["details"].startswith("unknown;"))
+                    self.assertNotIn("buyer-1", logs[0]["details"])
+
+                    # Normal retention cleanup may run after a process restart.
+                    self.repo.prune_processed_events_batch(iso(self.now + timedelta(days=120)))
+                    restarted = Repository(self.db, clock=lambda: self.now)
+                    fresh = PermissionService(restarted, self.config).authorize(A, Feature.AUTOREPLY)
+                    self.assertEqual(await AutoReplies().send_buyer_reminder(fresh, self.client, deal), "duplicate")
+                    self.assertEqual(len(self.client.messages), count + 1)
+        asyncio.run(scenario())
+
+    def test_buyer_reminder_only_retries_proven_pre_send_failure(self):
+        async def scenario():
+            ctx, deal = self._reminder_fixture("deal-1")
+            service = AutoReplies()
+            with patch.object(self.client, "get_deal", side_effect=TimeoutError("read failed")):
+                with self.assertRaises(TimeoutError):
+                    await service.send_buyer_reminder(ctx, self.client, deal)
+            self.assertFalse(ctx.scope.has_event("buyer_silence_reminder", "deal-1"))
+            with patch.object(self.client, "send_message", side_effect=ClientNotSent("before sending")):
+                with self.assertRaises(ClientNotSent):
+                    await service.send_buyer_reminder(ctx, self.client, deal)
+            self.assertFalse(ctx.scope.has_event("buyer_silence_reminder", "deal-1"))
+            self.assertEqual(self.client.messages, [])
+            self.assertEqual(await service.send_buyer_reminder(ctx, self.client, deal), "sent")
+            self.assertEqual(await service.send_buyer_reminder(ctx, self.client, deal), "duplicate")
+            self.assertEqual(len(self.client.messages), 1)
+        asyncio.run(scenario())
+
     def test_buyer_reminder_repository_is_scoped_to_sent_deals(self):
         ctx = self.perms.authorize(A, Feature.AUTOREPLY)
         ctx.scope.record_deal("deal-1", "SENT", "PUBG", paid_at=iso(self.repo.clock()), buyer_id="buyer-1")
@@ -184,7 +245,8 @@ class TestStage26Features(Base):
     def test_customer_delivery_keeps_payload_out_of_database_and_is_idempotent(self):
         async def scenario():
             ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
-            service = CustomerDelivery(self.secrets, self.repo)
+            service = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager())
+            self.cache_delivery_client(service.manager, ctx, self.client)
             await service.add_item(ctx, self.client, "item-1", "LOGIN:pass-secret-value")
             secret_row = ctx.scope.get_customer_delivery_item("item-1")
             self.assertNotIn("LOGIN:pass-secret-value", str(secret_row))
@@ -202,7 +264,8 @@ class TestStage26Features(Base):
     def test_quantity_blocks_customer_stock_retry_and_confirmation(self):
         async def scenario():
             ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
-            service = CustomerDelivery(self.secrets, self.repo)
+            service = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager())
+            self.cache_delivery_client(service.manager, ctx, self.client)
             await service.add_item(ctx, self.client, "item-1", "fixture")
             await service.add_stock(ctx, "item-1", ["one", "two"])
             available = ctx.scope.customer_delivery_stock_available_ids("item-1")
@@ -214,7 +277,8 @@ class TestStage26Features(Base):
             self.assertEqual(ctx.scope.customer_delivery_stock_available_ids("item-1"), available)
             delivery, _ = self.repo.begin_customer_delivery(ctx.user_id, "deal-1", "item-1", "chat-1",
                                                             "fixture", connection_id=ctx.scope.connection_id)
-            self.repo.finish_customer_delivery(delivery, ctx.user_id, "failed", connection_id=ctx.scope.connection_id)
+            self.repo.finish_customer_delivery(delivery, ctx.user_id, "failed", "interrupted_before_send",
+                                               connection_id=ctx.scope.connection_id)
             before = self.repo.get_customer_delivery(ctx.user_id, "deal-1")
             self.assertEqual(await service.retry_failed(ctx, self.client), 0)
             after = self.repo.get_customer_delivery(ctx.user_id, "deal-1")
@@ -229,7 +293,7 @@ class TestStage26Features(Base):
             self.assertEqual(self.client.confirmed, [])
         asyncio.run(scenario())
 
-    def test_auto_confirm_requires_sent_and_opt_in_and_is_idempotent(self):
+    def test_auto_confirm_reports_manual_review_and_does_not_mutate(self):
         async def scenario():
             ctx = self.perms.authorize(A, Feature.AUTO_CONFIRM)
             service = AutoConfirm()
@@ -238,15 +302,15 @@ class TestStage26Features(Base):
             self.client.deals["deal-2"] = dict(sent)
             pending = {"id": "deal-pending", "direction": "OUT", "status": "PAID"}
             self.client.deals["deal-pending"] = dict(pending)
-            # Обычный товар уже содержит данные входа в карточке Playerok — PAID достаточно.
-            self.assertEqual(await service.handle(ctx, self.client, pending), "confirmed")
-            self.assertEqual(self.client.deals["deal-pending"]["status"], "CONFIRMED")
-            self.assertEqual(await service.handle(ctx, self.client, sent), "confirmed")
-            self.assertEqual(await service.handle(ctx, self.client, sent), "duplicate")
-            self.assertEqual(self.client.confirmed, ["deal-pending", "deal-2"])
+            self.assertEqual(await service.handle(ctx, self.client, pending), "delivery_pending")
+            self.assertEqual(self.client.deals["deal-pending"]["status"], "PAID")
+            self.assertEqual(await service.handle(ctx, self.client, sent), "needs_review")
+            self.assertEqual(await service.handle(ctx, self.client, sent), "needs_review")
+            self.assertEqual(self.client.deals["deal-2"]["status"], "SENT")
+            self.assertEqual(self.client.confirmed, [])
         asyncio.run(scenario())
 
-    def test_auto_confirm_moves_paid_to_sent_only_after_verified_delivery(self):
+    def test_auto_confirm_delivery_signal_and_persisted_marker_cannot_authorize_status_change(self):
         async def scenario():
             ctx = self.perms.authorize(A, Feature.AUTO_CONFIRM)
             await AutoConfirm().set_enabled(ctx, True)
@@ -259,14 +323,15 @@ class TestStage26Features(Base):
             self.assertEqual(await service.handle(ctx, self.client, self.client.deals["paid-delivered"]), "delivery_pending")
             self.assertEqual(self.client.deals["paid-delivered"]["status"], "PAID")
             result = await service.handle_delivered(ctx, self.client, self.client.deals["paid-delivered"])
-            self.assertEqual(result, "confirmed")
-            self.assertEqual(self.client.deals["paid-delivered"]["status"], "CONFIRMED")
-            self.assertEqual(self.client.confirmed, ["paid-delivered"])
+            self.assertEqual(result, "delivery_pending")
+            self.assertTrue(ctx.scope.claim_event("auto_confirm_delivery_verified", "paid-delivered"))
             self.assertEqual(await service.handle_delivered(ctx, self.client, self.client.deals["paid-delivered"]),
-                             "skipped")
+                             "delivery_pending")
+            self.assertEqual(self.client.deals["paid-delivered"]["status"], "PAID")
+            self.assertEqual(self.client.confirmed, [])
         asyncio.run(scenario())
 
-    def test_auto_confirm_recovers_sent_deals_after_missed_event_and_claim_ttl(self):
+    def test_auto_confirm_recovery_reports_only_observed_confirmed_and_preserves_claim_ttl(self):
         async def scenario():
             ctx = self.perms.authorize(A, Feature.AUTO_CONFIRM)
             service = AutoConfirm()
@@ -276,16 +341,20 @@ class TestStage26Features(Base):
             }
             ctx.scope.record_deal("recover-me", "SENT", "Demo", 100, item_id="item-1")
             recovered = await service.recover_pending(ctx, self.client)
-            self.assertEqual(recovered, ["recover-me"])
-            self.assertEqual(self.client.deals["recover-me"]["status"], "CONFIRMED")
-            self.assertEqual(self.client.confirmed, ["recover-me"])
+            self.assertEqual(recovered, [])
+            self.assertEqual(self.client.deals["recover-me"]["status"], "SENT")
+            self.assertEqual(self.client.confirmed, [])
+            # Independently observed confirmation, not a write by this module.
+            self.client.deals["recover-me"]["status"] = "CONFIRMED"
+            self.assertEqual(await service.recover_pending(ctx, self.client), ["recover-me"])
+            self.assertEqual(self.client.confirmed, [])
 
             # Completed rows leave the pending queue after ingesting the verified API state.
             from playerok.listener import ingest_deal
             await asyncio.to_thread(ingest_deal, ctx.scope, self.client.deals["recover-me"])
             self.assertEqual(await service.recover_pending(ctx, self.client), [])
 
-            # Для внешнего KOSell fulfillment доказательство `sent` также переживает рестарт.
+            # Маркер провайдера сохраняется для истории и не подтверждает выдачу конкретным магазином.
             self.client.deals["recover-plugin"] = {
                 "id": "recover-plugin", "direction": "OUT", "status": "PAID", "item_id": "item-1"
             }
@@ -298,8 +367,9 @@ class TestStage26Features(Base):
             ctx.scope.claim_event("auto_confirm_external_required", "paid-without-proof")
             self.assertTrue(ctx.scope.claim_event("auto_confirm_external_required", "recover-plugin"))
             self.assertTrue(ctx.scope.claim_event("auto_confirm_delivery_verified", "recover-plugin"))
-            self.assertEqual(await service.recover_pending(ctx, self.client), ["recover-plugin"])
-            self.assertEqual(self.client.deals["recover-plugin"]["status"], "CONFIRMED")
+            self.assertEqual(await service.recover_pending(ctx, self.client), [])
+            self.assertEqual(self.client.deals["recover-plugin"]["status"], "PAID")
+            self.assertTrue(ctx.scope.has_event("auto_confirm_delivery_verified", "recover-plugin"))
 
             # Встроенная автовыдача использует запись customer_deliveries со статусом sent.
             self.client.deals["recover-customer"] = {
@@ -316,8 +386,9 @@ class TestStage26Features(Base):
                                     ctx.scope.connection_id)
             await asyncio.to_thread(self.repo.finish_customer_delivery, delivery_id, ctx.user_id, "sent",
                                     connection_id=ctx.scope.connection_id)
-            self.assertEqual(await service.recover_pending(ctx, self.client), ["recover-customer"])
-            self.assertEqual(self.client.deals["recover-customer"]["status"], "CONFIRMED")
+            self.assertEqual(await service.recover_pending(ctx, self.client), [])
+            self.assertEqual(self.client.deals["recover-customer"]["status"], "PAID")
+            self.assertEqual(self.client.confirmed, [])
 
             self.assertTrue(ctx.scope.claim_event_with_ttl("ttl-test", "deal", 300))
             self.assertFalse(ctx.scope.claim_event_with_ttl("ttl-test", "deal", 300))

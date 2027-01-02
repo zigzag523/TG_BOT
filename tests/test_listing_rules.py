@@ -9,8 +9,7 @@ from zoneinfo import ZoneInfo
 
 import openpyxl
 
-from core.connections import ClientAuthError, ClientNotSent, ClientRateLimited, ClientValidationError
-from core.permissions import Feature
+from core.permissions import AccessDenied, Feature
 from database.models import Plan
 from modules.excel import ExcelInputError
 from modules.listing_rules import (RULE_HEADERS, RULES_SHEET, RulesValidationError, advance, build_rules_log_workbook,
@@ -264,220 +263,81 @@ class TestScheduleService(Base):
     def rules(self, **extra):
         return parse_rules_workbook(make_book([base_row(**extra)]), now=self.now)
 
-    def apply(self, **extra):
-        return self.run_async(self.svc.apply(self.ctx, 1, self.rules(**extra)))
+    def legacy(self, ctx, cid, key="k", **extra):
+        ref = self.secrets.put(ctx.user_id, "{}")
+        return ctx.scope.create_task("listing_rule", {
+            "connection_id": cid, "rule_ref": ref, "rule_key": key, "state": "active",
+            "interval_minutes": 30, "history": [], **extra}, True)
 
-    def tick(self):
-        return self.run_async(self.svc.run_due(self.ctx, self.client, 1))
+    def test_block_before_claim_and_wire_even_after_restart(self):
+        from unittest.mock import Mock
+        cid = self.connect_test_account(A, "fixture-shop")
+        ctx = self.perms.authorize(A, Feature.EXCEL_IMPORT_LISTING).for_connection(cid)
+        rules = self.rules(**{"Метка правила": "blocked", "Количество": 2})
+        wire = Mock(wraps=self.client)
+        with self.subTest("new"):
+            with self.assertRaisesRegex(PermissionError, "вручную"):
+                self.run_async(self.svc.apply(ctx, cid, rules))
+            self.assertEqual(ctx.scope.list_tasks(), [])
+            self.assertEqual(self.secrets.data, {})
+        for publish in (False, True):
+            rule = dict(rules[0], publish=publish, keep_in_sale=publish)
+            ref = self.secrets.put(ctx.user_id, json.dumps(rule))
+            task = ctx.scope.create_task("listing_rule", {
+                "connection_id": cid, "rule_key": "blocked", "rule_ref": ref, "state": "active",
+                "current_run": 1, "current_run_at": self.repo.now_iso(), "history": [],
+                **initial_schedule(rule, self.now)}, True)
+            with self.subTest(publish=publish):
+                for _ in range(2):
+                    self.assertEqual(self.run_async(self.svc.run_due(ctx, wire, cid)), 0)
+                self.assertEqual(wire.mock_calls, [])
+                self.assertEqual(ctx.scope.get_task(task.id), task)
+                self.assertFalse(self.run_async(self.svc.has_active(ctx, cid)))
+                with self.db.tx(write=False) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM excel_import_rows").fetchone()[0], 0)
 
-    def task(self):
-        return self.run_async(self.svc.status(self.ctx))[0]
+    def test_copy_and_quantity_sources_never_call_create_or_publish_fallback(self):
+        from unittest.mock import AsyncMock
+        client = AsyncMock()
+        client.publish_item.side_effect = TypeError("legacy signature")
+        for source in ({"id": "source"}, {"id": "quantity", "quantity": {}}):
+            rule = dict(self.rules()[0], source_snapshot=source, keep_in_sale=True, publish=True)
+            with self.assertRaisesRegex(PermissionError, "вручную"):
+                self.run_async(self.svc.apply(self.ctx, 1, [rule]))
+            with self.assertRaisesRegex(PermissionError, "вручную"):
+                self.run_async(self.svc._create_items(self.ctx, client, 1, rule, [rule]))
+        self.assertEqual(client.mock_calls, [])
+        self.assertEqual(self.ctx.scope.list_tasks(), [])
 
-    def test_quantity_source_never_creates_scheduled_copy(self):
-        rules = self.rules()
-        rules[0]["source_snapshot"] = {"id": "source", "quantity": {}}
-        self.run_async(self.svc.apply(self.ctx, 1, rules))
-        self.tick()
-        self.assertFalse(self.client.created_payloads)
-        self.assertTrue(any("Количественный" in message for message in self.notices))
-
-    def test_source_snapshot_creates_multiple_copies_through_copy_adapter(self):
-        snapshot = {"id": "source-1", "name": "Исходный", "description": "Описание", "price": 125,
-                    "category_id": "cat1", "obtaining_id": "obt1", "attributes": {"options": []},
-                    "fields": [], "photo_urls": [], "blockers": []}
-        rule = {"enabled": True, "key": "copy-test", "name": "Исходный #{n}", "description": "Описание",
-                "game_category_id": "cat1", "obtaining_type_id": "obt1", "price": 125,
-                "options": [], "data_fields": [], "variants": None, "quantity": 3, "per_run": 3,
-                "publish": False, "interval_minutes": None, "start_at": None, "stop_at": None,
-                "max_runs": None, "source_snapshot": snapshot}
-        self.run_async(self.svc.apply(self.ctx, 1, [rule]))
-        self.assertEqual(self.tick(), 1)
-        self.assertEqual(len(self.client.items), 3)
-        self.assertEqual([x["name"] for x in self.client.created_payloads],
-                         ["Исходный #1", "Исходный #2", "Исходный #3"])
-
-    def test_keep_in_sale_option_reaches_publish_adapter(self):
-        snapshot = {"id": "source-keep", "name": "Исходный", "description": "Описание", "price": 125,
-                    "category_id": "cat1", "obtaining_id": "obt1", "attributes": {"options": []},
-                    "fields": [], "photo_urls": [], "blockers": []}
-        rule = {"enabled": True, "key": "keep-sale-test", "name": "Исходный #{n}", "description": "Описание",
-                "game_category_id": "cat1", "obtaining_type_id": "obt1", "price": 125,
-                "options": [], "data_fields": [], "variants": None, "quantity": 1, "per_run": 1,
-                "publish": True, "keep_in_sale": True, "interval_minutes": None, "start_at": None,
-                "stop_at": None, "max_runs": None, "source_snapshot": snapshot}
-        self.run_async(self.svc.apply(self.ctx, 1, [rule]))
-        self.assertEqual(self.tick(), 1)
-        self.assertEqual(self.client.keep_in_sale_calls, [True])
-        self.assertEqual({item["status"] for item in self.client.items.values()}, {"APPROVED"})
-
-    def test_one_shot_creates_n_drafts_once(self):
-        self.apply(**{"Метка правила": "k", "Количество": 5})
-        self.assertEqual(self.tick(), 1)
-        self.assertEqual(len(self.client.items), 5)
-        self.assertTrue(all(i["status"] == "DRAFT" for i in self.client.items.values()))
-        self.assertEqual(self.task().settings["state"], "finished")
-        self.assertFalse(self.task().enabled)
-        self.assertEqual(self.tick(), 0)                               # повторный тик ничего не создаёт
-        self.assertEqual(len(self.client.items), 5)
-
-    def test_every_30_minutes_runs_on_schedule_and_stops_at_max_runs(self):
-        self.apply(**{"Метка правила": "k", "Количество": 2, "Интервал, мин": 30, "Макс. запусков": 3,
-                      "Название (шаблон)": "Акк {time} №{n}"})
-        self.assertEqual(self.tick(), 1)                               # старт сразу
-        self.assertEqual(len(self.client.items), 2)
-        self.now += timedelta(minutes=10)
-        self.assertEqual(self.tick(), 0)                               # ещё рано
-        self.now += timedelta(minutes=20)
-        self.assertEqual(self.tick(), 1)
-        self.assertEqual(len(self.client.items), 4)
-        self.now += timedelta(minutes=30)
-        self.assertEqual(self.tick(), 1)
-        self.assertEqual(len(self.client.items), 6)
-        self.now += timedelta(minutes=30)
-        self.assertEqual(self.tick(), 0)                               # лимит запусков достигнут
-        self.assertEqual(self.task().settings["state"], "finished")
-        self.assertEqual([h["created"] for h in self.task().settings["history"]], [2, 2, 2])
-        self.assertTrue(any("завершено" in n for n in self.notices))
-
-    def test_start_in_future_waits_and_stop_at_finishes(self):
-        start = (self.now + timedelta(hours=1)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M")
-        stop = (self.now + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
-        self.apply(**{"Метка правила": "k", "Интервал, мин": 30, "Старт": start, "Остановить в": stop})
-        self.assertEqual(self.task().settings["state"], "waiting")
-        self.assertEqual(self.tick(), 0)
-        self.now += timedelta(hours=1, minutes=1)
-        self.assertEqual(self.tick(), 1)
-        self.now += timedelta(hours=2)
-        self.assertEqual(self.tick(), 0)
-        self.assertEqual(self.task().settings["state"], "finished")
-
-    def test_manual_stop_and_resume(self):
-        self.apply(**{"Метка правила": "k", "Интервал, мин": 30})
-        self.assertTrue(self.run_async(self.svc.stop(self.ctx, "k")))
-        self.assertEqual(self.tick(), 0)
-        self.assertEqual(len(self.client.items), 0)
-        self.assertIn("возобновлено", self.run_async(self.svc.resume(self.ctx, "k")))
-        self.assertEqual(self.tick(), 1)
-        self.assertFalse(self.run_async(self.svc.stop(self.ctx, "нет-такого")))
-
-    def test_restart_mid_run_does_not_duplicate_items(self):
-        """Сеть упала на 3-м товаре: повтор того же запуска достраивает недостающее и не трогает созданное."""
-        self.apply(**{"Метка правила": "k", "Количество": 4, "Интервал, мин": 30, "Название (шаблон)": "A {time} {n}"})
-        self.client.fail_create = [None] * 0
-        original = self.client.create_item
-        calls = {"n": 0}
-
-        async def flaky(payload):
-            calls["n"] += 1
-            if calls["n"] == 3:
-                raise ClientNotSent("net")
-            return await original(payload)
-        self.client.create_item = flaky
-        self.assertEqual(self.tick(), 1)
-        self.assertEqual(len(self.client.items), 2)
-        self.assertEqual(self.task().settings["current_run"], 1)       # запуск не засчитан
-        self.now += timedelta(minutes=30)                              # время сменилось, но {time} берётся от старта запуска
-        self.assertEqual(self.tick(), 1)
-        self.assertEqual(len(self.client.items), 4)
-        self.assertEqual(len({i["name"] for i in self.client.items.values()}), 4)
-        self.assertTrue(all(n.startswith("A 12:00") for n in (i["name"] for i in self.client.items.values())))
-        self.assertEqual(self.task().settings["runs_completed"], 1)
-        h = self.task().settings["history"]
-        self.assertEqual((h[-1]["created"], h[-1]["skipped"]), (2, 2))
-
-    def test_three_not_sent_failures_pause_task_and_notify(self):
-        self.apply(**{"Метка правила": "k", "Интервал, мин": 30})
-        self.client.fail_create = [ClientNotSent("x")] * 5
-        for _ in range(3):
-            self.tick()
-            self.now += timedelta(minutes=30)
-        self.assertEqual(self.task().settings["state"], "paused_error")
-        self.assertFalse(self.task().enabled)
-        self.assertTrue(any("3 неудачных" in n for n in self.notices))
-
-    def test_unknown_outcome_pauses_and_never_resends(self):
-        self.apply(**{"Метка правила": "k", "Количество": 3, "Интервал, мин": 30})
-        self.client.fail_create = [RuntimeError("boom")]
-        self.tick()
-        self.assertEqual(self.task().settings["state"], "paused_unknown")
-        self.assertFalse(self.task().enabled)
-        self.assertEqual(len(self.client.items), 0)
-        self.assertIn("закрытым", self.run_async(self.svc.resume(self.ctx, "k")))
-        self.tick()                                                    # новый запуск с новыми ключами: работает штатно
-        self.assertEqual(self.task().settings["state"], "active")
-        self.assertEqual(len(self.client.items), 3)
-        self.assertEqual(self.task().settings["runs_completed"], 1)
-
-    def test_validation_error_from_playerok_pauses_with_hint(self):
-        self.apply(**{"Метка правила": "k", "Интервал, мин": 30})
-        self.client.fail_create = [ClientValidationError("bad")]
-        self.tick()
-        st = self.task().settings
-        self.assertEqual(st["state"], "paused_error")
-        self.assertIn("отклонил поля", st["last_error"])
-
-    def test_rate_limit_retries_without_counting_failure(self):
-        self.apply(**{"Метка правила": "k", "Интервал, мин": 30})
-        self.client.fail_create = [ClientRateLimited("slow")]
-        self.tick()
-        st = self.task().settings
-        self.assertEqual(st["consecutive_failures"], 0)
-        self.assertTrue(self.task().enabled)
-        self.now += timedelta(minutes=30)
-        self.tick()
-        self.assertEqual(len(self.client.items), 1)
-
-    def test_auth_error_propagates_and_keeps_state(self):
-        self.apply(**{"Метка правила": "k", "Интервал, мин": 30})
-        self.client.fail_create = [ClientAuthError("401")]
-        with self.assertRaises(ClientAuthError):
-            self.tick()
-        self.assertTrue(self.task().enabled)
-
-    def test_publish_flag_and_failures_keep_draft(self):
-        self.apply(**{"Метка правила": "k", "Количество": 2, "Публиковать": "да"})
-        self.tick()
-        self.assertEqual({i["status"] for i in self.client.items.values()}, {"APPROVED"})
-
-    def test_publish_without_free_tariff_leaves_draft_and_reports(self):
-        self.client.no_free = True
-        self.apply(**{"Метка правила": "k", "Количество": 2, "Публиковать": "да", "Интервал, мин": 30})
-        self.tick()
-        self.assertEqual({i["status"] for i in self.client.items.values()}, {"DRAFT"})
-        self.assertTrue(any("бесплатный тариф" in n for n in self.notices))
-        self.assertEqual(self.task().settings["runs_completed"], 1)    # черновики созданы, дубля не будет
-
-    def test_reupload_same_key_updates_rule_and_does_not_create_second_task(self):
-        self.apply(**{"Метка правила": "k", "Интервал, мин": 30, "Цена, ₽": 100})
-        old_refs = set(self.secrets.data)
-        self.apply(**{"Метка правила": "k", "Интервал, мин": 60, "Цена, ₽": 120})
-        tasks = self.run_async(self.svc.status(self.ctx))
-        self.assertEqual(len(tasks), 1)
-        self.assertEqual(tasks[0].settings["interval_minutes"], 60)
-        self.assertTrue(old_refs.isdisjoint(self.secrets.data))        # старое тело правила удалено
-        self.tick()
-        self.assertEqual(self.client.items["it1"]["price"], 120)
-
-    def test_reupload_does_not_duplicate_already_created_items(self):
-        self.apply(**{"Метка правила": "k", "Количество": 2})
-        self.tick()
-        self.apply(**{"Метка правила": "k", "Количество": 2})          # то же правило, запуск №2 → новые ключи, это новая партия
-        # чтобы не плодить партии молча, runs_offset продолжает нумерацию, а не начинает с 1
-        self.assertEqual(self.task().settings["runs_offset"], 1)
+    def test_resume_and_reupload_preserve_unknown_claim_history_and_secret(self):
+        from modules.automation import AutomationRunner
+        cid = self.connect_test_account(A, "fixture-shop")
+        ctx = self.perms.authorize(A, Feature.EXCEL_IMPORT_LISTING).for_connection(cid)
+        task = self.legacy(ctx, cid, state="paused_unknown", current_run=3, runs_offset=2,
+                           last_error="unknown", history=[{"created": 1, "at": self.repo.now_iso()}])
+        ctx.scope.set_task_enabled(task.id, False)
+        task = ctx.scope.get_task(task.id)
+        ctx.scope.claim_excel_import_row(cid, "row", 1, "old")
+        ctx.scope.update_excel_import_row(cid, "row", "unknown")
+        before = ctx.scope.get_excel_import_row(cid, "row")
+        secrets = dict(self.secrets.data)
+        with self.assertRaisesRegex(AccessDenied, "вручную"):
+            self.run_async(self.svc.resume(ctx, "k"))
+        with self.assertRaisesRegex(AccessDenied, "вручную"):
+            self.run_async(AutomationRunner(None).set_enabled(ctx, task.id, True))
+        with self.assertRaisesRegex(PermissionError, "вручную"):
+            self.run_async(self.svc.apply(ctx, cid, self.rules(**{"Метка правила": "k"})))
+        self.assertEqual(ctx.scope.get_task(task.id), task)
+        self.assertEqual(self.secrets.data, secrets)
+        self.assertEqual(ctx.scope.get_excel_import_row(cid, "row"), before)
+        self.assertFalse(ctx.scope.claim_excel_import_row(cid, "row", 1, "old"))
+        self.assertEqual(self.run_async(self.svc.created_last_24h(ctx)), 1)
 
     def test_delete_removes_task_and_secret(self):
-        self.apply(**{"Метка правила": "k", "Интервал, мин": 30})
+        self.legacy(self.ctx, 1)
         self.assertTrue(self.run_async(self.svc.delete(self.ctx, "k")))
         self.assertEqual(self.run_async(self.svc.status(self.ctx)), [])
         self.assertEqual(self.secrets.data, {})
-
-    def test_daily_limit(self):
-        self.apply(**{"Метка правила": "k", "Количество": 50, "Интервал, мин": 15})
-        for _ in range(7):
-            self.tick()
-            self.now += timedelta(minutes=15)
-        self.assertEqual(len(self.client.items), 300)                  # лимит ULTRA: 300 за 24 ч
-        self.assertTrue(any("лимит" in n for n in self.notices))
 
     def test_access_checks(self):
         pro = self.give(B := 1002, Plan.PRO)
@@ -489,9 +349,7 @@ class TestScheduleService(Base):
         self.svc.check_access(ctx, parse_rules_workbook(make_book([base_row()]), now=self.now))   # разовое — можно
 
     def test_log_workbook(self):
-        self.apply(**{"Метка правила": "k", "Интервал, мин": 30})
-        self.tick()
-        t = self.task()
+        t = self.legacy(self.ctx, 1, history=[{"created": 1, "at": self.repo.now_iso()}])
         data = build_rules_log_workbook([{"settings": t.settings}])
         wb = openpyxl.load_workbook(BytesIO(data))
         self.assertEqual(wb["Журнал запусков"].max_row, 2)
@@ -503,10 +361,8 @@ class TestScheduleService(Base):
         c2 = s.add_connection("connection-two", 3)
         ctx1 = self.perms.authorize(A, Feature.EXCEL_IMPORT_LISTING).for_connection(c1.id)
         ctx2 = self.perms.authorize(A, Feature.EXCEL_IMPORT_LISTING).for_connection(c2.id)
-        rules = self.rules(**{"Метка правила": "same-label", "Интервал, мин": 30})
-
-        self.run_async(self.svc.apply(ctx1, c1.id, rules))
-        self.run_async(self.svc.apply(ctx2, c2.id, rules))
+        self.legacy(ctx1, c1.id, "same-label")
+        self.legacy(ctx2, c2.id, "same-label")
         tasks = self.run_async(self.svc.status(ctx1))
         self.assertEqual(len(tasks), 2)
         by_connection = {int(task.settings["connection_id"]): task for task in tasks}
@@ -548,22 +404,17 @@ class TestRulesBotFlow(Base, unittest.IsolatedAsyncioTestCase):
         wb.save(out)
         return out.getvalue()
 
-    async def test_one_row_creates_n_items_and_is_visible_in_status(self):
+    async def test_one_row_previews_but_cannot_schedule(self):
         self.give(A, Plan.PRO)
         tpl = await self.svc.rules_write_template(A)
         self.assertTrue(tpl.document.startswith(b"PK"))
         preview = await self.svc.excel_process_upload(A, self.filled(tpl.document, **{"Метка правила": "k", "Количество": 4}))
         self.assertIn("Предпросмотр правил", preview.text)
         self.assertIn("4 шт.", preview.text)
-        token = preview.menu[0][1].split(":")[-1]
-        self.assertEqual(self.client.create_calls, 0)                  # до подтверждения ничего не создано
-        result = await self.svc.excel_write_confirm(A, token)
-        self.assertEqual(self.client.create_calls, 4)
-        self.assertIn("k:", result.text)
-        self.assertIn("завершено", (await self.svc.rules_status(A)).text)
-        again = await self.svc.excel_write_confirm(A, token)           # повторное нажатие не создаёт дублей
-        self.assertEqual(self.client.create_calls, 4)
-        self.assertNotIn("создано", again.text.lower().replace("не создано", ""))
+        self.assertFalse(preview.menu)
+        self.assertIn("вручную", preview.text)
+        self.assertEqual(self.client.create_calls, 0)
+        self.assertFalse(self.scope(A).list_tasks())
 
     async def test_bad_file_shows_row_and_column_and_keeps_upload_mode(self):
         self.give(A, Plan.PRO)
@@ -580,23 +431,25 @@ class TestRulesBotFlow(Base, unittest.IsolatedAsyncioTestCase):
         reply = await self.svc.excel_process_upload(A, self.filled(tpl.document, **{"Интервал, мин": 30}))
         self.assertIn("Повторная автоматизация", reply.text)
 
-    async def test_ultra_schedule_runs_stops_and_resumes_via_commands(self):
+    async def test_ultra_cannot_schedule_or_resume_but_can_manage_history(self):
         self.give(A, Plan.ULTRA)
         tpl = await self.svc.rules_write_template(A)
         preview = await self.svc.excel_process_upload(A, self.filled(tpl.document, **{
             "Метка правила": "k30", "Количество": 2, "Интервал, мин": 30, "Название (шаблон)": "Акк {time} {n}"}))
-        result = await self.svc.excel_write_confirm(A, preview.menu[0][1].split(":")[-1])
-        self.assertEqual(self.client.create_calls, 2)                  # первый запуск сразу
-        self.assertIn("каждые 30 мин", result.text)
+        self.assertFalse(preview.menu)
+        self.assertIn("вручную", preview.text)
+        self.assertEqual(self.client.create_calls, 0)
+        self.scope(A).create_task("listing_rule", {"connection_id": 1, "rule_key": "k30",
+                                    "interval_minutes": 30, "state": "active", "history": []}, True)
         self.assertIn("остановлено", (await self.svc.rules_control(A, "stop", "k30")).text)
         self.assertIn("остановлено вами", (await self.svc.rules_status(A)).text)
         ctx = self.perms.authorize(A, Feature.EXCEL_IMPORT_LISTING)
         self.now += timedelta(minutes=31)
         await self.svc.listing_schedule.run_due(ctx, self.client, 1)
-        self.assertEqual(self.client.create_calls, 2)                  # остановлено — не выполняется
-        self.assertIn("возобновлено", (await self.svc.rules_control(A, "resume", "k30")).text)
+        self.assertEqual(self.client.create_calls, 0)
+        self.assertIn("вручную", (await self.svc.rules_control(A, "resume", "k30")).text)
         await self.svc.listing_schedule.run_due(ctx, self.client, 1)
-        self.assertEqual(self.client.create_calls, 4)
+        self.assertEqual(self.client.create_calls, 0)
         log = await self.svc.rules_log(A)
         self.assertTrue(log.document.startswith(b"PK"))
         task = next(task for task in self.scope(A).list_tasks() if task.task_type == "listing_rule")

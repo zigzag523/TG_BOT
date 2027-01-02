@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 import uuid
 
 from database.engine import Database
+from core.connections import ClientValidationError
+from core.listing_safety import PROMOTION_NOTICE
 from core.permissions import UserContext
 from playerok.ports import PlayerokReadPort
 
@@ -110,12 +112,17 @@ class MockPlayerokStore:
     def get_deal(self, user_id: int, deal_id: str) -> dict[str, Any] | None:
         with self.db.tx(write=False) as c:
             row = c.execute(
-                "SELECT mock_deal_id AS id,item_name,status,price,created_at FROM mock_playerok_deals "
-                "WHERE user_id=? AND mock_deal_id=?", (user_id, str(deal_id)),
+                "SELECT mock_deal_id AS id,item_name,status,price,created_at,exact_item_id,paid_at,fee_minor,currency "
+                "FROM mock_playerok_deals WHERE user_id=? AND mock_deal_id=?", (user_id, str(deal_id)),
             ).fetchone()
             if row is None:
                 return None
             deal = dict(row)
+            exact = deal.pop("exact_item_id")
+            if exact is not None:
+                return {**deal, "direction": "OUT", "item_id": exact, "chat_id": f"mock-chat-{deal['id']}"}
+            for key in ("paid_at", "fee_minor", "currency"):
+                deal.pop(key)
             item = c.execute(
                 "SELECT mock_item_id FROM mock_playerok_items WHERE user_id=? AND title=? LIMIT 1",
                 (user_id, deal["item_name"]),
@@ -182,7 +189,7 @@ class MockPlayerokStore:
     def publish_item(self, user_id: int, item_id: str) -> bool:
         with self.db.tx() as c:
             return c.execute(
-                "UPDATE mock_playerok_items SET status='APPROVED' WHERE user_id=? AND mock_item_id=?",
+                "UPDATE mock_playerok_items SET status='APPROVED' WHERE user_id=? AND mock_item_id=? AND status='EXPIRED'",
                 (user_id, str(item_id))).rowcount == 1
 
     def confirm_deal(self, user_id: int, deal_id: str) -> dict[str, Any] | None:
@@ -211,13 +218,18 @@ class MockPlayerokStore:
         return self.get_deal(user_id, deal_id) if changed else None
 
     def send_message(self, user_id: int, chat_id: str, text: str, created_at: str) -> bool:
-        message_id = f"mock-message-{uuid.uuid4().hex[:16]}"
         with self.db.tx() as c:
-            c.execute(
-                "INSERT INTO mock_playerok_messages(user_id,mock_message_id,sender_name,text,is_read,created_at) "
-                "VALUES (?,?,?,?,1,?)", (user_id, message_id, f"Чат {str(chat_id)[:80]}", str(text)[:2000], created_at),
-            )
+            self.insert_message(c, user_id, chat_id, text, created_at)
         return True
+
+    @staticmethod
+    def insert_message(c, user_id: int, chat_id: str, text: str, created_at: str) -> None:
+        """Sandbox delivery may commit the message and its receipt in the same transaction."""
+        message_id = f"mock-message-{uuid.uuid4().hex[:16]}"
+        c.execute(
+            "INSERT INTO mock_playerok_messages(user_id,mock_message_id,sender_name,text,is_read,created_at) "
+            "VALUES (?,?,?,?,1,?)", (user_id, message_id, f"Чат {str(chat_id)[:80]}", str(text)[:2000], created_at),
+        )
 
     def list_messages(self, user_id: int) -> list[dict[str, Any]]:
         with self.db.tx(write=False) as c:
@@ -286,6 +298,9 @@ class MockPlayerokClient(PlayerokReadPort):
     async def whoami(self) -> str:
         self._check()
         return f"mock-account-{self.user_id}"
+
+    def verified_account_id(self) -> str | None:
+        return None if self.closed else f"mock-account-{self.user_id}"
 
     async def list_items(self) -> list[dict[str, Any]]:
         self._check()
@@ -408,6 +423,11 @@ class MockPlayerokClient(PlayerokReadPort):
         return [{"id": "mock-account", "label": "ID аккаунта", "type": "ITEM_DATA",
                  "input_type": "INPUT", "copyable": True, "hidden": False, "required": True}]
 
+    async def get_procurement_listing_observation(self, item_id: str, *, expected_account: str):
+        # Demo data can never create authenticated production listing evidence.
+        self._check()
+        raise ValueError("listing_connection_unverified")
+
     async def get_item_structure(self, item_id: str) -> dict[str, Any]:
         self._check()
         return {"category_id": "mock-category", "obtaining_id": "mock-obtaining", "attributes": {"options": []}}
@@ -416,6 +436,10 @@ class MockPlayerokClient(PlayerokReadPort):
         self._check()
         return self.store.create_item(self.user_id, snapshot, self._now())
 
+    async def get_procurement_paid_evidence_availability(self, deal_id: str, *, expected_item: str | None, expected_account: str, before_read: Callable[[], None] | None = None):
+        self._check()
+        raise ValueError("paid_evidence_scope")
+
     async def get_deal(self, deal_id: str) -> dict[str, Any]:
         self._check()
         deal = self.store.get_deal(self.user_id, deal_id)
@@ -423,8 +447,10 @@ class MockPlayerokClient(PlayerokReadPort):
             raise ValueError("Демо-сделка не найдена.")
         return deal
 
-    async def send_message(self, chat_id: str, text: str) -> dict[str, Any]:
+    async def send_message(self, chat_id: str, text: str, *, before_send: Callable[[], None] | None = None) -> dict[str, Any]:
         self._check()
+        if before_send is not None:
+            before_send()
         self.store.send_message(self.user_id, chat_id, text, self._now())
         return {"chat_id": str(chat_id), "status": "SENT"}
 
@@ -456,13 +482,15 @@ class MockPlayerokClient(PlayerokReadPort):
 
     async def free_priority_status(self, item_id: str, price: Any) -> str | None:
         self._check()
-        await self.get_item(item_id)
-        return "mock-free"
+        item = await self.get_item(item_id)
+        return "mock-free" if item.get("status") == "EXPIRED" else None
 
     async def publish_item(self, item_id: str, priority_status_id: str, *, keep_in_sale: bool = False) -> None:
         self._check()
+        if keep_in_sale is not False or priority_status_id != "mock-free":
+            raise ClientValidationError("Доступна только бесплатная публикация без keepInSale.")
         if not self.store.publish_item(self.user_id, item_id):
-            raise ValueError("Демо-товар не найден.")
+            raise ClientValidationError("Бесплатно перевыставляется только собственная истёкшая демо-карточка.")
 
     async def confirm_deal(self, deal_id: str, *, manual: bool = False) -> dict[str, Any]:
         self._check()
@@ -524,6 +552,10 @@ class MockPlayerokClient(PlayerokReadPort):
             raise ValueError("Демо-чат не найден.")
         return {"id": str(chat_id), "user_ids": [], "deal_ids": [deal_id], "messages": []}
 
+    async def list_chat_observation_page(self, first: int = 20) -> dict[str, Any]:
+        self._check()
+        return {"items":[],"loaded_count":0,"excluded_count":0,"has_next":False,"coverage":"first_page_only"}
+
     async def list_chats(self, cursor: str | None = None, first: int = 24) -> dict[str, Any]:
         self._check()
         return {"items": [], "has_next": False, "end_cursor": None}
@@ -555,11 +587,7 @@ class MockPlayerokClient(PlayerokReadPort):
 
     async def purchase_promotion(self, item_id: str, priority_status_id: str) -> dict[str, Any]:
         self._check()
-        item = await self.get_item(item_id)
-        if str(item.get("status") or "").upper() != "APPROVED":
-            raise ValueError("Продвигать можно только опубликованную карточку.")
-        return {"status": "confirmed", "item_id": item_id, "item_name": item.get("name"),
-                "priority_status_id": priority_status_id, "priority": "MOCK", "price": "0", "demo": True}
+        raise ClientValidationError(PROMOTION_NOTICE)
 
     async def send_message_with_image(self, chat_id: str, image_bytes: bytes, text: str | None = None) -> None:
         self._check()

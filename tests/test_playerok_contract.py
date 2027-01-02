@@ -247,6 +247,25 @@ class UnreadChatsContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(second)     # повторный вызов безопасен (идемпотентно)
         self.assertGreaterEqual(await self.client.count_unread_chats(), 0)
 
+    async def test_mock_free_relist_cannot_publish_active_or_draft_items(self):
+        from core.connections import ClientValidationError
+        self.assertIsNone(await self.client.free_priority_status("item-001", 199))
+        draft = self.store.create_item(self.user_id, {"name": "legacy fixture", "price": 10},
+                                       "2026-12-01T10:00:00Z")["id"]
+        self.assertIsNone(await self.client.free_priority_status(draft, 10))
+        for item, status, keep in (("item-001", "mock-free", False),
+                                   (draft, "mock-free", False),
+                                   ("item-003", "paid", False),
+                                   ("item-003", "mock-free", True)):
+            with self.assertRaises(ClientValidationError):
+                await self.client.publish_item(item, status, keep_in_sale=keep)
+        self.assertEqual((await self.client.get_item("item-003"))["status"], "EXPIRED")
+        self.assertEqual(await self.client.free_priority_status("item-003", 120), "mock-free")
+        await self.client.publish_item("item-003", "mock-free")
+        self.assertEqual((await self.client.get_item("item-003"))["status"], "APPROVED")
+        with self.assertRaises(ClientValidationError):
+            await self.client.publish_item("item-003", "mock-free")
+
     async def test_closed_client_refuses_operations(self):
         self.client.closed = True
         with self.assertRaises(RuntimeError):

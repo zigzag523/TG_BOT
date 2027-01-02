@@ -1,24 +1,16 @@
-"""Создание и публикация карточки из Mini App (P1-02).
-
-Публичный интерфейс не изменился: методы вызываются через `BotService` (mixin).
-Правила Playerok-безопасности сохранены: обязательные поля категории проверяются на
-сервере до создания карточки, подтверждение одноразовое, повтор торговой мутации с
-неизвестным результатом не выполняется.
-"""
+"""Шаблоны и предпросмотр карточек, управление прежними правилами Mini App."""
 from __future__ import annotations
 
 import asyncio
 import base64
 import json
 import logging
-import secrets
-import time
 
 from bot.dialog_state import DialogState as _Dialog
 from bot.replies import CANCEL_BUTTONS as _CANCEL, Reply
-from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item
+from core.listing_safety import LISTING_POLICY_NOTICE, QUANTITY_ITEM_NOTICE, ListingPolicyError, is_quantity_item
 from core.connections import ConnectionNotFound
-from core.permissions import Feature, UserContext
+from core.permissions import AccessDenied, Feature, UserContext
 from core.secret_store import SecretStoreError
 from modules.excel import (build_import_template_workbook, parse_creation_workbook,
                            parse_recreation_workbook)
@@ -62,11 +54,7 @@ class ListingOpsMixin:
             })
         return {"items": items, "available": active is not None}
     async def _validate_listing_rule_catalog(self, telegram_id: int, rule: dict) -> None:
-        """P1-05: обязательные поля категории проверяем до сохранения правила.
-
-        Тот же набор проверок, что и для Excel-импорта: отсутствующее обязательное
-        поле/опция отклоняется с понятным сообщением, а не при первом запуске.
-        """
+        """Проверяем обязательные поля и опции категории для предпросмотра."""
         if not (hasattr(self, "users") and hasattr(self, "connections")):
             # Частичные юнит-двойники сервиса (без users/connections) не должны
             # падать в проверке каталога; полный BotService всегда имеет оба.
@@ -86,7 +74,7 @@ class ListingOpsMixin:
             raise ValueError(self._catalog_problems_message(problems))
 
     async def miniapp_listing_preview(self, telegram_id: int, payload: dict) -> dict:
-        """Validate and preview an existing listing-rule workflow; no listing is created yet."""
+        """Validate the catalog and render samples without granting scheduling authority."""
         ctx = self.perms.authorize(telegram_id, Feature.EXCEL_IMPORT_LISTING)
         rule = build_visual_rule(payload)
         if rule.get("interval_minutes"):
@@ -94,68 +82,35 @@ class ListingOpsMixin:
         active = self._active_conn(ctx)
         if active is None or getattr(active, "status", "active") != "active":
             raise ConnectionNotFound("Подключите активный аккаунт Playerok.")
-        # Проверяем каталог до подготовки токена: правило с обязательным полем
-        # категории нельзя сохранить, даже если preview формально прошёл.
-        await self._validate_listing_rule_catalog(telegram_id, rule)
         self.listing_schedule.check_access(ctx, [rule])
-        existing_tasks = await self.listing_schedule.status(ctx)
-        replaces_existing = any(
-            task.task_type == "listing_rule"
-            and str(task.settings.get("rule_key", "")) == rule["key"]
-            and str(task.settings.get("connection_id", "")) == str(active.id)
-            for task in existing_tasks
-        )
-
-        # Preview is bound to user + account and expires quickly. It never stores credentials or secrets.
-        now = self.repo.clock()
-        sample = expand_rule(rule, run_no=1, now=now)
-        token = secrets.token_urlsafe(32)
-        self._miniapp_listing_pending[int(telegram_id)] = {
-            "token": token, "user_id": int(ctx.user_id), "connection_id": int(active.id),
-            "rule": rule, "expires_mono": time.monotonic() + 300,
-        }
+        await self._validate_listing_rule_catalog(telegram_id, rule)
+        sample = expand_rule(rule, run_no=1, now=self.repo.clock())
         repeat = rule.get("interval_minutes")
         schedule_label = f"каждые {repeat} мин" if repeat else "однократно"
         return {
-            "confirmation_token": token, "expires_in": 300,
+            "can_confirm": False,
             "key": rule["key"], "name": rule["name"], "price": rule["price"],
             "quantity": rule["per_run"], "publish": rule["publish"],
             "interval_minutes": repeat, "schedule": schedule_label,
-            "will_update_existing": bool(replaces_existing),
             "sample_names": [str(item["name"]) for item in sample[:5]],
             "truncated": len(sample) > 5,
-            "message": (("Существующее правило с этой меткой будет обновлено. " if replaces_existing else "")
-                        + ("Будут созданы черновики." if not rule["publish"]
-                        else "Правило будет создавать и публиковать карточки в Playerok.")
-                       + (" Следующий запуск выполнит планировщик." if repeat else " Задача выполнится планировщиком один раз.")),
+            "message": LISTING_POLICY_NOTICE,
         }
+
     async def miniapp_listing_confirm(self, telegram_id: int, confirmation_token: str) -> dict:
-        pending = self._miniapp_listing_pending.get(int(telegram_id))
-        if (not isinstance(confirmation_token, str) or pending is None
-                or time.monotonic() > float(pending.get("expires_mono", 0))
-                or not secrets.compare_digest(str(pending.get("token", "")), confirmation_token)):
-            raise ValueError("Предпросмотр истёк или уже использован. Подготовьте его заново.")
-
+        """Reject legacy confirmations without consuming them or contacting Playerok."""
         ctx = self.perms.authorize(telegram_id, Feature.EXCEL_IMPORT_LISTING)
-        if int(ctx.user_id) != int(pending["user_id"]):
-            self._miniapp_listing_pending.pop(int(telegram_id), None)
-            raise ValueError("Не удалось подтвердить правило. Подготовьте предпросмотр заново.")
-        if pending["rule"].get("interval_minutes"):
-            self.perms.authorize(telegram_id, Feature.AUTOMATION_REPEAT)
         active = self._active_conn(ctx)
-        if active is None or int(active.id) != int(pending["connection_id"]):
-            self._miniapp_listing_pending.pop(int(telegram_id), None)
-            raise ValueError("Активный аккаунт изменился. Подготовьте предпросмотр заново.")
+        if active is None or getattr(active, "status", "active") != "active":
+            raise ConnectionNotFound("Подключите активный аккаунт Playerok.")
+        pending = self._miniapp_listing_pending.get(int(telegram_id))
+        if pending is not None:
+            if pending.get("user_id") != ctx.user_id or pending.get("connection_id") != active.id:
+                raise AccessDenied("listing_scope_changed", "Правило недоступно для текущего аккаунта.")
+            if pending.get("rule", {}).get("interval_minutes"):
+                self.perms.authorize(telegram_id, Feature.AUTOMATION_REPEAT)
+        raise ListingPolicyError()
 
-        # Каталог мог измениться с момента preview: обязательные поля проверяем ещё раз,
-        # до создания задачи, и не расходуем токен на правило, которое нельзя сохранить.
-        await self._validate_listing_rule_catalog(telegram_id, pending["rule"])
-
-        # Consume before persistence to make concurrent/retried confirmations single-use.
-        self._miniapp_listing_pending.pop(int(telegram_id), None)
-        result = await self.listing_schedule.apply(ctx.for_connection(int(active.id)), int(active.id),
-                                                   [pending["rule"]])
-        return {"created": bool(result), "message": "\n".join(result) if result else "Правило не сохранено."}
     async def miniapp_change_listing_rule(self, telegram_id: int, task_id: int, action: str) -> dict:
         if isinstance(task_id, bool) or int(task_id) <= 0:
             raise ValueError("invalid_task_id")
@@ -329,21 +284,17 @@ class ListingOpsMixin:
                     raise ValueError(QUANTITY_ITEM_NOTICE)
                 if str((existing or {}).get("id") or "") != old_id:
                     raise ValueError("Одна из старых карточек не найдена в активном аккаунте.")
-        token = secrets.token_hex(8)
-        pending = {"telegram_id": int(telegram_id), "user_id": int(ctx.user_id), "connection_id": int(connection_id),
-                   "mode": mode, "items": items, "created_at": self.repo.now_iso()}
-        await self._excel_store_pending(ctx, token, pending)
         preview = []
         for index, row in enumerate(items, 1):
             preview.append({"row": index, "name": str(row.get("name") or "")[:120],
                             "price": row.get("price"),
                             "old_item_id": str(row.get("old_item_id") or "")[:128] if mode == "recreate" else None})
-        return {"ready": True, "mode": mode, "count": len(items), "preview": preview,
-                "confirmation_token": token, "expires_in_seconds": int(self.EXCEL_UPLOAD_TTL.total_seconds()),
-                "message": "Импорт новых товаров создаёт черновики. Пересоздание удаляет старую карточку только после проверки, что новая прошла модерацию и стала активной."}
+        return {"ready": False, "can_confirm": False, "mode": mode, "count": len(items),
+                "preview": preview, "message": "Только предпросмотр. " + LISTING_POLICY_NOTICE}
+
     async def miniapp_excel_listing_confirm(self, telegram_id: int, token: str) -> dict:
         reply = await self.excel_write_confirm(telegram_id, token)
-        return {"success": reply.text.startswith("Пересоздано:") or reply.text.startswith("📄 Импорт завершён:"),
+        return {"success": reply.text.startswith("✏️ Правки завершены:") and "⚠️" not in reply.text and "⏭" not in reply.text,
                 "message": reply.text[:3500]}
     async def miniapp_excel_listing_cancel(self, telegram_id: int, token: str) -> dict:
         reply = await self.excel_write_cancel(telegram_id, token)
@@ -395,7 +346,7 @@ class ListingOpsMixin:
             + (f"Закупка: {payload.get('catalog_cost_display') or 'не задана'}\n" if payload.get("catalog_source") else "")
             + (f"Описание: {description}{'…' if len(str(payload.get('description') or '')) > 320 else ''}\n" if description else "")
             + "\nСекретные значения полей не выводятся в чат.\n"
-            "Бот не публикует новое объявление автоматически: завершите размещение вручную на Playerok."
+            + LISTING_POLICY_NOTICE
         )
         photo = None
         if photos and isinstance(photos[0], str):
@@ -403,9 +354,7 @@ class ListingOpsMixin:
                 photo = base64.b64decode(photos[0], validate=True)
             except (ValueError, TypeError):
                 photo = None
-        menu = (("📝 Создать черновик", "m:listing:confirm:"),
-                ("🚀 Выставить сейчас", "m:listing:publish:"),
-                ("📷 Добавить фото", "m:listing:photos:"))
+        menu = (("📷 Добавить фото", "m:listing:photos:"),)
         return self._dialog_reply(text, menu) if photo is None else Reply(
             text, menu + _CANCEL, photo=photo,
         )
@@ -423,9 +372,8 @@ class ListingOpsMixin:
         )
         urls = snapshot.get("photo_urls") or []
         photo = str(urls[0]) if urls and isinstance(urls[0], str) and urls[0].startswith(("https://", "http://")) else None
-        menu = (("📝 Создать черновик", "m:listing:confirm:"),
-                ("🚀 Выставить сейчас", "m:listing:publish:"))
-        return Reply(text, menu + _CANCEL, photo=photo)
+        return Reply(text + "\n" + LISTING_POLICY_NOTICE, _CANCEL, photo=photo)
+
     def _listing_picker_reply(self, state: _Dialog) -> Reply:
         items = list(state.data.get("items") or [])
         if not items:

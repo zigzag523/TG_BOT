@@ -9,7 +9,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from cryptography.fernet import Fernet
 from openpyxl import load_workbook
 
-from bot.miniapp.server import create_app
+from bot.miniapp.server import JOBS_KEY, create_app
 from bot.service import BotService
 from config import Config
 from core.connections import ConnectionManager
@@ -67,14 +67,6 @@ def _workbook(*, recreate=False, prefill=None, row=None):
     return buffer.getvalue()
 
 
-class _RealListing:
-    def __init__(self, service):
-        self.service = service
-
-    async def miniapp_listing_prepare(self, telegram_id, mode, payload):
-        return await self.service.miniapp_listing_prepare(telegram_id, mode, payload)
-
-
 class ListingUploadBytesTests(ServiceBase, IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.setUp()
@@ -91,7 +83,7 @@ class ListingUploadBytesTests(ServiceBase, IsolatedAsyncioTestCase):
         await self.mgr.connect(ctx, self.cid)
         self.scope(A).set_connection_status(old_cid, "disabled")
         self.config = dataclasses.replace(self.config, telegram_bot_token=TOKEN)
-        self.client = TestClient(TestServer(create_app(self.config, _RealListing(self.svc))))
+        self.client = TestClient(TestServer(create_app(self.config, self.svc)))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
 
@@ -110,7 +102,11 @@ class ListingUploadBytesTests(ServiceBase, IsolatedAsyncioTestCase):
         response = await self._upload("create", workbook)
         self.assertEqual(response.status, 201, await response.text())
         body = await response.json()
-        self.assertTrue(body.get("confirmation_token"))
+        self.assertFalse(body["can_confirm"])
+        self.assertNotIn("confirmation_token", body)
+        self.assertIn("вручную", body["message"])
+        self.assertEqual(body["count"], 1)
+        self.assertFalse(self.scope(A).get_settings().get("excel_pending_confirmations"))
 
     async def test_recreate_valid_xlsx_returns_201_preview(self):
         workbook = _workbook(recreate=True, prefill={"category_id": "cat-1", "obtaining_id": "obt-1"},
@@ -118,4 +114,35 @@ class ListingUploadBytesTests(ServiceBase, IsolatedAsyncioTestCase):
         response = await self._upload("recreate", workbook)
         self.assertEqual(response.status, 201, await response.text())
         body = await response.json()
-        self.assertTrue(body.get("confirmation_token"))
+        self.assertFalse(body["can_confirm"])
+        self.assertNotIn("confirmation_token", body)
+        self.assertIn("вручную", body["message"])
+        self.assertEqual(body["count"], 1)
+        self.assertFalse(self.scope(A).get_settings().get("excel_pending_confirmations"))
+
+    async def test_signed_legacy_confirmations_denied_before_client_claim_and_job(self):
+        from unittest.mock import patch
+        ctx = self.perms.authorize_basic(A)
+        headers = {"Authorization": "tma " + signed_init_data(A),
+                   "Origin": str(self.client.make_url("/").origin())}
+        jobs = self.client.server.app[JOBS_KEY]
+        for mode in ("create", "recreate", "rules"):
+            token = "legacy-token-" + mode
+            await self.svc._excel_store_pending(ctx, token, {
+                "mode": mode, "connection_id": ctx.scope.connection_id, "items": []})
+            refs = ctx.scope.get_settings()["excel_pending_confirmations"]
+            with (patch.object(self.mgr, "get_client") as acquire,
+                  patch.object(type(ctx.scope), "claim_event") as claim,
+                  patch.object(jobs, "start") as start):
+                for path, value in (("/api/listings/confirm", token),
+                                    ("/api/actions/recreate/confirm", "old-recreate-confirmation-token")):
+                    response = await self.client.post(path, headers=headers, json={"confirmation_token": value})
+                    self.assertEqual(response.status, 403, await response.text())
+                    body = await response.json()
+                    self.assertIn("вручную", body["message"])
+                    self.assertNotIn(value, str(body))
+                    self.assertNotIn("job_id", body)
+                for spy in (acquire, claim, start):
+                    spy.assert_not_called()
+            self.assertEqual(ctx.scope.get_settings()["excel_pending_confirmations"], refs)
+        self.assertEqual(jobs._jobs, {})

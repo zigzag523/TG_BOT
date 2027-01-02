@@ -122,7 +122,13 @@ const nodes = new Map();
 globalThis.document = {
   body: element(),
   getElementById(id) { if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id); },
-  querySelector() { return null; }, querySelectorAll() { return []; },
+  querySelector(selector) {
+    if (selector === "[data-more-toggle]" || selector === "[data-more-close]") {
+      return this.getElementById(selector);
+    }
+    return null;
+  },
+  querySelectorAll() { return []; },
   addEventListener(type, fn) { listeners.push([type, fn]); },
   createElement() { return element(); },
 };
@@ -139,7 +145,7 @@ globalThis.fetch = async () => ({ ok: true, status: 200, headers: { get: () => n
   text: async () => "{}", json: async () => ({}) });
 
 const base = process.argv[2];
-const core = await import(`${base}/js/core.js?v=144`);
+const core = await import(`${base}/js/core.js?v=266`);
 if (core.state.active !== "home") throw new Error("state.active != home");
 if (core.esc("<x>") !== "&lt;x&gt;") throw new Error("esc сломан");
 const expectedMoney = `${new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 }).format(1234.5)} ₽`;
@@ -147,10 +153,10 @@ if (core.money(1234.5) !== expectedMoney) throw new Error("money сломан");
 
 const screens = JSON.parse(process.argv[3]);
 for (const [name, fn] of Object.entries(screens)) {
-  const mod = await import(`${base}/js/screens/${name}.js?v=144`);
+  const mod = await import(`${base}/js/screens/${name}.js?v=266`);
   if (typeof mod[fn] !== "function") throw new Error(`${name}: нет ${fn}`);
 }
-await import(`${base}/app.js?v=144`);
+await import(`${base}/app.js?v=266`);
 if (!listeners.some(([type]) => type === "keydown")) throw new Error("обвязка событий не выполнена");
 if (typeof core.registerAppAction !== "function") throw new Error("нет реестра действий ядра");
 if (core.runAppAction("missing-action") !== undefined) throw new Error("реестр действий вернул лишнее");
@@ -189,7 +195,7 @@ const rejections = [];
 process.on("unhandledRejection", (error) => rejections.push(String((error && error.message) || error)));
 
 const base = process.argv[2];
-const core = await import(`${base}/js/core.js?v=144`);
+const core = await import(`${base}/js/core.js?v=266`);
 core.state.bootstrap = {
   dashboard: { features: [], connections: [{ id: 1, label: "A", active: true, status: "active" }],
     active_connection_status: "active", plan: "PRO", stats_visible: true },
@@ -198,7 +204,7 @@ core.state.bootstrap = {
 const screens = JSON.parse(process.argv[3]);
 const failures = [];
 for (const [name, fn] of Object.entries(screens)) {
-  const mod = await import(`${base}/js/screens/${name}.js?v=144`);
+  const mod = await import(`${base}/js/screens/${name}.js?v=266`);
   try { mod[fn](); } catch (error) {
     failures.push(`${name}: ${(error && error.constructor && error.constructor.name) || "Error"}: ${error && error.message}`);
   }
@@ -297,9 +303,9 @@ class ModuleLoadTests(unittest.TestCase):
         script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
 const node = id => document.getElementById(id);
 const calls = [];
-const ops = await import(`${base}/js/screens/operations.js?v=144`);
-const analytics = await import(`${base}/js/screens/analytics.js?v=144`);
-const items = await import(`${base}/js/screens/items.js?v=144`);
+const ops = await import(`${base}/js/screens/operations.js?v=266`);
+const analytics = await import(`${base}/js/screens/analytics.js?v=266`);
+const items = await import(`${base}/js/screens/items.js?v=266`);
 const dashboard = core.state.bootstrap.dashboard;
 dashboard.features = ["relist_expired", "excel_import_listing"];
 dashboard.analytics_snapshot = {views: 812, deals: null, items: 4, collected_at: "2026-12-01T00:00:00Z"};
@@ -351,8 +357,8 @@ process.exit(0);
 
     def test_individual_reply_and_control_status(self):
         script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
-const crm = await import(`${base}/js/screens/crm.js?v=144`);
-const ops = await import(`${base}/js/screens/operations.js?v=144`);
+const crm = await import(`${base}/js/screens/crm.js?v=266`);
+const ops = await import(`${base}/js/screens/operations.js?v=266`);
 const box = el();
 ops.renderControlCenter(box, {snapshot:{connection_status:"🟡 ожидает подключения"}});
 if (box.innerHTML.includes("Требует внимания")) throw Error("pending marked broken");
@@ -369,12 +375,20 @@ globalThis.fetch = async (path, opts) => {
     throw Error("offline");
   }
   return {ok:true, json:async () => ({chat_id:"selected", texting_allowed:true,
-    messages:[{buyer:true, text:"<hi>"}], history:[]})};
+    messages:[{buyer:true, text:"<hi>"}], history:[{item_name:"Steam 500 RUB", status:"SENT", occurred_at:"2026-12-01T00:00:00Z"}]})};
 };
 core.state.selectedChat = "previous";
 await crm.openBuyerConversation(box, "buyer", 1);
 if (!box.innerHTML.includes("&lt;hi&gt;")) throw Error("history");
 const field = controls["textarea"];
+box.querySelector("[data-draft-kind]").value = "receipt";
+box.querySelector("[data-draft-order]").value = "0";
+field.value = "";
+controls["[data-insert-draft]"].click();
+if (!field.value.includes("Steam 500 RUB") || !controls["[data-confirm]"].hidden || sent.length) throw Error("draft insert sent or missing context");
+field.value = "Не заменять";
+controls["[data-insert-draft]"].click();
+if (field.value !== "Не заменять" || sent.length) throw Error("existing draft overwritten");
 field.value = "Первый";
 controls["[data-preview]"].click();
 field.value = "Второй";
@@ -394,8 +408,8 @@ if (sent.length !== 1 || sent[0][0] !== "/api/chats/selected/messages" || sent[0
 
     def test_local_changes_require_explicit_confirmation(self):
         script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
-const items = await import(`${base}/js/screens/items.js?v=144`);
-const competitors = await import(`${base}/js/screens/competitors.js?v=144`);
+const items = await import(`${base}/js/screens/items.js?v=266`);
+const competitors = await import(`${base}/js/screens/competitors.js?v=266`);
 const node = id => document.getElementById(id);
 const calls = [];
 const own = {id: "own", name: "<own>", price: 10};
@@ -438,6 +452,58 @@ if (calls.length !== 5 || calls[4][1].confirmation_token !== "pair") throw Error
                                     text=True, timeout=15, check=False)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
+    def test_wallet_local_days_cursor_cycles_limit_and_product_images(self):
+        script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
+process.env.TZ = "America/New_York";
+const wallet = await import(`${base}/js/screens/wallet.js?v=266`);
+const now = new Date("2026-03-12T16:00:00Z");
+for (const [days, start] of [[7, "2026-03-06"], [30, "2026-02-11"], [90, "2025-12-13"]]) {
+  const boundary = new Date(start + "T05:00:00Z");
+  const rows = [boundary.toISOString(), new Date(+boundary - 1).toISOString(), "bad", null,
+                new Date(+now + 1).toISOString()].map(created_at => ({created_at}));
+  const result = wallet.walletPeriod(rows, days, now);
+  if (result.length !== 1 || result[0] !== rows[0] || wallet.walletPeriod(rows, 0).length !== 5) throw Error(days);
+}
+const row = {id: "one", direction: "IN", value: "5", status: "CONFIRMED", fee: "1"};
+let calls = 0;
+globalThis.fetch = async path => {
+  const cursor = [null, "A", "B"][calls];
+  if (path !== "/api/seller/transactions" + (cursor ? "?cursor=" + cursor : "")) throw Error(path);
+  const end_cursor = ["A", "B", "A"][calls++];
+  return {ok: true, json: async () => ({items: [row, {...row, id: String(calls), status: "FAILED"}],
+    has_next: true, end_cursor})};
+};
+for (let i = 0; i < 4; i++) await wallet.loadSellerTransactions(i > 0);
+const totals = wallet.walletSummary(core.state.sellerTransactions);
+if (calls !== 3 || totals.inflow !== 5 || totals.fees !== 1 || core.state.sellerTransactionsHasNext ||
+    !document.getElementById("seller-transactions-content").innerHTML.includes("История неполная")) throw Error("cycle");
+calls = 0;
+globalThis.fetch = async () => ({ok: true, json: async () => ({
+  items: [{...row, id: String(++calls)}], has_next: true, end_cursor: String(calls)})});
+for (let i = 0; i < 12; i++) await wallet.loadSellerTransactions(i > 0);
+if (calls !== 10 || core.state.sellerTransactionsHasNext) throw Error("limit");
+calls = 0;
+globalThis.fetch = async () => ({ok: true, json: async () => {
+  const n = ++calls;
+  return {items:[{...row,id:"auto-"+n}],has_next:n<3,end_cursor:n<3?String(n):null,total:3};
+}});
+await wallet.loadWalletHistory();
+if (calls !== 3 || core.state.sellerTransactions.length !== 3 || core.state.walletAutoLoading ||
+    core.state.sellerTransactionsHasNext) throw Error("automatic history pagination");
+core.state.items = ["https://cdn.playerok.com/item.jpg", "https://playerok.com.evil.org/x", null]
+  .map((photo_url, i) => ({id: String(i), name: "Товар", photo_url}));
+(await import(`${base}/js/screens/items.js?v=266`)).paintItems();
+const html = document.getElementById("items-results").innerHTML;
+if ((html.match(/data-item-photo/g) || []).length !== 1 || html.includes("evil.org") ||
+    !html.includes("https://cdn.playerok.com/item.jpg")) throw Error("photo");
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "wallet.mjs"
+            script.write_text(script_body, encoding="utf-8")
+            result = subprocess.run(["node", str(script), str(STATIC)], capture_output=True,
+                                    text=True, timeout=15, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
     def test_populated_screens(self):
         script_body = RENDER_SCRIPT.split("const screens = JSON.parse")[0] + r"""
 const responses = {
@@ -452,14 +518,14 @@ const responses = {
 };
 globalThis.fetch = async path => ({ok: true, json: async () => responses[path.split("?")[0]] || {}});
 for (const [screen, fn, id, words] of [
-  ["account", "loadSellerAccount", "seller-account-state", ["Shop", "номер скрыт", "Неизвестно"]],
+  ["account", "loadSellerAccount", "seller-account-state", ["Shop", "номер скрыт", "не передаёт сам номер", "Неизвестно"]],
   ["wallet", "loadSellerTransactions", "seller-transactions-content", ["Продажа"]],
   ["wallet", "loadSellerReviews", "seller-reviews-content", ["Отлично"]],
   ["crm", "loadBuyerCRM", "crm-content", ["buyer-42"]],
   ["delivery", "loadDelivery", "delivery-templates", ["Товар old"]],
-  ["analytics", "loadAnalytics", "analytics-results", ["Конверсия 0,25%", "по 1 из 2", "FAILED"]],
+  ["analytics", "loadAnalytics", "analytics-results", ["Сделок/100 просмотров 0,25", "по 1 из 2", "FAILED"]],
 ]) {
-  await (await import(`${base}/js/screens/${screen}.js?v=144`))[fn]();
+  await (await import(`${base}/js/screens/${screen}.js?v=266`))[fn]();
   const html = document.getElementById(id).innerHTML;
   if (!words.every(word => html.includes(word))) throw Error(id + ": " + html.slice(0, 300));
 }

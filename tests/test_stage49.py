@@ -49,8 +49,10 @@ class UpgradeTests(Base):
 class StaleCustomerDeliveryTests(Base):
     def test_stale_sending_becomes_unknown(self):
         uid = self.repo.find_user_by_telegram_id(A).id
-        did, _ = self.repo.begin_customer_delivery(uid, "deal1", "item1", "chat1", "ref")
-        self.repo.claim_customer_delivery(did, uid)
+        cid = self.connect_test_account(A)
+        self.repo.scope(uid, cid).set_customer_delivery_item("item1", "ref")
+        did, _ = self.repo.begin_customer_delivery(uid, "deal1", "item1", "chat1", "ref", connection_id=cid)
+        self.assertIsNotNone(self.repo.claim_customer_delivery(did, uid, connection_id=cid))
         self.assertEqual(self.repo.recover_stale_customer_sending("2000-01-01T00:00:00Z"), 0)
         self.now += timedelta(minutes=30)
         from database.repository import iso
@@ -119,58 +121,26 @@ from tests.test_bot_service import ServiceBase
 
 
 class ReconcileUnknownTests(ServiceBase):
-    def _client(self, drafts, calls):
-        class Client:
-            async def get_recreate_snapshot(self, item_id):
-                return {"status": "APPROVED", "approval_date": "2020-01-01T00:00:00Z", "blockers": [], "id": item_id,
-                        "name": "Товар", "price": 100, "description": "d"}
-
-            async def create_recreated_item(self, snapshot):
-                calls.append("create")
-                raise RuntimeError("timeout")
-
-            async def list_my_items(self, status, cursor, first=20):
-                assert status == "DRAFT"
-                return {"items": drafts, "has_next": False, "end_cursor": None}
-
-            async def get_item(self, item_id):
-                return {"status": "DRAFT"}
-
-            async def free_priority_status(self, item_id, price):
-                return None                                    # дальше публикации не идём: проверяем только усыновление
-        return Client()
-
-    def _run(self, drafts):
-        import asyncio as aio
+    def test_unknown_is_never_adopted_or_retried_even_with_matching_drafts(self):
+        from unittest.mock import AsyncMock
         self.give(B, Plan.ULTRA)
         ctx = self.svc.perms.authorize(B, Feature.RECREATE_ITEMS)
-        calls: list[str] = []
-        client = self._client(drafts, calls)
-        svc = RecreateService(sleep=lambda s: aio.sleep(0))
-        first = aio.run(svc._recreate_old_one(ctx, client, "old1"))
-        second = aio.run(svc._recreate_old_one(ctx, client, "old1"))
-        return ctx, calls, first, second
-
-    def test_single_matching_draft_is_adopted_without_second_create(self):
-        ctx, calls, first, second = self._run([{"id": "new9", "name": "Товар", "price": 100, "status": "DRAFT"}])
-        self.assertIn("неизвестен", first[1])
-        self.assertEqual(calls, ["create"])                    # повторного create нет
-        row = ctx.scope.recreate_get("old1")
-        self.assertEqual(row["new_item_id"], "new9")
-        self.assertIn("бесплатный тариф", second[1])           # операция пошла дальше с найденным черновиком
-
-    def test_two_matching_drafts_stay_blocked(self):
-        drafts = [{"id": "a", "name": "Товар", "price": 100}, {"id": "b", "name": "Товар", "price": 100}]
-        ctx, calls, _, second = self._run(drafts)
-        self.assertEqual(calls, ["create"])
-        self.assertIn("несколько", second[1])
-        self.assertIsNone(ctx.scope.recreate_get("old1")["new_item_id"])
-
-    def test_other_name_or_price_is_ignored(self):
-        ctx, calls, _, second = self._run([{"id": "x", "name": "Другое", "price": 100},
-                                           {"id": "y", "name": "Товар", "price": 101}])
-        self.assertEqual(calls, ["create"])
-        self.assertIn("заблокировано", second[1])
+        ctx.scope.recreate_begin("old1", '{"mode":"auto","old":{"id":"old1"}}')
+        ctx.scope.recreate_update("old1", "unknown", error="TimeoutError")
+        before = ctx.scope.recreate_get("old1")
+        service = RecreateService()
+        expected = {"name": "Товар", "price": 100}
+        for count in (0, 1, 2):
+            with self.subTest(count=count):
+                client = AsyncMock()
+                client.list_my_items.return_value = {"items": [dict(expected, id=str(i), status="DRAFT")
+                                                             for i in range(count)], "has_next": False}
+                self.assertEqual(asyncio.run(service.reconcile_unknown(ctx, client, "old1", expected)),
+                                 ("blocked", None))
+                for _ in range(2):
+                    self.assertEqual(asyncio.run(service._recreate_old_one(ctx, client, "old1"))[0], "blocked")
+                self.assertEqual(client.mock_calls, [])
+                self.assertEqual(ctx.scope.recreate_get("old1"), before)
 
 
 def _connect_profile(test, telegram_id, account_id):

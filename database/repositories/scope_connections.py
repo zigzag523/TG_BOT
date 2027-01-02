@@ -60,6 +60,16 @@ class ScopeConnectionsMixin:
                 (new_ref, self._now(), verified_id, self.user_id, int(connection_id), expected_ref, verified_id, verified_id),
             ).rowcount == 1
 
+    def reject_verified_connection(self, connection_id: int, expected_ref: str, account_id: str) -> bool:
+        """CAS an auth failure against the exact installed credential generation."""
+        with self._db.tx() as c:
+            return c.execute(
+                "UPDATE playerok_connections SET connection_status='auth_failed',updated_at=? "
+                "WHERE user_id=? AND id=? AND connection_status='active' "
+                "AND encrypted_credentials_reference=? AND playerok_account_id=?",
+                (self._now(), self.user_id, connection_id, expected_ref, account_id),
+            ).rowcount == 1
+
     def disable_connection_and_take_credentials_ref(self, connection_id: int) -> str | None:
         """Отключает своё подключение и атомарно забирает текущую ссылку на секрет."""
         with self._db.tx() as c:
@@ -94,7 +104,9 @@ class ScopeConnectionsMixin:
                     # account-префикса; маркеры отключённых прежних магазинов остаются отдельно.
                     c.execute(
                         "UPDATE processed_events SET event_id=? || ':' || event_id "
-                        "WHERE user_id=? AND NOT EXISTS (SELECT 1 FROM playerok_connections pc "
+                        "WHERE user_id=? AND event_type NOT IN "
+                        "('fulfillment_hold','fulfillment_local','fulfillment_kosell','fulfillment_procurement') "
+                        "AND NOT EXISTS (SELECT 1 FROM playerok_connections pc "
                         "WHERE pc.user_id=processed_events.user_id AND "
                         "substr(processed_events.event_id,1,length(CAST(pc.id AS TEXT))+1)=CAST(pc.id AS TEXT)||':')",
                         (str(int(connection_id)), self.user_id),

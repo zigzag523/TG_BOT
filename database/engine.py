@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Iterator
 
 from core.identifiers import normalize_buyer_id
+from core.restore_quarantine import RestoreQuarantined, assert_no_sidecar, assert_unquarantined
 
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
 # Версия миграции попадает в SQL как часть INSERT: имя файла проверяем до применения.
@@ -54,9 +55,29 @@ class Database:
         return conn
 
     @contextmanager
-    def tx(self, write: bool = True) -> Iterator[sqlite3.Connection]:
+    def tx(self, write: bool = True, *, durable: bool = False) -> Iterator[sqlite3.Connection]:
+        """Use a FULL-synchronous WAL commit for financial/irreversible operation fences.
+
+        Set before BEGIN on the same connection; keep ordinary reads/writes at NORMAL.
+        An external call must only follow a successfully returned durable transaction.
+        """
+        if durable and not write:
+            raise ValueError("durable transactions must be writes")
+        if write:
+            assert_no_sidecar(self.path)
         conn = self._connect()
         try:
+            if write:
+                assert_unquarantined(self.path, conn)
+            else:
+                try:
+                    assert_unquarantined(self.path, conn)
+                except RestoreQuarantined:
+                    conn.execute("PRAGMA query_only=ON")
+            if durable:
+                conn.execute("PRAGMA synchronous = FULL")
+                if conn.execute("PRAGMA synchronous").fetchone()[0] != 2:
+                    raise RuntimeError("durable SQLite transaction unavailable")
             conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
                 yield conn
@@ -70,6 +91,7 @@ class Database:
 
     def migrate(self) -> list[str]:
         """Применяет недостающие миграции по порядку; повторный запуск безопасен."""
+        assert_unquarantined(self.path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         applied_now: list[str] = []
         conn = self._connect()

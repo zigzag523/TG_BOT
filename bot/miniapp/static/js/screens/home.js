@@ -1,11 +1,11 @@
 /** Экран «Обзор»: краткая сводка магазина, воронка каталога и лента событий.
  *
- * Studio: нейтральные тёмная и светлая темы, локальный кобальтовый акцент.
+ * Общая выручка и распределение по дням относятся к разным периодам.
  * Сводка из dashboard; распределение продаж из существующего read-only heatmap.
  * Ни одного нового серверного API или торговой операции.
  */
-import { api, bindQuickNav, connectionStatus, esc, money, number, runAppAction, state, timestamp, view } from "../core.js?v=144";
-import { enhancePeriodSelect, studioIcon } from "../studio.js?v=144";
+import { api, bindQuickNav, connectionStatus, esc, money, number, runAppAction, state, timestamp, view } from "../core.js?v=266";
+import { enhancePeriodSelect, studioIcon } from "../studio.js?v=266";
 
 const conversionFormat = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 });
 
@@ -38,7 +38,7 @@ function homeConnectionEvent(data) {
 function buildHomeEvents(data, sales, snapshot) {
   const events = [homeConnectionEvent(data)];
   if (sales && Number(sales.waiting_count) > 0) {
-    events.unshift({ tone: "warn", title: "Сделки ждут подтверждения", meta: `${number(sales.waiting_count)} · ${money(sales.waiting_total)}`, target: "analytics", action: "Открыть" });
+    events.unshift({ tone: "warn", title: "Сделки ждут подтверждения", meta: `${number(sales.waiting_count)} · ${money(sales.waiting_total)}`, target: "tools", action: "К заказам" });
   }
   if (data.stats_visible === false) {
     events.push({ tone: "warn", title: "Статистика продаж скрыта", meta: "Показ статистики выключен в настройках аккаунта.", target: "account", action: "Настройки" });
@@ -78,57 +78,92 @@ function renderEvent(event) {
   </div>`;
 }
 
-function renderFunnel(snapshot) {
+// These are dated observations, not a guarantee of the latest upstream state.
+export function renderDataCoverage(rows) {
+  if (!Array.isArray(rows) || !rows.length) return "";
+  const domains = { sales: "Сделки", catalog: "Каталог", wallet: "Движение средств", reviews: "Отзывы", buyers: "Покупатели" };
+  const statuses = { fresh: "Недавний обход", stale: "Данные могут устареть", partial: "Частичные данные", blocked: "Обновление недоступно", unknown: "Полнота не подтверждена", never: "Нет сохранённой отметки" };
+  const bases = { history_scan: "История сделок", last_full_catalog_scan: "Последний полный обход", first_wallet_page: "Только первая страница", last_review_scan: "История отзывов", buyer_enrichment_attempt: "Ограниченная проверка профилей" };
+  const errors = { auth: "Нужна повторная авторизация", forbidden: "Доступ отклонён", rate_limited: "Лимит запросов", transient: "Временная ошибка", disabled: "Аккаунт отключён", not_connected: "Нет подключения", connection: "Ошибка подключения", unknown: "Причина не подтверждена" };
+  const valid = rows.filter(row => row && Object.prototype.hasOwnProperty.call(domains, row.domain) && Object.prototype.hasOwnProperty.call(statuses, row.status));
+  if (!valid.length) return "";
+  return `<details class="panel studio-other-actions"><summary class="section-title">Актуальность данных</summary><div class="event-feed">${valid.map(row => {
+    const time = row.last_success ? ` · ${timestamp(row.last_success)}` : row.last_attempt ? ` · попытка ${timestamp(row.last_attempt)}` : "";
+    const detail = Object.prototype.hasOwnProperty.call(bases, row.basis) ? bases[row.basis] : "";
+    const reason = Object.prototype.hasOwnProperty.call(errors, row.error) ? ` · ${errors[row.error]}` : "";
+    return renderEvent({ tone: row.status === "blocked" ? "danger" : row.status === "fresh" ? "info" : "warn", title: `${domains[row.domain]} · ${statuses[row.status]}`, meta: `${detail}${time}${reason}` });
+  }).join("")}</div><div class="section-note">Отметки отражают сохранённые наблюдения, а не текущее состояние Playerok.</div></details>`;
+}
+
+// The listing counter and the separate history do not cover the same population
+// or period. Never turn the latter into a numerator for a views-based ratio.
+export function renderFunnel(snapshot, sales = null, syncState = null) {
+  const valid = value => Number.isSafeInteger(value) && value >= 0;
+  const local = valid(sales?.confirmed_count)
+    ? `<div class="metric-row"><div><strong>Подтверждённые продажи · история</strong><div class="muted">За всё время по локальным записям, включая позднее возвращённые сделки.${syncState !== "done" ? " История может быть неполной." : ""}</div></div><strong>${number(sales.confirmed_count)}</strong></div><p class="muted">Это отдельный показатель, не счётчик сделок карточек и не основание для конверсии.</p>` : "";
   if (!snapshot) {
-    return `<div class="empty-state"><strong>Снимок каталога ещё не готов</strong><span>Он появится после подключения Playerok и синхронизации каталога.</span></div>`;
+    return `<div class="empty-state"><strong>Снимок каталога ещё не готов</strong><span>Он появится после подключения Playerok и синхронизации каталога.</span></div>${local}`;
   }
-  const views = snapshot.views == null ? null : Number(snapshot.views);
-  const deals = snapshot.deals == null ? null : Number(snapshot.deals);
-  if (views == null || !Number.isFinite(views) || views < 0) {
-    return `<div class="empty-state"><strong>Просмотры пока не получены</strong><span>Playerok не вернул счётчик просмотров в последнем снимке каталога.</span></div>`;
+  // Old snapshots and new coverage fields coexist. Unknown remains unknown.
+  const views = valid(snapshot.views) ? snapshot.views : null;
+  const deals = valid(snapshot.deals) ? snapshot.deals : null;
+  const items = snapshot.items;
+  const partial = (known, subtotal) =>
+    valid(items) && items > 0 && valid(known) && known > 0 && known < items && valid(subtotal)
+      ? `Известно по ${number(known)} из ${number(items)} карточек: ${number(subtotal)}. Итог неизвестен.`
+      : "";
+  const dealPartial = partial(snapshot.deals_known_count, snapshot.deals_observed_sum);
+  const viewsPartial = partial(snapshot.views_known_count, snapshot.views_observed_sum);
+  // A partial ratio is meaningful only for the exact same rows containing
+  // both counters. Never divide separate partial totals or local sales.
+  const paired = valid(items) && valid(snapshot.paired_known_count)
+    && snapshot.paired_known_count > 0 && snapshot.paired_known_count < items
+    && valid(snapshot.paired_views_sum) && valid(snapshot.paired_deals_sum)
+    ? `<p class="muted">По ${number(snapshot.paired_known_count)} из ${number(items)} карточек с обоими счётчиками: ${number(snapshot.paired_views_sum)} просмотров · ${number(snapshot.paired_deals_sum)} сделок. ${snapshot.paired_views_sum > 0 ? "Сделок/100 просмотров в этой выборке: " + conversionFormat.format(snapshot.paired_deals_sum / snapshot.paired_views_sum * 100) + "." : "Отношение не рассчитано (0 просмотров)."} Это не итог каталога и не уникальная конверсия.</p>` : "";
+  if (views === null) {
+    return `<div class="empty-state"><strong>Просмотры пока не получены полностью</strong><span>${esc(viewsPartial || "Playerok не вернул счётчики для полного снимка каталога.")}</span></div>
+      <div class="metric-row"><span>Сделки по счётчикам карточек</span><strong>${deals === null ? "Нет полного итога" : number(deals)}</strong></div>
+      ${dealPartial ? `<p class="muted">${esc(dealPartial)}</p>` : ""}${paired}${local}`;
   }
-  if (views === 0 && (deals == null || deals === 0)) {
-    return `<div class="empty-state"><strong>Пока нет просмотров</strong><span>Снимок каталога пуст: у карточек ещё не было просмотров и сделок.</span></div>`;
+  if (views === 0 && deals === 0) {
+    return `<div class="empty-state"><strong>Пока нет просмотров</strong><span>В последнем снимке счётчики просмотров и сделок равны нулю.</span></div>`;
   }
-  const max = Math.max(1, views, deals == null ? 0 : deals);
-  const dealsValue = deals == null ? "Нет данных" : number(deals);
-  const dealsWidth = deals == null ? 0 : Math.max(0, Math.min(100, deals / max * 100));
-  const conversion = deals != null && views > 0 ? conversionFormat.format(deals / views * 100) : null;
-  const conversionText = conversion == null ? "Конверсия пока не рассчитана" : `Конверсия ${conversion}%`;
+  const max = Math.max(1, views, deals ?? 0);
+  const conversion = deals !== null && views > 0 ? conversionFormat.format(deals / views * 100) : null;
+  const conversionText = conversion == null ? "Отношение счётчиков не рассчитано" : `Сделок/100 просмотров: ${conversion}`;
   const collected = snapshot.collected_at ? ` · снимок от ${timestamp(snapshot.collected_at)}` : "";
-  const aria = `Воронка каталога: просмотры ${number(views)}, сделки ${deals == null ? "нет данных" : number(deals)}`;
+  const aria = `Воронка каталога: просмотры ${number(views)}, сделки по карточкам ${deals === null ? "нет полного итога" : number(deals)}`;
   return `<div class="funnel" role="img" aria-label="${esc(aria)}">
     <div class="funnel-row">
       <div class="funnel-head"><span>Просмотры</span><strong>${number(views)}</strong></div>
-      <div class="funnel-track"><div class="funnel-fill" style="width:100%"></div></div>
+      <div class="funnel-track"><div class="funnel-fill" style="width:${views / max * 100}%"></div></div>
     </div>
     <div class="funnel-row">
-      <div class="funnel-head"><span>Сделки</span><strong>${dealsValue}</strong></div>
-      <div class="funnel-track"><div class="funnel-fill funnel-fill-deals" style="width:${dealsWidth}%"></div></div>
+      <div class="funnel-head"><span>Сделки по карточкам</span><strong>${deals === null ? "Нет полного итога" : number(deals)}</strong></div>
+      ${deals === null ? `<p class="muted">${esc(dealPartial || "Playerok не вернул счётчики сделок для полного снимка.")}</p>` : `<div class="funnel-track"><div class="funnel-fill funnel-fill-deals" style="width:${deals / max * 100}%"></div></div>`}
     </div>
   </div>
-  <div class="funnel-note">${esc(conversionText)}${esc(collected)}</div>`;
+  <div class="funnel-note">${esc(conversionText)}${esc(collected)} · наблюдаемые счётчики, не уникальная конверсия</div>${deals === null ? paired + local : ""}`;
 }
 
 function renderQuickActions(data, primary = true) {
-  const actions = [
-    { view: "delivery", icon: "zap", title: "Автовыдача", note: "Шаблоны и склад" },
-    { view: "competitors", icon: "target", title: "Конкуренты", note: "Мониторинг цен" },
-  ];
-  if (data.wallet_history_available) {
-    actions.push({ view: "wallet", icon: "wallet", title: "Кошелёк", note: "Движение средств" });
-  }
-  actions.push(
-    { view: "operations", icon: "settings", title: "Автоматизации", note: "Очередь и цены" },
-    { view: "tools", icon: "spark", title: "Помощники продавца", note: "Сроки и расчёты" },
+  const daily = [
+    { view: "tools", icon: "clock", title: "Заказы", note: "Сроки и очередь" },
     { view: "plugins", icon: "layers", title: "Поставщики и плагины", note: "Интеграции" },
+    { view: "analytics", icon: "chart", title: "Аналитика", note: "Продажи и прибыль" },
+  ];
+  // Wallet remains permission/capability-gated; no new access is granted.
+  const other = [
+    { view: "operations", icon: "settings", title: "Автоматизации", note: "Состояние и правила" },
+    ...(data.wallet_history_available ? [{ view: "wallet", icon: "wallet", title: "Кошелёк", note: "Движение средств" }] : []),
+    { view: "competitors", icon: "target", title: "Конкуренты", note: "Мониторинг цен" },
     { view: "account", icon: "settings", title: "Аккаунт и настройки", note: "Подключения и тариф" },
-  );
-  return (primary ? actions.slice(0, 3) : actions.slice(3)).map((action) => `<button class="quick-action studio-shortcut" type="button" data-go="${action.view}"><span class="symbol" aria-hidden="true">${studioIcon(action.icon)}</span><span class="studio-shortcut-label"><strong>${esc(action.title)}</strong><small>${esc(action.note)}</small></span></button>`).join("");
+  ];
+  return (primary ? daily : other).map((action) => `<button class="quick-action studio-shortcut" type="button" data-go="${action.view}"><span class="symbol" aria-hidden="true">${studioIcon(action.icon)}</span><span class="studio-shortcut-label"><strong>${esc(action.title)}</strong><small>${esc(action.note)}</small></span></button>`).join("");
 }
 
 function homeMetric(label, value, tone = "") {
-  return `<div class="studio-summary-metric ${tone}"><strong>${esc(value)}</strong><span>${esc(label)}</span></div>`;
+  return `<div class="studio-summary-metric ${tone}"><strong class="${String(value).length > 8 ? "long-amount" : ""}">${esc(value)}</strong><span>${esc(label)}</span></div>`;
 }
 
 // Pure rendering from the existing heatmap API. Weekday counts are NOT revenue
@@ -144,21 +179,15 @@ export function renderHomeWeekdays(data) {
   const total = rows.reduce((sum, row) => sum + row.sales, 0);
   if (total === 0) return '<div class="studio-chart-empty">Нет подтверждений с известной датой за этот период.</div>';
   const max = Math.max(...rows.map((row) => row.sales));
-  const points = rows.map((row, i) => ({ x: (i + .5) * 100, y: 100 - (row.sales / max) * 84, count: row.sales, label: labels[i] }));
-  const line = points.map((point, i) => `${i === 0 ? "M" : "L"} ${point.x} ${point.y}`).join(" ");
-  const area = `${line} L ${points[6].x} 108 L ${points[0].x} 108 Z`;
   const fullDays = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
-  return `<div class="studio-plot-summary"><span>Подтверждений с датой: <strong>${number(total)}</strong></span><strong>Выберите день</strong></div>
-    <div class="studio-plot">
-      <svg class="studio-plot-svg" viewBox="0 0 700 110" preserveAspectRatio="none" aria-hidden="true">
-        <defs><linearGradient id="studio-plot-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="currentColor" stop-opacity=".31"/><stop offset="1" stop-color="currentColor" stop-opacity=".01"/></linearGradient></defs>
-        <path class="studio-plot-grid" d="M0 16H700 M0 44H700 M0 72H700 M0 100H700"/>
-        <path fill="url(#studio-plot-fill)" d="${area}"/>
-        <path class="studio-plot-line" d="${line}" vector-effect="non-scaling-stroke"/>
-      </svg>
-      <div class="studio-plot-points">${points.map((point, i) => `<button type="button" class="studio-plot-point" data-plot-index="${i}" data-plot-value="${point.count}" data-plot-label="${fullDays[i]}" aria-label="${point.label}: ${number(point.count)} подтверждений" aria-pressed="false" style="--point-y:${point.y / 110 * 100}%"><span class="studio-plot-dot" aria-hidden="true"></span><span class="studio-plot-day">${point.label}</span></button>`).join("")}</div>
+  return `<div class="studio-plot-summary">Подтверждений с датой: <strong>${number(total)}</strong></div>
+    <div class="studio-plot" role="group" aria-label="Подтверждения по дням недели">
+      ${rows.map(({ sales }, i) => `<button type="button" class="studio-plot-point" data-peak="${sales === max}" data-plot-index="${i}" data-plot-value="${sales}" data-plot-label="${fullDays[i]}" aria-label="${labels[i]}: ${number(sales)} подтверждений" aria-pressed="false">
+        <span class="weekday-count" aria-hidden="true">${number(sales)}</span>
+        <span class="weekday-track" aria-hidden="true"><span class="weekday-bar" style="height:${100 * sales / max}%"></span></span>
+        <span class="studio-plot-day">${labels[i]}</span></button>`).join("")}
     </div>
-    <div class="plot-detail studio-plot-detail" data-plot-caption aria-live="polite">Нажмите на точку или день недели, чтобы увидеть число продаж.</div><p class="studio-plot-note">По дням недели · сделки без даты не входят в график.</p>`;
+    <div class="studio-plot-detail" data-plot-caption aria-live="polite">Выберите столбец, чтобы выделить день.</div><p class="studio-plot-note">Сделки без даты не входят в график.</p>`;
 }
 
 export function bindHomeWeekdays(container) {
@@ -194,19 +223,41 @@ async function loadHomeWeekdays(container, select) {
   }
 }
 
+const compactHome = window.matchMedia?.("(max-width: 1000px)");
+
+function placeHomeAttention() {
+  const attention = document.getElementById("home-attention");
+  if (!attention?.parentElement) return;
+  const mobile = compactHome?.matches;
+  const anchor = document.getElementById(mobile ? "home-chart-details" : "daily-shortcuts");
+  if (mobile && !anchor) {
+    document.querySelector(".studio-home-main")?.append(attention);
+    return;
+  }
+  if (anchor && (mobile ? anchor.previousElementSibling : anchor.nextElementSibling) !== attention) {
+    anchor.insertAdjacentElement(mobile ? "beforebegin" : "afterend", attention);
+  }
+}
+
+if (compactHome?.addEventListener) compactHome.addEventListener("change", placeHomeAttention);
+else compactHome?.addListener?.(placeHomeAttention);
+
 export function renderHome() {
   const data = state.bootstrap.dashboard;
-  const sales = data.sales;
+  const sales = data.stats_visible === false ? null : data.sales;
   const snapshot = data.analytics_snapshot || null;
   const plan = data.plan || (data.active_connection_status === "not_available" ? "Команда" : "Без подписки");
   const events = buildHomeEvents(data, sales, snapshot);
+  const attention = events.filter(event => event.tone === "warn" || event.tone === "danger");
+  const informational = events.filter(event => !attention.includes(event));
   const unavailable = data.stats_visible === false ? "Отключено" : "Недоступно";
+  const revenue = sales?.revenue != null && String(sales.revenue).trim() && Number.isFinite(Number(sales.revenue)) ? money(sales.revenue) : unavailable;
   const chartAllowed = Boolean(sales && data.features?.includes("sales_stats"));
   const incomplete = sales && (data.sales_sync_state !== "done" || Number(sales.missing_price_count) > 0);
   view.innerHTML = `
     <header class="page-header home-head">
       <div class="home-head-row">
-        <div><h1 class="page-heading">Обзор магазина</h1><span class="studio-home-meta">${esc(plan)} · ${data.active_connection_status === "active" ? "Подключён" : data.active_connection_status === "not_available" ? "Доступ команды" : "Проверьте подключение"}</span></div>
+        <div><h1 class="page-heading">Обзор магазина</h1><span class="studio-home-meta">${esc(plan)}${data.active_connection_status === "active" ? "" : data.active_connection_status === "not_available" ? " · Доступ команды" : " · Проверьте подключение"}</span></div>
         <button type="button" class="studio-icon-button" id="studio-home-refresh" aria-label="Обновить обзор" title="Обновить обзор">${studioIcon("refresh")}</button>
       </div>
     </header>
@@ -214,31 +265,34 @@ export function renderHome() {
       <div class="studio-home-main">
         <section class="panel studio-hero">
           <div class="studio-hero-label">Выручка за всё время · до возвратов</div>
-          <div class="studio-hero-amount">${esc(sales ? money(sales.revenue) : unavailable)}</div>
-          <div class="studio-hero-note">${sales ? (incomplete ? "По сохранённой истории · возможны неполные данные" : "Подтверждённые продажи · локальная история") : "Статистика недоступна для текущего аккаунта"}</div>
-          ${chartAllowed ? `<div class="studio-plot-head"><span>Продажи по дням недели</span><select id="studio-home-period" class="field select-field" aria-label="Период продаж"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option><option value="all">Всё время</option></select></div><div id="studio-home-chart" class="studio-chart" aria-busy="true"><div class="studio-chart-empty">Загружаем график…</div></div>` : `<div class="studio-chart-empty"><button class="btn btn-quiet" type="button" data-go="analytics">Открыть аналитику</button></div>`}
+          <div class="studio-hero-amount${revenue.length > 14 ? " long-amount" : ""}">${esc(revenue)}</div>
+          <div class="studio-hero-note">${sales ? (incomplete ? "По сохранённой истории · возможны неполные данные" : "По подтверждённым продажам") : data.stats_visible === false ? "Показ статистики отключён в настройках" : "Статистика недоступна для текущего аккаунта"}</div>
+          <button class="btn btn-quiet btn-small" type="button" data-go="analytics">Продажи и прибыль ${studioIcon("right")}</button>
         </section>
-        <div class="studio-summary">
-          ${homeMetric("Продажи", sales ? number(sales.confirmed_count) : unavailable)}
-          ${homeMetric("Ожидают подтверждения", sales ? number(sales.waiting_count) : unavailable)}
-          ${homeMetric("В заморозке", sales && sales.frozen_balance != null ? money(sales.frozen_balance) : unavailable, "frozen")}
-        </div>
-        <div class="section-head studio-shortcut-head"><div class="section-title">Быстрый доступ</div></div>
-        <div class="quick-grid home-quick studio-shortcuts">${renderQuickActions(data)}</div>
-        <section class="panel home-events-panel studio-events">
-          <div class="home-panel-head"><div class="section-title">События магазина <span class="studio-count">${events.length}</span></div></div>
-          <div class="event-feed">${events.map(renderEvent).join("")}</div>
-        </section>
-        <details class="panel studio-other-actions"><summary class="section-title">Другие инструменты</summary><div class="quick-grid studio-shortcuts">${renderQuickActions(data, false)}</div></details>
+        ${sales ? `<div class="studio-summary${money(sales.frozen_balance).length > 11 ? " wide-balance" : ""}">
+          ${homeMetric("Продажи", sales.confirmed_count != null ? number(sales.confirmed_count) : unavailable)}
+          ${homeMetric("В ожидании", sales.waiting_count != null ? number(sales.waiting_count) : unavailable)}
+          ${homeMetric("В заморозке", sales.frozen_balance != null ? money(sales.frozen_balance) : unavailable, "frozen")}
+        </div>` : ""}
+        ${chartAllowed ? `<details class="panel studio-other-actions" id="home-chart-details" open><summary class="section-title">Продажи по дням недели</summary><div class="studio-plot-head"><select id="studio-home-period" class="field select-field" aria-label="Период продаж"><option value="7">7 дней</option><option value="30" selected>30 дней</option><option value="90">90 дней</option><option value="all">Всё время</option></select></div><div id="studio-home-chart" class="studio-chart" aria-busy="false"><div class="studio-chart-empty">Загружаем график…</div></div></details>` : ""}
       </div>
-      <aside class="studio-home-aside">
-        <section class="panel home-panel home-chart-panel">
-          <div class="home-panel-head"><div><div class="section-title">Воронка каталога</div><div class="section-note">Просмотры и сделки по снимку</div></div><button class="btn btn-quiet btn-small" type="button" data-go="analytics">Аналитика</button></div>
-          ${renderFunnel(snapshot)}
-        </section>
+      <aside class="studio-home-aside" aria-label="Действия и события">
+        <div class="quick-grid home-quick studio-shortcuts" id="daily-shortcuts">${renderQuickActions(data)}</div>
+        ${attention.length ? `<section class="panel home-events-panel studio-events" id="home-attention">
+          <div class="home-panel-head${attention.length === 1 ? " single-event" : ""}"><div class="section-title">Требует внимания <span class="studio-count">${attention.length}</span></div></div>
+          <div class="event-feed">${attention.map(renderEvent).join("")}</div>
+        </section>` : ""}
+        <details class="panel studio-other-actions"><summary class="section-title">Другие инструменты</summary><div class="quick-grid studio-shortcuts">${renderQuickActions(data, false)}</div></details>
+        ${informational.length ? `<details class="panel studio-other-actions"><summary class="section-title">События и состояние магазина</summary><div class="event-feed">${informational.map(renderEvent).join("")}</div></details>` : ""}
+        ${renderDataCoverage(data.data_coverage)}
+        <details class="panel studio-other-actions"${snapshot ? " open" : ""}><summary class="section-title">Воронка каталога</summary>
+          <div class="section-note">Просмотры и сделки по снимку</div>
+          ${renderFunnel(snapshot, sales, data.sales_sync_state)}
+        </details>
         ${sales?.balance_at ? `<div class="studio-balance-at">Баланс: снимок от ${esc(timestamp(sales.balance_at))}</div>` : ""}
       </aside>
     </div>`;
+  placeHomeAttention();
   bindQuickNav();
   const refresh = document.getElementById("studio-home-refresh");
   refresh?.addEventListener("click", () => {
@@ -249,8 +303,16 @@ export function renderHome() {
   if (chartAllowed) {
     const select = document.getElementById("studio-home-period");
     const chart = document.getElementById("studio-home-chart");
-    select?.addEventListener("change", () => loadHomeWeekdays(chart, select));
+    const details = document.getElementById("home-chart-details");
+    let loaded = Boolean(details?.open);
+    if (loaded) loadHomeWeekdays(chart, select);
+    details?.addEventListener("toggle", () => {
+      if (details.open && !loaded) {
+        loaded = true;
+        loadHomeWeekdays(chart, select);
+      }
+    });
+    select?.addEventListener("change", () => { if (details?.open) loadHomeWeekdays(chart, select); });
     enhancePeriodSelect(select, "Период продаж");
-    loadHomeWeekdays(chart, select);
   }
 }

@@ -5,16 +5,22 @@
 from __future__ import annotations
 
 from typing import Any
+from collections.abc import Callable
 import json
 
 from ..models import Deal
 from core.identifiers import normalize_buyer_id
+from core.buyer_cohorts import MAX_COHORT_ROWS, observed_buyer_cohorts
+from core.deal_safety import explicit_payment_time
 from sales_stats import ALLOWED_TRANSITIONS
 from sales_stats import classify_status
 
+from .delivery_proof import select_auto_confirm_candidates
 from .support import (
     _deal,
     _normalise_event_time,
+    iso,
+    parse_iso,
 )
 
 class ScopeDealsMixin:
@@ -24,7 +30,8 @@ class ScopeDealsMixin:
                     price: Any = None, item_id: str | None = None, success_at: Any = None,
                     paid_at: Any = None, refund_at: Any = None, cancel_at: Any = None,
                     historical: bool = False, buyer_id: str | None = None,
-                    transaction_fee: Any = None) -> str:
+                    transaction_fee: Any = None, amount_basis: str | None = None,
+                    confirmed_at: Any = None, *, guard: Callable[[], bool] | None = None) -> str:
         """Записывает сделку; historical=True запрещает подменять неизвестные даты временем импорта."""
         category = classify_status(status)
         deal_key = str(playerok_deal_id or "").strip()
@@ -42,17 +49,19 @@ class ScopeDealsMixin:
                 fee = None
         except (TypeError, ValueError, OverflowError):
             fee = None
+        basis = amount_basis if value is not None and amount_basis in ("net", "gross") else None
+        if fee is not None:
+            basis = "gross"
         name = " ".join(str(item_name or "").split())
         buyer = normalize_buyer_id(buyer_id)
         ts = self._now()
-        paid_source = _normalise_event_time(paid_at) if category in ("active", "success") else None
+        paid_moment = explicit_payment_time({"paid_at": paid_at}) if category in ("active", "success") else None
+        paid_source = iso(paid_moment) if paid_moment is not None else None
         # Без доказанного timestamp оплаты не подставляем время импорта/создания:
         # такой оплата неизвестна и не попадает в дедлайны/доход.
-        paid = paid_source
         paid_verified = bool(paid_source)
-        success = _normalise_event_time(success_at) if category == "success" else None
-        if category == "success" and not historical and success is None:
-            success = ts
+        success_source = _normalise_event_time(success_at) if category == "success" else None
+        success = success_source or (ts if category == "success" and not historical else None)
         refund = _normalise_event_time(refund_at) if category == "refund" else None
         cancel = _normalise_event_time(cancel_at) if category == "cancelled" else None
         if not historical:
@@ -61,8 +70,11 @@ class ScopeDealsMixin:
             if category == "cancelled" and cancel is None:
                 cancel = ts
         with self._db.tx() as c:
+            if guard is not None and not guard():
+                return "binding_changed"
             row = c.execute(
-                "SELECT id, status, category, item_id, item_name, price, transaction_fee, paid_at, paid_at_verified, success_at, refund_at, cancel_at, buyer_id "
+                "SELECT id, status, category, item_id, item_name, price, transaction_fee, amount_basis, "
+                "paid_at, paid_at_verified, paid_at_source, success_at, refund_at, cancel_at, buyer_id "
                 "FROM deals WHERE user_id = ? AND playerok_deal_id = ? AND (? IS NULL OR connection_id = ?)",
                 (self.user_id, deal_key, *self._cxp),
             ).fetchone()
@@ -73,20 +85,29 @@ class ScopeDealsMixin:
                 row["transaction_fee"] is None or
                 (category == "success" and current in {"active", "success"} and
                  (row["price"] != value or row["transaction_fee"] != fee))))
+            # Attach evidence only to the exact observed amount. A confirmed
+            # credit can supersede a provisional price, never a verified pair.
+            better_basis = bool(
+                row and basis and fee is None and row["transaction_fee"] is None
+                and category in ("active", "success")
+                and ((row["amount_basis"] is None and row["price"] in (None, value))
+                     or (current == "active" and category == "success"))
+            )
+
             def update_finance():
-                if better_finance:
-                    c.execute("UPDATE deals SET price=?, transaction_fee=? WHERE user_id=? AND id=?",
-                              (value, fee, self.user_id, row["id"]))
-                    c.execute("UPDATE profit_records SET profit=?-cost_price WHERE user_id=? AND deal_id=?",
-                              (value, self.user_id, row["id"]))
+                if better_finance or better_basis:
+                    c.execute("UPDATE deals SET price=?, transaction_fee=?, amount_basis=? WHERE user_id=? AND id=?",
+                              (value, fee, basis, self.user_id, row["id"]))
+                    if row["price"] != value:
+                        c.execute("UPDATE profit_records SET profit=?-cost_price WHERE user_id=? AND deal_id=?",
+                                  (value, self.user_id, row["id"]))
             if category == current or (category == "success" and current == "refund"):
                 # Историческая синхронизация корректирует время события из API, а не время импорта.
                 paid_value = paid_source
-                success_value = _normalise_event_time(success_at) if category == "success" else None
-                better_paid = bool(paid_value and (not row["paid_at"] or not row["paid_at_verified"] or paid_value < row["paid_at"]))
-                better_success = bool(success_value and success_value != row["success_at"])
+                better_paid = bool(paid_value and (not row["paid_at"] or not row["paid_at_verified"] or row["paid_at_source"] != "explicit_paid_at" or paid_value < row["paid_at"]))
+                better_success = bool(success_source and success_source != row["success_at"])
                 better_name = bool(name and not row["item_name"])
-                better_price = (row["price"] is None and value is not None) or better_finance
+                better_price = (row["price"] is None and value is not None) or better_finance or better_basis
                 better_item = not row["item_id"] and bool(item_id)
                 better_buyer = not row["buyer_id"] and bool(buyer)
                 # PAID -> SENT is a forward-only transition. A delayed historical PAID event
@@ -108,6 +129,7 @@ class ScopeDealsMixin:
                         "status = CASE WHEN ? THEN ? ELSE status END, "
                         "paid_at = CASE WHEN ? THEN ? ELSE paid_at END, "
                         "paid_at_verified = CASE WHEN ? THEN 1 ELSE paid_at_verified END, "
+                        "paid_at_source = CASE WHEN ? THEN 'explicit_paid_at' ELSE paid_at_source END, "
                         "success_at = CASE WHEN ? THEN ? ELSE success_at END, "
                         "refund_at = CASE WHEN ? THEN ? ELSE refund_at END, "
                         "cancel_at = CASE WHEN ? THEN ? ELSE cancel_at END, "
@@ -117,7 +139,7 @@ class ScopeDealsMixin:
                         "buyer_id = CASE WHEN buyer_id IS NULL OR buyer_id = '' THEN ? ELSE buyer_id END, updated_at = ? "
                         "WHERE user_id = ? AND id = ?",
                         (int(better_status), str(status).strip().upper(), int(better_paid), paid_value,
-                         int(better_paid), int(better_success), success_value,
+                         int(better_paid), int(better_paid), int(better_success), success_source,
                          int(replace_refund), refund, int(replace_cancel), cancel,
                          int(better_name), name, value, item_id, buyer, ts, self.user_id, row["id"]),
                     )
@@ -131,28 +153,36 @@ class ScopeDealsMixin:
             if category not in ALLOWED_TRANSITIONS.get(current, set()):
                 return "ignored"
             raw_status = str(status).strip().upper()
+            # Use only the original confirmation time, never the observation clock.
+            capture = (raw_status == "CONFIRMED" and not historical and confirmed_at is not None
+                       and success_source is not None and _normalise_event_time(confirmed_at) == success_source)
             if row is None:
-                c.execute(
+                inserted = c.execute(
                     "INSERT INTO deals(user_id, playerok_deal_id, item_id, item_name, status, category, price, "
-                    "paid_at, success_at, refund_at, cancel_at, created_at, updated_at, connection_id, buyer_id, paid_at_verified, transaction_fee) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "paid_at, success_at, refund_at, cancel_at, created_at, updated_at, connection_id, buyer_id, paid_at_verified, paid_at_source, transaction_fee, amount_basis) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (self.user_id, deal_key, item_id, name, raw_status, category, value,
-                     paid, success, refund, cancel, ts, ts, self.connection_id, buyer, int(paid_verified), fee))
+                     paid_source, success, refund, cancel, ts, ts, self.connection_id, buyer, int(paid_verified), "explicit_paid_at" if paid_verified else None, fee, basis))
+                if capture:
+                    self._capture_sale_cost(c, inserted.lastrowid, item_id, confirmed_at)
                 return "new"
             c.execute(
                 "UPDATE deals SET status = ?, category = ?, "
                 "paid_at = CASE WHEN ? IS NULL THEN paid_at "
-                "WHEN paid_at IS NULL OR paid_at_verified = 0 OR ? < paid_at THEN ? ELSE paid_at END, "
+                "WHEN paid_at IS NULL OR paid_at_verified = 0 OR paid_at_source IS NULL OR ? < paid_at THEN ? ELSE paid_at END, "
                 "paid_at_verified = CASE WHEN ? THEN 1 ELSE paid_at_verified END, "
+                "paid_at_source = CASE WHEN ? THEN 'explicit_paid_at' ELSE paid_at_source END, "
                 "success_at = COALESCE(?, success_at), refund_at = COALESCE(?, refund_at), "
                 "cancel_at = COALESCE(?, cancel_at), item_name = CASE WHEN item_name = '' THEN ? ELSE item_name END, "
                 "price = COALESCE(price, ?), "
                 "item_id = CASE WHEN item_id IS NULL OR item_id = '' THEN ? ELSE item_id END, "
                 "buyer_id = CASE WHEN buyer_id IS NULL OR buyer_id = '' THEN ? ELSE buyer_id END, updated_at = ? "
                 "WHERE user_id = ? AND id = ?",
-                (raw_status, category, paid_source, paid_source, paid_source, int(paid_verified), success, refund, cancel, name, value, item_id, buyer, ts,
+                (raw_status, category, paid_source, paid_source, paid_source, int(paid_verified), int(paid_verified), success, refund, cancel, name, value, item_id, buyer, ts,
                  self.user_id, row["id"]))
             update_finance()
+            if capture:
+                self._capture_sale_cost(c, row["id"], item_id, confirmed_at)
             return "updated"
 
     def import_deal(self, playerok_deal_id: str, status: str, category: str, item_name: str,
@@ -216,23 +246,11 @@ class ScopeDealsMixin:
 
     def list_auto_confirm_candidates(self, limit: int = 20) -> list[Deal]:
         """Только активные сделки текущего пользователя/аккаунта, которые можно сверить на SENT."""
+        if self.connection_id is None:
+            return []
         bounded = max(1, min(int(limit), 100))
         with self._db.tx(write=False) as c:
-            rows = c.execute(
-                "SELECT * FROM deals WHERE user_id=? AND (? IS NULL OR connection_id=?) "
-                "AND category='active' AND (status='SENT' OR (status='PAID' AND ("
-                "EXISTS (SELECT 1 FROM customer_deliveries cd WHERE cd.user_id=deals.user_id "
-                "AND cd.connection_id IS deals.connection_id AND cd.playerok_deal_id=deals.playerok_deal_id "
-                "AND cd.status='sent') OR EXISTS (SELECT 1 FROM processed_events pe "
-                "WHERE pe.user_id=deals.user_id AND pe.event_type='auto_confirm_delivery_verified' "
-                "AND pe.event_id=CASE WHEN deals.connection_id IS NULL THEN deals.playerok_deal_id "
-                "ELSE CAST(deals.connection_id AS TEXT)||':'||deals.playerok_deal_id END)))) "
-                "AND NOT EXISTS (SELECT 1 FROM processed_events pe WHERE pe.user_id=deals.user_id "
-                "AND pe.event_type='auto_confirm_unknown' AND pe.event_id=CASE WHEN deals.connection_id IS NULL "
-                "THEN deals.playerok_deal_id ELSE CAST(deals.connection_id AS TEXT)||':'||deals.playerok_deal_id END) "
-                "ORDER BY updated_at DESC,id DESC LIMIT ?",
-                (self.user_id, *self._cxp, bounded),
-            ).fetchall()
+            rows = select_auto_confirm_candidates(c, self.user_id, self.connection_id, bounded)
         return [_deal(row) for row in rows]
 
     def deals_missing_buyer_ids(self, limit: int = 12) -> list[dict]:
@@ -353,6 +371,24 @@ class ScopeDealsMixin:
             ).fetchone()
         return {key: int(row[key] or 0) for key in ("deals_total", "with_buyer", "without_buyer")}
 
+    def buyer_cohort_snapshot(self, account_id: str, now) -> dict:
+        """Read exact store, bounded current-confirmed evidence, no external calls."""
+        if self.connection_id is None or not account_id:
+            raise PermissionError()
+        with self._db.tx(write=False) as c:
+            if c.execute(
+                "SELECT 1 FROM playerok_connections WHERE user_id=? AND id=? "
+                "AND connection_status='active' AND playerok_account_id=?",
+                (self.user_id, self.connection_id, account_id),
+            ).fetchone() is None:
+                raise PermissionError()
+            rows = [dict(row) for row in c.execute(
+                "SELECT buyer_id,paid_at,paid_at_verified,paid_at_source,price,transaction_fee,amount_basis FROM deals "
+                "WHERE user_id=? AND connection_id=? AND status='CONFIRMED' AND category='success' "
+                "LIMIT ?", (self.user_id, self.connection_id, MAX_COHORT_ROWS + 1),
+            )]
+        return observed_buyer_cohorts(rows, now)
+
     def buyer_crm_count(self) -> int:
         """Количество уникальных покупателей в пределах текущего UserScope/аккаунта."""
         with self._db.tx(write=False) as c:
@@ -447,90 +483,65 @@ class ScopeDealsMixin:
         with self._db.tx(write=False) as c:
             return [dict(row) for row in c.execute(
                 "SELECT substr(success_at,1,10) AS day,COUNT(*) AS sales_count,"
-                "COALESCE(SUM(price),0) AS revenue,COUNT(price) AS priced_count "
+                "COALESCE(SUM(price),0) AS revenue,COUNT(price) AS priced_count,"
+                "COUNT(CASE WHEN amount_basis='gross' AND price IS NOT NULL THEN 1 END) AS gross_count "
                 "FROM deals WHERE user_id=? AND (? IS NULL OR connection_id=?) "
                 "AND success_at>=? AND success_at<? GROUP BY substr(success_at,1,10) ORDER BY day",
                 (self.user_id, *self._cxp, start, end),
             )]
+
+    def observed_deal_worklist(self, *, limit_per_group: int = 30) -> dict:
+        """Exact, local PAID/SENT projection: first record, not payment time."""
+        if self.connection_id is None or self.connection_id <= 0:
+            raise ValueError("connection_required")
+        if type(limit_per_group) is not int or not 1 <= limit_per_group <= 30:
+            raise ValueError("invalid_worklist_limit")
+        as_of = self._now()
+        now = parse_iso(as_of)
+
+        def recorded_at(value: object) -> str | None:
+            if not isinstance(value, str) or len(value) != 20:
+                return None
+            try:
+                parsed = parse_iso(value)
+                return value if iso(parsed) == value and parsed <= now else None
+            except (TypeError, ValueError, OverflowError):
+                return None
+
+        groups = []
+        with self._db.tx(write=False) as c:
+            counts = {row["status"]: int(row["n"]) for row in c.execute(
+                "SELECT status,COUNT(*) AS n FROM deals WHERE user_id=? AND connection_id=? "
+                "AND category='active' AND status IN ('PAID','SENT') GROUP BY status",
+                (self.user_id, self.connection_id),
+            )}
+            for status in ("PAID", "SENT"):
+                rows = c.execute(
+                    "SELECT playerok_deal_id,item_name,created_at FROM deals WHERE user_id=? AND connection_id=? "
+                    "AND category='active' AND status=? ORDER BY id ASC LIMIT ?",
+                    (self.user_id, self.connection_id, status, limit_per_group),
+                ).fetchall()
+                items = [{"deal_id": str(row["playerok_deal_id"] or "")[:128],
+                          "item_name": str(row["item_name"] or "")[:160],
+                          "first_recorded_at": recorded_at(row["created_at"])} for row in rows]
+                total = counts.get(status, 0)
+                groups.append({"status": status, "local_count": total, "shown_count": len(items),
+                               "truncated": total > len(items), "items": items})
+        return {"as_of": as_of, "coverage": "local_history_unknown", "payment_time": "unknown",
+                "deadline": "unknown", "order": "local_insert", "groups": groups}
 
     def deadline_deals(self, limit: int = 100) -> list[dict]:
         """Only verified PAID (not yet SENT) deals in this user/account scope."""
         safe_limit = max(1, min(int(limit), 500))
         with self._db.tx(write=False) as c:
             rows = c.execute(
-                "SELECT playerok_deal_id,item_name,price,paid_at,paid_at_verified,status "
+                "SELECT playerok_deal_id,item_name,price,paid_at, "
+                "CASE WHEN paid_at_source='explicit_paid_at' THEN paid_at_verified ELSE 0 END AS paid_at_verified,status "
                 "FROM deals WHERE user_id=? AND (? IS NULL OR connection_id=?) "
                 "AND category='active' AND status='PAID' ORDER BY paid_at ASC,id ASC LIMIT ?",
                 (self.user_id, *self._cxp, safe_limit),
             ).fetchall()
             return [dict(row) for row in rows]
-
-    def period_summary(self, column: str, start: str, end: str) -> tuple[int, float, int]:
-        with self._db.tx(write=False) as c:
-            if column == "success_at":
-                r = c.execute("SELECT COUNT(*) n, COALESCE(SUM(price), 0) t, COALESCE(SUM(price IS NULL), 0) z FROM deals "
-                              "WHERE user_id = ? AND (? IS NULL OR connection_id = ?) AND success_at >= ? AND success_at < ?", (self.user_id, *self._cxp, start, end)).fetchone()
-            elif column == "paid_at":     # только ещё не подтверждённые
-                r = c.execute("SELECT COUNT(*) n, COALESCE(SUM(price), 0) t, COALESCE(SUM(price IS NULL), 0) z FROM deals "
-                              "WHERE user_id = ? AND (? IS NULL OR connection_id = ?) AND category = 'active' AND paid_at >= ? AND paid_at < ?",
-                              (self.user_id, *self._cxp, start, end)).fetchone()
-            elif column == "refund_at":
-                r = c.execute("SELECT COUNT(*) n, COALESCE(SUM(price), 0) t, COALESCE(SUM(price IS NULL), 0) z FROM deals "
-                              "WHERE user_id = ? AND (? IS NULL OR connection_id = ?) AND refund_at >= ? AND refund_at < ?", (self.user_id, *self._cxp, start, end)).fetchone()
-            elif column == "cancel_at":
-                r = c.execute("SELECT COUNT(*) n, COALESCE(SUM(price), 0) t, COALESCE(SUM(price IS NULL), 0) z FROM deals "
-                              "WHERE user_id = ? AND (? IS NULL OR connection_id = ?) AND cancel_at >= ? AND cancel_at < ?", (self.user_id, *self._cxp, start, end)).fetchone()
-            else:
-                raise ValueError("Недопустимое поле периода.")
-            return r["n"], float(r["t"]), int(r["z"])
-
-    def category_summary(self, category: str) -> tuple[int, float, int, int]:
-        """All-time category totals, including events whose API timestamp is unknown.
-
-        Returns (count, amount, missing_price_count, missing_event_time_count).
-        """
-        if category not in {"active", "success", "refund", "cancelled"}:
-            raise ValueError("Недопустимая категория сделки.")
-        with self._db.tx(write=False) as c:
-            row = c.execute(
-                "SELECT COUNT(*) AS n, COALESCE(SUM(price),0) AS total, "
-                "COALESCE(SUM(price IS NULL),0) AS missing_price, "
-                "COALESCE(SUM(CASE WHEN category='refund' THEN refund_at IS NULL "
-                "WHEN category='cancelled' THEN cancel_at IS NULL "
-                "WHEN category='success' THEN success_at IS NULL ELSE 0 END),0) AS missing_time "
-                "FROM deals WHERE user_id=? AND (? IS NULL OR connection_id=?) AND category=?",
-                (self.user_id, *self._cxp, category),
-            ).fetchone()
-        return (int(row["n"] or 0), float(row["total"] or 0),
-                int(row["missing_price"] or 0), int(row["missing_time"] or 0))
-
-    def all_time_sales_summary(self) -> tuple[int, float, int, int]:
-        """Gross sales history, including confirmed sales with no known event time."""
-        with self._db.tx(write=False) as c:
-            row = c.execute(
-                "SELECT COUNT(*) AS n, COALESCE(SUM(price),0) AS total, "
-                "COUNT(*)-COUNT(price) AS missing_price, COUNT(*)-COUNT(success_at) AS missing_time "
-                "FROM deals WHERE user_id=? AND (? IS NULL OR connection_id=?) "
-                "AND (category='success' OR (category='refund' AND success_at IS NOT NULL))",
-                (self.user_id, *self._cxp),
-            ).fetchone()
-        return row["n"], float(row["total"]), row["missing_price"], row["missing_time"]
-
-    def all_time_settlement_summary(self) -> dict:
-        """Verified amounts only; unknown fees may not be estimated as facts."""
-        with self._db.tx(write=False) as c:
-            row = c.execute(
-                "SELECT COUNT(*)-COUNT(transaction_fee) AS unknown_count, "
-                "COUNT(transaction_fee) AS known_count, "
-                "SUM(transaction_fee) AS fee, "
-                "SUM(CASE WHEN transaction_fee IS NOT NULL THEN price-transaction_fee END) AS net "
-                "FROM deals WHERE user_id=? AND (? IS NULL OR connection_id=?) "
-                "AND (category='success' OR (category='refund' AND success_at IS NOT NULL))",
-                (self.user_id, *self._cxp),
-            ).fetchone()
-            return {"fee": round(float(row["fee"]), 2) if row["fee"] is not None else None,
-                    "net": round(float(row["net"]), 2) if row["net"] is not None else None,
-                    "known_count": int(row["known_count"]), "unknown_count": int(row["unknown_count"])}
 
     def period_sold_items(self, start: str, end: str, limit: int) -> list[tuple[str, float | None, str]]:
         with self._db.tx(write=False) as c:
@@ -538,54 +549,19 @@ class ScopeDealsMixin:
                 "SELECT item_name, price, success_at FROM deals WHERE user_id = ? AND (? IS NULL OR connection_id = ?) AND success_at >= ? "
                 "AND success_at < ? ORDER BY success_at LIMIT ?", (self.user_id, *self._cxp, start, end, limit))]
 
-    def period_profit_summary(self, start: str, end: str) -> dict[str, int | float]:
-        """Финансовая сводка подтверждённых продаж в [start, end), только текущего пользователя.
-
-        Прибыль рассчитывается только там, где пользователь указал себестоимость.
-        Возвраты не маскируются: их сумма/количество берутся отдельно через period_summary().
-        """
-        with self._db.tx(write=False) as c:
-            r = c.execute(
-                "SELECT COUNT(*) AS sales_count, "
-                "COALESCE(SUM(d.price), 0) AS revenue, "
-                "COUNT(p.deal_id) AS costed_count, "
-                "COALESCE(SUM(p.cost_price), 0) AS recorded_cost, "
-                "COALESCE(SUM(p.profit), 0) AS gross_profit, "
-                "COALESCE(SUM(CASE WHEN d.price IS NOT NULL AND p.deal_id IS NULL THEN 1 ELSE 0 END), 0) AS missing_cost, "
-                "COALESCE(SUM(CASE WHEN d.price IS NULL THEN 1 ELSE 0 END), 0) AS missing_price "
-                "FROM deals d LEFT JOIN profit_records p ON p.user_id = d.user_id AND p.deal_id = d.id "
-                "WHERE d.user_id = ? AND (? IS NULL OR d.connection_id = ?) AND d.success_at >= ? AND d.success_at < ?",
-                (self.user_id, *self._cxp, start, end),
-            ).fetchone()
-            return {
-                "sales_count": int(r["sales_count"]),
-                "revenue": float(r["revenue"]),
-                "costed_count": int(r["costed_count"]),
-                "recorded_cost": float(r["recorded_cost"]),
-                "gross_profit": float(r["gross_profit"]),
-                "missing_cost": int(r["missing_cost"]),
-                "missing_price": int(r["missing_price"]),
-            }
-
-    def period_profit_rows(self, start: str, end: str) -> list[dict]:
-        """Подтверждённые продажи периода с известной ценой: item_id, price, cost_price (None, если не указана)."""
-        with self._db.tx(write=False) as c:
-            return [dict(r) for r in c.execute(
-                "SELECT d.item_id, d.price, p.cost_price, d.transaction_fee "
-                "FROM deals d LEFT JOIN profit_records p ON p.user_id = d.user_id AND p.deal_id = d.id "
-                "WHERE d.user_id = ? AND (? IS NULL OR d.connection_id = ?) AND d.success_at >= ? AND d.success_at < ? AND d.price IS NOT NULL",
-                (self.user_id, *self._cxp, start, end))]
-
     def list_deal_financial_rows(self, start: str, end: str) -> list[dict]:
         """Все сделки с финансовыми полями, у которых событие попало в период пользователя."""
         with self._db.tx(write=False) as c:
             rows = c.execute(
                 "SELECT d.playerok_deal_id,d.item_id,d.item_name,d.status,d.category,d.price,"
-                "d.paid_at,d.success_at,d.refund_at,d.cancel_at,p.cost_price,p.profit,d.transaction_fee "
+                "CASE WHEN d.paid_at_verified=1 AND d.paid_at_source='explicit_paid_at' THEN d.paid_at END AS paid_at, "
+                "d.success_at,d.refund_at,d.cancel_at,p.cost_price,p.profit,d.transaction_fee,d.amount_basis "
                 "FROM deals d LEFT JOIN profit_records p ON p.user_id=d.user_id AND p.deal_id=d.id "
-                "WHERE d.user_id=? AND (? IS NULL OR d.connection_id = ?) AND ((d.paid_at>=? AND d.paid_at<?) OR (d.success_at>=? AND d.success_at<?) "
+                "WHERE d.user_id=? AND (? IS NULL OR d.connection_id = ?) AND ((d.paid_at_verified=1 AND "
+                "d.paid_at_source='explicit_paid_at' AND d.paid_at>=? AND d.paid_at<?) OR (d.success_at>=? AND d.success_at<?) "
                 "OR (d.refund_at>=? AND d.refund_at<?) OR (d.cancel_at>=? AND d.cancel_at<?)) "
-                "ORDER BY COALESCE(d.success_at,d.paid_at,d.refund_at,d.cancel_at),d.id",
+                "ORDER BY COALESCE(d.success_at,CASE WHEN d.paid_at_verified=1 AND "
+                "d.paid_at_source='explicit_paid_at' THEN d.paid_at END,d.refund_at,d.cancel_at),d.id",
                 (self.user_id, *self._cxp,start,end,start,end,start,end,start,end)).fetchall()
             return [dict(row) for row in rows]
 
@@ -623,52 +599,10 @@ class ScopeDealsMixin:
     def get_deal_ref(self, pk: int) -> dict | None:
         with self._db.tx(write=False) as c:
             r = c.execute("SELECT id, playerok_deal_id, item_id, item_name, price FROM deals "
-                          "WHERE user_id = ? AND id = ? AND success_at IS NOT NULL", (self.user_id, int(pk))).fetchone()
+                          "WHERE user_id = ? AND id = ? AND (? IS NULL OR connection_id = ?) AND success_at IS NOT NULL",
+                (self.user_id, int(pk), *self._cxp)).fetchone()
             return dict(r) if r else None
 
-    def apply_item_costs(self, costs: dict, default: float | None = None) -> int:
-        """Себестоимость в подтверждённые продажи с известной ценой.
-
-        Порядок приоритета: ручная запись по сделке > себестоимость товара > общая (default).
-        Записи, подставленные общей настройкой (is_default=1), перекрываются себестоимостью товара и
-        пересчитываются при смене общей; ручные записи не трогаются."""
-        valid = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e12
-        default = float(default) if valid(default) else None
-        effective_costs = dict(costs or {})
-        effective_costs.update(self.catalog_item_cost_defaults())
-        if not effective_costs and default is None:
-            return 0
-        done = 0
-        with self._db.tx() as c:
-            rows = c.execute(
-                "SELECT d.id, d.item_id, d.price, p.deal_id AS rec, p.is_default AS isdef, p.cost_price AS old "
-                "FROM deals d LEFT JOIN profit_records p ON p.user_id = d.user_id AND p.deal_id = d.id "
-                "WHERE d.user_id = ? AND (? IS NULL OR d.connection_id = ?) "
-                "AND d.success_at IS NOT NULL AND d.price IS NOT NULL "
-                "AND (p.deal_id IS NULL OR p.is_default = 1)", (self.user_id, *self._cxp)).fetchall()
-            for r in rows:
-                item_cost = effective_costs.get(str(r["item_id"])) if r["item_id"] is not None else None
-                if valid(item_cost):
-                    cost, is_def = float(item_cost), 0
-                elif default is not None:
-                    cost, is_def = default, 1
-                else:
-                    continue
-                if r["rec"] is not None and r["isdef"] == is_def and float(r["old"]) == cost:
-                    continue                                                  # уже актуально
-                c.execute("INSERT INTO profit_records(user_id, deal_id, cost_price, profit, is_default) VALUES (?,?,?,?,?) "
-                          "ON CONFLICT(deal_id) DO UPDATE SET cost_price=excluded.cost_price, profit=excluded.profit, "
-                          "is_default=excluded.is_default WHERE profit_records.user_id = excluded.user_id "
-                          "AND profit_records.is_default = 1",
-                          (self.user_id, r["id"], cost, r["price"] - cost, is_def))
-                done += 1
-        return done
-
     def clear_default_costs(self) -> int:
-        """Убирает только автоматические себестоимости текущего подключения."""
-        with self._db.tx() as c:
-            return c.execute(
-                "DELETE FROM profit_records WHERE user_id=? AND is_default=1 AND (? IS NULL OR deal_id IN "
-                "(SELECT id FROM deals WHERE user_id=? AND connection_id=?))",
-                (self.user_id, self.connection_id, self.user_id, self.connection_id),
-            ).rowcount
+        """Legacy compatibility: clearing a preference never deletes historical costs."""
+        return 0

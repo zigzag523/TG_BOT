@@ -12,19 +12,19 @@ BRAND_LINE = "⚡ Playerok Assistant"
 DIVIDER = "· · · · · · · · · · · · · · · ·"
 SUBDIVIDER = "· · · · · · · · · ·"
 
-# Design tokens for a future Telegram Mini App (CSS-compatible hex values).
+# Dark Mini App palette (ADR-0003). Telegram renders its own supported button styles.
 COLORS: dict[str, str] = {
-    "background": "#090D16",
-    "surface": "#111827",
-    "surface_elevated": "#182235",
-    "electric_blue": "#3985E8",
-    "cyber_cyan": "#48C8E8",
-    "neon_violet": "#9270EF",
-    "success": "#25A66A",
-    "warning": "#D99A32",
-    "danger": "#D94B55",
-    "text_primary": "#F4F7FC",
-    "text_secondary": "#9BA9BC",
+    "background": "#080B12",
+    "surface": "#121823",
+    "surface_elevated": "#1B2434",
+    "electric_blue": "#69AFFF",
+    "cyber_cyan": "#5EE8FF",
+    "neon_violet": "#B6BEFF",
+    "success": "#62E5AE",
+    "warning": "#FFC571",
+    "danger": "#FF8896",
+    "text_primary": "#F6F9FF",
+    "text_secondary": "#ACBAD1",
 }
 
 SECTION_LABELS: dict[str, str] = {

@@ -34,6 +34,8 @@ class _FakeAsyncClient:
                 {"code": "roblox", "name": "Roblox"},
                 {"code": "genshin", "name": "Genshin Impact"},
                 {"code": "pubg_new_state", "name": "PUBG: New State"},
+                {"code": "mla", "name": "Mobile Legends Adventure"},
+                {"code": "ffmax", "name": "Free Fire MAX"},
             ]}
         elif url.endswith("/v1/category"):
             body = {"success": True, "categories": [{"id": 1, "title": "PUBG Mobile UC Vouchers",
@@ -64,7 +66,7 @@ def test_g2bulk_catalog_is_public_get_only_and_targets_supported_games(monkeypat
     assert result["sku_count"] == 5
     assert result["currency"] is None
     assert result["stock_available"] is False
-    assert result["catalog_schema_version"] == 2
+    assert result["catalog_schema_version"] == 3
     assert result["category_count"] == 1
     assert result["categories"][0]["title"] == "PUBG Mobile UC Vouchers"
     assert result["product_count"] == 1
@@ -72,6 +74,9 @@ def test_g2bulk_catalog_is_public_get_only_and_targets_supported_games(monkeypat
     assert result["games"][0]["target_game"] == "PUBG Mobile"
     assert result["games"][0]["code"] == "pubgm"
     assert result["products"][0]["stock"] == 1006
+    assert result["products"][0]["currency"] == "USD"
+    assert all(item["currency"] == "USD" for game in result["games"] for item in game["catalogues"])
+    assert all(game["code"] not in ("mla","ffmax") for game in result["games"])
     assert "PUBG: New State" not in str(result)
     assert all(method == "GET" for method, _, _ in _FakeAsyncClient.calls)
     assert all("X-API-Key" not in headers for _, _, headers in _FakeAsyncClient.calls)
@@ -94,7 +99,7 @@ def test_g2bulk_preserves_explicit_catalogue_currency() -> None:
             return {"success": True, "categories": []}
         if path == "/v1/products":
             return {"success": True, "products": []}
-        return {"success": True, "currency": "usd", "game": {"name": "PUBG Mobile"},
+        return {"success": True, "currency": "usd", "game": {"name": "PUBG Mobile", "code": "pubgm"},
                 "catalogues": [{"id": 1, "name": "60 UC", "amount": 0.88}]}
 
     client._get = get
@@ -109,7 +114,7 @@ def test_g2bulk_rejects_bad_catalogue_amount(monkeypatch) -> None:
     async def invalid_amount(self, url: str, *, headers: dict[str, str]):
         response = await original(self, url, headers=headers)
         if url.endswith("/catalogue"):
-            response = httpx.Response(200, json={"success": True,
+            response = httpx.Response(200, json={"success": True, "game": {"code": "pubgm", "name": "PUBG Mobile"},
                 "catalogues": [{"id": 1, "name": "bad", "amount": "NaN"}]},
                 request=httpx.Request("GET", url))
         return response
@@ -117,6 +122,36 @@ def test_g2bulk_rejects_bad_catalogue_amount(monkeypatch) -> None:
     monkeypatch.setattr(_FakeAsyncClient, "get", invalid_amount)
     with pytest.raises(PluginError, match="некорректную цену"):
         asyncio.run(G2BulkClient().game_catalog())
+
+
+@pytest.mark.parametrize("conflict", ["wrong_game_code", "wrong_game_name", "topup_currency", "wallet_currency",
+                                      "voucher_currency"])
+def test_g2bulk_rejects_conflicting_identity_or_documented_currency(conflict):
+    client = G2BulkClient()
+    async def get(path):
+        if path == "/v1/games":
+            return {"success": True, "games": [{"code": "mlbb", "name": "Mobile Legends"}]}
+        if path == "/v1/category":
+            return {"success": True, "categories": []}
+        if path == "/v1/products":
+            return {"success": True, "products": [{"id": 1, "unit_price": 1, "currency": "RUB"}]
+                    if conflict == "voucher_currency" else []}
+        game = {"name": "Mobile Legends", "code": "mlbb"}
+        item = {"id": 2, "name": "60 Diamonds", "amount": 0.88}
+        response = {"success": True, "game": game, "catalogues": [item]}
+        if conflict == "wrong_game_code":
+            game["code"] = "other"
+        elif conflict == "wrong_game_name":
+            game["name"] = "Mobile Legends Adventure"
+        elif conflict == "topup_currency":
+            item["currency"] = "EUR"
+        elif conflict == "wallet_currency":
+            response["currency"] = "RUB"
+        return response
+    client._get = get
+    with pytest.raises(PluginError) as err:
+        asyncio.run(client.game_catalog())
+    assert err.value.code == ("game_mismatch" if conflict.startswith("wrong") else "currency_conflict")
 
 
 def test_g2bulk_public_provider_has_no_write_actions() -> None:

@@ -10,13 +10,11 @@ export const view = document.getElementById("view");
 
 export const toastEl = document.getElementById("toast");
 
-export const PROVIDER_DEFAULT_USD_RUB = 82.7937;
-
 export function readProviderComparePrefs() {
-  const defaults = { rate: PROVIDER_DEFAULT_USD_RUB, fees: { resell: 0, fox: 0, yupay: 0, g2bulk: 0 }, fixed: { resell: 0, fox: 0, yupay: 0, g2bulk: 0 } };
+  const defaults = { fees: { resell: 0, fox: 0, yupay: 0, g2bulk: 0 }, fixed: { resell: 0, fox: 0, yupay: 0, g2bulk: 0 } };
   try {
     const stored = JSON.parse(window.localStorage.getItem("pa.providerComparePrefs") || "{}");
-    return { rate: Number(stored.rate) > 0 ? Number(stored.rate) : defaults.rate,
+    return {
       g2bulkCurrency: ["USD", "RUB"].includes(String(stored.g2bulkCurrency || "").toUpperCase()) ? String(stored.g2bulkCurrency).toUpperCase() : "",
       fees: { ...defaults.fees, ...(stored.fees || {}) }, fixed: { ...defaults.fixed, ...(stored.fixed || {}) } };
   } catch (_) { return defaults; }
@@ -24,7 +22,7 @@ export function readProviderComparePrefs() {
 
 export const providerComparePrefs = readProviderComparePrefs();
 
-function initialWorkspaceState() { return { active: "home", moreOpen: false, bootstrap: null, items: [], itemPage: 1, itemStatus: "ALL", itemQuery: "", itemFolders: [], itemFavoritesOnly: false, itemFolderFilter: "", analytics: null, loading: false, relistPreview: null, recreatePreview: "", selectedItemIds: new Set(), crmTab: "buyers", buyerSearch: "", buyerSegmentFilter: "all", buyerSort: "spent", buyers: [], buyerHasMore: false, buyersTotal: 0, chats: [], chatCursor: null, chatHasNext: false, selectedChat: "", sellerReviews: [], sellerReviewsCursor: null, sellerReviewsHasNext: false, sellerTransactions: [], sellerTransactionsCursor: null, sellerTransactionsHasNext: false, sellerTransactionsTotal: null, sellerTransactionsInvalidCount: 0, sellerTransactionsFilter: "all", sellerTransactionsLoading: false, sellerTransactionsLoaded: false, sellerTransactionsError: "", sellerTransactionsErrorCode: "", sellerTransactionsFailedAppend: false, sellerTransactionsStale: false, sellerTransactionsWarning: "", kosellOfflineBuyers: [], kosellOfflineBuyerCursor: null, kosellOfflineGuardKeys: new Map(), kosellCatalog: null, kosellCatalogPage: 1, kosellCategory: "", yupayCatalog: null, yupayGame: "", yupayProduct: "", foxreloadCatalog: null, foxreloadCategories: [], foxreloadCategory: null, foxreloadLoadedProducts: [], resellcodesCatalog: null, resellcodesCategories: [], resellcodesOffers: null, resellcodesCategory: null, resellcodesLoadedOffers: [], g2bulkCatalog: null, providerPages: {}, providerComparisonData: null, providerComparisonRequest: 0,
+function initialWorkspaceState() { return { active: "home", moreOpen: false, bootstrap: null, items: [], itemPage: 1, itemStatus: "ALL", itemQuery: "", itemFolders: [], itemFavoritesOnly: false, itemFolderFilter: "", analytics: null, loading: false, relistPreview: null, recreatePreview: "", selectedItemIds: new Set(), crmTab: "chats", buyerSearch: "", buyerSegmentFilter: "all", buyerSort: "spent", buyers: [], buyerHasMore: false, buyersTotal: 0, chats: [], chatCursor: null, chatHasNext: false, selectedChat: "", sellerReviews: [], sellerReviewsCursor: null, sellerReviewsHasNext: false, sellerTransactions: [], sellerTransactionsCursor: null, sellerTransactionsHasNext: false, sellerTransactionsTotal: null, sellerTransactionsInvalidCount: 0, sellerTransactionsFilter: "all", sellerTransactionsLoading: false, sellerTransactionsLoaded: false, sellerTransactionsError: "", sellerTransactionsErrorCode: "", sellerTransactionsFailedAppend: false, sellerTransactionsStale: false, sellerTransactionsWarning: "", kosellOfflineBuyers: [], kosellOfflineBuyerCursor: null, kosellOfflineGuardKeys: new Map(), kosellCatalog: null, kosellCatalogPage: 1, kosellCategory: "", yupayCatalog: null, yupayGame: "", yupayProduct: "", foxreloadCatalog: null, foxreloadCategories: [], foxreloadCategory: null, foxreloadLoadedProducts: [], resellcodesCatalog: null, resellcodesCategories: [], resellcodesOffers: null, resellcodesCategory: null, resellcodesLoadedOffers: [], g2bulkCatalog: null, providerPages: {}, providerComparisonData: null, providerComparisonRequest: 0,
   providerComparisonPage: 1, providerComparisonSearch: "", providerComparisonStatus: "all",
   providerComparisonType: "all", providerComparisonDelivery: "all", providerComparisonRegion: "all",
   providerComparisonGroupBy: "type_region_delivery", resellcodesOffersSearch: "" }; }
@@ -59,9 +57,7 @@ if (tg) {
   try {
     tg.ready();
     tg.expand();
-    tg.setHeaderColor("#080b14");
-    tg.setBackgroundColor("#080b14");
-    if (typeof tg.setBottomBarColor === "function") tg.setBottomBarColor("#080b14");
+    // initStudioTheme applies the saved palette once, including Telegram chrome.
   } catch (_) { /* Older Telegram clients may not expose every cosmetic method. */ }
 }
 
@@ -108,7 +104,7 @@ export const statusName = (value) => ({ APPROVED: "Активен", DRAFT: "Че
 
 export const connectionStatus = (value) => ({ active: "Подключён", pending: "Ожидает проверки", auth_failed: "Нужно переподключить", error: "Ошибка подключения", disabled: "Отключён" })[value] || "Неизвестно";
 
-export const featureName = (value) => ({ items_list: "Каталог товаров", relist_expired: "Автоподнятие истёкших карточек (повторная публикация)", sales_stats: "Статистика продаж", new_sales: "Уведомления о продажах", new_messages: "Уведомления о сообщениях", autoreply: "Автоответы", excel_export: "Экспорт Excel", excel_import_listing: "Выставление из Excel", edit_items: "Редактирование товаров", reconcile: "Сверка товаров", profit: "Учёт прибыли", auto_confirm: "Автоподтверждение", bulk_manage: "Массовое управление", automation_repeat: "Повторные автоматизации", auto_delivery: "Автовыдача", recreate_items: "Пересоздание карточек", competitor_prices: "Мониторинг конкурентов", operations_health: "Состояние операций", plugins: "Внешние плагины" })[value] || value;
+export const featureName = (value) => ({ items_list: "Каталог товаров", relist_expired: "Автоподнятие истёкших карточек (повторная публикация)", sales_stats: "Статистика продаж", new_sales: "Уведомления о продажах", new_messages: "Уведомления о сообщениях", autoreply: "Автоответы", excel_export: "Экспорт Excel", excel_import_listing: "Выставление из Excel", edit_items: "Редактирование товаров", reconcile: "Сверка товаров", profit: "Учёт прибыли", auto_confirm: "Проверка статуса сделок (автоподтверждение приостановлено)", bulk_manage: "Массовое управление", automation_repeat: "Повторные автоматизации", auto_delivery: "Автовыдача", recreate_items: "Пересоздание карточек", competitor_prices: "Мониторинг конкурентов", operations_health: "Состояние операций", plugins: "Внешние плагины" })[value] || value;
 
 export const isTransientHttpError = (error) => [502, 503, 504].includes(Number(error && error.status))
   || /HTTP\s*(502|503|504)|upstream_error/i.test(String(error && error.message || ""));
@@ -275,20 +271,7 @@ export async function uploadListingWorkbook() {
     const result = await apiUpload("/api/listings/upload", form);
     if (!current()) return;
     const rows = (result.preview || []).map((row) => `<div class="metric-row"><span>${esc(row.name || `Строка ${row.row}`)} ${row.old_item_id ? `· старый ID ${esc(row.old_item_id)}` : ""}</span><strong>${row.price == null ? "Цена из файла" : money(row.price)}</strong></div>`).join("");
-    box.innerHTML = `<div class="success-panel">${esc(result.message)}<br>Позиций: ${number(result.count)}</div>${rows}<div class="action-row"><button id="listing-upload-confirm" class="btn">Подтвердить операцию</button><button id="listing-upload-cancel" class="btn btn-quiet">Отмена</button></div><div class="muted">Токен одноразовый: данные хранятся в зашифрованном виде и действуют 15 минут.</div>`;
-    document.getElementById("listing-upload-confirm").addEventListener("click", async () => {
-      const confirmButton = document.getElementById("listing-upload-confirm"); confirmButton.disabled = true;
-      try {
-        const job = await api("/api/listings/confirm", { method: "POST", body: { confirmation_token: result.confirmation_token } });
-        await pollJob(job.job_id, box, mode === "recreate" ? "Пересоздание из Excel" : "Создание черновиков из Excel");
-        if (fileInput?.isConnected !== false && fileInput?.files?.[0] === file) fileInput.value = "";
-      } catch (error) { confirmButton.disabled = false; toast(error.message); }
-    });
-    document.getElementById("listing-upload-cancel").addEventListener("click", async (event) => {
-      event.currentTarget.disabled = true;
-      try { const cancelled = await api("/api/listings/cancel", { method: "POST", body: { confirmation_token: result.confirmation_token } }); box.innerHTML = `<div class="muted">${esc(cancelled.message)}</div>`; }
-      catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
-    });
+    box.innerHTML = `<div class="success-panel">${esc(result.message)}<br>Позиций: ${number(result.count)}</div>${rows}`;
   } catch (error) { if (current()) box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; }
   finally { button.disabled = false; }
 }
@@ -317,7 +300,8 @@ export function closeMoreMenu() {
 
 export function setActiveNav(name) {
   state.active = name;
-  const primary = ["home", "items", "crm", "analytics"];
+  // Keep active More state in sync with the actual mobile navigation.
+  const primary = Array.from(document.querySelectorAll(".bottom-nav [data-view]"), button => button.dataset.view);
   document.querySelectorAll("[data-view]").forEach((button) => {
     const active = button.dataset.view === name;
     button.classList.toggle("active", active);
@@ -355,13 +339,21 @@ export function toggleMoreMenu(force) {
 }
 
 export function pageHeader(kicker, title, description) {
-  return `<header class="page-header"><p class="eyebrow">${esc(kicker)}</p><h1 class="page-heading">${esc(title)}</h1><p class="page-description">${esc(description)}</p></header>`;
+  // Reuse the original section icon on retries and in-place screen updates too.
+  const icons = { items: "box", tools: "clock", delivery: "zap", crm: "users", operations: "settings",
+    analytics: "chart", wallet: "wallet", plugins: "layers", competitors: "target", account: "settings" };
+  const icon = icons[state.active];
+  return `<header class="page-header">
+    <p class="eyebrow">${esc(kicker)}</p><h1 class="page-heading">${esc(title)}</h1>
+    ${description ? `<p class="page-description">${esc(description)}</p>` : ""}
+    ${icon ? `<span class="section-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#studio-${esc(icon)}"></use></svg></span>` : ""}
+  </header>`;
 }
 
 export function updateWorkspaceChrome() {
   const labels = {
     home: "Обзор", items: "Мои товары", operations: "Автоматизации", analytics: "Аналитика",
-    crm: "Клиенты и чаты", delivery: "Автовыдача", tools: "Помощники продавца", wallet: "Кошелёк",
+    crm: "Клиенты и чаты", delivery: "Автовыдача", tools: "Заказы и инструменты", wallet: "Кошелёк",
     competitors: "Конкуренты", plugins: "Поставщики и плагины", account: "Аккаунт и настройки"
   };
   const current = document.getElementById("topbar-current-view");
@@ -387,7 +379,7 @@ export function updateWorkspaceChrome() {
 }
 
 export function metric(label, value, modifier = "") {
-  return `<article class="kpi ${modifier}"><div class="kpi-icon" aria-hidden="true">✦</div><div class="kpi-value">${esc(value)}</div><div class="kpi-label">${esc(label)}</div></article>`;
+  return `<article class="kpi ${modifier}"><div class="kpi-icon" aria-hidden="true"></div><div class="kpi-value">${esc(value)}</div><div class="kpi-label">${esc(label)}</div></article>`;
 }
 
 export function connectionRows(connections, interactive = false) {

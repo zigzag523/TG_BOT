@@ -90,6 +90,37 @@ class PermissionServiceForTest:
 
 
 class RecoveryFlowTests(Base):
+    def test_recovery_cannot_use_disabled_edit_through_another_feature(self):
+        from dataclasses import replace
+        from core.permissions import PermissionService, AccessDenied
+        from core.bg_recovery import recover_connections
+
+        self.give(A, Plan.PRO)
+        cid = self.connect_test_account(A, "synthetic-price-shop")
+        ctx = self.perms.authorize(A, Feature.EDIT_ITEMS).for_connection(cid)
+        change = ctx.scope.price_enqueue("price-item", 100, 90, "manual")
+        ctx.scope.price_claim_due(1, iso(self.now - timedelta(minutes=31)))
+        perms = PermissionService(self.repo, replace(self.config, disabled_features=frozenset({"edit_items"})))
+        with self.assertRaises(AccessDenied):
+            perms.authorize(A, Feature.EDIT_ITEMS, audit=False)
+        self.assertNotIn(Feature.EDIT_ITEMS, perms.authorize(A, Feature.RELIST_EXPIRED, audit=False).enabled_features)
+
+        class Client:
+            edits = []
+            async def get_item(self, item_id):
+                return {"id": item_id, "price": 100, "status": "APPROVED"}
+            async def edit_item(self, item_id, payload):
+                self.edits.append((item_id, payload))
+        client = Client()
+        class Manager:
+            async def get_client(self, *args):
+                return client
+        recovery = RecoveryService(self.repo, pricing=PricingService(self.repo))
+        asyncio.run(recover_connections(self.repo, perms, Manager(), recovery, startup=True))
+        self.assertEqual(client.edits, [])
+        self.assertEqual(ctx.scope.price_list()[0]["id"], change)
+        self.assertNotEqual(ctx.scope.price_list()[0]["status"], "applied")
+
     def test_pricing_recovery_reads_before_write_and_does_not_duplicate(self):
         self.give(A, Plan.PRO)
         ctx = self.perms.authorize(A, Feature.EDIT_ITEMS)
@@ -163,7 +194,9 @@ class RecoveryFlowTests(Base):
 
     def test_interrupted_customer_delivery_becomes_unknown_and_is_not_resent(self):
         self.give(A, Plan.ULTRA)
+        self.connect_test_account(A)
         ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
+        ctx.scope.set_customer_delivery_item("item-1", "secret-ref")
         delivery_id, created = self.repo.begin_customer_delivery(
             ctx.user_id, "deal-1", "item-1", "chat-1", "secret-ref", connection_id=ctx.scope.connection_id
         )
@@ -179,7 +212,7 @@ class RecoveryFlowTests(Base):
                 self.sends += 1
 
         client = Client()
-        service = CustomerDelivery(secret_store=object(), repo=self.repo)
+        service = CustomerDelivery(secret_store=object(), repo=self.repo, perms=self.perms, manager=self.delivery_manager())
         report = asyncio.run(service.recover(ctx, client))
         saved = self.repo.get_customer_delivery(ctx.user_id, "deal-1", ctx.scope.connection_id)
         self.assertEqual(report["interrupted"], 1)
@@ -187,8 +220,9 @@ class RecoveryFlowTests(Base):
         self.assertEqual(client.sends, 0)
 
 
-    def test_recreate_recovery_resumes_saved_copy_without_creating_another(self):
+    def test_recreate_recovery_preserves_saved_copy_without_any_io(self):
         self.give(A, Plan.ULTRA)
+        self.connect_test_account(A, "recovery-shop")
         ctx = self.perms.authorize(A, Feature.RECREATE_ITEMS)
         expected = {"name": "Existing copy", "price": 100, "description": "Description"}
         state, _ = ctx.scope.recreate_begin("old-item", json.dumps({"old": {"id": "old-item"}, "expected": expected}))
@@ -214,14 +248,42 @@ class RecoveryFlowTests(Base):
                 self.creates += 1
                 return "duplicate-copy"
 
-        client = Client()
-        report = asyncio.run(RecreateService(sleep=lambda _: asyncio.sleep(0)).recover_pending(
-            ctx, client, force=True
-        ))
-        self.assertEqual(report["done"], ["old-item"])
-        self.assertEqual(ctx.scope.recreate_get("old-item")["status"], "done")
-        self.assertEqual(client.creates, 0)
-        self.assertEqual(client.publishes, 1)
+        from unittest.mock import Mock
+        client = Mock(wraps=Client())
+        service = RecreateService(sleep=lambda _: asyncio.sleep(0))
+        before = ctx.scope.recreate_get("old-item")
+        report = asyncio.run(service.recover_pending(ctx, client, force=True))
+        self.assertEqual(client.mock_calls, [])
+        self.assertEqual(report["done"], [])
+        self.assertEqual(report["failed"], [])
+        self.assertIn("вручную", report["stopped"])
+        self.assertEqual(ctx.scope.recreate_get("old-item"), before)
+
+    def test_interrupted_recreation_preserves_unknown_and_attempt_history(self):
+        from unittest.mock import AsyncMock
+        self.give(A, Plan.ULTRA)
+        self.connect_test_account(A, "interrupted-shop")
+        ctx = self.perms.authorize(A, Feature.RECREATE_ITEMS)
+        ctx.scope.recreate_begin("old", "{}")
+        ctx.scope.recreate_update("old", "unknown", error="TimeoutError")
+        ctx.scope.operation_attempt_begin("recreate", "old")
+        self.now += timedelta(hours=1)
+        client, worker = AsyncMock(), AsyncMock()
+        recovery = RecoveryService(self.repo, recreate=worker)
+
+        def records():
+            with self.db.tx(write=False) as db:
+                return [[tuple(row) for row in db.execute("SELECT * FROM " + table)]
+                        for table in ("operation_attempts", "recreate_operations")]
+
+        before = records()
+        for startup in (True, False):
+            report = asyncio.run(recovery.recover(ctx, client, startup=startup))
+            self.assertIn("вручную", report["recreate"]["stopped"])
+            asyncio.run(RecreateService().recover_pending(ctx, client, force=startup))
+            self.assertEqual(records(), before)
+            self.assertEqual(worker.mock_calls, [])
+            self.assertEqual(client.mock_calls, [])
 
     def test_seller_radar_reports_interrupted_recovery_attempt(self):
         self.give(A, Plan.ULTRA)
@@ -331,4 +393,3 @@ class RecoveryFlowTests(Base):
         busy, completed = asyncio.run(scenario())
         self.assertEqual(busy["status"], "busy")
         self.assertEqual(completed["status"], "ok")
-

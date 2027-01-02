@@ -8,13 +8,15 @@ import json
 import re
 
 from core.identifiers import is_uuid
+from core.partner_identity import partner_cache_key
+from ..fulfillment_fence import procurement_exists_for_connection
 
 
 class RepositoryPluginsMixin:
     """Внешние плагины, Kosell-маппинги и журнал операций."""
 
     def save_plugin_connection(self, user_id: int, plugin_key: str, secret_ref: str,
-                               config_json: str = "{}") -> dict:
+                               config_json: str = "{}", *, expected_ref=..., partner_games=None, reauthorize=None) -> dict:
         plugin_key = str(plugin_key).strip().lower()
         if not re.fullmatch(r"[a-z0-9_]{2,40}", plugin_key):
             raise ValueError("Некорректный ключ плагина.")
@@ -25,6 +27,20 @@ class RepositoryPluginsMixin:
             raise ValueError("Некорректные настройки плагина.")
         now = self.now_iso()
         with self.db.tx() as c:
+            if reauthorize is not None:
+                reauthorize()
+            if expected_ref is not ...:
+                current = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key=?",
+                                    (int(user_id), plugin_key)).fetchone()
+                if (current["secret_ref"] if current else None) != expected_ref:
+                    raise ValueError("connection_changed")
+            if partner_games is not None:
+                self._purge_partner_revision(c, user_id, plugin_key, expected_ref, partner_games)
+            if plugin_key in {"resellcodes_rest", "foxreload_rest"}:
+                c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
+                          (int(user_id), plugin_key))
+            if plugin_key == "yupay_reseller":
+                c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND (provider_key='yupay_reseller' OR provider_key GLOB 'yupay_v2_*')", (int(user_id),))
             c.execute("INSERT INTO plugin_connections(user_id,plugin_key,secret_ref,config_json,status,created_at,updated_at) "
                       "VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id,plugin_key) DO UPDATE SET "
                       "secret_ref=excluded.secret_ref,config_json=excluded.config_json,status='active',updated_at=excluded.updated_at",
@@ -32,6 +48,53 @@ class RepositoryPluginsMixin:
             row = c.execute("SELECT id,user_id,plugin_key,config_json,status,created_at,updated_at FROM plugin_connections "
                             "WHERE user_id=? AND plugin_key=?", (int(user_id), plugin_key)).fetchone()
             return dict(row)
+
+    def replace_yupay_connection(self, user_id: int, telegram_id: int, expected_ref: str | None,
+                                 secret_ref: str, catalog: dict) -> dict:
+        """Atomically replace a seller's own key and publish only its verified V1 snapshot."""
+        if not re.fullmatch(r"[0-9a-f]{32}", str(secret_ref)) or not isinstance(catalog, dict):
+            raise ValueError("invalid_yupay_connection")
+        catalog = {**catalog, "credential_bound": True}
+        encoded = json.dumps(catalog, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded.encode("utf-8")) > 20 * 1024 * 1024:
+            raise ValueError("Каталог поставщика превышает допустимый размер.")
+        now = self.now_iso()
+        with self.db.tx() as c:
+            if not c.execute("SELECT 1 FROM users WHERE id=? AND telegram_id=? AND status='active'",
+                             (int(user_id), int(telegram_id))).fetchone():
+                raise ValueError("owner_changed")
+            row = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key='yupay_reseller'",
+                            (int(user_id),)).fetchone()
+            if (row["secret_ref"] if row else None) != expected_ref:
+                raise ValueError("connection_changed")
+            c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND "
+                      "(provider_key='yupay_reseller' OR provider_key GLOB 'yupay_v2_*')", (int(user_id),))
+            c.execute("INSERT INTO plugin_connections(user_id,plugin_key,secret_ref,config_json,status,created_at,updated_at) "
+                      "VALUES(?,'yupay_reseller',?,'{}','active',?,?) ON CONFLICT(user_id,plugin_key) DO UPDATE SET "
+                      "secret_ref=excluded.secret_ref,config_json=excluded.config_json,status='active',updated_at=excluded.updated_at",
+                      (int(user_id), secret_ref, now, now))
+            c.execute("INSERT INTO provider_catalog_cache(user_id,provider_key,payload_json,sync_status,last_attempt_at,"
+                      "last_success_at,last_error_code,updated_at) VALUES(?,'yupay_reseller',?,'ok',?,?,NULL,?)",
+                      (int(user_id), encoded, now, now, now))
+        return {"payload": catalog, "sync_status": "ok", "last_attempt_at": now,
+                "last_success_at": now, "last_error_code": None}
+
+    def delete_yupay_connection(self, user_id: int, telegram_id: int, expected_ref: str | None) -> dict | None:
+        """Seller-only deletion; don't remove a key that was replaced by another request."""
+        with self.db.tx() as c:
+            if not c.execute("SELECT 1 FROM users WHERE id=? AND telegram_id=? AND status='active'",
+                             (int(user_id), int(telegram_id))).fetchone():
+                raise ValueError("owner_changed")
+            row = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key='yupay_reseller'",
+                            (int(user_id),)).fetchone()
+            if (row["secret_ref"] if row else None) != expected_ref:
+                raise ValueError("connection_changed")
+            if not row:
+                return None
+            c.execute("DELETE FROM plugin_connections WHERE user_id=? AND plugin_key='yupay_reseller'", (int(user_id),))
+            c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND "
+                      "(provider_key='yupay_reseller' OR provider_key GLOB 'yupay_v2_*')", (int(user_id),))
+            return {"secret_ref": str(row["secret_ref"])}
 
     def get_plugin_connection(self, user_id: int, plugin_key: str) -> dict | None:
         with self.db.tx(write=False) as c:
@@ -45,12 +108,33 @@ class RepositoryPluginsMixin:
                              "FROM plugin_connections WHERE user_id=? ORDER BY plugin_key", (int(user_id),)).fetchall()
             return [dict(row) for row in rows]
 
-    def delete_plugin_connection(self, user_id: int, plugin_key: str) -> dict | None:
+    @staticmethod
+    def _purge_partner_revision(c, user_id, plugin_key, expected_ref, games):
+        if expected_ref is ...:
+            raise ValueError("Нужна версия подключения поставщика.")
+        if expected_ref is None:
+            return
+        keys = [partner_cache_key(plugin_key, expected_ref, game) for game in (None, *games)]
+        c.executemany("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
+                      [(int(user_id), key) for key in keys])
+
+    def delete_plugin_connection(self, user_id: int, plugin_key: str, *, expected_ref=..., partner_games=None, reauthorize=None) -> dict | None:
         with self.db.tx() as c:
+            if reauthorize is not None:
+                reauthorize()
             row = c.execute("SELECT secret_ref FROM plugin_connections WHERE user_id=? AND plugin_key=?",
                             (int(user_id), str(plugin_key))).fetchone()
+            if expected_ref is not ... and (row["secret_ref"] if row else None) != expected_ref:
+                raise ValueError("connection_changed")
             if row is None:
                 return None
+            if partner_games is not None:
+                self._purge_partner_revision(c, user_id, plugin_key, expected_ref, partner_games)
+            if plugin_key in {"resellcodes_rest", "foxreload_rest"}:
+                c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND provider_key=?",
+                          (int(user_id), plugin_key))
+            if plugin_key == "yupay_reseller":
+                c.execute("DELETE FROM provider_catalog_cache WHERE user_id=? AND (provider_key='yupay_reseller' OR provider_key GLOB 'yupay_v2_*')", (int(user_id),))
             c.execute("DELETE FROM plugin_connections WHERE user_id=? AND plugin_key=?", (int(user_id), str(plugin_key)))
             return {"secret_ref": str(row["secret_ref"])}
 
@@ -98,7 +182,9 @@ class RepositoryPluginsMixin:
     def begin_kosell_fulfillment(self, user_id: int, connection_id: int, deal_id: str, item_id: str,
                                  chat_id: str, buyer_id: str | None, mapping: dict, operation_key: str) -> tuple[dict, bool]:
         now = self.now_iso()
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
+            if procurement_exists_for_connection(c,user_id,connection_id,str(deal_id)):
+                raise ValueError("Сделка уже закреплена за закупкой.")
             row = c.execute("SELECT * FROM kosell_fulfillments WHERE user_id=? AND connection_id=? AND playerok_deal_id=?",
                             (int(user_id), int(connection_id), str(deal_id))).fetchone()
             if row:
@@ -119,7 +205,7 @@ class RepositoryPluginsMixin:
         if status not in allowed:
             raise ValueError("Некорректный статус KOSell fulfillment.")
         safe_error = re.sub(r"[^A-Za-z0-9_.-]", "_", str(error_code))[:80]
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             return c.execute("UPDATE kosell_fulfillments SET status=?,rental_uid=COALESCE(?,rental_uid),error_code=?,updated_at=? "
                              "WHERE user_id=? AND connection_id=? AND playerok_deal_id=?",
                              (status, rental_uid, safe_error, self.now_iso(), int(user_id), int(connection_id), str(deal_id))).rowcount == 1
@@ -127,7 +213,7 @@ class RepositoryPluginsMixin:
     def claim_kosell_fulfillment_send(self, user_id: int, connection_id: int, deal_id: str,
                                       rental_uid: str) -> bool:
         """Atomically allow only one worker to send credentials for a paid deal."""
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             return c.execute(
                 "UPDATE kosell_fulfillments SET status='sending',rental_uid=COALESCE(?,rental_uid),updated_at=? "
                 "WHERE user_id=? AND connection_id=? AND playerok_deal_id=? AND status IN ('rented','waiting')",
@@ -193,7 +279,9 @@ class RepositoryPluginsMixin:
                                          item_id: str, chat_id: str, buyer_ref: str,
                                          mapping: dict, operation_key: str) -> tuple[dict, bool]:
         now = self.now_iso()
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
+            if procurement_exists_for_connection(c,user_id,connection_id,str(deal_id)):
+                raise ValueError("Сделка уже закреплена за закупкой.")
             row = c.execute("SELECT * FROM kosell_offline_fulfillments WHERE user_id=? AND connection_id=? AND playerok_deal_id=?",
                             (int(user_id), int(connection_id), str(deal_id))).fetchone()
             if row:
@@ -213,14 +301,14 @@ class RepositoryPluginsMixin:
         if status not in allowed:
             raise ValueError("Некорректный статус KOSell Offline fulfillment.")
         safe_error = re.sub(r"[^A-Za-z0-9_.-]", "_", str(error_code))[:80]
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             return c.execute("UPDATE kosell_offline_fulfillments SET status=?,issue_id=COALESCE(?,issue_id),error_code=?,updated_at=? "
                              "WHERE user_id=? AND connection_id=? AND playerok_deal_id=?",
                              (status, issue_id, safe_error, self.now_iso(), int(user_id), int(connection_id), str(deal_id))).rowcount == 1
 
     def claim_kosell_offline_fulfillment_send(self, user_id: int, connection_id: int, deal_id: str,
                                               issue_id: int) -> bool:
-        with self.db.tx() as c:
+        with self.db.tx(durable=True) as c:
             return c.execute(
                 "UPDATE kosell_offline_fulfillments SET status='sending',issue_id=COALESCE(?,issue_id),updated_at=? "
                 "WHERE user_id=? AND connection_id=? AND playerok_deal_id=? AND status IN ('issued','waiting')",

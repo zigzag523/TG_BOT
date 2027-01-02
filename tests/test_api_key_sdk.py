@@ -56,6 +56,29 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.sdk.ws._init_params()["Authorization"], "Bearer " + KEY)
         self.assertTrue({"viewer", "viewerBalance", "MyItemsWithMetrics", "DealsWithUpdatedAt", "Chats"} <= set(calls))
 
+    async def test_item_photos_are_owned_and_from_playerok(self):
+        from PlayerokAPI.types import ItemProfile
+        from playerok.client import _item_dict
+
+        url = "https://cdn.playerok.com/items/1.jpg?size=small&v=1"
+        own = {"id": "i", "user": {"id": "seller"}, "attachment": {"url": url}}
+        self.assertEqual(_item_dict(ItemProfile.from_dict(own))["photo_url"], url)
+        for bad in ("http://playerok.com/i", "https://playerok.com.evil.org/i", "https://playerok.com@evil.org/i",
+                    "javascript:alert(1)", "https://127.0.0.1/i", 'https://playerok.com/i" onclick="x'):
+            self.assertIsNone(_item_dict({"attachment": {"url": bad}}).get("photo_url"))
+
+        async def send(request, **kwargs):
+            other = {**own, "id": "other", "user": {"id": "stranger"}}
+            page = {"edges": [{"node": own}, {"node": other}], "pageInfo": {"hasNextPage": False}}
+            return httpx.Response(200, request=request, json={"data": {
+                "viewer": {"id": "seller"}, "items": page,
+                "item": {"id": "i", "user": {"id": "seller"}, "attachments": [{"url": url}]}}})
+
+        with patch.object(self.sdk.http.client, "send", send):
+            rows = (await self.client.list_my_items(None, None))["items"]
+            self.assertEqual([(r["id"], r["photo_url"]) for r in rows], [("i", url)])
+            self.assertEqual((await self.client.get_item("i"))["photo_url"], url)
+
     async def test_detail_preserves_own_counters(self):
         async def send(request, **kwargs):
             return httpx.Response(200, request=request, json={"data": {
@@ -66,8 +89,41 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
             item = await self.client.get_item("i")
             self.assertEqual((item["views_counter"], item["deals_counter"]), (400, 1))
 
+    async def test_listing_create_copy_delete_policy_denies_before_any_io(self):
+        from core.connections import ClientValidationError
+
+        # The SDK exposes these methods, but Playerok sale terms forbid software
+        # creating/deleting new listings. Even remote drafts are new listings.
+        valid = {"game_category_id": "cat", "obtaining_type_id": "obt",
+                 "name": "Draft", "price": 10, "description": "", "attachments": [b"fixture"]}
+        snapshot = {"id": "i", "category_id": "cat", "obtaining_id": "obt",
+                    "name": "Copy", "price": 10, "description": "", "attributes": {},
+                    "fields": [], "photo_urls": ["https://cdn.playerok.com/photo.jpg"]}
+        with (patch.object(self.sdk.http.client, "send", new_callable=AsyncMock) as send,
+              patch("httpx.AsyncClient.get", new_callable=AsyncMock) as download,
+              patch.object(self.client, "_api_call", new_callable=AsyncMock,
+                           side_effect=AssertionError("policy denied before API")) as api,
+              patch.object(self.client, "get_item", new_callable=AsyncMock,
+                           side_effect=AssertionError("policy denied before read")) as read):
+            calls = [(self.client.create_item, (payload,))
+                     for payload in (valid, {}, None, {"quantity": False})]
+            calls += [(self.client.create_recreated_item, (payload,))
+                      for payload in (snapshot, {}, None, {"quantity": False},
+                                      {"id": "old", "blockers": ["legacy"]})]
+            calls += [(self.client.remove_item, ("i", status))
+                      for status in (None, "APPROVED", "DRAFT", "PENDING", "SOLD", "REMOVED", "")]
+            for method, args in calls:
+                with self.subTest(method=method.__name__, args=args):
+                    with self.assertRaisesRegex(ClientValidationError, "правила"):
+                        await method(*args)
+            send.assert_not_called()
+            download.assert_not_called()
+            api.assert_not_called()
+            read.assert_not_called()
+
     async def test_quantity_listing_readable_but_never_copied_or_repriced(self):
         from PlayerokAPI.types import Item, ItemProfile
+        from core.connections import ClientValidationError
         from core.listing_safety import QuantityItemError
         from playerok.client import _item_dict
 
@@ -98,18 +154,59 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.get_public_item_summary("i"))["quantity"], marker)
             snapshot = await self.client.get_recreate_snapshot("i")
             self.assertIn("Playerok", snapshot["blockers"][0])
+            # The policy denial is now unconditional, also covering legacy quantity drafts.
             for source in (snapshot, {"quantity": False}, {"id": "i", "photo_urls": ["fixture"]}):
-                with self.assertRaises(QuantityItemError):
+                with self.assertRaisesRegex(ClientValidationError, "правила"):
                     await self.client.create_recreated_item(source)
             with self.assertRaises(QuantityItemError):
                 await self.client.edit_item("i", {"price": 4, "name": "changed"})
             with self.assertRaises(QuantityItemError):
                 await self.client.free_priority_status("i", 5)
             with self.assertRaises(QuantityItemError):
-                await self.client.publish_item("i", "free", keep_in_sale=True)
-            self.assertFalse(await self.client.remove_item("i", expected_status="APPROVED"))
+                await self.client.publish_item("i", "free")
+            with self.assertRaisesRegex(ClientValidationError, "правила"):
+                await self.client.remove_item("i", expected_status="APPROVED")
             download.assert_not_called()
         self.assertEqual(set(calls), {"viewer", "MyItemsWithMetrics", "Item"})
+
+    async def test_relist_requires_raw_keep_in_sale_and_explicit_zero_default_wire(self):
+        from core.connections import ClientValidationError
+        item = {"id": "i", "name": "Existing", "status": "EXPIRED", "price": 10,
+                "user": {"id": "seller"}}
+        option = {"id": "free", "type": "DEFAULT"}
+        writes = []
+
+        async def send(request, **kwargs):
+            body = json.loads(request.content)
+            op = body["operationName"]
+            if op == "viewer":
+                data = {"viewer": {"id": "seller"}}
+            elif op == "Item":
+                data = {"item": item}
+            elif op == "ItemPriorityStatuses":
+                self.assertEqual(body["variables"], {"itemId": "i", "price": 10.0})
+                data = {"itemPriorityStatuses": [option]}
+            elif op == "PublishItem":
+                writes.append(body["variables"]["input"])
+                data = {"publishItem": {**item, "status": "APPROVED"}}
+            else:
+                self.fail(f"Unexpected SDK operation {op}")
+            return httpx.Response(200, request=request, json={"data": data})
+
+        with patch.object(self.sdk.http.client, "send", send):
+            # SDK-derived defaults are not evidence when the server omits either field.
+            with self.assertRaises(ClientValidationError):
+                await self.client.publish_item("i", "free")
+            item["keepInSale"] = False
+            with self.assertRaises(ClientValidationError):
+                await self.client.publish_item("i", "free")
+            option["price"] = 0
+            with self.assertRaises(ClientValidationError):
+                await self.client.publish_item("i", "free", keep_in_sale=True)
+            self.assertEqual(writes, [])
+            await self.client.publish_item("i", "free")
+        self.assertEqual(writes, [{"itemId": "i", "priorityStatuses": ["free"],
+                                   "transactionProviderId": "LOCAL"}])
 
     async def test_quantity_scoped_history_and_detail(self):
         marker = {"quantity": 2, "step": "ONE", "stepPriceMinor": 100, "totalMinor": 200, "unitName": "pcs"}
@@ -419,7 +516,7 @@ class TestSdkKey(unittest.IsolatedAsyncioTestCase):
 
 
 class TestMaskedOldItem(ServiceBase):
-    def test_confirm_recreate_explains_manual_replacement_without_marketplace_writes(self):
+    def test_preview_recreate_explains_manual_replacement_without_marketplace_writes(self):
         self.give(A, Plan.ULTRA)
         item_id = "00000000-0000-4000-8000-000000000001"
         self.svc.recreate = RecreateService(nosleep, clock=lambda: self.now)
@@ -460,14 +557,13 @@ class TestMaskedOldItem(ServiceBase):
                     self.assertEqual(snapshot["attributes"], {"region": "eu"})
                     self.assertEqual(snapshot["fields"], [{"fieldId": "other", "value": "EU"}])
                     preview = await self.svc.miniapp_recreate_preview(A)
-                    self.assertTrue(preview["can_confirm"])
-                    result = await self.svc.miniapp_recreate_confirm(A, preview["confirmation_token"])
-                self.assertFalse(result["success"])
-                self.assertIn("Пропущено: 1", result["message"])
-                self.assertIn("Playerok скрыл данные для выдачи", result["message"])
-                self.assertIn("Пересоздать товары из Excel", result["message"])
-                self.assertIn("подтвердите", result["message"])
-                self.assertNotIn("••••", result["message"])
+                    self.assertFalse(preview["can_confirm"])
+                    self.assertEqual(preview["confirmation_token"], "")
+                    blocked = await self.svc.miniapp_recreate_confirm(A, preview["confirmation_token"])
+                    self.assertFalse(blocked["success"])
+                self.assertIn("вручную", preview["message"])
+                self.assertTrue(snapshot["masked"])
+                self.assertNotIn("••••", preview["message"])
                 self.assertIsNone(ctx.scope.recreate_get(item_id))
                 self.assertEqual(set(queries), {"viewer", "Item"})
             finally:

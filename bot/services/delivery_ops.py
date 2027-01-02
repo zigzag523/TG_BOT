@@ -9,11 +9,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from datetime import timedelta
 
 from bot.replies import DENIED_OWNER, GENERIC_ERROR, Reply
 from core.deal_safety import QUANTITY_NOTICE, QUANTITY_REVIEW
 from core.permissions import AccessDenied, Feature
+from core.stock_identity import StockImportError, StockLot
 from database.models import Plan
+from database.repository import iso
 from modules.customer_delivery import NAME_PREFIX, CustomerDeliveryError
 
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
@@ -23,6 +26,40 @@ NAME_LOOKUP_SECONDS = 3
 
 
 class DeliveryOpsMixin:
+    async def miniapp_stock_observed(self, telegram_id: int, connection_id: int) -> dict:
+        """Read-only stock planning snapshot; no Playerok calls or mutations."""
+        def current():
+            ctx = self.perms.authorize(telegram_id, Feature.AUTO_DELIVERY, audit=False)
+            if (ctx.team_role is not None or ctx.telegram_id != telegram_id
+                    or ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id != connection_id):
+                raise PermissionError()
+            shop = ctx.scope.get_connection(connection_id)
+            if (not shop or shop.id != connection_id or shop.user_id != ctx.user_id
+                    or shop.status != "active" or not shop.credentials_ref
+                    or not shop.credentials_ref.strip()
+                    or not shop.playerok_account_id
+                    or shop.playerok_account_id != shop.playerok_account_id.strip()):
+                raise PermissionError()
+            return ctx, shop
+
+        def snapshot():
+            ctx, shop = current()
+            now = self.repo.clock()
+            start, end = iso(now - timedelta(days=30)), iso(now)
+            data = ctx.scope.customer_delivery_stock_observed(start, end, shop.playerok_account_id)
+            latest, latest_shop = current()
+            if (latest.user_id, latest.telegram_id, latest.team_role, latest.scope.connection_id,
+                    latest_shop.playerok_account_id, latest_shop.credentials_ref) != (
+                    ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.scope.connection_id,
+                    shop.playerok_account_id, shop.credentials_ref):
+                raise PermissionError()
+            return {**data, "connection_id": connection_id, "period_start": start, "period_end": end,
+                    "coverage": "partial", "automatic_runway": None}
+
+        if type(connection_id) is not int or connection_id <= 0:
+            raise ValueError("invalid_connection_id")
+        return await asyncio.to_thread(snapshot)
+
     async def miniapp_delivery_state(self, telegram_id: int) -> dict:
         """Метаданные шаблонов и проблемных выдач; содержимое секретов не читается и не возвращается."""
         ctx = self.perms.authorize(telegram_id, Feature.AUTO_DELIVERY)
@@ -30,6 +67,8 @@ class DeliveryOpsMixin:
             return {"available": False, "templates": [], "attention": []}
         rows = await self.customer_delivery.list_items(ctx)
         stock_rows = await asyncio.to_thread(ctx.scope.customer_delivery_stock_summary)
+        coverage = getattr(ctx.scope, "customer_delivery_stock_unverified", None)
+        unverified = await asyncio.to_thread(coverage) if callable(coverage) else 0
         stock_by_template = {str(row["item_id"]): row for row in stock_rows}
         stock_ids_by_template = (await asyncio.to_thread(ctx.scope.delivery_stock_preview)
                                  if any(row.get("available") for row in stock_rows) else {})
@@ -79,10 +118,11 @@ class DeliveryOpsMixin:
             templates.append({
                 "product_name": cached_names.get(item_id, "") if kind == "item" else "",
                 "item_id": item_id, "label": label, "kind": kind,
+                "revision": row.get("revision") if ctx.team_role is None and kind == "item" else None,
                 "enabled": bool(row.get("enabled")), "stock_left": row.get("stock_left"),
                 "stock_mode": str(row.get("stock_mode") or "static"),
                 "pool": {key: int(stock_by_template.get(item_id, {}).get(key, 0))
-                         for key in ("available", "reserved", "sent", "unknown", "abandoned")},
+                         for key in ("available", "reserved", "sent", "unknown", "abandoned", "quarantined")},
                 "available_stock": [{"id": int(entry["id"]), "created_at": entry["created_at"]}
                                     for entry in stock_ids_by_template.get(item_id, [])],
                 "updated_at": row.get("updated_at"),
@@ -91,7 +131,7 @@ class DeliveryOpsMixin:
         settings_reader = getattr(ctx.scope, "get_settings", None)
         delivery_settings = await asyncio.to_thread(settings_reader) if callable(settings_reader) else {}
         return {
-            "available": True,
+            "available": True, "connection_id": ctx.scope.connection_id, "stock_unverified": unverified,
             "auto_pause_on_empty": isinstance(delivery_settings, dict) and delivery_settings.get("stock_auto_pause") is True,
             "templates": templates,
             "attention": [{
@@ -144,15 +184,20 @@ class DeliveryOpsMixin:
         changed = await self.customer_delivery.set_limit(ctx, item_id, left)
         return {"changed": bool(changed), "stock_left": left,
                 "message": "Лимит обновлён." if changed else "Шаблон не найден."}
-    async def miniapp_delivery_stock_import(self, telegram_id: int, item_id: str, raw_entries: str) -> dict:
+    async def miniapp_delivery_stock_import(self, telegram_id: int, item_id: str, raw_entries: str,
+                                            connection_id: int, *, lot: StockLot = StockLot()) -> dict:
         if not isinstance(item_id, str) or not item_id.strip() or not isinstance(raw_entries, str):
             raise ValueError("invalid_delivery_stock_import")
         entries = [line.strip() for line in raw_entries.replace("\r", "").split("\n") if line.strip()]
-        ctx = self.perms.authorize(telegram_id, Feature.AUTO_DELIVERY)
+        ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.AUTO_DELIVERY)
+        if ctx.team_role is not None or ctx.telegram_id != telegram_id:
+            raise PermissionError()
         if self.customer_delivery is None:
             raise ValueError("delivery_unavailable")
-        result = await self.customer_delivery.add_stock(ctx, item_id.strip(), entries)
-        return {"saved": True, **result, "message": f"Добавлено одноразовых позиций: {result['added']}. Каждая выдаётся только один раз."}
+        if type(connection_id) is not int or connection_id <= 0 or ctx.scope.connection_id != connection_id:
+            raise StockImportError("stock_scope_changed")
+        result = await self.customer_delivery.add_stock(ctx, item_id.strip(), entries, require_selected=True, lot=lot)
+        return {"saved": True, **result, "message": f"Добавлено одноразовых позиций: {result['added']}."}
     async def miniapp_delivery_stock_clear(self, telegram_id: int, item_id: str) -> dict:
         if not isinstance(item_id, str) or not item_id.strip():
             raise ValueError("invalid_delivery_stock_template")

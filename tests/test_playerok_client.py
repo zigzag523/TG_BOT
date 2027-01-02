@@ -1013,8 +1013,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         async def send_message(*args, **kwargs): sent.append((args, kwargs))
         async def get_balance(): return SimpleNamespace(available=900, value=900, frozen=0, withdrawable=900)
         async def buy_priority(item_id, *, priority_statuses, transaction_provider_id):
-            item.priority = "PREMIUM"
-            return item
+            self.fail("No paid SDK call without an atomic price cap")
         account.get_balance, item_api.promote = get_balance, buy_priority
         account.get, account.get_me = get_account, get_me
         account.get_my_reviews, account.get_transactions = get_reviews, get_transactions
@@ -1035,10 +1034,10 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("props", txs["items"][0])
         promotion = await client.get_promotion_options("item-1")
         self.assertEqual(promotion["options"][0]["price"], "25")
-        self.assertTrue(promotion["purchase_available"])
-        purchased = await client.purchase_promotion("item-1", "boost-1")
-        self.assertEqual(purchased["status"], "confirmed")
-        self.assertEqual(purchased["priority"], "PREMIUM")
+        from core.connections import ClientValidationError
+        self.assertFalse(promotion["purchase_available"])
+        with self.assertRaisesRegex(ClientValidationError, "отключено"):
+            await client.purchase_promotion("item-1", "boost-1")
         await client.send_message_with_image("chat-1", b"\x89PNG\r\n\x1a\nimg", "proof")
         self.assertEqual(sent[0][0], ("chat-1",))
         self.assertEqual(sent[0][1]["images"][0].content, b"\x89PNG\r\n\x1a\nimg")
@@ -1119,8 +1118,10 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
         from playerok.client import PlayerokClient
         from core.connections import ClientAuthError
         read = AsyncMock(side_effect=type("UnauthorizedError", (Exception,), {})())
-        with self.assertRaises(ClientAuthError):
-            await PlayerokClient(object(), None, read_retry_attempts=3)._api_call(read)
+        source = PlayerokClient(object(), None, read_retry_attempts=3)
+        with self.assertRaises(ClientAuthError) as error:
+            await source._api_call(read)
+        self.assertIs(error.exception.source_client, source)
         read.assert_awaited_once()
 
     async def test_rate_limit_retry_after_is_not_forced_to_one_minute(self):
@@ -1244,96 +1245,54 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
             await client.edit_item("item-1", {"price": 25.0})
         self.assertEqual(lib.Account.instances[0].items.current.price, 10)
 
-    async def test_create_remove_item_and_confirm_deal_use_playerokapi_061_methods(self):
+    async def test_confirm_deal_uses_playerokapi_061_methods(self):
         lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
         client = await PlayerokClientFactory().create("plk_test")
-        created = await client.create_item({
-            "game_category_id": "cat-1", "obtaining_type_id": "obt-1", "name": "New draft",
-            "price": 100, "description": "Description",
-            "options": [{"id": "option-1", "group": "group", "label": "Option",
-                         "type": "SELECTOR", "field": "option", "value": "x", "value_range_limit": None}],
-            "data_fields": [{"id": "field-1", "label": "Field", "type": "ITEM_DATA",
-                             "input_type": "INPUT", "copyable": True, "hidden": False,
-                             "required": True, "value": "y"}], "attachments": [b"\x89PNG\r\n\x1a\nimage-data"],
-        })
-        self.assertEqual(created["id"], "item-created")
-        sent = lib.Account.instances[0].created_payload
-        self.assertEqual(sent["data_fields"], {"field-1": "y"})
-        self.assertEqual(sent["fields"]["attributes"]["options"][0]["type"], "SELECTOR")
-        self.assertEqual(sent["attachments"][0].filename, "photo1.png")
-        self.assertEqual(sent["attachments"][0].content_type, "image/png")
-        self.assertTrue(await client.remove_item("item-created"))
-        self.assertEqual(lib.Account.instances[0].removed_item_id, "item-created")
         lib.Account.instances[0].deals.current.status = "PAID"
         marked_sent = await client.mark_deal_sent("deal-1")
         self.assertEqual(marked_sent["status"], "SENT")
         confirmed = await client.confirm_deal("deal-1")
         self.assertEqual(confirmed["status"], "CONFIRMED")
 
-    async def test_publish_uses_documented_update_for_keep_in_sale(self):
-        lib = install_fake_library()
-        from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("plk_test")
-        account = lib.Account.instances[0]
-        updates = []
-        publishes = []
-        original_update = account.items.update
-        original_publish = account.items.publish
-
-        async def capture_update(item_id, changes):
-            updates.append((item_id, dict(changes)))
-            return await original_update(item_id, changes)
-
-        async def capture_publish(item_id, **kwargs):
-            publishes.append((item_id, dict(kwargs)))
-            return await original_publish(item_id, **kwargs)
-
-        account.items.update = capture_update
-        account.items.publish = capture_publish
-        await client.publish_item("item-1", "free-default", keep_in_sale=True)
-        self.assertEqual(updates, [("item-1", {"keepInSale": True})])
-        self.assertEqual(publishes, [("item-1", {"priority_statuses": ["free-default"]})])
-
-    async def test_remove_item_waits_for_delayed_status_without_repeating_mutation(self):
-        lib = install_fake_library()
-        from playerok.client import PlayerokClientFactory
-        client = await PlayerokClientFactory().create("plk_test")
-        account = lib.Account.instances[0]
-        account.items.current.id = "item-delayed"
-        account.items.current.status = "APPROVED"
-        original_get = account.items.get
-        original_remove = account.items.remove
-        stale_reads = 0
-        mutation_calls = 0
-
-        async def delayed_get(item_id=None, slug=None):
-            nonlocal stale_reads
-            if getattr(account, "removed_item_id", None) == "item-delayed" and stale_reads == 0:
-                stale_reads += 1
-                return types.SimpleNamespace(
-                    id="item-delayed", name="Old", price=10, status="APPROVED",
-                    description="", user=types.SimpleNamespace(id="acc-42"), is_mine=False,
-                )
-            return await original_get(item_id=item_id, slug=slug)
-
-        async def counted_remove(item_id):
-            nonlocal mutation_calls
-            mutation_calls += 1
-            return await original_remove(item_id)
-
-        account.items.get = delayed_get
-        account.items.remove = counted_remove
-        self.assertTrue(await client.remove_item("item-delayed", expected_status="APPROVED"))
-        self.assertEqual(stale_reads, 1)
-        self.assertEqual(mutation_calls, 1)  # GET повторён, DELETE — нет
-
-    async def test_create_item_rejects_buyer_obtaining_fields(self):
+    async def test_publish_blocks_keep_in_sale_before_any_read_or_mutation(self):
         from core.connections import ClientValidationError
-        install_fake_library()
+        from playerok.client import PlayerokClient
+        from unittest.mock import AsyncMock
+
+        client = object.__new__(PlayerokClient)
+        client.get_item = AsyncMock()
+        client._api_call = AsyncMock()
+        with self.assertRaisesRegex(ClientValidationError, "keepInSale"):
+            await client.publish_item("item-1", "free-default", keep_in_sale=True)
+        client.get_item.assert_not_awaited()
+        client._api_call.assert_not_awaited()
+
+    async def test_remove_item_policy_denies_before_legacy_status_lookup(self):
+        from core.connections import ClientValidationError
+        from unittest.mock import AsyncMock
+
+        lib = install_fake_library()
         from playerok.client import PlayerokClientFactory
         client = await PlayerokClientFactory().create("plk_test")
-        with self.assertRaises(ClientValidationError):
+        account = lib.Account.instances[0]
+        account.items.get = AsyncMock(side_effect=AssertionError("no read"))
+        account.items.remove = AsyncMock(side_effect=AssertionError("no removal"))
+
+        # Official terms prohibit software deletion altogether: even a guarded
+        # retry on a known listing must fail before the owner/status preflight.
+        for status in (None, "APPROVED", "DRAFT", "PENDING"):
+            with self.assertRaisesRegex(ClientValidationError, "правила"):
+                await client.remove_item("item-delayed", expected_status=status)
+        account.items.get.assert_not_called()
+        account.items.remove.assert_not_called()
+
+    async def test_create_item_denies_even_buyer_obtaining_fields(self):
+        from core.connections import ClientValidationError
+        lib = install_fake_library()
+        from playerok.client import PlayerokClientFactory
+        client = await PlayerokClientFactory().create("plk_test")
+        with self.assertRaisesRegex(ClientValidationError, "правила"):
             await client.create_item({
                 "game_category_id": "cat-1", "obtaining_type_id": "obt-1", "name": "New",
                 "price": 100, "description": "Description", "options": [],
@@ -1341,6 +1300,7 @@ class TestPlayerokAdapter(unittest.IsolatedAsyncioTestCase):
                                  "input_type": "INPUT", "copyable": False, "hidden": False,
                                  "required": True, "value": None}],
             })
+        self.assertFalse(hasattr(lib.Account.instances[0], "created_payload"))
 
     async def test_list_my_items_uses_api_page_limit_and_returns_approval_date(self):
         from playerok.client import PlayerokClient

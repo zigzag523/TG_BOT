@@ -12,19 +12,17 @@ import heapq
 import itertools
 import re
 import contextlib
-import tempfile
 import time
 import logging
 import math
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import httpx
 
-from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, require_standard_item
+from core.listing_safety import PROMOTION_NOTICE, QUANTITY_ITEM_NOTICE, is_quantity_item, require_standard_item
 from core.connections import (ClientAuthError, ClientError, ClientForbidden, ClientNotSent, ClientRateLimited,
                               ClientItemNotFound, ClientItemNotOwned, ClientTransientError, ClientValidationError)
 
@@ -33,6 +31,19 @@ MAX_DEAL_DETAIL_ENRICH_PER_PAGE = 5
 DEAL_DETAIL_CACHE_SIZE = 500
 DEAL_DETAIL_CACHE_TTL = 300.0
 HISTORY_READ_BUDGET_SECONDS = 25.0
+
+# SDK 0.6.1 Chats query, minimal subset of the existing documented selection.
+# One GraphQL page rather than SDK collect() (which can fetch extra short pages).
+_CHAT_OBSERVATION_PAGE = """
+query Chats($pagination: Pagination, $filter: ChatFilter) {
+    chats(pagination: $pagination, filter: $filter) {
+        edges { node { id participants { id } unreadMessagesCounter
+                       lastMessage { createdAt } } }
+        pageInfo { hasNextPage }
+    }
+}
+"""
+_CHAT_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 
 
 _RECREATE_EXTRAS_QUERY = """
@@ -69,6 +80,21 @@ query ListingItemStructure($id: UUID) {
         id
         category { id }
         obtainingType { id }
+        attributes
+    }
+}
+"""
+# Exact documented SDK Item projection: identity/content and optional listing price.
+# Do not request private dataFields, reveal info, or masked delivery data.
+_PROCUREMENT_LISTING_QUERY = """
+query ProcurementListingIdentity($id: UUID) {
+    item(id: $id) {
+        __typename id status name description deletedAt price
+        user { id }
+        game { id }
+        category { id }
+        obtainingType { id }
+        quantity { minOrder step stepPriceMinor stock unitName }
         attributes
     }
 }
@@ -126,6 +152,21 @@ _DEAL_WITH_UPDATED_AT_QUERY = f"""
 query DealWithUpdatedAt($id: UUID!) {{
     deal(id: $id) {{ {_DEAL_FIELDS_WITH_UPDATED_AT} }}
 }}
+"""
+
+# Subset of the pinned SDK DealsMethods.get projection: no updatedAt,
+# testimonial, buyer comments or unrelated data. No undocumented paidAt/currency.
+_PROCUREMENT_DEAL_EVIDENCE_QUERY = """
+query Deal($id: UUID!) {
+    deal(id: $id) {
+        id status direction
+        quantity { quantity }
+        item { __typename id }
+        user { id }
+        chat { id }
+        transaction { id value status operation }
+    }
+}
 """
 
 def _value(obj: Any, key: str, default: Any = None) -> Any:
@@ -312,6 +353,37 @@ def _enum(value) -> str:
     return str(raw).strip().upper() if raw is not None else ""
 
 
+
+# Only explicit SDK chat kinds and documented platform events. The SDK's
+# is_system also considers a missing user, which is not enough to identify
+# an author when a response omits participant information.
+def _chat_type(chat: Any) -> str | None:
+    kind = _enum(_value(chat, "type"))
+    return kind if kind in {"PM", "GROUP", "SUPPORT", "NOTIFICATIONS"} else None
+
+
+def _chat_platform_message(message: Any) -> bool:
+    event = _enum(_value(message, "event"))
+    if event in {"CHAT_STARTED", "CHAT_FINISHED", "CHAT_REASSIGNMENT",
+                 "ASK_FOR_EXTERNAL_REVIEW", "INVITE_FRIEND",
+                 "PHONE_VERIFICATION_COMPLETED", "PL_TOKEN_CREDITED"}:
+        return True
+    # system_code is a documented SDK property; it requires a deal association.
+    # Do not parse arbitrary human-authored text or absent sender IDs ourselves.
+    return bool(not isinstance(message, dict) and _value(message, "deal") is not None
+                and _value(message, "system_code") in ("ITEM_PAID", "ITEM_SENT", "DEAL_CONFIRMED"))
+
+
+def _transaction_amount(value: Any) -> Decimal | None:
+    try:
+        amount = Decimal(str(value))
+        if amount.is_finite() and 0 <= amount < Decimal("1000000000000000"):
+            return amount.quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError, TypeError):
+        pass
+    return None
+
+
 def _deal_dict(deal) -> dict | None:
     """Стабильная DTO сделки; для возврата используем лог события или updatedAt API."""
     if deal is None:
@@ -332,8 +404,12 @@ def _deal_dict(deal) -> dict | None:
     # У разных версий PlayerokAPI фактическая сумма сделки может быть на Deal,
     # а item.price — уже текущая цена карточки. Приоритет всегда у суммы сделки.
     transaction = _value(deal, "transaction", None)
-    transaction_value = _value(transaction, "value", None)
-    deal_price = transaction_value if transaction_value not in (None, "") else next(
+    raw_tx = _value(transaction, "raw")
+    # SDK 0.6.1 substitutes zero for omitted value and fee. Only raw fields
+    # can distinguish missing data from a real zero when raw is available.
+    source = raw_tx if isinstance(raw_tx, dict) else transaction
+    transaction_value = _value(source, "value")
+    deal_price = next(
         (_value(deal, key, None) for key in
          ("price", "amount", "total_amount", "paid_amount", "value")
          if _value(deal, key, None) not in (None, "")), None
@@ -341,23 +417,18 @@ def _deal_dict(deal) -> dict | None:
     if deal_price is not None and not isinstance(deal_price, (str, int, float)):
         deal_price = (_value(deal_price, "value", None) or _value(deal_price, "amount", None)
                       or _value(deal_price, "price", None))
-    # OUT sale wallet transaction.value is the seller's net credit; fee is
-    # separate (verified against real Playerok sales). Never use an SDK default
-    # zero as evidence that the API returned a fee.
     transaction_fee = None
-    if transaction is not None and _enum(_value(deal, "direction")) == "OUT":
-        raw_tx = _value(transaction, "raw", None)
-        fee_raw = raw_tx.get("fee") if isinstance(raw_tx, dict) else _value(transaction, "fee", None)
-        net_raw = raw_tx.get("value") if isinstance(raw_tx, dict) else transaction_value
-        try:
-            net, fee = Decimal(str(net_raw)), Decimal(str(fee_raw))
-            gross = net + fee
-            if (net.is_finite() and fee.is_finite() and gross.is_finite()
-                    and net >= 0 and fee >= 0 and gross < Decimal("1000000000000000")):
-                deal_price = float(gross.quantize(Decimal("0.01")))
-                transaction_fee = float(fee.quantize(Decimal("0.01")))
-        except (InvalidOperation, TypeError, ValueError, OverflowError):
-            pass
+    amount_basis = None
+    if _enum(_value(deal, "direction")) == "OUT":
+        net = _transaction_amount(transaction_value)
+        fee = _transaction_amount(_value(source, "fee"))
+        if net is not None:
+            deal_price, amount_basis = float(net), "net"
+            if fee is not None and net + fee < Decimal("1000000000000000"):
+                deal_price, amount_basis = float(net + fee), "gross"
+                transaction_fee = float(fee)
+    elif transaction_value not in (None, ""):
+        deal_price = transaction_value
     review_raw = _value(deal, "review", None) or _value(deal, "testimonial", None)
     review = None
     if review_raw is not None:
@@ -384,6 +455,13 @@ def _deal_dict(deal) -> dict | None:
             for key, attr in (("quantity", "quantity"), ("step", "step"), ("stepPriceMinor", "step_price_minor"),
                               ("totalMinor", "total_minor"), ("unitName", "unit_name"))
         }
+    if status == "CONFIRMED":
+        # Preserve source evidence before enrichment may substitute updatedAt.
+        # The SDK also silently attaches UTC to timezone-less strings.
+        raw = _value(deal, "raw")
+        confirmed = raw.get("completedAt") if isinstance(raw, dict) else _value(deal, "completedAt")
+        if confirmed:
+            marker["confirmed_at"] = confirmed
     if status == "FAILED":
         marker["cancel_at"] = (
             _utc_iso(_value(deal, "completed_at") or _value(deal, "completedAt"))
@@ -407,6 +485,7 @@ def _deal_dict(deal) -> dict | None:
         # Не подменяем сумму сделки текущей ценой карточки: это разные значения.
         # Если transaction.value/Deal.price недоступны, цена останется неизвестной.
         "item_price": deal_price,
+        **({"amount_basis": amount_basis} if amount_basis else {}),
         **({"transaction_fee": transaction_fee} if transaction_fee is not None else {}),
         "item_id": str(_value(item, "id", "") or ""),
         "chat_id": str(_value(deal, "chat_id", "") or _value(_value(deal, "chat"), "id", "") or ""),
@@ -417,6 +496,18 @@ def _deal_dict(deal) -> dict | None:
     }
 
 
+def _item_photo(item: Any) -> str | None:
+    # ItemProfile (list) has one attachment, Item (detail) has a list.
+    files = _value(item, "attachments")
+    for file in [_value(item, "attachment"), *(files if isinstance(files, list) else [])]:
+        url = _value(file, "url")
+        if isinstance(url, str) and len(url) <= 2048 and re.fullmatch(
+            r"""https://(?:[a-z0-9-]+\.)*playerok\.com/[^\s\\<>"'\x00-\x1f\x7f]+""", url, re.I | re.ASCII
+        ):
+            return url
+    return None
+
+
 def _item_dict(item) -> dict | None:
     """Карточка товара. «Свой» определяется как в good37 is_owned_item_profile: user.id или is_mine."""
     if item is None:
@@ -425,6 +516,8 @@ def _item_dict(item) -> dict | None:
     if quantity is None:
         quantity = _value(_value(item, "raw"), "quantity")
     marker = {}
+    if _value(item, "attachment") is not None or _value(item, "attachments") is not None:
+        marker["photo_url"] = _item_photo(item)
     if quantity is not None:
         marker["quantity"] = {
             key: _value(quantity, key, _value(quantity, attr))
@@ -624,7 +717,8 @@ class PlayerokClient:
         return delay
 
     async def _api_call(self, method, *args, retry_on_rate_limit: bool = True,
-                        _max_attempts: int | None = None, **kwargs):
+                        _max_attempts: int | None = None, _before_mutation: Callable[[], None] | None = None,
+                        _before_read: Callable[[], None] | None = None, **kwargs):
         """Единый retry/rate-limit слой; SDK retries отключены в фабрике.
 
         Повторяются только чтения: сетевой сбой, 5xx и один раз 429 после
@@ -633,6 +727,10 @@ class PlayerokClient:
         нельзя повторять автоматически. Read-слот удерживается только на одну
         попытку, чтобы ретраи чтений не блокировали мутации.
         """
+        if _before_mutation is not None and (retry_on_rate_limit or not callable(_before_mutation)):
+            raise ValueError("invalid mutation guard")
+        if _before_read is not None and (not retry_on_rate_limit or not callable(_before_read)):
+            raise ValueError("invalid read guard")
         configured_attempts = self._read_retry_attempts if retry_on_rate_limit else 1
         max_attempts = configured_attempts if _max_attempts is None else max(1, int(_max_attempts))
         attempt = 0
@@ -646,14 +744,23 @@ class PlayerokClient:
                 try:
                     if use_read_slot:
                         async with self._read_slots:
+                            if _before_read is not None:
+                                _before_read()
                             result = await method(*args, **kwargs)
                     else:
+                        # All awaited admission (write/read locks and rate gate)
+                        # is complete. Recheck revocable authorization here,
+                        # immediately before dispatch to the SDK.
+                        if _before_mutation is not None:
+                            _before_mutation()
                         result = await method(*args, **kwargs)
                 except asyncio.CancelledError:
                     raise
                 except Exception as error:  # noqa: BLE001
 
                     translated = _translate(error)
+                    if isinstance(translated, ClientAuthError):
+                        translated.source_client = self
                     if isinstance(translated, ClientRateLimited):
                         delay = await self._rate_limit(
                             error, retry_on_rate_limit and not rate_limit_retry_used and attempt < max_attempts
@@ -1405,6 +1512,10 @@ class PlayerokClient:
         self._me_id = str(account_id)
         return self._me_id
 
+    def verified_account_id(self) -> str | None:
+        """Cached account identity; never fetch or infer an account on this path."""
+        return getattr(self, "_me_id", None)
+
     async def _my_id(self) -> str:
         if getattr(self, "_me_id", None):
             return self._me_id
@@ -1430,8 +1541,10 @@ class PlayerokClient:
                         execute,
                         _MY_ITEMS_WITH_METRICS_QUERY,
                         {"filter": filters, "pagination": {"first": safe_first, "after": cursor}},
-                        operation_name="MyItemsWithMetrics",
+                        operation_name="MyItemsWithMetrics", _max_attempts=1,
                     )
+                except (ClientForbidden, ClientRateLimited):
+                    raise
                 except (ClientTransientError, ClientValidationError):
                     # Ошибка дополнительной GraphQL-проекции не должна останавливать
                     # синхронизацию всего каталога. Возвращаемся к штатному SDK-запросу;
@@ -1491,7 +1604,7 @@ class PlayerokClient:
                 self._owned_item_ids.add(d["id"])
                 items.append({k: d[k] for k in (
                     "id", "name", "slug", "price", "raw_price", "prev_price", "status",
-                    "created_at", "approval_date", "description", "views_counter", "deals_counter", "quantity"
+                    "created_at", "approval_date", "description", "views_counter", "deals_counter", "quantity", "photo_url"
                 ) if k in d})
         return {"items": items, "has_next": has_next,
                 "end_cursor": str(end_cursor) if end_cursor else None,
@@ -1515,8 +1628,14 @@ class PlayerokClient:
         if d is None:
             raise ClientTransientError("Товар не найден.")
         fields = ("id", "name", "price", "raw_price", "prev_price", "status", "created_at",
-                  "approval_date", "description", "quantity", "views_counter", "deals_counter")
-        return {key: d[key] for key in fields if key in d}
+                  "approval_date", "description", "quantity", "views_counter", "deals_counter", "photo_url")
+        result = {key: d[key] for key in fields if key in d}
+        # SDK 0.6.1 also sets keep_in_sale=False when the field was omitted.
+        source = _value(raw, "raw", raw)
+        keep = _value(source, "keepInSale")
+        if isinstance(keep, bool):
+            result["keep_in_sale"] = keep
+        return result
 
     async def get_public_item_summary(self, item_id: str, *, require_competitor: bool = False) -> dict[str, Any]:
         """Минимальные публичные поля товара конкурента; приватные данные и поля выдачи не читаются."""
@@ -1561,6 +1680,18 @@ class PlayerokClient:
             await self.get_item(item_id)
         data = await self._graphql(_RECREATE_EXTRAS_QUERY, item_id, "RecreateItemExtras")
         return _utc_iso(data.get("approvalDate") or data.get("approval_date"))
+
+    async def get_procurement_listing_observation(self, item_id: str, *, expected_account: str):
+        """Current, own exact listing observation; no inferred product identity."""
+        from playerok.procurement_identity import listing_observation
+
+        if (not isinstance(item_id, str) or not _UUID_RE.fullmatch(item_id)
+                or not expected_account or self.verified_account_id() != expected_account):
+            raise ValueError("listing_connection_unverified")
+        raw = await self._graphql(_PROCUREMENT_LISTING_QUERY, item_id, "ProcurementListingIdentity")
+        if self.verified_account_id() != expected_account:
+            raise ValueError("listing_connection_changed")
+        return listing_observation(raw, expected_item=item_id, expected_account=expected_account)
 
     async def get_item_structure(self, item_id: str) -> dict[str, Any]:
         """Читает только публичную структуру карточки; при сбое items.get использует GraphQL fallback.
@@ -1767,74 +1898,14 @@ class PlayerokClient:
             "fields": fields, "photo_urls": photo_urls, "masked": is_masked, "blockers": blockers,
         }
 
+    # Правила продажи: https://playerok.com/terms-of-sale
+    # Новый удалённый черновик также является созданием товара, а не локальным шаблоном.
     async def create_recreated_item(self, snapshot: dict[str, Any]) -> dict[str, Any]:
-        """Создаёт точную копию карточки. Секретные dataFields не сохраняются вне памяти."""
-        require_standard_item(snapshot)
-        if snapshot.get("blockers"):
-            raise ClientNotSent("Карточка не готова к безопасному копированию.")
-        # Encrypted copy drafts can predate quantity support.
-        if snapshot.get("id"):
-            require_standard_item(await self.get_item(str(snapshot["id"])))
-        try:
-            from PlayerokAPI.transport import Upload
-        except ImportError as error:
-            raise ClientNotSent("PlayerokAPI 0.6.1 не содержит документированный тип Upload.") from error
-
-        async def download(client: httpx.AsyncClient, index: int, url: str, folder: Path) -> Path:
-            response = await client.get(url)
-            if response.status_code != 200 or not response.content or len(response.content) > 15 * 1024 * 1024:
-                raise ClientNotSent(f"Не удалось безопасно скачать фото {index}.")
-            content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            extension = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}.get(content_type, ".jpg")
-            path = folder / f"photo{index}{extension}"
-            path.write_bytes(response.content)
-            return path
-
-        def upload(path: Path):
-            try:
-                return Upload.from_path(path)
-            except Exception as error:
-                raise ClientNotSent(
-                    f"Не удалось подготовить фотографию ({type(error).__name__})."
-                ) from None
-
-        try:
-            with tempfile.TemporaryDirectory(prefix="pa_recreate_") as temp_dir:
-                folder = Path(temp_dir)
-                try:   # всё до вызова items.create: при сбое карточка точно не создана
-                    async with httpx.AsyncClient(timeout=30, follow_redirects=True) as http:
-                        paths = await asyncio.gather(
-                            *(download(http, i, url, folder) for i, url in enumerate(snapshot["photo_urls"], 1))
-                        )
-                    uploads = [upload(path) for path in paths]
-                    data_fields = {
-                        str(row["fieldId"]): str(row["value"])
-                        for row in snapshot["fields"]
-                        if isinstance(row, dict) and row.get("fieldId") and row.get("value") is not None
-                    }
-                    item_fields = {"attributes": dict(snapshot["attributes"])}
-                    decimal_price = Decimal(str(snapshot["price"]))
-                    price_value = int(decimal_price) if decimal_price == decimal_price.to_integral_value() else float(decimal_price)
-                except ClientError:
-                    raise
-                except Exception as error:   # noqa: BLE001
-                    raise ClientNotSent(f"Не удалось подготовить карточку к копированию ({type(error).__name__}).") from None
-                created = await self._api_call(
-                    self._account.items.create,
-                    game_category_id=snapshot["category_id"],
-                    obtaining_type_id=snapshot["obtaining_id"],
-                    name=snapshot["name"], description=snapshot["description"], price=price_value,
-                    data_fields=data_fields, fields=item_fields, attachments=uploads,
-                    retry_on_rate_limit=False,
-                )
-        except ClientError:
-            raise
-        except Exception as error:  # noqa: BLE001 — результат создания может быть неоднозначен
-            raise _translate(error) from None
-        result = _item_dict(created)
-        if not result or not result.get("id"):
-            raise ClientTransientError("Playerok не вернул ID новой карточки; проверьте черновики.")
-        return {k: result[k] for k in ("id", "name", "price", "status", "quantity") if k in result}
+        """Запрещённая правилами Playerok запись; не выполняет даже предварительных чтений."""
+        raise ClientValidationError(
+            "Playerok: правила запрещают программное создание новой карточки при копировании. "
+            "Выполните операцию вручную в Playerok."
+        )
 
     async def edit_item(self, item_id: str, changes: dict[str, Any]) -> dict:
         """Изменяет только собственную карточку. Разрешены name, price и description."""
@@ -1873,34 +1944,60 @@ class PlayerokClient:
             raise ClientTransientError("Playerok вернул неожиданный результат редактирования.")
         return {k: result[k] for k in ("id", "name", "price", "status", "quantity") if k in result}
 
-    async def free_priority_status(self, item_id: str, price) -> str | None:
-        """Бесплатный обычный тариф (is_free и type=DEFAULT), как good37 pick_free_priority_status. Иначе None."""
+    async def _free_relist_status(self, item_id: str) -> str | None:
+        item = await self.get_item(item_id)
+        require_standard_item(item)
+        if (not item_id or item.get("id") != item_id or item.get("status") != "EXPIRED"
+                or item.get("keep_in_sale") is not False):
+            return None
         try:
-            require_standard_item(await self.get_item(item_id))
-            statuses = await self._api_call(self._account.items.priority_statuses, float(price), item_id=item_id)
-        except Exception as error:   # noqa: BLE001
+            price = Decimal(str(item.get("price")))
+            if not price.is_finite() or price <= 0 or Decimal(str(float(price))) != price:
+                return None
+        except (InvalidOperation, ValueError, OverflowError):
+            return None
+        statuses = await self._api_call(self._account.items.priority_statuses, float(price), item_id=item_id)
+        # The SDK defaults missing/malformed prices to zero, including in is_free.
+        # Only a unique DEFAULT with an explicit zero in the response is admissible.
+        defaults = [st for st in statuses or [] if _enum(_value(st, "type")) == "DEFAULT"]
+        if len(defaults) != 1:
+            return None
+        status = defaults[0]
+        status_id = _value(status, "id")
+        if (not isinstance(status_id, str) or not status_id.strip() or status_id.strip() != status_id
+                or sum(_value(st, "id") == status_id for st in statuses) != 1
+                or _value(status, "is_free") is not True):
+            return None
+        amount = _value(_value(status, "raw", status), "price")
+        if not re.fullmatch(r"0(?:[.]0+)?", str(amount)):
+            return None
+        return status_id
+
+    async def free_priority_status(self, item_id: str, price) -> str | None:
+        """Use the current owned item price, never the caller's cached price."""
+        try:
+            return await self._free_relist_status(item_id)
+        except Exception as error:
             raise _translate(error) from None
-        for st in statuses or []:
-            if getattr(st, "id", None) and getattr(st, "is_free", False) is True and _enum(getattr(st, "type", None)) == "DEFAULT":
-                return str(st.id)
-        return None
 
     async def publish_item(self, item_id: str, priority_status_id: str, *, keep_in_sale: bool = False) -> None:
-        """Публикует черновик; keepInSale меняется отдельным документированным items.update."""
+        """Only relist an existing expired item. Never enable recurring charges."""
+        if keep_in_sale is not False:
+            raise ClientValidationError("Включение keepInSale недоступно. Проверьте настройки в Playerok.")
+        if not isinstance(priority_status_id, str) or not priority_status_id.strip():
+            raise ClientValidationError("Не указан тариф публикации.")
         try:
-            require_standard_item(await self.get_item(item_id))
-            # PlayerokAPI 0.6.1 документирует keepInSale в items.update, не как
-            # параметр publish. Сначала фиксируем настройку идемпотентным update,
-            # затем один раз запускаем публикацию — без повторов POST.
-            if keep_in_sale:
-                await self._api_call(
-                    self._account.items.update, item_id, {"keepInSale": True}, retry_on_rate_limit=False
+            # Recheck immediately before the single write, even after a free preview.
+            free_id = await self._free_relist_status(item_id)
+            if free_id is None or priority_status_id != free_id:
+                raise ClientValidationError(
+                    "Бесплатное перевыставление не подтверждено. Проверьте карточку, тариф и keepInSale в Playerok."
                 )
             await self._api_call(
                 self._account.items.publish, item_id,
-                priority_statuses=[priority_status_id], retry_on_rate_limit=False,
+                priority_statuses=[free_id], retry_on_rate_limit=False,
             )
-        except Exception as error:   # noqa: BLE001
+        except Exception as error:
             raise _translate(error) from None
 
     async def list_my_deals(self, cursor: str | None = None, first: int = 20) -> dict:
@@ -2015,6 +2112,11 @@ class PlayerokClient:
 
     @staticmethod
     def _apply_deal_details(deal: dict, full: dict, raw: Any = None) -> dict:
+        if (full.get("id") != deal.get("id") or full.get("direction") != "OUT"
+                or (deal.get("item_id") and full.get("item_id") and deal["item_id"] != full["item_id"])):
+            deal.pop("confirmed_at", None)
+        elif full.get("completed_at"):
+            deal["confirmed_at"] = full.get("confirmed_at")
         for field in ("quantity", "completed_at", "created_at", "refund_at", "cancel_at", "item_name", "item_id"):
             value = full.get(field)
             if value not in (None, ""):
@@ -2022,8 +2124,11 @@ class PlayerokClient:
         # The price/fee are a pair. Do not replace verified gross with a
         # net-only detail response or combine amounts from different responses.
         if full.get("item_price") is not None and (
-                full.get("transaction_fee") is not None or deal.get("transaction_fee") is None):
+                full.get("transaction_fee") is not None or
+                (deal.get("transaction_fee") is None and
+                 (deal.get("amount_basis") != "net" or full.get("amount_basis") == "net"))):
             deal["item_price"] = full["item_price"]
+            deal["amount_basis"] = full.get("amount_basis")
             if full.get("transaction_fee") is not None:
                 deal["transaction_fee"] = full["transaction_fee"]
         deal["chat_id"] = deal.get("chat_id") or full.get("chat_id") or ""
@@ -2097,6 +2202,100 @@ class PlayerokClient:
             raise ClientTransientError("Playerok вернул некорректную страницу чатов.")
         end = getattr(page, "end_cursor", None)
         return {"raw": raw, "has_next": bool(getattr(page, "has_next_page", False)), "end_cursor": end and str(end)}
+
+    async def get_procurement_paid_evidence_availability(self, deal_id: str, *, expected_item: str | None, expected_account: str,
+                                                         before_read: Callable[[], None] | None = None):
+        """Inspect own outgoing deal's documented projection; no invented fields."""
+        from dataclasses import replace
+        from playerok.payment_evidence import (paid_evidence_availability,with_item_sale,
+                                              with_transaction_detail,explicit_item_owner_conflict,ITEM_SALE_PAGE_LIMIT)
+
+        if (not isinstance(deal_id,str) or not _UUID_RE.fullmatch(deal_id)
+                or (expected_item is not None and (not isinstance(expected_item,str) or not _UUID_RE.fullmatch(expected_item)))
+                or not expected_account or self.verified_account_id()!=expected_account):
+            raise ValueError("paid_evidence_scope")
+        graphql=getattr(self._account,"graphql",None) or getattr(getattr(self._account,"deals",None),"_graphql",None)
+        execute=getattr(graphql,"execute",None)
+        if not callable(execute):
+            raise ValueError("paid_evidence_unavailable")
+        # Keep enough of the outer 15s diagnostic budget for the optional sale lookup.
+        result=await asyncio.wait_for(self._api_call(execute,_PROCUREMENT_DEAL_EVIDENCE_QUERY,{"id":deal_id},
+                                    operation_name="Deal",auth=True,_before_read=before_read,_max_attempts=1),timeout=10)
+        raw=result.get("deal") if isinstance(result,dict) else None
+        item=raw.get("item") if isinstance(raw,dict) else None
+        if (self.verified_account_id()!=expected_account or not isinstance(raw,dict)
+                or raw.get("id")!=deal_id or raw.get("direction")!="OUT"
+                or not isinstance(item,dict) or item.get("__typename")!="MyItem"
+                or not isinstance(item.get("id"),str) or not _UUID_RE.fullmatch(item["id"])
+                or (expected_item is not None and item["id"]!=expected_item)
+                or explicit_item_owner_conflict(item,expected_account)):
+            raise ValueError("paid_evidence_scope")
+        resolved_item=item["id"]  # only from this authenticated own MyItem
+        report=paid_evidence_availability(raw,expected_deal=deal_id,expected_item=resolved_item,expected_account=expected_account)
+        # Two bounded optional documented reads. Keep the primary report if
+        # either is temporarily unavailable; authorization failures abort all.
+        # Direct documented SDK REST transport: one page only, without SDK collect()
+        # silently requesting additional pages to reach a target row count.
+        sales=getattr(getattr(self._account,"rest",None),"get",None)
+        tx_read=getattr(getattr(self._account,"transactions",None),"get",None)
+        tx=raw.get("transaction")
+        tx_id=tx.get("id") if type(tx) is dict else None
+        async def optional(method,*args,**kwargs):
+            try:
+                return await asyncio.wait_for(self._api_call(method,*args,_max_attempts=1,
+                    _before_read=before_read,**kwargs),timeout=3),None
+            except ClientForbidden:
+                return None,"forbidden"
+            except ClientRateLimited:
+                return None,"rate_limited"
+            except (ClientTransientError,ClientValidationError,TimeoutError):
+                return None,"unavailable"
+        async def optional_sales():
+            from PlayerokAPI.common.endpoints import Service
+            started=False
+            async def read():
+                nonlocal started
+                started=True
+                return await sales(Service.BFF,"/item/{id}/deals",path_params={"id":resolved_item},
+                    params={"status":report.deal_status.lower(),"limit":ITEM_SALE_PAGE_LIMIT,"cursor":None},auth=True)
+            try:
+                return await asyncio.wait_for(self._api_call(read,_max_attempts=1,
+                    _before_read=before_read),timeout=3),None
+            except ClientForbidden:
+                return None,"forbidden"
+            except ClientRateLimited:
+                return None,"rate_limited"
+            except ClientValidationError:
+                return None,"rejected"
+            except TimeoutError:
+                return None,"read_timeout" if started else "admission_timeout"
+            except ClientTransientError:
+                return None,"unavailable"
+        tasks={}
+        if report.exact_own_out and report.deal_status in ("PAID","SENT","CONFIRMED") and report.has_explicit_single_quantity:
+            if callable(sales):
+                tasks["sale"]=asyncio.create_task(optional_sales())
+            if callable(tx_read) and isinstance(tx_id,str) and _UUID_RE.fullmatch(tx_id) and report.has_transaction_operation_sell:
+                tasks["transaction"]=asyncio.create_task(optional(tx_read,tx_id))
+        if tasks:
+            try:
+                await asyncio.gather(*tasks.values())
+                if self.verified_account_id()!=expected_account:
+                    raise ValueError("paid_evidence_scope")
+                if "sale" in tasks:
+                    page,probe=tasks["sale"].result()
+                    report=(replace(report,item_sale_probe=probe) if probe else
+                            with_item_sale(report,page,raw,expected_deal=deal_id))
+                if "transaction" in tasks:
+                    detail,probe=tasks["transaction"].result()
+                    report=(replace(report,transaction_detail_probe=probe) if probe else
+                            with_transaction_detail(report,detail,raw,expected_account=expected_account))
+            finally:
+                for task in tasks.values():
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks.values(),return_exceptions=True)
+        return report
 
     async def get_deal(self, deal_id: str) -> dict:
         """Свежие данные сделки; дополнительная проекция выбирает updatedAt."""
@@ -2249,9 +2448,11 @@ class PlayerokClient:
                         "id": str(_value(raw_message, "id", "") or "")[:128],
                         "text": text[:2000], "sender_id": sender_id[:128],
                         "created_at": str(created or "")[:40],
+                        **({"system_message": True} if _chat_platform_message(raw_message) else {}),
                     })
             return {
                 "id": str(getattr(chat, "id", "") or ""),
+                **({"chat_type": kind} if (kind := _chat_type(chat)) else {}),
                 "user_ids": [str(getattr(user, "id", "") or "") for user in
                              (getattr(chat, "participants", None) or getattr(chat, "users", None) or [])],
                 "deal_ids": [str(getattr(deal, "id", deal) or "") for deal in deals],
@@ -2263,6 +2464,76 @@ class PlayerokClient:
             raise
         except Exception as error:  # noqa: BLE001
             raise _translate(error) from None
+
+    @staticmethod
+    def _chat_observation_time(value: Any) -> str | None:
+        # Require actual explicit-offset timestamp, not a defaulted or inferred date.
+        if not isinstance(value,str) or len(value)>40 or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})",value
+        ):
+            return None
+        try:
+            parsed=datetime.fromisoformat(value.replace("Z","+00:00"))
+            return parsed.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00","Z")
+        except (ValueError,OverflowError):
+            return None
+
+    async def list_chat_observation_page(self, first: int = 20) -> dict:
+        """Exactly one minimal read, never starts recovery, marks read or sends."""
+        if type(first) is not int or not 1<=first<=24:
+            raise ClientValidationError("Некорректный размер страницы.")
+        owner=self.verified_account_id()
+        if not isinstance(owner,str) or not owner.strip() or owner!=owner.strip():
+            raise ClientAuthError("Не подтверждён аккаунт.")
+        chats_api=getattr(self._account,"chats",None)
+        graphql=getattr(self._account,"graphql",None) or getattr(chats_api,"_graphql",None)
+        execute=getattr(graphql,"execute",None)
+        if not callable(execute):
+            raise ClientTransientError("Ограниченный просмотр чатов недоступен.")
+        try:
+            data=await self._api_call(execute,_CHAT_OBSERVATION_PAGE,
+                {"pagination":{"first":first},"filter":{}},operation_name="Chats",auth=True,_max_attempts=1)
+        except ClientError:
+            raise
+        except Exception as error:
+            raise _translate(error) from None
+        if self.verified_account_id()!=owner:
+            raise ClientAuthError("Аккаунт изменился.")
+        page=data.get("chats") if isinstance(data,dict) else None
+        edges=page.get("edges") if isinstance(page,dict) else None
+        if not isinstance(edges,list) or len(edges)>first:
+            raise ClientTransientError("Некорректная страница чатов.")
+        page_info=page.get("pageInfo")
+        more=page_info.get("hasNextPage") if isinstance(page_info,dict) else None
+        if type(more) is not bool:
+            more=None
+        nodes=[edge.get("node") if isinstance(edge,dict) else None for edge in edges]
+        counts={}
+        for node in nodes:
+            chat_id=node.get("id") if isinstance(node,dict) else None
+            if isinstance(chat_id,str) and _CHAT_UUID.fullmatch(chat_id):
+                counts[chat_id]=counts.get(chat_id,0)+1
+        items=[]
+        for node in nodes:
+            if not isinstance(node,dict):
+                continue
+            chat_id=node.get("id")
+            if not isinstance(chat_id,str) or counts.get(chat_id)!=1:
+                continue
+            participants=node.get("participants")
+            if (not isinstance(participants,list) or not 1<=len(participants)<=64
+                    or not any(isinstance(p,dict) and p.get("id")==owner for p in participants)):
+                continue
+            unread=node.get("unreadMessagesCounter")
+            if type(unread) is not int or not 0<=unread<=100000:
+                unread=None
+            last=node.get("lastMessage")
+            timestamp=self._chat_observation_time(last.get("createdAt")) if isinstance(last,dict) else None
+            # Do not request or project nested deal history: the child list has
+            # no proven bound. Ignore any extra response fields defensively.
+            items.append({"id":chat_id,"unread":unread,"last_message_at":timestamp})
+        return {"items":items,"loaded_count":len(edges),"excluded_count":len(edges)-len(items),
+                "has_next":more,"coverage":"first_page_only"}
 
     async def list_chats(self, cursor: str | None = None, first: int = 20) -> dict:
         """Страница чатов через документированный PlayerokAPI 0.6.1 chats.search."""
@@ -2282,6 +2553,7 @@ class PlayerokClient:
             if single is not None and single not in deals:
                 deals.append(single)
             items.append({"id": str(getattr(chat, "id", "") or ""),
+                          **({"chat_type": kind} if (kind := _chat_type(chat)) else {}),
                           "user_ids": [str(getattr(u, "id", "") or "") for u in
                                        (getattr(chat, "participants", None) or getattr(chat, "users", None) or [])],
                           "deal_ids": [str(getattr(d, "id", d) or "") for d in deals],
@@ -2352,174 +2624,30 @@ class PlayerokClient:
             left = -1
         return {"marked": marked, "failed": failed, "unread_left": left}
 
-    async def send_message(self, chat_id: str, text: str) -> None:
-        """Отправка сообщения через документированный chats.send."""
+    async def send_message(self, chat_id: str, text: str, *, before_send: Callable[[], None] | None = None) -> None:
+        """Отправка через chats.send; опциональная проверка после ожидания слота."""
         try:
-            await self._api_call(self._account.chats.send, chat_id, text, retry_on_rate_limit=False)
+            if before_send is None:
+                await self._api_call(self._account.chats.send, chat_id, text, retry_on_rate_limit=False)
+            else:
+                await self._api_call(self._account.chats.send, chat_id, text, retry_on_rate_limit=False,
+                                     _before_mutation=before_send)
         except Exception as error:   # noqa: BLE001
             raise _translate(error) from None
 
     async def create_item(self, payload: dict[str, Any]) -> dict:
-        """Создаёт черновик через сигнатуру items.create из PlayerokAPI 0.6.1."""
-        required = {"game_category_id", "name", "price", "description"}
-        if not isinstance(payload, dict) or required - payload.keys():
-            raise ClientTransientError("Недостаточно данных для создания товара.")
-
-        require_standard_item(payload)
-
-        def normalize_data_fields(raw_fields: Any) -> dict[str, str]:
-            if raw_fields in (None, []):
-                return {}
-            if isinstance(raw_fields, dict):
-                return {str(key): str(value) for key, value in raw_fields.items() if key and value is not None}
-            if not isinstance(raw_fields, list):
-                raise ClientValidationError("Поля товара должны быть списком или словарём.")
-            result: dict[str, str] = {}
-            for row in raw_fields:
-                if not isinstance(row, dict):
-                    raise ClientValidationError("Некорректное поле товара.")
-                field_type = str(row.get("type") or "ITEM_DATA").strip().upper()
-                if field_type != "ITEM_DATA":
-                    raise ClientValidationError("Нельзя передавать поля покупателя при создании товара.")
-                field_id = str(row.get("id") or row.get("fieldId") or row.get("field_id") or "").strip()
-                value = row.get("value")
-                if not field_id:
-                    raise ClientValidationError("У поля товара отсутствует ID.")
-                if value is not None:
-                    result[field_id] = str(value)
-            return result
-
-        def make_uploads(raw_attachments: Any, upload_type: Any) -> list[Any]:
-            if raw_attachments in (None, ()):
-                return []
-            if not isinstance(raw_attachments, (list, tuple)):
-                raise ClientValidationError("Вложения должны быть списком.")
-            uploads: list[Any] = []
-            for index, attachment in enumerate(raw_attachments, start=1):
-                if isinstance(attachment, upload_type):
-                    uploads.append(attachment)
-                    continue
-                if isinstance(attachment, (str, Path)):
-                    uploads.append(upload_type.from_path(attachment))
-                    continue
-                if isinstance(attachment, (bytes, bytearray, memoryview)):
-                    content = bytes(attachment)
-                    if not content:
-                        raise ClientValidationError("Пустое изображение.")
-                    if content.startswith(b"\x89PNG\r\n\x1a\n"):
-                        filename, content_type = f"photo{index}.png", "image/png"
-                    elif content.startswith(b"RIFF") and content[8:12] == b"WEBP":
-                        filename, content_type = f"photo{index}.webp", "image/webp"
-                    else:
-                        filename, content_type = f"photo{index}.jpg", "image/jpeg"
-                    uploads.append(upload_type(content=content, filename=filename, content_type=content_type))
-                    continue
-                raise ClientValidationError("Неподдерживаемый формат вложения.")
-            return uploads
-
-        try:
-            from PlayerokAPI.transport import Upload
-
-            option_rows = payload.get("options") or []
-            if not isinstance(option_rows, list) or any(not isinstance(row, dict) for row in option_rows):
-                raise ClientValidationError("Опции товара должны быть списком объектов.")
-            data_fields = normalize_data_fields(payload.get("data_fields"))
-            fields = dict(payload.get("fields") or {})
-            if option_rows:
-                attributes = fields.get("attributes")
-                attributes = dict(attributes) if isinstance(attributes, dict) else {}
-                attributes["options"] = option_rows
-                fields["attributes"] = attributes
-            args = {
-                "game_category_id": str(payload["game_category_id"]),
-                "name": str(payload["name"]),
-                "price": int(payload["price"]),
-                "description": str(payload.get("description") or ""),
-                "obtaining_type_id": str(payload.get("obtaining_type_id") or "") or None,
-                "data_fields": data_fields,
-                "keep_in_sale": bool(payload["keep_in_sale"]) if "keep_in_sale" in payload else None,
-                "fields": fields or None,
-                "attachments": make_uploads(payload.get("attachments", []), Upload),
-            }
-            raw = await self._api_call(self._account.items.create, **args, retry_on_rate_limit=False)
-            result = _item_dict(raw)
-            if not result or not result.get("id"):
-                raise ClientTransientError("Playerok не вернул ID созданного товара.")
-            return {k: result[k] for k in ("id", "name", "price", "status", "quantity") if k in result}
-        except ClientError:
-            raise
-        except Exception as error:  # noqa: BLE001
-            raise _translate(error) from None
+        """Запрещённая правилами Playerok запись; не выполняет даже предварительных чтений."""
+        raise ClientValidationError(
+            "Playerok: правила запрещают программное создание новой карточки, включая черновик. "
+            "Выполните операцию вручную в Playerok."
+        )
 
     async def remove_item(self, item_id: str, expected_status: str | None = None) -> bool:
-        """Удаляет свою карточку один раз и подтверждает результат повторными чтениями.
-
-        Мутация никогда не повторяется автоматически: после таймаута проверяем состояние,
-        чтобы не принять задержку Playerok за отказ и не отправить второй delete.
-        """
-        def is_not_found(error: BaseException) -> bool:
-            if isinstance(error, ClientItemNotFound):
-                return True
-            status = getattr(error, "status_code", None) or getattr(
-                getattr(error, "response", None), "status_code", None
-            )
-            detail = str(error).casefold()
-            return (
-                status == 404
-                or "status=404" in detail
-                or "товар не найден" in detail
-                or "itemnotfound" in type(error).__name__.casefold()
-            )
-
-        # Owner-check непосредственно перед необратимой записью. При повторном вызове,
-        # когда оригинал уже исчез, считаем удаление подтверждённым только для guarded-call.
-        try:
-            current = await self.get_item(item_id)
-        except Exception as error:  # noqa: BLE001
-            if expected_status and is_not_found(error):
-                return True
-            raise
-        if expected_status and is_quantity_item(current):
-            return False
-        if expected_status and current.get("status") != str(expected_status).upper():
-            return False
-
-        mutation_error: ClientError | None = None
-        try:
-            await self._api_call(self._account.items.remove, item_id, retry_on_rate_limit=False)
-        except Exception as error:  # noqa: BLE001 — исход мутации может быть неопределённым
-            mutation_error = _translate(error)
-
-        # Явный отказ/ограничение не является неопределённым исходом: не создаём лишнюю
-        # нагрузку чтениями и сразу возвращаем контролируемую ошибку.
-        if isinstance(mutation_error, (ClientAuthError, ClientForbidden, ClientRateLimited,
-                                       ClientNotSent, ClientValidationError)):
-            raise mutation_error
-
-        # Площадка может обновить статус не сразу. Только GET повторяется; DELETE — строго один раз.
-        last_read_error: ClientError | None = None
-        for delay in (0.0, 0.5, 1.0, 1.5):
-            if delay:
-                await asyncio.sleep(delay)
-            try:
-                latest = await self.get_item(item_id)
-            except Exception as error:  # noqa: BLE001
-                if is_not_found(error):
-                    return True
-                last_read_error = error if isinstance(error, ClientError) else _translate(error)
-                if isinstance(last_read_error, (ClientAuthError, ClientRateLimited)):
-                    raise last_read_error
-                continue
-            status = str(latest.get("status") or "").upper()
-            if status in {"DELETED", "REMOVED"}:
-                return True
-
-        if mutation_error is not None:
-            raise mutation_error
-        if last_read_error is not None:
-            raise last_read_error
-        # Удаление не подтверждено — вызывающий код оставляет операцию незавершённой.
-        return False
+        """Запрещённая правилами Playerok запись; не выполняет даже предварительных чтений."""
+        raise ClientValidationError(
+            "Playerok: правила запрещают программное удаление карточки. "
+            "Выполните операцию вручную в Playerok."
+        )
 
     async def mark_deal_sent(self, deal_id: str) -> dict:
         """Фиксирует отправку товара продавцом только для свежей оплаченной исходящей сделки."""
@@ -2697,7 +2825,8 @@ class PlayerokClient:
         # Identity presence alone says nothing about verification. Never
         # expose displayName, remoteId or an unmasked number.
         if any(_enum(_value(identity, "provider")) == "PHONE"
-               and not _value(identity, "deleted_at") for identity in identities):
+               and not _value(identity, "deleted_at") and not _value(identity, "deletedAt")
+               for identity in identities):
             result["phone_linked"] = True
 
         result.pop("email", None)
@@ -2821,12 +2950,7 @@ class PlayerokClient:
 
         try:
             if callable(legacy):
-                try:
-                    page = await self._safe_history_read(legacy, count=safe_first, after_cursor=cursor)
-                except (ClientForbidden, ClientTransientError):
-                    if not callable(search):
-                        raise
-                    page = await read_search()
+                page = await self._safe_history_read(legacy, count=safe_first, after_cursor=cursor)
             elif callable(search):
                 page = await read_search()
             else:
@@ -2883,10 +3007,9 @@ class PlayerokClient:
             total = int(total) if total is not None else None
         except (TypeError, ValueError):
             total = None
-        # The continuation flag is authoritative; total_count is the full history count.
-        if not end_cursor:
-            has_next = False
-        return {"items": rows, "has_next": bool(has_next),
+        can_continue = bool(has_next and rows and isinstance(end_cursor, str)
+                            and end_cursor.strip() and len(end_cursor) <= 512 and end_cursor != cursor)
+        return {"items": rows, "has_next": can_continue, "incomplete": bool(has_next and not can_continue),
                 "end_cursor": str(end_cursor) if end_cursor else None, "total": total}
 
     async def get_item_testimonial_stats(self, item_id: str) -> dict[str, Any]:
@@ -2925,65 +3048,17 @@ class PlayerokClient:
             })
         return {"item_id": item_id, "item_name": item.get("name"), "item_price": str(price),
                 "options": rows,
-                "purchase_available": callable(getattr(getattr(self._account, "items", None), "promote", None)),
-                "note": "Цены получены из Playerok. Покупка доступна после отдельного подтверждения."}
+                "purchase_available": False, "note": PROMOTION_NOTICE}
 
     async def purchase_promotion(self, item_id: str, priority_status_id: str) -> dict[str, Any]:
-        """Покупает один статус продвижения по свежей цене; мутация без автоматического повтора."""
+        """An item status cannot prove the debit or enforce an agreed price."""
         item_id = str(item_id or "").strip()
         priority_status_id = str(priority_status_id or "").strip()
         if (not item_id or len(item_id) > 128 or any(ch.isspace() for ch in item_id)
                 or not priority_status_id or len(priority_status_id) > 128
                 or any(ch.isspace() for ch in priority_status_id)):
             raise ClientValidationError("Некорректная карточка или тариф продвижения.")
-        item = await self.get_item(item_id)
-        if str(item.get("status") or "").upper() != "APPROVED":
-            raise ClientValidationError("Продвигать можно только опубликованную карточку.")
-        options = await self.get_promotion_options(item_id)
-        option = next((row for row in options.get("options", []) if row.get("id") == priority_status_id), None)
-        if option is None:
-            raise ClientValidationError("Выбранный тариф больше недоступен. Обновите список вариантов.")
-        try:
-            amount = Decimal(str(option.get("price") or "0"))
-            if amount <= 0 or option.get("is_free"):
-                raise ClientValidationError("Бесплатный статус не требует покупки из кошелька.")
-            balance_before = await self.get_balance()
-            available_before = Decimal(str(balance_before.get("available") or "0"))
-            if available_before < amount:
-                raise ClientValidationError("Недостаточно доступного баланса для продвижения.")
-        except (InvalidOperation, ValueError) as error:
-            if isinstance(error, ClientValidationError):
-                raise
-            raise ClientTransientError("Не удалось проверить цену или доступный баланс.") from None
-        method = getattr(getattr(self._account, "items", None), "promote", None)
-        if not callable(method):
-            raise ClientValidationError("SDK не поддерживает покупку статуса продвижения.")
-        try:
-            mutation = await self._api_call(method, item_id, priority_statuses=[priority_status_id],
-                                            transaction_provider_id="LOCAL", retry_on_rate_limit=False)
-        except (ClientNotSent, ClientValidationError):
-            raise
-        except Exception as error:  # noqa: BLE001 — списание могло состояться, повторять нельзя
-            return {"status": "unknown", "item_id": item_id, "priority_status_id": priority_status_id,
-                    "price": str(amount), "error_code": type(error).__name__}
-        try:
-            fresh = await self.get_item(item_id)
-            actual_priority = str(fresh.get("priority") or "").upper()
-            expected_priority = str(option.get("type") or "").upper()
-            if expected_priority and actual_priority == expected_priority:
-                return {"status": "confirmed", "item_id": item_id, "item_name": fresh.get("name"),
-                        "priority_status_id": priority_status_id, "priority": actual_priority, "price": str(amount)}
-            mutation_item = _item_dict(mutation) or {}
-            mutation_priority = str(mutation_item.get("priority") or "").upper()
-            if expected_priority and mutation_priority == expected_priority:
-                return {"status": "confirmed", "item_id": item_id, "item_name": fresh.get("name"),
-                        "priority_status_id": priority_status_id, "priority": mutation_priority, "price": str(amount)}
-            return {"status": "unknown", "item_id": item_id, "item_name": fresh.get("name"),
-                    "priority_status_id": priority_status_id, "price": str(amount),
-                    "actual_priority": actual_priority or None}
-        except Exception as error:  # noqa: BLE001 — мутация уже прошла, подтверждение чтением не удалось
-            return {"status": "unknown", "item_id": item_id, "priority_status_id": priority_status_id,
-                    "price": str(amount), "error_code": type(error).__name__}
+        raise ClientValidationError(PROMOTION_NOTICE)
 
     async def send_message_with_image(self, chat_id: str, image_bytes: bytes, text: str | None = None) -> None:
         """Отправляет изображение через chats.send без повторов."""
@@ -3111,6 +3186,7 @@ class PlayerokClient:
             raise _translate(error) from None
 
     async def close(self) -> None:
+        self._me_id = None
         await self._stack.aclose()
 
 

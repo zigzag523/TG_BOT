@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import re
 
+from .delivery_proof import recover_verified_pending
+
 
 class ScopeRecoveryMixin:
     """Блокировки и восстановление незавершённых операций."""
@@ -161,42 +163,31 @@ class ScopeRecoveryMixin:
                         out.append(dict(fresh))
         return out
 
-    def recover_stale_customer_sending(self, older_than: str) -> int:
-        """После падения pending безопасно повторяется после проверки сделки, sending -> unknown."""
+    def recover_stale_customer_sending(self, older_than: str, *, guard=None, actor_telegram_id: int | None = None) -> int:
+        """Повторяем только проверенные pending. Прерванные sending переходят в unknown."""
         now = self._now()
         with self._db.tx() as c:
-            # pending означает: выдача зарезервирована, но запрос отправки ещё не был захвачен.
-            # Её можно вернуть в failed: CustomerDelivery.retry_failed сначала перепроверит сделку.
-            pending_rows = c.execute(
-                "SELECT playerok_deal_id FROM customer_deliveries WHERE user_id=? "
-                "AND (? IS NULL OR connection_id=?) AND status='pending' AND updated_at<?",
-                (self.user_id, *self._cxp, str(older_than)),
-            ).fetchall()
-            pending_ids = [str(row["playerok_deal_id"]) for row in pending_rows]
-            if pending_ids:
-                c.execute(
-                    "UPDATE customer_deliveries SET status='failed',error='interrupted_before_send',updated_at=?, "
-                    "next_attempt_at=NULL WHERE user_id=? AND (? IS NULL OR connection_id=?) "
-                    "AND status='pending' AND updated_at<?",
-                    (now, self.user_id, *self._cxp, str(older_than)),
-                )
+            pending_count = 0
+            if guard is None or guard():
+                c.create_function("stock_utc", 0, self._now)
+                pending_count = recover_verified_pending(c, self.user_id, self.connection_id, now, older_than, actor_telegram_id)
 
             # sending может означать, что API уже принял сообщение. Повтор запрещён.
             sending_rows = c.execute(
-                "SELECT playerok_deal_id FROM customer_deliveries WHERE user_id=? "
-                "AND (? IS NULL OR connection_id=?) AND status='sending' AND updated_at<?",
-                (self.user_id, *self._cxp, str(older_than)),
+                "SELECT playerok_deal_id,secret_ref FROM customer_deliveries WHERE user_id=? "
+                "AND connection_id IS ? AND status='sending' AND updated_at<?",
+                (self.user_id, self.connection_id, str(older_than)),
             ).fetchall()
-            sending_ids = [str(row["playerok_deal_id"]) for row in sending_rows]
-            if sending_ids:
+            if sending_rows:
                 c.execute(
                     "UPDATE customer_deliveries SET status='unknown',error='interrupted',updated_at=? "
-                    "WHERE user_id=? AND (? IS NULL OR connection_id=?) AND status='sending' AND updated_at<?",
-                    (now, self.user_id, *self._cxp, str(older_than)),
+                    "WHERE user_id=? AND connection_id IS ? AND status='sending' AND updated_at<?",
+                    (now, self.user_id, self.connection_id, str(older_than)),
                 )
                 c.executemany(
                     "UPDATE customer_delivery_stock_items SET status='unknown',updated_at=? WHERE user_id=? "
-                    "AND (? IS NULL OR connection_id=?) AND status='reserved' AND deal_id=?",
-                    [(now, self.user_id, *self._cxp, deal_id) for deal_id in sending_ids],
+                    "AND connection_id IS ? AND status='reserved' AND deal_id=? AND secret_ref=?",
+                    [(now, self.user_id, self.connection_id, row["playerok_deal_id"], row["secret_ref"])
+                     for row in sending_rows],
                 )
-            return len(pending_ids) + len(sending_ids)
+            return pending_count + len(sending_rows)

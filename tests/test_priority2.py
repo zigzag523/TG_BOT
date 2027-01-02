@@ -62,13 +62,14 @@ class TestPriority2(Base):
             client.items["old"]["quantity"] = False
             client.snapshots["old"].update(quantity={}, status="SOLD")
             self.assertIn("Playerok", await service.recreate_one(ctx, client, dict(ROW)))
-            self.assertEqual((await service._recreate_old_one(ctx, client, "old", 15))[0], "skipped")
+            self.assertEqual((await service._recreate_old_one(ctx, client, "old", 15))[0], "blocked")
             client.items["new"] = {"id": "new", "status": "DRAFT"}
             ctx.scope.recreate_begin("old", '{"mode":"auto","old":{"id":"old"}}')
             ctx.scope.recreate_update("old", "created", "new")
             self.now += timedelta(minutes=11)
             report = await service.retry_pending(ctx, client)
-            self.assertIn("Playerok", report["failed"][0][1])
+            self.assertIn("Playerok", report["stopped"])
+            self.assertEqual(report["failed"], [])
             self.assertEqual(client.calls, [])
             self.assertEqual(set(client.items), {"old", "new"})
         asyncio.run(go())
@@ -205,15 +206,16 @@ class TestPriority2(Base):
 
         asyncio.run(go())
 
-    def test_recreate_retry_continues_without_duplicate_create(self):
-        async def go():
-            ctx, c = self.perms.authorize(A, Feature.RECREATE_ITEMS), Client(approve=False)
-            svc = RecreateService(nosleep, clock=lambda: self.now)
-            await svc.run(ctx, c, [dict(ROW)])
-            self.assertEqual(ctx.scope.recreate_get("old")["status"], "published")
-            self.assertEqual((await svc.retry_pending(ctx, c))["done"], [])       # слишком рано
+    def test_recreate_retry_preserves_published_copy(self):
+        ctx, client = self.perms.authorize(A, Feature.RECREATE_ITEMS), Client(approve=False)
+        svc = RecreateService(nosleep, clock=lambda: self.now)
+        ctx.scope.recreate_begin("old", "{}")
+        ctx.scope.recreate_update("old", "published", "new")
+        before = ctx.scope.recreate_get("old")
+        for force in (False, True):
             self.now += timedelta(minutes=11)
-            c.items["new"]["status"] = "APPROVED"
-            self.assertEqual((await svc.retry_pending(ctx, c))["done"], ["old"])
-            self.assertEqual(c.calls.count("create"), 1)
-        asyncio.run(go())
+            report = asyncio.run(svc.retry_pending(ctx, client, force=force))
+            self.assertIn("вручную", report["stopped"])
+            self.assertEqual(report["done"], [])
+            self.assertEqual(ctx.scope.recreate_get("old"), before)
+            self.assertEqual(client.calls, [])

@@ -25,7 +25,7 @@ def summarize(snapshot: Path, connection_id: int) -> dict:
                             WHEN 'success' THEN d.success_at
                             WHEN 'refund' THEN d.refund_at
                             WHEN 'cancelled' THEN d.cancel_at
-                            WHEN 'active' THEN CASE WHEN d.paid_at_verified=1 THEN d.paid_at END
+                            WHEN 'active' THEN CASE WHEN d.paid_at_verified=1 AND d.paid_at_source='explicit_paid_at' THEN d.paid_at END
                        END) AS event_day
                 FROM deals d
                 JOIN playerok_connections c ON c.user_id=d.user_id AND c.id=d.connection_id

@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import secrets
 import logging
@@ -15,15 +14,14 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 from bot.replies import GENERIC_ERROR, Reply
-from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item
-from core.connections import (ClientForbidden, ClientItemNotFound, ClientNotSent,
-                              ClientTransientError)
+from core.listing_safety import LISTING_POLICY_NOTICE, QUANTITY_ITEM_NOTICE, is_quantity_item
+from core.connections import (ClientForbidden, ClientItemNotFound, ClientTransientError)
 from core.permissions import AccessDenied, Feature, UserContext
 from core.secret_store import SecretStoreError
 from database.repository import iso
 from modules.duplicates import find_duplicates
 from modules.excel import (ExcelInputError, ITEM_STATUSES, STATUS_LABELS, build_deals_workbook,
-                           build_import_report_workbook, build_import_template_workbook,
+                           build_import_template_workbook,
                            build_items_workbook, derive_excel_key, extract_playerok_item_ref,
                            parse_creation_workbook, parse_items_edit_workbook,
                            parse_recreation_workbook)
@@ -209,8 +207,7 @@ class ExcelOpsMixin:
                 + "Примеры находятся на отдельных листах и не попадут в обработку.\n"
                 + "Не знаете ID категории и способа получения? Возьмите подходящую карточку и используйте /excel_import_from ССЫЛКА_ИЛИ_ID — бот заполнит эти ID автоматически.\n"
                 + "Поля «Опции (JSON)» и «Данные товара (JSON)» обычно можно оставить как [] если категория их не требует.\n"
-                + "После загрузки будет предпросмотр и кнопки подтверждения/отмены.\n"
-                + "Импорт создаёт черновики без публикации. Пересоздание — отдельная операция: новая карточка проверяется до удаления старой.",
+                + "Загрузка доступна только для предпросмотра. " + LISTING_POLICY_NOTICE,
                 menu=(("❌ Отменить режим загрузки", "m:excel:upload_cancel:"),),
                 document=data, document_name=("playerok_single_item.xlsx" if single else name),
             )
@@ -323,55 +320,40 @@ class ExcelOpsMixin:
             if mode == "edit":
                 return await self._excel_prepare_edits(telegram_id, payload)
             if mode == "rules":
-                ctx, connection_id, _client = await self._api(telegram_id, Feature.EXCEL_IMPORT_LISTING)
+                ctx = self.perms.authorize(telegram_id, Feature.EXCEL_IMPORT_LISTING)
                 from modules.statistics import _timezone_for
                 tz, _tz_name = _timezone_for(ctx.scope)
                 rules = await asyncio.to_thread(parse_rules_workbook, payload, tz=tz, now=self.repo.clock())
                 self.listing_schedule.check_access(ctx, rules)
-                token = secrets.token_hex(6)
-                pending = {"telegram_id": int(telegram_id), "user_id": ctx.user_id,
-                           "connection_id": connection_id, "mode": "rules", "rules": rules,
-                           "created_at": self.repo.now_iso()}
-                await self._excel_store_pending(ctx, token, pending)
                 await asyncio.to_thread(ctx.scope.update_settings, {
                     "excel_upload_mode": None, "excel_upload_started_at": None,
                 })
                 lines = ["📋 Предпросмотр правил выставления", f"Правил в файле: {len(rules)}."]
-                from modules.statistics import _timezone_for
                 lines.extend(self.listing_schedule.preview_lines(rules, tz))
-                lines.append("\nНичего ещё не создано. Запуск — только после подтверждения.")
-                return Reply("\n".join(lines), (("✅ Подтвердить правила", f"m:excel:confirm:{token}"),
-                                                     ("❌ Отмена", f"m:excel:cancel:{token}")))
+                lines.append(LISTING_POLICY_NOTICE)
+                return Reply("\n".join(lines))
 
             feature = Feature.RECREATE_ITEMS if mode == "recreate" else Feature.EXCEL_IMPORT_LISTING
-            ctx, connection_id, client = await self._api(telegram_id, feature)
+            ctx = self.perms.authorize(telegram_id, feature)
             parser = parse_recreation_workbook if mode == "recreate" else parse_creation_workbook
             items = await asyncio.to_thread(parser, payload)
             if mode == "recreate":
+                ctx, _, client = await self._api(telegram_id, feature)
                 for item in items:
                     if is_quantity_item(await client.get_item(item["old_item_id"])):
                         raise ExcelInputError(QUANTITY_ITEM_NOTICE)
-            token = secrets.token_hex(6)
-            pending = {"telegram_id": int(telegram_id), "user_id": ctx.user_id,
-                       "connection_id": connection_id, "mode": mode, "items": items,
-                       "created_at": self.repo.now_iso()}
-            await self._excel_store_pending(ctx, token, pending)
             await asyncio.to_thread(ctx.scope.update_settings, {
                 "excel_upload_mode": None, "excel_upload_started_at": None,
             })
             lines = [f"Предпросмотр: {'пересоздание' if mode == 'recreate' else 'создание новых'} карточек.",
-                     f"Строк к обработке: {len(items)}.", "Подтвердите кнопкой ниже в течение 15 минут."]
+                     f"Строк в файле: {len(items)}.", LISTING_POLICY_NOTICE]
             if mode == "recreate":
-                lines.append("Старая карточка будет удалена только после успешной проверки новой.")
                 lines += [f"• {x['old_item_id']} → {x['name'][:38]} — {x['price']} ₽" for x in items[:12]]
             else:
-                lines.append("Будут созданы черновики. Публикации и удаления не будет.")
                 lines += [f"• {x['name'][:42]} — {x['price']} ₽ · опций: {len(x['options'])}, полей: {len(x['data_fields'])}" for x in items[:12]]
             if len(items) > 12:
                 lines.append(f"…ещё {len(items) - 12} строк")
-            confirm_label = "🔁 Пересоздать" if mode == "recreate" else "✅ Создать"
-            return Reply("\n".join(lines), ((confirm_label, f"m:excel:confirm:{token}"),
-                                                  ("❌ Отмена", f"m:excel:cancel:{token}")))
+            return Reply("\n".join(lines))
         except ExcelInputError as error:
             return Reply(f"⚠️ {error}")
         except PermissionError as error:
@@ -450,17 +432,22 @@ class ExcelOpsMixin:
         self._excel_running.add(token)
         try:
             basic = self.perms.authorize_basic(telegram_id)
+            # Check legacy metadata before decrypting or expiring any saved payload.
+            refs = await asyncio.to_thread(basic.scope.get_settings)
+            refs = refs.get("excel_pending_confirmations") or {}
+            meta = refs.get(token) if isinstance(refs, dict) else None
+            if not isinstance(meta, dict) or meta.get("telegram_id") != int(telegram_id):
+                return Reply("⌛ Подтверждение не найдено, уже использовано или истекло. Загрузите файл заново.")
+            if meta.get("mode") != "edit":
+                feature = Feature.RECREATE_ITEMS if meta.get("mode") == "recreate" else Feature.EXCEL_IMPORT_LISTING
+                return self._listing_policy_reply(telegram_id, feature, meta)
             loaded = await self._excel_read_pending(basic, token)
             if not loaded:
                 return Reply("⌛ Подтверждение не найдено, уже использовано или истекло. Загрузите файл заново.")
             pending, meta = loaded
-            mode = pending.get("mode")
-            if mode not in {"create", "recreate", "edit", "rules"}:
-                await self._excel_drop_pending(basic, token, meta)
-                return Reply("Подтверждение недействительно. Загрузите файл заново.")
-            feature = (Feature.RECREATE_ITEMS if mode == "recreate" else
-                       Feature.EDIT_ITEMS if mode == "edit" else Feature.EXCEL_IMPORT_LISTING)
-            ctx, connection_id, client = await self._api(telegram_id, feature)
+            if pending.get("mode") != "edit" or meta.get("mode") != "edit":
+                return Reply(LISTING_POLICY_NOTICE)
+            ctx, connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
             if (ctx.user_id != pending.get("user_id") or connection_id != int(pending.get("connection_id", 0))
                     or connection_id != int(meta.get("connection_id", 0))):
                 await self._excel_drop_pending(ctx, token, meta)
@@ -472,148 +459,7 @@ class ExcelOpsMixin:
                 return Reply("⏳ Это подтверждение уже использовано или выполняется в другом процессе.")
             # Токен и зашифрованный payload потребляются до первого изменяющего запроса.
             await self._excel_drop_pending(ctx, token, meta)
-            if mode == "rules":
-                try:
-                    applied = await self.listing_schedule.apply(ctx, connection_id, list(pending.get("rules") or []))
-                    await self.listing_schedule.run_due(ctx, client, connection_id)
-                    tasks = await self.listing_schedule.status(ctx)
-                    active_keys = {str(t.settings.get("rule_key")) for t in tasks
-                                   if int(t.settings.get("connection_id", connection_id)) == int(connection_id)
-                                   and str(t.settings.get("rule_key")) in {
-                                       str(r.get("key")) for r in pending.get("rules", [])}}
-                    lines = ["✅ Правила выставления сохранены."]
-                    lines.extend(applied[:20])
-                    for rule in pending.get("rules", []):
-                        if rule.get("enabled") and rule.get("interval_minutes"):
-                            lines.append(f"⏱ {rule.get('key')}: каждые {rule['interval_minutes']} мин")
-                    lines.append(f"Активных/сохранённых правил: {len(active_keys)}.")
-                    lines.append("Первый запуск выполнен сразу, если время старта уже наступило. Остальные будут идти по расписанию.")
-                    return Reply("\n".join(lines), (("📋 Мои правила", "m:listing:rules_status:"),))
-                except PermissionError as error:
-                    return Reply(f"🚫 {error}")
-            if mode in {"create", "recreate"}:
-                # Защита в глубину: даже подготовленный ранее файл сверяется с каталогом
-                # перед первой изменяющей операцией.
-                problems = await self._catalog_row_problems(client, list(pending.get("items") or []))
-                if problems:
-                    return Reply("❌ " + self._catalog_problems_message(problems)
-                                 + "\nФайл не отправлен в Playerok; загрузите его заново.")
-            if mode == "recreate":
-                rep = await self.recreate.run(ctx, client, pending["items"], progress=progress)
-                await asyncio.to_thread(ctx.scope.log, "excel_recreate", "ok" if not rep["failed"] else "fail",
-                                        f"done={len(rep['done'])};failed={len(rep['failed'])}")
-                lines = [f"Пересоздано: {len(rep['done'])} карточек."]
-                lines += [f"• {old}: {why}" for old, why in rep["failed"][:10]]
-                if rep["stopped"]:
-                    lines.append("⛔ " + rep["stopped"])
-                lines.append("Старая карточка удалялась только после подтверждения, что новая активна, и сверки.")
-                return Reply("\n".join(lines))
-            if mode == "edit":
-                return await self._excel_apply_edits(ctx, client, pending["items"], progress=progress)
-            report_rows: list[dict] = []
-            stopped = False
-            event_type = "excel_import_row"
-            for index, item in enumerate(pending["items"], start=1):
-                if progress:
-                    await progress(f"📤 Импортирую строку {index} из {len(pending['items'])}…")
-                row_no = int(item.get("_excel_row", index + 1))
-                name = str(item.get("name") or "")
-                payload_item = {key: value for key, value in item.items() if key != "_excel_row"}
-                canonical = json.dumps(payload_item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                row_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-                claimed = await asyncio.to_thread(ctx.scope.claim_excel_import_row, connection_id,
-                                                   row_hash, row_no, name)
-                if not claimed:
-                    previous = await asyncio.to_thread(ctx.scope.get_excel_import_row, connection_id, row_hash)
-                    status = previous.get("status") if previous else "unknown"
-                    if status == "created_verified":
-                        report_rows.append({"row": row_no, "name": name, "result": "Ранее обработан — пропущен",
-                                            "new_id": previous.get("new_item_id") or "", "error": "Повторное создание заблокировано."})
-                    else:
-                        report_rows.append({"row": row_no, "name": name, "result": "Неопределённый результат",
-                                            "new_id": (previous or {}).get("new_item_id") or "",
-                                            "error": "Строка уже была зарезервирована. Повторно не отправлена; проверьте карточку в Playerok."})
-                        stopped = True
-                        break
-                    continue
-                new_id = ""
-                try:
-                    created = await client.create_item(payload_item)
-                    new_id = str((created or {}).get("id") or "")
-                    if not new_id:
-                        await asyncio.to_thread(ctx.scope.update_excel_import_row, connection_id, row_hash,
-                                                "unknown", error="Playerok не вернул ID")
-                        report_rows.append({"row": row_no, "name": name, "result": "Неопределённый результат",
-                                            "new_id": "", "error": "Playerok не вернул ID созданной карточки."})
-                        stopped = True
-                        break
-                    # ID сохраняется до чтения, чтобы после рестарта его можно было найти в отчёте.
-                    await asyncio.to_thread(ctx.scope.update_excel_import_row, connection_id, row_hash,
-                                            "created_unverified", new_item_id=new_id)
-                    actual = await client.get_item(new_id)
-                    try:
-                        price_ok = Decimal(str(actual.get("price"))) == Decimal(str(payload_item["price"]))
-                    except (InvalidOperation, TypeError, ValueError):
-                        price_ok = False
-                    verified = (str(actual.get("status") or "").upper() == "DRAFT" and
-                                str(actual.get("name") or "").strip() == name and price_ok and
-                                str(actual.get("description") or "") == str(payload_item.get("description") or ""))
-                    if not verified:
-                        await asyncio.to_thread(ctx.scope.update_excel_import_row, connection_id, row_hash,
-                                                "unknown", new_item_id=new_id, error="draft_verification_mismatch")
-                        report_rows.append({"row": row_no, "name": name, "result": "Неопределённый результат",
-                                            "new_id": new_id, "error": "Карточка создана, но чтение не подтвердило, что она осталась черновиком с данными из файла."})
-                        stopped = True
-                        break
-                    await asyncio.to_thread(ctx.scope.update_excel_import_row, connection_id, row_hash,
-                                            "created_verified", new_item_id=new_id)
-                    report_rows.append({"row": row_no, "name": name, "result": "Создан и проверен",
-                                        "new_id": new_id, "error": ""})
-                except ClientNotSent as error:
-                    await asyncio.to_thread(ctx.scope.release_event, event_type, f"{connection_id}:{row_hash}")
-                    await asyncio.to_thread(ctx.scope.update_excel_import_row, connection_id, row_hash,
-                                            "not_sent", error=type(error).__name__)
-                    report_rows.append({"row": row_no, "name": name, "result": "Не отправлено",
-                                        "new_id": "", "error": "Запрос не был отправлен; эту строку можно безопасно повторить."})
-                except Exception as error:  # noqa: BLE001 — неизвестный исход: claim остаётся и защищает от дубля
-                    await asyncio.to_thread(ctx.scope.update_excel_import_row, connection_id, row_hash,
-                                            "unknown", new_item_id=new_id or None, error=type(error).__name__)
-                    report_rows.append({"row": row_no, "name": name, "result": "Неопределённый результат",
-                                        "new_id": new_id, "error": "Результат запроса не подтверждён; повторная отправка заблокирована."})
-                    stopped = True
-                    break
-                if index < len(pending["items"]):
-                    await asyncio.sleep(self.api_pause)
-
-            if stopped and len(report_rows) < len(pending["items"]):
-                reported_rows = {int(row["row"]) for row in report_rows}
-                for fallback_index, item in enumerate(pending["items"], start=1):
-                    row_no = int(item.get("_excel_row", fallback_index + 1))
-                    if row_no not in reported_rows:
-                        report_rows.append({"row": row_no, "name": str(item.get("name") or ""),
-                                            "result": "Не выполнялось", "new_id": "",
-                                            "error": "Пакет остановлен раньше этой строки из-за неопределённого результата предыдущего запроса."})
-
-            await asyncio.to_thread(ctx.scope.log, "excel_import",
-                                    "ok" if all(row["result"] in {"Создан и проверен", "Ранее обработан — пропущен"} for row in report_rows) else "fail",
-                                    f"rows={len(pending['items'])};reported={len(report_rows)};stopped={int(stopped)}")
-            created_count = sum(row["result"] == "Создан и проверен" for row in report_rows)
-            previous_count = sum(row["result"] == "Ранее обработан — пропущен" for row in report_rows)
-            unknown_count = sum(row["result"] == "Неопределённый результат" for row in report_rows)
-            not_sent_count = sum(row["result"] == "Не отправлено" for row in report_rows)
-            not_run_count = sum(row["result"] == "Не выполнялось" for row in report_rows)
-            text = (f"📄 Импорт завершён: создано и проверено {created_count}; ранее обработано {previous_count}; "
-                    f"не отправлено {not_sent_count}; неопределённый результат {unknown_count}; "
-                    f"не запускалось {not_run_count}.\n"
-                    "Подробный результат по каждой строке — в приложенном Excel-файле.")
-            if stopped:
-                text += "\n⚠️ Пакет остановлен на строке с неопределённым результатом. Эта строка и последующие не отправлялись повторно."
-            if progress:
-                await progress("🧾 Формирую файл с результатами импорта…")
-            report = await asyncio.to_thread(build_import_report_workbook, report_rows)
-            if progress:
-                await progress("✅ Отчёт готов — отправляю файл…")
-            return Reply(text, document=report, document_name="playerok_import_result.xlsx")
+            return await self._excel_apply_edits(ctx, client, pending["items"], progress=progress)
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
         except Exception as error:

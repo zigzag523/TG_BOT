@@ -5,7 +5,8 @@ import asyncio
 from datetime import timedelta
 from typing import Any
 
-from core.permissions import Feature, UserContext
+from core.listing_safety import LISTING_POLICY_NOTICE
+from core.permissions import AccessDenied, Feature, UserContext
 from database.repository import iso, parse_iso
 from modules.relist import RelistService
 
@@ -70,6 +71,12 @@ class AutomationRunner:
     async def set_enabled(self, ctx: UserContext, task_id: int, enabled: bool) -> bool:
         if Feature.AUTOMATION_REPEAT not in ctx.enabled_features:
             raise PermissionError("Повторная автоматизация не включена.")
+        if enabled:
+            task = await asyncio.to_thread(ctx.scope.get_task, task_id)
+            if task is None:
+                return False
+            if task.task_type in {"listing_rule", "recreate_auto"}:
+                raise AccessDenied("listing_policy", LISTING_POLICY_NOTICE)
         changed = await asyncio.to_thread(ctx.scope.set_task_enabled, task_id, enabled)
         if changed:
             await asyncio.to_thread(ctx.scope.log, "automation_toggle", "ok", f"task={task_id};enabled={enabled}")

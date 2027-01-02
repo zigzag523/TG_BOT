@@ -6,7 +6,8 @@ import hashlib
 from datetime import datetime, timedelta
 from typing import Any
 
-from core.deal_safety import requires_manual_delivery
+from core.connections import ClientAuthError, ClientNotSent
+from core.deal_safety import explicit_payment_time, requires_manual_delivery
 from core.identifiers import normalize_buyer_id
 from core.permissions import Feature, UserContext
 from playerok.ports import PlayerokWritePort
@@ -188,16 +189,33 @@ class AutoReplies:
                 await asyncio.to_thread(ctx.scope.log, "buyer_silence_reminder", "denied",
                                         f"policy={','.join(row.get('code', '') for row in decision.get('findings', []))[:120]}")
                 return "policy_blocked"
-            await client.send_message(chat_id, text)
-            await asyncio.to_thread(ctx.scope.log, "buyer_silence_reminder", "ok", f"deal={event_key}")
-            return "sent"
         except asyncio.CancelledError:
+            # No write started: releasing the claim cannot duplicate a reminder.
             await asyncio.to_thread(ctx.scope.release_event, "buyer_silence_reminder", event_key)
             raise
         except Exception as error:
             await asyncio.to_thread(ctx.scope.release_event, "buyer_silence_reminder", event_key)
             await asyncio.to_thread(ctx.scope.log, "buyer_silence_reminder", "fail", type(error).__name__)
             raise
+
+        # As for deal_event_reply, the persisted claim survives a lost ACK,
+        # cancellation or process restart. Only a typed proof of no write frees it.
+        try:
+            await client.send_message(chat_id, text)
+        except ClientNotSent as error:
+            await asyncio.to_thread(ctx.scope.release_event, "buyer_silence_reminder", event_key)
+            await asyncio.to_thread(ctx.scope.log, "buyer_silence_reminder", "fail", type(error).__name__)
+            raise
+        except asyncio.CancelledError:
+            await asyncio.to_thread(ctx.scope.log, "buyer_silence_reminder", "unknown", "cancelled")
+            raise
+        except Exception as error:
+            await asyncio.to_thread(ctx.scope.log, "buyer_silence_reminder", "unknown", type(error).__name__)
+            if isinstance(error, ClientAuthError):
+                raise  # Existing scheduler must still handle authentication failure.
+            return "unknown"
+        await asyncio.to_thread(ctx.scope.log, "buyer_silence_reminder", "ok", f"deal={event_key}")
+        return "sent"
 
     async def handle_deal_event(self, ctx: UserContext, client: PlayerokWritePort, deal: dict[str, Any]) -> str:
         """Однократный автоответ на SENT/CONFIRMED/REFUND/FAILED с проверкой свежего статуса."""
@@ -405,10 +423,9 @@ class AutoReplies:
                 or buyer_id == normalize_buyer_id(rule["seller_id"]) or not chat_id
                 or requires_manual_delivery(fresh)):
             return "stale"
-        paid_raw = fresh.get("paid_at") or fresh.get("completed_at")
-        if not paid_raw:
+        paid_at = explicit_payment_time(fresh)
+        if paid_at is None:
             return "stale"
-        paid_at = datetime.fromisoformat(str(paid_raw))
         enabled_at = datetime.fromisoformat(rule["updated_at"])
         now = datetime.fromisoformat(ctx.scope.now_iso())
         if not (paid_at >= enabled_at and now - BUYER_PAID_EVENT_MAX_AGE <= paid_at <= now + timedelta(seconds=1)):

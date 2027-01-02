@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+const box = { isConnected: true, innerHTML: '', querySelectorAll: () => [] };
+const refresh = { disabled: false };
+const game = { innerHTML: '', value: '' };
+globalThis.document = { getElementById: id => ({'yupay-catalog-box': box, 'yupay-refresh': refresh, 'yupay-game': game})[id] || null };
+globalThis.window = { Telegram: { WebApp: {initData: 'signed-test'} }, setTimeout, clearTimeout };
+const { state } = await import('../../bot/miniapp/static/js/core.js?v=266');
+const { loadYuPayCatalog } = await import('../../bot/miniapp/static/js/screens/providers.js');
+const response = (name) => ({ ok: true, json: async () => ({ brands: [{ name, section: 'topups', region:'BR', products: [{ name, skus: [{name:'80 Robux', price_usd:'0.70', in_stock:true}]}]}], partial: true, done: 1,total: 2,rejected_skus:0}) });
+
+test('defaults to Roblox V2, shows partial coverage and discards late game result', async () => {
+  const calls = [];
+  globalThis.fetch = (path, options) => new Promise(resolve => calls.push({path,options,resolve}));
+  const a = loadYuPayCatalog();
+  assert.equal(calls[0].path, '/api/plugins/yupay/catalog?game=Roblox');
+  assert.equal(refresh.disabled, true);
+  state.yupayV2Game = 'Free Fire';
+  const b = loadYuPayCatalog(true);
+  assert.equal(calls[1].path, '/api/plugins/yupay/catalog?game=Free+Fire&refresh=1');
+  calls[1].resolve(response('Free Fire')); await b;
+  assert.match(box.innerHTML,/Каталог загружен частично/);
+  assert.match(box.innerHTML,/Free Fire/);
+  assert.equal(game.value, 'Free Fire');
+  calls[0].resolve(response('Roblox')); await a;
+  assert.equal(state.yupayCatalog.brands[0].name,'Free Fire');
+  assert.equal(refresh.disabled, false);
+  state.yupayV2Game = '';
+  const c = loadYuPayCatalog(); assert.equal(calls[2].path,'/api/plugins/yupay/catalog?');
+  calls[2].resolve(response('Legacy')); await c;
+  assert.equal(state.yupayCatalog.brands[0].name,'Legacy');
+});

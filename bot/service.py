@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import inspect
 import json
 import logging
@@ -26,7 +27,9 @@ from decimal import Decimal, InvalidOperation
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from config import Config
-from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
+from core.event_calendar import calendar_brief
+from core.notification_targets import NotificationTargets
+from core.listing_safety import LISTING_POLICY_NOTICE, PROMOTION_NOTICE, QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
 from core.connections import (ClientAuthError, ClientForbidden, ClientItemNotFound, ClientItemNotOwned,
                               ClientNotSent, ClientRateLimited, ClientTransientError, ClientValidationError,
                               ConnectionManager, ConnectionNotFound)
@@ -36,8 +39,12 @@ from core.subscriptions import ActivationLocked, LicenseService
 from core.users import UserService
 from database.models import Plan
 from database.repository import account_label
+from database.shared_catalog import SQLiteSharedCatalog
+from modules.shared_catalog import SharedCatalog
 from modules.statistics import build_report
+from modules.review_quality import observed_quality
 from modules.profit import COMMISSION_RATES, build_costing_sales_list, build_profit_report
+from modules.partner_catalogs import partner_management
 from modules.provider_comparison import compare_cached_provider_catalogs
 from modules.excel import (ExcelInputError, MAX_ROWS as EXCEL_MAX_ROWS, build_import_template_workbook,
                            parse_creation_workbook, parse_recreation_workbook, parse_items_workbook,
@@ -68,7 +75,7 @@ from modules.automation import AutomationRunner, AutomationInputError, describe_
 from modules.event_workflows import validate_workflow
 from modules.listing import ListingDraftManager
 from sales_stats import DEFAULT_STATS_TZ_NAME
-from database.repository import (ConnectionConflictError, ConnectionLimitError, LicenseAlreadyUsed, LicenseNotFound,
+from database.repository import (ConnectionConflictError, ConnectionLimitError, DealCostScopeChanged, LicenseAlreadyUsed, LicenseNotFound,
                                  LicenseRevoked, Repository, UserBlockedError, iso)
 
 from bot.dialog_state import DIALOG_TTL, DialogState
@@ -98,6 +105,7 @@ from bot.services.buyer_ops import BuyerOpsMixin
 from bot.services.excel_ops import ExcelOpsMixin
 
 log = logging.getLogger(__name__)
+_COST_SCOPE_CHANGED = "Магазин, права доступа или продажа изменились. Выберите магазин в /accounts и откройте «Продажи и себестоимость» заново."
 
 EXCEL_DUPLICATE_DETAILS_LIMIT = 10  # один стандартный пакет; полный поиск — отдельная кнопка «Дубли»
 BAD_CODE = "❌ Код недействителен или уже использован."
@@ -129,7 +137,7 @@ FEATURE_LABELS: dict[Feature, str] = {
     Feature.EDIT_ITEMS: "Редактирование товаров",
     Feature.RECONCILE: "Сверка товаров",
     Feature.PROFIT: "Учёт прибыли",
-    Feature.AUTO_CONFIRM: "Автоподтверждение сделок",
+    Feature.AUTO_CONFIRM: "Проверка статуса сделок (автоподтверждение приостановлено)",
     Feature.BULK_MANAGE: "Массовое управление",
     Feature.AUTOMATION_REPEAT: "Повторные автоматизации",
     Feature.AUTO_DELIVERY: "Автовыдача покупателям",
@@ -191,13 +199,15 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self.licenses, self.connections, self.config = licenses, connections, config
         # Runtime public URL may be filled by a Cloudflare Quick Tunnel at startup.
         self.mini_app_url = config.mini_app_url
+        self.shared_catalog = SharedCatalog(perms, SQLiteSharedCatalog(repo.db))
+        self.notification_targets = NotificationTargets()
         self.mock = mock   # MockPlayerokService | None
         self.listeners = listeners   # ListenerManager | None
         self.delivery = delivery     # AutoDelivery | None — выдача лицензий сервиса
         self.relist = relist         # RelistService | None
         self.auto_replies = auto_replies or AutoReplies()
         self.customer_delivery = customer_delivery
-        self.auto_confirm = auto_confirm or AutoConfirm()
+        self.auto_confirm = auto_confirm or AutoConfirm(customer_delivery)
         self.automation = automation
         self.recreate = recreate or RecreateService()
         self.pricing = pricing or PricingService(repo)
@@ -224,8 +234,6 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         self._login: dict[int, _Login] = {}   # telegram_id -> состояние входа (только в памяти)
         self._bulk_pending: dict[str, dict] = {}  # подтверждения массовых правок; только в памяти, fail-closed после перезапуска
         self._local_previews: dict[tuple, tuple] = {}
-        self._miniapp_bulk_promotion_pending: dict[str, dict] = {}  # платное массовое продвижение: одноразовый preview, TTL 5 минут
-        self._miniapp_promotion_pending: dict[str, dict] = {}  # одиночное платное продвижение: одноразовый preview, TTL 5 минут
         self._kosell_confirmation_pending: dict[str, dict] = {}  # платные действия KOSell: одноразовый preview, TTL 5 минут
         # Полезная нагрузка подтверждений хранится зашифрованно в SecretStore;
         # в памяти остаётся только краткоживущий lock от двойного callback.
@@ -242,7 +250,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
     def _team_operator_ctx(self, telegram_id: int) -> UserContext:
         """Контекст для операций, меняющих общие ресурсы магазина.
 
-        Владелец и оператор могут управлять подключениями и общими настройками.
+        Владелец и оператор могут управлять разрешёнными общими настройками. Подключения — только владелец.
         Аналитик остаётся строго read-only, даже если знает callback/API endpoint.
         """
         ctx = self._ctx(telegram_id)
@@ -256,7 +264,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
 
     def miniapp_plugins(self, telegram_id: int) -> dict:
         ctx = self._plugin_ctx(telegram_id)
-        return {"plugins": self.plugin_manager.list_for_user(ctx)}
+        return {"plugins": self.plugin_manager.list_for_user(ctx),
+                "partner_management": partner_management(ctx)}
 
 
     def _optional_feature_context(self, telegram_id: int, feature: Feature) -> UserContext | None:
@@ -312,37 +321,12 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
 
     async def miniapp_recreate_preview(self, telegram_id: int) -> dict:
         reply = await self.recreate_old_preview(telegram_id, 1)
-        can_confirm = bool(reply.menu)
-        token = secrets.token_urlsafe(24) if can_confirm else ""
-        if can_confirm:
-            pending = self._recreate_old_pending.get(int(telegram_id)) or {}
-            self._miniapp_recreate_pending[int(telegram_id)] = {
-                "token": token, "user_id": pending.get("user_id"),
-                "connection_id": pending.get("connection_id"), "expires_at": time.monotonic() + 300,
-            }
-        else:
-            self._miniapp_recreate_pending.pop(int(telegram_id), None)
-        return {"message": reply.text, "can_confirm": can_confirm, "confirmation_token": token,
-                "expires_in": 300, "limit": 1}
+        return {"message": reply.text, "can_confirm": False, "confirmation_token": "", "expires_in": 0, "limit": 1}
 
     async def miniapp_recreate_confirm(self, telegram_id: int, confirmation_token: str) -> dict:
-        tid = int(telegram_id)
-        pending = self._miniapp_recreate_pending.get(tid)
-        if (not pending or not isinstance(confirmation_token, str)
-                or not secrets.compare_digest(str(pending.get("token") or ""), confirmation_token)):
-            raise ValueError("recreate_preview_missing")
-        self._miniapp_recreate_pending.pop(tid, None)
-        if time.monotonic() > float(pending.get("expires_at") or 0):
-            self._recreate_old_pending.pop(tid, None)
-            raise ValueError("recreate_preview_expired")
-        source = self._recreate_old_pending.get(tid) or {}
-        if source.get("user_id") != pending.get("user_id") or source.get("connection_id") != pending.get("connection_id"):
-            raise ValueError("active_connection_changed")
-        reply = await self.recreate_old_confirm(telegram_id)
-        completed = reply.text.startswith("♻️ Пересоздание старых товаров завершено.")
-        no_failures = "⚠️ Не завершено: 0." in reply.text
-        no_skips = "⏭ Пропущено: 0." in reply.text
-        return {"message": reply.text, "success": completed and no_failures and no_skips}
+        pending = self._miniapp_recreate_pending.get(int(telegram_id))
+        reply = self._listing_policy_reply(telegram_id, Feature.RECREATE_ITEMS, pending)
+        return {"success": False, "message": reply.text}
 
     def miniapp_recreate_cancel(self, telegram_id: int) -> dict:
         self._miniapp_recreate_pending.pop(int(telegram_id), None)
@@ -400,6 +384,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         """Read-only dashboard data for Telegram Mini App; scope is always derived server-side."""
         ctx = self._ctx(telegram_id)
         is_read_only_team_member = getattr(ctx, "team_role", None) not in (None, "operator")
+        can_manage_connections = getattr(ctx, "team_role", None) is None
         subscription = ctx.scope.current_subscription()
         connections = ctx.scope.list_connections()
         active = self._active_conn(ctx)
@@ -461,12 +446,62 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             "trial_available": bool(not is_read_only_team_member and not ctx.is_owner and ctx.plan is None and self.config.trial_days > 0
                                      and ctx.scope.trial_eligible()),
             "features": sorted(feature.value for feature in Feature if self.perms.allows(ctx, feature)),
-            "connections": [] if is_read_only_team_member else connection_rows,
+            "connections": [] if is_read_only_team_member else (connection_rows if can_manage_connections else [row for row in connection_rows if row["active"]]),
+            "can_manage_connections": can_manage_connections,
             "relist_limit": settings.get("relist_limit", 20),
             "analytics_snapshot": self._dashboard_metrics(telegram_id, active)
                                   if active and active.status == "active" else None,
             "active_connection_status": "not_available" if is_read_only_team_member else (active.status if active else "not_connected"),
+            "deal_worklist_available": bool(
+                getattr(ctx, "team_role", None) is None and active and active.status == "active"
+                and getattr(active, "credentials_ref", None) and str(getattr(active, "playerok_account_id", None) or "").strip()
+                and self.perms.allows(ctx, Feature.SALES_STATS)
+            ),
+            "business_risks_available": bool(
+                getattr(ctx, "team_role", None) is None and active and active.status == "active"
+                and getattr(ctx.scope, "connection_id", None) == active.id
+                and ((type(settings.get("active_connection_id")) is int and settings["active_connection_id"] == active.id)
+                     or (settings.get("active_connection_id") is None and len(connections) == 1
+                         and connections[0].id == active.id))
+                and isinstance(getattr(active, "credentials_ref", None), str) and active.credentials_ref
+                and active.credentials_ref == active.credentials_ref.strip()
+                and isinstance(getattr(active, "playerok_account_id", None), str) and active.playerok_account_id
+                and active.playerok_account_id == active.playerok_account_id.strip()
+                and settings.get("stats_visible", True) is not False
+                and self.perms.allows(ctx, Feature.SALES_STATS)
+                and (self.perms.allows(ctx, Feature.PROFIT) or self.perms.allows(ctx, Feature.AUTO_DELIVERY))
+            ),
+            "multi_store_inbox_available": bool(
+                getattr(ctx,"team_role",None) is None and self.perms.allows(ctx,Feature.NEW_MESSAGES)
+                and sum(row.status=="active" for row in connections)>=2
+            ),
+            "portfolio_coverage_available": bool(
+                getattr(ctx, "team_role", None) is None and self.perms.allows(ctx, Feature.SALES_STATS)
+            ),
+            "catalog_saved_views_available": bool(
+                getattr(ctx, "team_role", None) is None and active and active.status == "active"
+                and getattr(active, "credentials_ref", None) and str(getattr(active, "playerok_account_id", None) or "").strip()
+                and self.perms.allows(ctx, Feature.ITEMS_LIST)
+            ),
+            "onboarding_readiness": self._miniapp_onboarding_readiness(telegram_id, ctx),
+            "subscription_timeline": self._miniapp_subscription_timeline(telegram_id, ctx, subscription, now),
+            "key_lifecycle_available": bool(
+                getattr(ctx, "team_role", None) is None and active
+                and getattr(ctx.scope, "connection_id", None) == active.id
+                and getattr(active, "status", None) in ("active", "auth_failed", "error")
+                and getattr(active, "credentials_ref", None)
+                and str(getattr(active, "playerok_account_id", None) or "").strip()
+                and self.perms.allows(ctx, Feature.ITEMS_LIST)
+            ),
+            "support_snapshot_available": bool(
+                getattr(ctx, "team_role", None) is None and active
+                and getattr(ctx.scope, "connection_id", None) == active.id
+                and getattr(active, "credentials_ref", None)
+                and str(getattr(active, "playerok_account_id", None) or "").strip()
+                and self.perms.allows(ctx, Feature.ITEMS_LIST)
+            ),
             "sales": sales,
+            "data_coverage": self._dashboard_data_coverage(telegram_id, ctx, active, settings, now),
             "sales_sync_state": sales_sync_state,
             "stats_visible": settings.get("stats_visible", True) is not False,
             "stats_timezone": str(settings.get("stats_timezone") or DEFAULT_STATS_TZ_NAME)[:64],
@@ -732,11 +767,299 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             confirmed = [row for row in rows if row.get("success_at")]
         return {**build_sales_heatmap(confirmed, now=now, days=days, timezone_name=timezone_name), "available": True}
 
+    async def miniapp_business_risks(self, telegram_id: int, connection_id: int) -> dict:
+        """Owner-only observed-evidence inbox; never changes operations or calls Playerok."""
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        from modules.business_risk import observed_negative_sales
+        from modules.sku_economics import MAX_SOURCE_ROWS
+
+        def binding(feature):
+            ctx = self.perms.authorize(telegram_id, feature, audit=False)
+            if (ctx.team_role is not None or ctx.telegram_id != telegram_id
+                    or ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id != connection_id):
+                raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
+            settings = ctx.scope.get_settings()
+            selected = settings.get("active_connection_id")
+            if selected is None:
+                connections = ctx.scope.list_connections()
+                if len(connections) != 1 or connections[0].id != connection_id:
+                    raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
+            elif type(selected) is not int or selected != connection_id:
+                raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
+            shop = ctx.scope.get_connection(connection_id)
+            if (shop is None or shop.id != connection_id or shop.user_id != ctx.user_id
+                    or shop.status != "active" or not isinstance(shop.credentials_ref, str)
+                    or not shop.credentials_ref.strip() or shop.credentials_ref != shop.credentials_ref.strip()
+                    or not isinstance(shop.playerok_account_id, str) or not shop.playerok_account_id
+                    or shop.playerok_account_id != shop.playerok_account_id.strip()
+                    or settings.get("stats_visible", True) is False):
+                raise AccessDenied("risk_scope_changed", "Выберите подтверждённый собственный магазин.")
+            return ctx, shop, (ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.plan, ctx.enabled_features,
+                              connection_id, shop.playerok_account_id, shop.credentials_ref)
+
+        def read():
+            base, shop, original = binding(Feature.SALES_STATS)
+
+            def current():
+                _, _, latest = binding(Feature.SALES_STATS)
+                if latest != original:
+                    raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+
+            def grant(feature):
+                current()
+                try:
+                    ctx, _, latest = binding(feature)
+                except AccessDenied as error:
+                    if error.code not in {"no_subscription", "plan_too_low", "feature_disabled", "feature_not_enabled"}:
+                        raise
+                    return None
+                if latest != original:
+                    raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+                return ctx
+
+            now = self.repo.clock()
+            start, end = iso(now - timedelta(days=30)), iso(now)
+            financial_ctx = grant(Feature.PROFIT)
+            stock_ctx = grant(Feature.AUTO_DELIVERY)
+            financial = {"status": "not_available"}
+            if financial_ctx is not None:
+                granted = grant(Feature.PROFIT)
+                if granted is None:
+                    raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+                try:
+                    rows = granted.scope.sku_period_rows(start, end, MAX_SOURCE_ROWS + 1)
+                    financial = observed_negative_sales(rows, start, end)
+                except Exception as error:  # never present a read error as absence of loss
+                    log.warning("business risk financial read: %s", type(error).__name__)
+                    financial = {"status": "unavailable"}
+                current()
+            stock = {"status": "not_available"}
+            if stock_ctx is not None:
+                # Recheck before reading inventory (features may have changed after the financial read).
+                granted = grant(Feature.AUTO_DELIVERY)
+                if granted is None:
+                    raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+                try:
+                    stock = granted.scope.business_risk_paid_pools(shop.playerok_account_id)
+                except Exception as error:
+                    log.warning("business risk stock read: %s", type(error).__name__)
+                    stock = {"status": "unavailable"}
+                current()
+            if ((grant(Feature.PROFIT) is not None) != (financial_ctx is not None)
+                    or (grant(Feature.AUTO_DELIVERY) is not None) != (stock_ctx is not None)):
+                raise AccessDenied("risk_scope_changed", "Магазин или права изменились. Повторите запрос.")
+            current()
+            return {"version": 1, "connection_id": connection_id, "read_only": True,
+                    "coverage": "local_observations_only", "as_of": end, "period_start": start,
+                    "period_end": end, "currency": "RUB", "financial": financial, "inventory": stock}
+
+        return await asyncio.to_thread(read)
+
+    async def miniapp_observed_deal_worklist(self, telegram_id: int, connection_id: int) -> dict:
+        """Owner-only read of this store's saved active statuses, not an SLA calculator."""
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+
+        def scope():
+            ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
+            if ctx.team_role is not None:
+                raise AccessDenied("team_store_grant_required", "Очередь пока доступна только владельцу магазина.")
+            ctx = ctx.for_connection(connection_id)
+            connection = ctx.scope.get_connection(connection_id)
+            if (connection is None or connection.user_id != ctx.user_id or connection.status != "active"
+                    or not connection.credentials_ref or not str(connection.playerok_account_id or "").strip()):
+                raise AccessDenied("store_unverified", "Требуется проверенный магазин.")
+            return ctx, connection
+
+        ctx, connection = await asyncio.to_thread(scope)
+        data = await asyncio.to_thread(ctx.scope.observed_deal_worklist)
+        current, current_connection = await asyncio.to_thread(scope)
+        if ((current.user_id, current.telegram_id, current.team_role, current.scope.connection_id)
+                != (ctx.user_id, ctx.telegram_id, ctx.team_role, connection_id)
+                or current_connection.playerok_account_id != connection.playerok_account_id
+                or current_connection.credentials_ref != connection.credentials_ref):
+            raise AccessDenied("store_changed", "Магазин изменился. Повторите запрос.")
+        return {"version": 1, "connection_id": connection_id, "read_only": True, **data}
+
+    async def miniapp_deal_evidence(self, telegram_id: int, connection_id: int, deal_id: str) -> dict:
+        """Owner chooses exact local record and manually reviews copyable observations."""
+        from modules.deal_evidence import STATUSES, local_deal_evidence, valid_deal_reference
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63 or not valid_deal_reference(deal_id):
+            raise ValueError("invalid_deal_evidence")
+
+        def binding():
+            ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
+            store = ctx.scope.get_connection(connection_id)
+            if (ctx.team_role is not None or ctx.telegram_id != telegram_id
+                    or ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id != connection_id
+                    or store is None or store.id != connection_id or store.user_id != ctx.user_id
+                    or store.status != "active" or not store.credentials_ref or not store.credentials_ref.strip()
+                    or not store.playerok_account_id or store.playerok_account_id != store.playerok_account_id.strip()):
+                raise AccessDenied("evidence_scope_changed", "Выберите подтверждённый собственный магазин.")
+            return ctx, (ctx.user_id, ctx.telegram_id, ctx.plan, ctx.team_role, connection_id,
+                         store.playerok_account_id, store.credentials_ref)
+
+        def read():
+            ctx, original = binding()
+            row = ctx.scope.observed_deal_evidence(deal_id)
+            _, latest = binding()
+            if original != latest or row is None:
+                raise AccessDenied("evidence_unavailable", "Запись не найдена в выбранном магазине или доступ изменился.")
+            status = row.get("status")
+            observed_status = status if isinstance(status, str) and status in STATUSES else "UNKNOWN"
+            return {"version": 1, "connection_id": connection_id, "deal_id": deal_id, "read_only": True,
+                    "observed_status": observed_status, "text": local_deal_evidence(deal_id, row, self.repo.clock())}
+        return await asyncio.to_thread(read)
+
     async def miniapp_deal_deadlines(self, telegram_id: int) -> dict:
         ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.SALES_STATS)
         rows = await asyncio.to_thread(ctx.scope.deadline_deals, 200)
         return build_deadline_snapshot(rows, now=self.repo.clock())
 
+
+    async def miniapp_review_quality(self, telegram_id: int, connection_id: int) -> dict:
+        """Owner-only, exact current shop, local review metadata only."""
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+
+        def current():
+            ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
+            if (ctx.team_role is not None or ctx.telegram_id != telegram_id
+                    or ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id != connection_id):
+                raise PermissionError()
+            shop = ctx.scope.get_connection(connection_id)
+            if (not shop or shop.id != connection_id or shop.user_id != ctx.user_id
+                    or shop.status != "active" or not shop.credentials_ref or not shop.credentials_ref.strip()
+                    or not shop.playerok_account_id or shop.playerok_account_id != shop.playerok_account_id.strip()
+                    or ctx.scope.get_settings().get("stats_visible", True) is False):
+                raise PermissionError()
+            return ctx, shop
+
+        def snapshot():
+            ctx, shop = current()
+            # Two equal calendar windows, excluding the incomplete current UTC day.
+            end = self.repo.clock().astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+            rows = ctx.scope.seller_review_quality_rows(shop.playerok_account_id)
+            data = observed_quality(rows, iso(end - timedelta(days=60)), iso(end - timedelta(days=30)), iso(end))
+            latest, current_shop = current()
+            if (latest.user_id, latest.telegram_id, latest.team_role, latest.scope.connection_id,
+                    current_shop.playerok_account_id, current_shop.credentials_ref) != (
+                    ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.scope.connection_id,
+                    shop.playerok_account_id, shop.credentials_ref):
+                raise PermissionError()
+            return {"connection_id": connection_id, "read_only": True, **data}
+
+        return await asyncio.to_thread(snapshot)
+
+    def _calendar_context(self, telegram_id: int, connection_id: int):
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
+        shop = ctx.scope.get_connection(connection_id)
+        if (ctx.team_role is not None or ctx.telegram_id != telegram_id or ctx.scope.user_id != ctx.user_id
+                or ctx.scope.connection_id != connection_id or not shop or shop.id != connection_id
+                or shop.user_id != ctx.user_id or shop.status != "active"
+                or not shop.credentials_ref or not shop.credentials_ref.strip()
+                or not shop.playerok_account_id or shop.playerok_account_id != shop.playerok_account_id.strip()):
+            raise PermissionError()
+        return ctx, {"user_id": ctx.user_id, "actor": ctx.telegram_id, "connection_id": connection_id,
+                     "account_id": shop.playerok_account_id, "credentials_ref": shop.credentials_ref,
+                     "plan": ctx.plan.value if ctx.plan else None, "service_owner": ctx.is_owner}
+
+    def _calendar_snapshot_stamp(self, binding: dict) -> str:
+        # An opaque equality stamp only. It grants no access; both admission
+        # and the write transaction reauthorize the current context.
+        payload = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()
+        key = hmac.new(self.config.license_pepper.encode(), b"tg-bot-calendar-snapshot-v1", hashlib.sha256).digest()
+        return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+    async def miniapp_seller_calendar(self, telegram_id: int, connection_id: int) -> dict:
+        def snapshot():
+            ctx, binding = self._calendar_context(telegram_id, connection_id)
+            rows = ctx.scope.seller_calendar_rows(binding)
+            _, current = self._calendar_context(telegram_id, connection_id)
+            if current != binding:
+                raise PermissionError()
+            ctx.scope.seller_calendar_validate_binding(binding)
+            return {"connection_id": connection_id, "snapshot_stamp": self._calendar_snapshot_stamp(binding), **calendar_brief(
+                rows, self.repo.clock().astimezone(timezone.utc).date())}
+        return await asyncio.to_thread(snapshot)
+
+    async def miniapp_seller_calendar_set(self, telegram_id: int, connection_id: int, payload: dict) -> dict:
+        if (not isinstance(payload, dict) or set(payload) != {"slot", "revision", "event", "snapshot_stamp"}
+                or not isinstance(payload["snapshot_stamp"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", payload["snapshot_stamp"])):
+            raise ValueError("invalid_calendar_entry")
+
+        def save():
+            ctx, binding = self._calendar_context(telegram_id, connection_id)
+            stamp = self._calendar_snapshot_stamp(binding)
+            if not hmac.compare_digest(stamp, payload["snapshot_stamp"]):
+                raise PermissionError()
+            # The repository rechecks exact store/account/ref, selection, owner
+            # and grant inside the transaction before committing local data.
+            rows = ctx.scope.seller_calendar_set(binding, payload["slot"], payload["revision"], payload["event"])
+            _, current = self._calendar_context(telegram_id, connection_id)
+            if current != binding:
+                raise PermissionError()
+            ctx.scope.seller_calendar_validate_binding(binding)
+            return {"connection_id": connection_id, "snapshot_stamp": stamp, **calendar_brief(
+                rows, self.repo.clock().astimezone(timezone.utc).date())}
+        return await asyncio.to_thread(save)
+
+    def _sku_journal_context(self, telegram_id: int, connection_id: int):
+        ctx, binding = self._calendar_context(telegram_id, connection_id)
+        catalog = self.perms.authorize(telegram_id, Feature.ITEMS_LIST, audit=False)
+        if (catalog.user_id, catalog.telegram_id, catalog.team_role, catalog.scope.user_id,
+                catalog.scope.connection_id, catalog.plan, catalog.is_owner) != (
+                ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.scope.user_id,
+                ctx.scope.connection_id, ctx.plan, ctx.is_owner):
+            raise PermissionError()
+        shop = ctx.scope.get_connection(connection_id)
+        if (shop is None or shop.status != "active" or shop.playerok_account_id != binding["account_id"]
+                or shop.credentials_ref != binding["credentials_ref"]):
+            raise PermissionError()
+        binding["connection_updated_at"] = shop.updated_at
+        return ctx, binding
+
+    def _sku_journal_stamp(self, binding):
+        payload = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()
+        key = hmac.new(self.config.license_pepper.encode(), b"tg-bot-sku-review-journal-v1", hashlib.sha256).digest()
+        return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+    async def miniapp_sku_journal(self, telegram_id: int, connection_id: int) -> dict:
+        def snapshot():
+            ctx, binding = self._sku_journal_context(telegram_id, connection_id)
+            rows = ctx.scope.sku_journal_rows(binding)
+            _, current = self._sku_journal_context(telegram_id, connection_id)
+            if current != binding:
+                raise PermissionError()
+            ctx.scope.sku_journal_validate_binding(binding)
+            return {"connection_id":connection_id,"snapshot_stamp":self._sku_journal_stamp(binding),
+                    "today_utc":self.repo.clock().astimezone(timezone.utc).date().isoformat(),
+                    "coverage":"local_observations_unknown","slots":rows}
+        return await asyncio.to_thread(snapshot)
+
+    async def miniapp_sku_journal_set(self, telegram_id: int, connection_id: int, payload: dict) -> dict:
+        if (not isinstance(payload, dict) or set(payload)!={"slot","revision","operation","entry","snapshot_stamp"}
+                or not isinstance(payload["snapshot_stamp"],str)
+                or not re.fullmatch(r"[0-9a-f]{64}",payload["snapshot_stamp"])):
+            raise ValueError("invalid_sku_review_entry")
+        def save():
+            ctx,binding=self._sku_journal_context(telegram_id,connection_id)
+            stamp=self._sku_journal_stamp(binding)
+            if not hmac.compare_digest(stamp,payload["snapshot_stamp"]):
+                raise PermissionError()
+            rows=ctx.scope.sku_journal_set(binding,payload["slot"],payload["revision"],payload["operation"],payload["entry"])
+            _,current=self._sku_journal_context(telegram_id,connection_id)
+            if current!=binding:
+                raise PermissionError()
+            ctx.scope.sku_journal_validate_binding(binding)
+            return {"connection_id":connection_id,"snapshot_stamp":stamp,
+                    "today_utc":self.repo.clock().astimezone(timezone.utc).date().isoformat(),
+                    "coverage":"local_observations_unknown","slots":rows}
+        return await asyncio.to_thread(save)
 
     async def miniapp_seller_reviews(self, telegram_id: int, cursor: str | None = None) -> dict:
         if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 512):
@@ -914,7 +1237,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         if not item_id or len(item_id) > 128 or any(ch.isspace() for ch in item_id):
             raise ValueError("invalid_item_id")
         _ctx, _connection_id, client = await self._api(telegram_id, Feature.ITEMS_LIST)
-        return await client.get_promotion_options(item_id)
+        return {**await client.get_promotion_options(item_id),
+                "purchase_available": False, "note": PROMOTION_NOTICE}
 
 
     async def miniapp_deal_problem_templates(self, telegram_id: int, deal_id: str) -> dict:
@@ -968,14 +1292,14 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
     async def miniapp_promotion_preview(
         self, telegram_id: int, item_id: str, priority_status_id: str,
     ) -> dict:
-        """One-shot server preview for a paid single-card promotion (no charge yet)."""
+        """Read-only estimate. No authorization to spend is issued."""
         item_id = str(item_id or "").strip()
         priority_status_id = str(priority_status_id or "").strip()
         if (not item_id or len(item_id) > 128 or any(ch.isspace() for ch in item_id)
                 or not priority_status_id or len(priority_status_id) > 128
                 or any(ch.isspace() for ch in priority_status_id)):
             raise ValueError("invalid_promotion_preview")
-        ctx, connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
+        _ctx, _connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
         item = await client.get_item(item_id)
         if str(item.get("status") or "").upper() != "APPROVED":
             raise ValueError("Продвигать можно только опубликованную карточку.")
@@ -993,21 +1317,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             raise ValueError("Этот статус бесплатный и не требует покупки.")
         if not available.is_finite() or available < price:
             raise ValueError("Недостаточно доступного баланса Playerok.")
-        now = time.monotonic()
-        for old_token, old in list(self._miniapp_promotion_pending.items()):
-            if old.get("expires", 0) <= now or old.get("telegram_id") == int(telegram_id):
-                self._miniapp_promotion_pending.pop(old_token, None)
-        token = secrets.token_hex(16)
-        self._miniapp_promotion_pending[token] = {
-            "telegram_id": int(telegram_id), "user_id": int(ctx.user_id),
-            "connection_id": int(connection_id), "item_id": item_id,
-            "priority_status_id": priority_status_id, "price": format(price, "f"),
-            "expires": now + 300,
-        }
-        while len(self._miniapp_promotion_pending) > 100:
-            self._miniapp_promotion_pending.pop(next(iter(self._miniapp_promotion_pending)))
         return {
-            "ready": True,
+            "ready": False, "purchase_available": False,
             "item_id": item_id,
             "item_name": str(item.get("name") or item_id)[:140],
             "priority_status_id": priority_status_id,
@@ -1015,15 +1326,12 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             "period_days": option.get("period_days"),
             "price": format(price, "f"),
             "available_balance": format(available, "f"),
-            "confirmation_token": token,
-            "expires_in": 300,
-            "message": "Проверьте сумму и срок. Средства спишутся только после подтверждения.",
+            "message": PROMOTION_NOTICE,
         }
 
     async def miniapp_promotion_purchase(
         self, telegram_id: int, item_id: str, confirmation_token: str, request_id: str,
     ) -> dict:
-        """Однократная покупка статуса продвижения по серверному preview-токену."""
         item_id = str(item_id or "").strip()
         confirmation_token = str(confirmation_token or "").strip()
         request_id = str(request_id or "").strip()
@@ -1031,59 +1339,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 or not re.fullmatch(r"[a-f0-9]{32}", confirmation_token)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", request_id)):
             raise ValueError("invalid_promotion_purchase")
-        pending = self._miniapp_promotion_pending.get(confirmation_token)
-        if not pending or pending.get("telegram_id") != int(telegram_id):
-            raise ValueError("promotion_preview_missing")
-        self._miniapp_promotion_pending.pop(confirmation_token, None)  # consume before first await
-        if time.monotonic() > float(pending.get("expires") or 0):
-            raise ValueError("promotion_preview_expired")
-        if str(pending.get("item_id")) != item_id:
-            raise ValueError("promotion_preview_mismatch")
-        priority_status_id = str(pending.get("priority_status_id") or "")
-        ctx, connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
-        if (int(ctx.user_id) != int(pending.get("user_id", -1))
-                or int(connection_id) != int(pending.get("connection_id", -1))):
-            raise ValueError("promotion_preview_stale")
-        item = await client.get_item(item_id)
-        if str(item.get("status") or "").upper() != "APPROVED":
-            raise ValueError("Продвигать можно только опубликованную карточку.")
-        page = await client.get_promotion_options(item_id)
-        option = next((row for row in page.get("options", []) if row.get("id") == priority_status_id), None)
-        if option is None:
-            raise ValueError("Тариф изменился. Обновите варианты продвижения.")
-        try:
-            price = Decimal(str(option.get("price") or "0"))
-            expected = Decimal(str(pending.get("price") or "-1"))
-            balance = await client.get_balance()
-            available = Decimal(str(balance.get("available") or "0"))
-        except (InvalidOperation, TypeError, ValueError):
-            raise ValueError("Не удалось проверить стоимость и доступный баланс.") from None
-        if option.get("is_free") or not price.is_finite() or price <= 0:
-            raise ValueError("Этот статус бесплатный и не требует покупки.")
-        if price != expected:
-            raise ValueError("promotion_price_changed: цена изменилась после предпросмотра. Ничего не списано; создайте предпросмотр заново.")
-        if not available.is_finite() or available < price:
-            raise ValueError("Недостаточно доступного баланса Playerok.")
-        claimed = await asyncio.to_thread(ctx.scope.claim_event, "miniapp_promotion_purchase", request_id)
-        if not claimed:
-            return {"status": "duplicate", "message": "Этот запрос уже обрабатывался. Проверьте статус карточки и кошелёк."}
-        try:
-            result = await client.purchase_promotion(item_id, priority_status_id)
-        except ClientNotSent as error:
-            await asyncio.to_thread(ctx.scope.log, "miniapp_promotion_purchase", "not_sent",
-                                    f"connection={connection_id};item={item_id};{type(error).__name__}")
-            raise
-        except Exception as error:  # noqa: BLE001 — после начала операции нельзя повторять списание
-            await asyncio.to_thread(ctx.scope.log, "miniapp_promotion_purchase", "unknown",
-                                    f"connection={connection_id};item={item_id};{type(error).__name__}")
-            return {"status": "unknown", "message": "Исход покупки не подтверждён. Проверьте статус карточки и историю кошелька; повторного списания не будет."}
-        status = str(result.get("status") or "unknown")
-        await asyncio.to_thread(ctx.scope.log, "miniapp_promotion_purchase", status,
-                                f"connection={connection_id};item={item_id};price={price}")
-        if status == "confirmed":
-            return {"status": status, "message": f"Продвижение подтверждено: {result.get('item_name') or item_id}. Списано {price} ₽."}
-        return {"status": "unknown", "message": "Запрос принят, но новый статус карточки не подтвердился. Проверьте Playerok и историю кошелька; повторять запрос нельзя."}
-
+        await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.EDIT_ITEMS, audit=False)
+        raise ValueError(PROMOTION_NOTICE)
 
     async def miniapp_operations(self, telegram_id: int) -> dict:
         """Control Center: собственный снимок очередей, Seller Radar и безопасная история."""
@@ -1293,19 +1550,19 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                      "/excel — меню Excel с выбором статуса и операций\n"
                      "/reconcile — включить сверку загруженного Excel с Playerok (PRO)\n"
                      "/excel_export [STATUS] — выгрузить ALL, APPROVED, SOLD, EXPIRED, DRAFT и другие статусы\n"
-                     "/excel_import — шаблон и импорт новых карточек в черновики (PRO)\n"
+                     "/excel_import — шаблон и локальная проверка новых карточек (PRO)\n"
                      "/recreate_items — шаблон пересоздания карточек из Excel (ULTRA)\n"
-                     "/recreate [1-15] — найти карточки, близкие к окончанию срока, и пересоздать после подтверждения (ULTRA)\n"
+                     "/recreate [1-15] — почему пересоздание доступно только вручную (ULTRA)\n"
                      "/recreate_age [1-29] — за сколько дней до окончания начинать пересоздание (по умолчанию 15)\n"
                      "/autoreply_on|off, /autoreply_add УСЛОВИЕ => ОТВЕТ, /autoreply_list, /autoreply_del N (PRO)\n"
                      
                      "/client_delivery_add ID ТЕКСТ, /client_delivery_list, /client_delivery_on|off ID, /client_delivery_del ID (ULTRA)\n"
                      "/automation_add MINUTES [LIMIT], /automation_list, /automation_on|off ID, /automation_del ID (ULTRA)\n"
-                     "/excel_import_confirm TOKEN, /recreate_confirm TOKEN — выполнить предпросмотр\n"
-                     "/recreate_old_confirm, /recreate_old_stop — подтвердить/остановить пересоздание старых товаров\n"
+                     "/excel_import_confirm TOKEN — подтвердить правки существующих карточек\n"
+                     "/recreate_old_stop — остановить пересоздание старых товаров\n"
                      "/price_set ID ЦЕНА, /price_queue, /price_cancel №, /discount_add ID % ЧАСОВ МИН, /discount_list, /discount_del № — цены и скидки (PRO/ULTRA)\n"
-                     "/duplicates — поиск дублей карточек (PRO), /recreate_retry — повтор неудачных публикаций (ULTRA)\n"
-                     "/auto_confirm_on|off — подтверждать сделку после успешной выдачи товара (PRO)\n"
+                     "/duplicates — поиск дублей карточек (PRO)\n"
+                     "/auto_confirm_on|off — проверка статуса; автоматические переходы приостановлены (PRO)\n"
                      "/edit_item ID name|price|description ЗНАЧЕНИЕ — изменить одну карточку (PRO)\n"
                      "/bulk_edit ID1,ID2 FIELD VALUE — массовое изменение (ULTRA, до 50 товаров)\n"
                      "/bulk_desc РЕЖИМ ВЫБОР | ТЕКСТ — массово изменить описание (ULTRA)\n"
@@ -1421,7 +1678,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         )
 
     PLAN_BLURBS = (("START", "статистика, список товаров, EXPIRED, уведомления"),
-                   ("PRO", "+ автоответы, Excel, правка карточек, прибыль, автоподтверждение"),
+                   ("PRO", "+ автоответы, Excel, правка карточек, прибыль, проверка статуса сделок"),
                    ("ULTRA", "+ массовое управление, автовыдача, пересоздание, мониторинг цен"))
 
     def status(self, telegram_id: int) -> Reply:
@@ -1713,30 +1970,47 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         menu = tuple((title, f"profit_{period}") for title, period in
                      (("За 1 день", "day"), ("За 7 дней", "week"), ("За 30 дней", "month")) if period != kind)
         try:
-            self._apply_costs(ctx)
+            # Reporting is not a costing event: only previously saved cost records count.
             report = build_profit_report(ctx.scope, kind, self.repo.clock())
         except Exception as error:  # noqa: BLE001
             log.error("profit_report: %s", type(error).__name__)
             return Reply(GENERIC_ERROR)
         return Reply(report, menu)
 
-    @staticmethod
-    def _apply_costs(ctx) -> int:
-        s = ctx.scope.get_settings()
-        return ctx.scope.apply_item_costs(s.get("cost_by_item") or {}, s.get("cost_default"))
-
     def set_default_cost(self, telegram_id: int, raw: str) -> Reply:
-        """Общая себестоимость: для продаж без своей. «off» — убрать. Себестоимость товара/сделки важнее общей."""
+        """Keep the legacy price floor separate from explicit shop sale costs."""
         try:
             ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
         text = str(raw).strip().lower()
+        parts = text.split(maxsplit=1)
+        if parts and parts[0] == "sales":
+            if ctx.team_role is not None or not ctx.scope.connection_id:
+                return Reply("Только владелец может задать себестоимость продаж. Выберите магазин в /accounts.")
+            arg = parts[1] if len(parts) == 2 else ""
+            if arg != "off" and not re.fullmatch(r"[0-9]{1,10}([.,][0-9]{1,2})?", arg):
+                return Reply("Для новых продаж выбранного магазина: /cost_default sales 150 или /cost_default sales off.")
+            amount = None if arg == "off" else float(arg.replace(",", "."))
+            if amount is not None and amount > 1e9:
+                return Reply("Сумма не должна превышать 1 000 000 000 ₽.")
+            shop = ctx.scope.get_connection(ctx.scope.connection_id)
+            if not shop or shop.status != "active" or not (shop.playerok_account_id or "").strip():
+                return Reply("Выберите активный магазин в /accounts.")
+            try:
+                ctx.scope.set_shop_sale_cost(telegram_id, shop.playerok_account_id, amount)
+            except ValueError:
+                return Reply("Сумма не сохранена. Выберите магазин здесь или в /accounts, затем повторите команду.",
+                             ((f"Выбрать магазин …{shop.playerok_account_id[-4:]}", f"m:acc:switch:{shop.id}"),))
+            state = "отключена" if amount is None else f"{_fmt_money(amount)} для новых продаж с подтверждённой датой"
+            return Reply(f"✅ Магазин …{shop.playerok_account_id[-4:]}. Общая себестоимость {state}. "
+                         "Настройки товара имеют приоритет. История и защитная цена не изменены.")
         if text in ("off", "нет", "-", "убрать"):
             ctx.scope.update_settings({"cost_default": None})
-            removed = ctx.scope.clear_default_costs()
             ctx.scope.log("cost_default_set", "ok", "off")
-            return Reply(f"✅ Общая себестоимость убрана. Снято с продаж: {removed}.")
+            return Reply("✅ Общая себестоимость убрана из настроек защитной цены. "
+                         "Записанная себестоимость продаж сохранена. Для отключения общей суммы новых продаж "
+                         "выбранного магазина: /cost_default sales off.")
         try:
             value = Decimal(text.replace(",", ".").replace(" ", ""))
             if not value.is_finite() or value < 0 or value > Decimal("1000000000"):
@@ -1744,11 +2018,10 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         except (InvalidOperation, ValueError):
             return Reply("Общая себестоимость — неотрицательное число, например 150. Чтобы убрать: off.")
         ctx.scope.update_settings({"cost_default": float(value)})
-        done = self._apply_costs(ctx)
-        ctx.scope.log("cost_default_set", "ok", f"applied={done}")
-        return Reply(f"✅ Общая себестоимость {_fmt_money(float(value))} сохранена.\n"
-                     f"Проставлено в продажах: {done}. Новые продажи посчитаются сами. "
-                     "Себестоимость, заданная для товара или сделки, важнее общей.")
+        ctx.scope.log("cost_default_set", "ok", "preference_only")
+        return Reply(f"✅ Общая себестоимость {_fmt_money(float(value))} сохранена для расчёта защитной цены.\n"
+                     "История продаж не изменена. Для новых продаж выберите магазин в /accounts "
+                     "и отдельно укажите сумму, например /cost_default sales 150.")
 
     def profit_sales(self, telegram_id: int) -> Reply:
         """Показывает только собственные подтверждённые сделки, чтобы пользователь мог указать себестоимость."""
@@ -1757,7 +2030,6 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
         try:
-            self._apply_costs(ctx)
             rows = ctx.scope.list_recent_confirmed_sales_for_costing(15)
         except Exception as error:  # noqa: BLE001
             log.error("profit_sales: %s", type(error).__name__)
@@ -1780,20 +2052,49 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         except Exception as error:  # noqa: BLE001
             log.warning("ensure_sync: %s", type(error).__name__)
 
+    def _cost_context(self, telegram_id: int):
+        ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
+        return ctx, ctx.scope.manual_cost_binding(ctx.telegram_id, ctx.team_role, ctx.plan.value, ctx.is_owner)
+
+    @staticmethod
+    def _cost_store_label(binding: dict) -> str:
+        account = binding["account_id"]
+        return f"Магазин: …{account[-4:]}" if account else "Локальная история без магазина"
+
+    def _cost_display(self, ref: dict, binding: dict) -> str:
+        name = " ".join(str(ref["item_name"] or "Без названия").split())[:60]
+        return (f"💵 {name}\n{self._cost_store_label(binding)}\nЦена продажи: {_fmt_money(ref['price'])}"
+                "\n\nСколько этот товар стоил вам? Пришлите число.")
+
+    @staticmethod
+    def _cost_ref_error(ref: dict | None) -> str | None:
+        if ref is None:
+            return "Сделка не найдена в ваших данных. Проверьте ID или дождитесь синхронизации истории."
+        if ref["success_at"] is None:
+            return "Себестоимость можно указать только для подтверждённой продажи (CONFIRMED)."
+        if ref["price"] is None:
+            return "У сделки неизвестна цена Playerok. Себестоимость пока нельзя связать с прибылью."
+        return None
+
     def cost_deal_start(self, telegram_id: int, pk: str) -> Reply:
+        tid = int(telegram_id)
+        old = self._dialog.get(tid)
+        if old is not None and old.kind == "cost":
+            self._dialog.pop(tid, None)
         try:
-            ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
-            ref = ctx.scope.get_deal_ref(int(pk))
+            ctx, binding = self._cost_context(tid)
+            ref = ctx.scope.manual_cost_ref(binding, pk=int(pk))
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
+        except DealCostScopeChanged:
+            return Reply(_COST_SCOPE_CHANGED)
         except (ValueError, TypeError):
             return Reply("Кнопка устарела. Откройте «🧾 Продажи и себестоимость» заново.")
-        if ref is None or ref["price"] is None:
-            return Reply("Продажа не найдена или у неё неизвестна цена.")
-        self._dialog[int(telegram_id)] = _Dialog("cost", "cost", self.repo.clock() + DIALOG_TTL,
-                                                 {"id": ref["playerok_deal_id"], "pk": ref["id"], "item_id": ref["item_id"]})
-        name = " ".join(str(ref["item_name"] or "Без названия").split())[:60]
-        return self._dialog_reply(f"💵 {name}\nЦена продажи: {_fmt_money(ref['price'])}\n\nСколько этот товар стоил вам? Пришлите число.")
+        if error := self._cost_ref_error(ref):
+            return Reply(error)
+        self._dialog[tid] = _Dialog("cost", "cost", self.repo.clock() + DIALOG_TTL,
+                                    {"binding": binding, "ref": ref})
+        return self._dialog_reply(self._cost_display(ref, binding))
 
 
     def commission_menu(self, telegram_id: int, note: str = "") -> Reply:
@@ -1861,8 +2162,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             lines.append(f"📦 Автовыдача товара после оплаты: шаблонов {n}")
             menu.append(("📦 Автовыдача: шаблоны", "m:auto:delivery:"))
         if ok(Feature.AUTO_CONFIRM):
-            lines.append(f"✅ Автоподтверждение исходящих сделок: {on(s.get('auto_confirm_enabled'))}")
-            menu.append(("✅ Автоподтверждение вкл/выкл", "m:auto:tg_ac:"))
+            lines.append(f"✅ Проверка статуса сделок: {on(s.get('auto_confirm_enabled'))}. "
+                         "Автоподтверждение приостановлено; завершение заказа вручную в Playerok.")
+            menu.append(("✅ Проверка статуса вкл/выкл", "m:auto:tg_ac:"))
         if ok(Feature.AUTOMATION_REPEAT):
             menu.append(("⏱ Задачи по расписанию", "m:auto:tasks:"))
         if not menu:
@@ -1880,7 +2182,10 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         elif which == "pr":
             reply = await self.paid_reply_toggle(telegram_id, s.get("paid_reply_enabled") is not True)
         elif which == "ac":
-            reply = await self.auto_confirm_toggle(telegram_id, s.get("auto_confirm_enabled") is not True)
+            if ctx.scope.connection_id is None:
+                return Reply("⚠ Выберите подключённый аккаунт Playerok для изменения настройки.")
+            reply = await self.auto_confirm_toggle(telegram_id, s.get("auto_confirm_enabled") is not True,
+                                                   expected_connection_id=ctx.scope.connection_id)
         else:
             return await self.auto_hub(telegram_id)
         note = reply.text if reply.text[:1] in ("🚫", "⚠") else "✅ Готово."
@@ -1888,36 +2193,86 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
 
 
     def set_deal_cost(self, telegram_id: int, playerok_deal_id: str, cost_raw: str) -> Reply:
-        """Записывает/обновляет себестоимость по внешнему ID сделки Playerok."""
+        """An explicit /cost command targets the exact current selected shop."""
+        return self._save_deal_cost(telegram_id, playerok_deal_id, cost_raw)
+
+    def _save_deal_cost(self, telegram_id: int, playerok_deal_id: str, cost_raw: str,
+                        *, binding: dict | None = None, ref: dict | None = None) -> Reply:
         try:
-            ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
-        except AccessDenied as error:
-            return Reply(f"🚫 {error}")
-        deal_key = " ".join(str(playerok_deal_id or "").split())
-        if not deal_key or len(deal_key) > 128:
-            return Reply("Формат: /cost ID_СДЕЛКИ СЕБЕСТОИМОСТЬ")
-        deal = ctx.scope.get_deal_by_playerok_id(deal_key)
-        if deal is None:
-            return Reply("Сделка не найдена в ваших данных. Проверьте ID или дождитесь синхронизации истории.")
-        if deal.success_at is None:
-            return Reply("Себестоимость можно указать только для подтверждённой продажи (CONFIRMED).")
-        if deal.price is None:
-            return Reply("У сделки неизвестна цена Playerok. Себестоимость пока нельзя связать с прибылью.")
-        try:
+            # Reauthorize in this synchronous worker; never trust dialog-time grants.
+            ctx, current = self._cost_context(telegram_id)
+            if binding is not None and (current != binding or ref is None):
+                raise DealCostScopeChanged
+            deal_key = " ".join(str(playerok_deal_id or "").split())
+            if not deal_key or len(deal_key) > 128:
+                return Reply("Формат: /cost ID_СДЕЛКИ СЕБЕСТОИМОСТЬ")
+            target = ctx.scope.manual_cost_ref(current, pk=ref["id"]) if ref else (
+                ctx.scope.manual_cost_ref(current, deal_key=deal_key))
+            if ref is not None and target != ref:
+                raise DealCostScopeChanged
+            if error := self._cost_ref_error(target):
+                return Reply(error)
             raw = str(cost_raw).strip().replace(",", ".")
             amount = Decimal(raw)
             if not amount.is_finite() or amount < 0 or amount > Decimal("1000000000000"):
                 raise InvalidOperation
             cost = float(amount)
-            profit = ctx.scope.set_profit(deal.id, cost)
+            profit = ctx.scope.set_manual_deal_profit(current, target, cost)
+        except AccessDenied as error:
+            return Reply(f"🚫 {error}")
+        except DealCostScopeChanged:
+            return Reply(_COST_SCOPE_CHANGED)
         except (InvalidOperation, ValueError, TypeError):
             return Reply("Себестоимость должна быть числом от 0 до 1 000 000 000 000. Пример: /cost ID 250")
         except Exception as error:  # noqa: BLE001
             log.error("set_deal_cost: %s", type(error).__name__)
             return Reply(GENERIC_ERROR)
         return Reply(f"✅ Себестоимость сохранена для сделки {deal_key}.\n"
-                     f"Цена продажи: {_fmt_money(deal.price)}\nСебестоимость: {_fmt_money(cost)}\n"
+                     f"Цена продажи: {_fmt_money(target['price'])}\nСебестоимость: {_fmt_money(cost)}\n"
                      f"Валовая прибыль: {_fmt_money(profit)}")
+
+    def _cost_dialog_input(self, tid: int, state: _Dialog, value: str) -> Reply:
+        # Run the whole cost dialog step in the worker, including reauthorization.
+        if self._dialog.get(tid) is not state:
+            return Reply(_COST_SCOPE_CHANGED)
+        if state.data.get("binding") is None:
+            self._dialog.pop(tid, None)
+            return Reply(_COST_SCOPE_CHANGED)
+        if state.step == "deal":
+            if len(value) > 128 or any(ch.isspace() for ch in value):
+                return self._dialog_reply("ID — одно слово без пробелов (до 128 символов). Пришлите ещё раз.")
+            try:
+                ctx, binding = self._cost_context(tid)
+                if binding != state.data["binding"]:
+                    raise DealCostScopeChanged
+                ref = ctx.scope.manual_cost_ref(binding, deal_key=value)
+            except AccessDenied as error:
+                self._dialog.pop(tid, None)
+                return Reply(f"🚫 {error}")
+            except DealCostScopeChanged:
+                self._dialog.pop(tid, None)
+                return Reply(_COST_SCOPE_CHANGED)
+            if error := self._cost_ref_error(ref):
+                return self._dialog_reply(error)
+            state.data["ref"], state.step = ref, "cost"
+            return self._dialog_reply(self._cost_display(ref, binding))
+        ref = state.data.get("ref")
+        if state.step != "cost" or not ref:
+            self._dialog.pop(tid, None)
+            return Reply(_COST_SCOPE_CHANGED)
+        reply = self._save_deal_cost(tid, ref["playerok_deal_id"], value,
+                                     binding=state.data["binding"], ref=ref)
+        if reply.text == _COST_SCOPE_CHANGED or reply.text.startswith("🚫"):
+            self._dialog.pop(tid, None)
+            return reply
+        if reply.text.startswith("✅"):
+            self._dialog.pop(tid, None)
+            amount = value.replace(",", ".")
+            if (state.data["binding"]["connection_id"] is not None and ref["item_id"]
+                    and re.fullmatch(r"\d{1,12}(\.\d{1,6})?", amount)):
+                return Reply(reply.text, (("📌 Для всех продаж этого товара", f"m:profit:cost_item:{ref['id']}_{amount}"),))
+            return reply
+        return self._dialog_reply(reply.text + "\n\nПришлите значение ещё раз или нажмите «Отмена».")
 
     def set_commission(self, telegram_id: int, args: str = "") -> Reply:
         """/commission — список; /commission ID 10|20; /commission default 10|20; /commission del ID."""
@@ -2275,12 +2630,12 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         if isinstance(error, ClientAuthError):
             try:
                 ctx = self._ctx(telegram_id)
-                active = self._active_conn(ctx)
-                if active is not None:
-                    await self.connections.on_auth_error(ctx, active.id)
+                rejected = await self.connections.on_source_auth_error(ctx, error.source_client)
+                if rejected:
+                    return Reply("⚠️ Playerok отклонил доступ к аккаунту. Войдите заново: /reauth")
             except Exception:   # noqa: BLE001
                 pass
-            return Reply("⚠️ Playerok отклонил доступ к аккаунту. Войдите заново: /reauth")
+            return Reply("⚠️ Playerok отклонил запрос. Проверьте нужное подключение и повторите операцию только после сверки её результата.")
         if isinstance(error, ClientRateLimited):
             wait = max(60, int(getattr(error, "retry_after", None) or 90))
             minutes, seconds = divmod(wait, 60)
@@ -2820,20 +3175,24 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         except (ValueError, TypeError):
             return Reply("Формат: /discount_del НОМЕР")
 
-    async def recreate_retry(self, telegram_id: int) -> Reply:
+    def _listing_policy_reply(self, telegram_id: int, feature: Feature, pending: dict | None = None) -> Reply:
+        """Authorize locally without acquiring a client, advancing a draft or claiming a job."""
         try:
-            ctx, _cid, client = await self._api(telegram_id, Feature.RECREATE_ITEMS)
-            rep = await self.recreate.retry_pending(ctx, client)
-        except Exception as error:   # noqa: BLE001
-            return await self._api_error(telegram_id, error)
-        lines = [f"Повтор публикаций: завершено {len(rep['done'])}, не завершено {len(rep['failed'])}."]
-        lines += [f"• {old}: {why}" for old, why in rep["failed"][:10]]
-        if rep["stopped"]:
-            lines.append("⛔ " + rep["stopped"])
-        return Reply("\n".join(lines))
+            ctx = self.perms.authorize(telegram_id, feature)
+            if pending:
+                if (pending.get("user_id", ctx.user_id) != ctx.user_id
+                        or pending.get("connection_id") != ctx.scope.connection_id):
+                    return Reply("Данные недоступны для текущего аккаунта.")
+                if pending.get("interval"):
+                    self.perms.authorize(telegram_id, Feature.AUTOMATION_REPEAT)
+            return Reply(LISTING_POLICY_NOTICE)
+        except AccessDenied as error:
+            return Reply(f"🚫 {error}")
+
+    async def recreate_retry(self, telegram_id: int) -> Reply:
+        return self._listing_policy_reply(telegram_id, Feature.RECREATE_ITEMS)
 
     async def recreate_old_preview(self, telegram_id: int, limit: int = 1, progress=None) -> Reply:
-        """Read-only preview. Delete/create starts only after a separate per-user confirmation."""
         try:
             self._ctx(telegram_id)
             auth = self.perms.authorize(telegram_id, Feature.RECREATE_ITEMS)   # отказ по тарифу важнее ошибки формата
@@ -2847,52 +3206,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         if not 1 <= limit <= MAX_OLD_ITEMS_PER_RUN:
             await self._log(auth, "recreate_old_preview", "fail", f"out_of_range:{limit}")
             return Reply(f"⚠️ За один запуск — от 1 до {MAX_OLD_ITEMS_PER_RUN} товаров (вы указали {limit}).")
-        try:
-            ctx, connection_id, client = await self._api(telegram_id, Feature.RECREATE_ITEMS)
-            # Не ломаем привязку автовыдачи: ID такого товара является ключом шаблона в настройках.
-            delivery_items = await asyncio.to_thread(ctx.scope.list_customer_delivery_items)
-            protected_ids = {str(row["item_id"]) for row in delivery_items if str(row["item_id"]) != "*"}
-            settings = await asyncio.to_thread(ctx.scope.get_settings)
-            age = age_days_from_settings(settings)
-            expiry_window = expiry_days_from_settings(settings)
-            candidates, checked, truncated = await self.recreate.find_older_than(
-                client, limit, protected_ids, age, ctx=ctx, progress=progress
-            )
-        except Exception as error:  # noqa: BLE001
-            await self._log(auth, "recreate_old_preview", "fail", type(error).__name__)
-            return await self._api_error(telegram_id, error)
-        if not candidates:
-            suffix = " Список ограничен 15 страницами." if truncated else ""
-            return Reply(f"Активных карточек в кэше: {checked}. Не найдено карточек, у которых ориентировочно осталось не больше {expiry_window} дн. по расчётной модели 30 дней от approvalDate.{suffix}\nИзменить окно ({MIN_AGE_DAYS}–{MAX_AGE_DAYS}): /recreate_age N")
-
-        now_mono = time.monotonic()
-        self._recreate_old_pending = {key: value for key, value in self._recreate_old_pending.items()
-                                      if value.get("expires_at", 0) > now_mono}
-        self._recreate_old_pending[int(telegram_id)] = {
-            "telegram_id": int(telegram_id), "user_id": ctx.user_id, "connection_id": connection_id,
-            "items": [{"id": x["id"], "name": x["name"], "approval_date": x["approval_date"],
-                       "remaining_days": x.get("remaining_days")} for x in candidates],
-            "age_days": age, "expiry_days": expiry_window, "expires_at": time.monotonic() + 300,
-        }
-        lines = [
-            f"♻️ Найдено карточек, у которых ориентировочно осталось ≤ {expiry_window} дн.: {len(candidates)}.",
-            f"Проверено APPROVED-карточек: {checked}. В работу пойдут самые старые первыми.",
-        ]
-        if truncated:
-            lines.append("⚠️ Сканирование ограничено 15 страницами — список может быть неполным.")
-        lines.extend(
-            f"• {x['name'][:48]} — ориентировочно {x['remaining_days']} дн. до EXPIRED "
-            f"(approvalDate {x['approval_date'][:10]})" for x in candidates
-        )
-        lines.extend([
-            "",
-            "Расчёт остатка: 30 дней от approvalDate — это оценка проекта, не подтверждённый универсальный срок Playerok.",
-            "Для каждого товара: создать копию со всеми данными и фото → бесплатно опубликовать → дождаться APPROVED → сверить поля → удалить старый.",
-            "Старая карточка не удаляется, пока новая не опубликована и не проверена. Секретные поля не сохраняются в БД.",
-            "⚠️ Это необратимая операция. Если список верный, подтвердите в течение 5 минут.",
-        ])
-        return Reply("\n".join(lines), (("✅ Подтвердить пересоздание", "m:recreate:confirm:"),
-                                         ("❌ Отмена", "m:recreate:cancel:")))
+        return Reply(LISTING_POLICY_NOTICE)
 
     def recreate_running(self, telegram_id: int) -> bool:
         return int(telegram_id) in self._recreate_old_running
@@ -2950,29 +3264,17 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         head = (note + "\n\n") if note else ""
         task = info["task"]
         if task is None:
-            return Reply(head + f"🗓 Авто-пересоздание\nБот сам пересоздаёт карточки, которым до окончания осталось ≤ {expiry_window} дн., по расписанию: "
-                         "понемногу, с остановкой при любой ошибке.\n"
-                         "Условие: сначала один раз вручную выполните «🔍 Пересоздание» и проверьте результат на Playerok.\n\nВыберите режим:",
-                         (("Каждые 6 ч · по 1 · до 3 в сутки", "m:recreate:auto_new:360_1_3"),
-                          ("Каждые 12 ч · по 1 · до 2 в сутки", "m:recreate:auto_new:720_1_2"),
-                          ("Раз в сутки · по 2", "m:recreate:auto_new:1440_2_2")))
+            return Reply(head + LISTING_POLICY_NOTICE)
 
         st = task.settings
         mins = int(st.get("interval_minutes") or 0)
         every = f"{mins // 60} ч" if mins % 60 == 0 else f"{mins} мин"
-        lines = [f"🗓 Авто-пересоздание: {'🟢 работает' if task.enabled else '⏸ выключено'}",
-                 f"• Запуск каждые {every}, за раз до {st.get('per_run')}, в сутки до {st.get('per_day')} (за 24 ч сделано: {info['done_24h']})",
-                 f"• Берёт карточки, которым до окончания осталось ≤ {expiry_window} дн.",
-                 f"• Следующий запуск: {_fmt_time(st.get('next_run_at'))}"]
-        menu = [("⏸ Выключить" if task.enabled else "▶️ Включить", "m:recreate:auto_tg:"), ("🗑 Удалить расписание", "m:recreate:auto_del:")]
-        if st.get("quarantine_until") and st["quarantine_until"] > self.repo.now_iso():
-            lines.append(f"⛔ Пауза после ошибки до {_fmt_time(st['quarantine_until'])} (ошибок подряд: {st.get('consecutive_failures', 0)}). "
-                         "Проверьте карточки на Playerok и снимите паузу.")
-            menu.insert(0, ("⛔ Снять паузу", "m:recreate:auto_free:"))
+        lines = [LISTING_POLICY_NOTICE, f"Сохранённое расписание: каждые {every}, порог {expiry_window} дн."]
+        menu = [("🗑 Удалить расписание", "m:recreate:auto_del:")]
+        if task.enabled:
+            menu.insert(0, ("⏸ Выключить", "m:recreate:auto_tg:"))
         if info["blocking"]:
-            lines.append(f"⏸ Запуск ждёт: {len(info['blocking'])} незавершённых операций (исход неясен — возможна копия-дубль). "
-                         "Проверьте черновики на Playerok и нажмите «Повторить неудачные».")
-            menu.append(("🔄 Повторить неудачные", "m:recreate:retry:"))
+            lines.append(f"Незавершённых операций: {len(info['blocking'])}. Проверьте черновики на Playerok.")
         if st.get("last_result"):
             lines.append(f"• Последний запуск: {st['last_result']}")
         return Reply(head + "\n".join(lines), tuple(menu))
@@ -3045,41 +3347,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             log.error("operation log: %s", type(error).__name__)
 
     async def recreate_old_confirm(self, telegram_id: int) -> Reply:
-        tid = int(telegram_id)
-        if tid in self._recreate_old_running:
-            return Reply("Пересоздание уже выполняется. Остановить: /recreate_old_stop")
-        pending = self._recreate_old_pending.pop(tid, None)      # одноразово; между проверкой и add нет await → нет гонки двойного тапа
-        if not pending:
-            return Reply("Предпросмотр не найден или уже использован. Запустите /recreate заново.")
-        if time.monotonic() > pending["expires_at"]:
-            return Reply("Подтверждение истекло. Запустите /recreate ещё раз.")
-        self._recreate_old_running.add(tid)
-        self._recreate_old_stop.discard(tid)
-        try:
-            ctx, connection_id, client = await self._api(telegram_id, Feature.RECREATE_ITEMS)
-            if ctx.user_id != pending["user_id"] or connection_id != pending["connection_id"]:
-                return Reply("Подключение Playerok изменилось. Выполните /recreate заново.")
-            rep = await self.recreate.run_older_items(
-                ctx, client, [x["id"] for x in pending["items"]],
-                should_stop=lambda: tid in self._recreate_old_stop,
-                age_days=pending.get("age_days", OLD_ITEM_AGE_DAYS),
-            )
-        except Exception as error:  # noqa: BLE001
-            return await self._api_error(telegram_id, error)
-        finally:
-            self._recreate_old_running.discard(tid)
-            self._recreate_old_stop.discard(tid)
-        await self._log(ctx, "recreate_old_15d_batch", "ok" if not rep["failed"] else "fail",
-                        f"done={len(rep['done'])};failed={len(rep['failed'])};skipped={len(rep['skipped'])}")
-        lines = [f"♻️ Пересоздание старых товаров завершено.",
-                 f"✅ Новая карточка проверена, старая удалена: {len(rep['done'])}.",
-                 f"⚠️ Не завершено: {len(rep['failed'])}.",
-                 f"⏭ Пропущено: {len(rep['skipped'])}."]
-        lines += [f"• {old_id}: {reason}" for old_id, reason in rep["failed"][:10]]
-        lines += [f"• {old_id}: {reason}" for old_id, reason in rep["skipped"][:10]]
-        if rep["stopped"]:
-            lines.append("⛔ " + rep["stopped"])
-        return Reply("\n".join(lines))
+        pending = self._recreate_old_pending.get(int(telegram_id))
+        return self._listing_policy_reply(telegram_id, Feature.RECREATE_ITEMS, pending)
 
     def recreate_old_stop(self, telegram_id: int) -> Reply:
         try:
@@ -3184,14 +3453,22 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             log.error("paid_reply_toggle: %s", type(error).__name__)
             return Reply(GENERIC_ERROR)
 
-    async def auto_confirm_toggle(self, telegram_id: int, enabled: bool) -> Reply:
+    async def auto_confirm_toggle(self, telegram_id: int, enabled: bool, *,
+                                  expected_connection_id: int | None = None) -> Reply:
         try:
             ctx = self.perms.authorize(telegram_id, Feature.AUTO_CONFIRM)
+            if ctx.scope.connection_id is None or (expected_connection_id is not None
+                    and ctx.scope.connection_id != expected_connection_id):
+                return Reply("⚠ Выберите нужный аккаунт Playerok и повторите изменение настройки.")
             await self.auto_confirm.set_enabled(ctx, enabled)
             qualifier = "включено" if enabled else "выключено"
-            return Reply(f"✅ Автоподтверждение {qualifier}. Обычные товары с данными входа в карточке Playerok подтверждаются сразу после оплаты. Для KOSell, лицензий сервиса и одноразового склада бот ждёт подтверждённую выдачу; затем переводит PAID → SENT → CONFIRMED.")
+            return Reply(f"✅ Проверка статуса {qualifier}. Автоматическое изменение статуса приостановлено: "
+                         "право на эти переходы и фактическое выполнение нужно подтвердить отдельно. "
+                         "Завершите заказ вручную в Playerok после выполнения; получение подтверждает покупатель.")
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
+        except ValueError:
+            return Reply("⚠ Выберите проверенный подключённый аккаунт Playerok и повторите изменение настройки.")
         except Exception as error:
             log.error("auto_confirm_toggle: %s", type(error).__name__)
             return Reply(GENERIC_ERROR)
@@ -3263,10 +3540,8 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                 "excel_upload_mode": "rules", "excel_upload_started_at": self.repo.now_iso(),
             })
             return Reply(
-                "📄 Шаблон массового выставления готов.\nЗаполните только лист «Правила» и отправьте файл сюда. "
-                "Одна строка задаёт количество товаров за запуск, а интервал — повтор по расписанию. "
-                "Сначала будет предпросмотр; создание начнётся только после подтверждения."
-                , document=await asyncio.to_thread(build_rules_template_workbook),
+                "📄 Шаблон для проверки правил в Excel. " + LISTING_POLICY_NOTICE,
+                document=await asyncio.to_thread(build_rules_template_workbook),
                 document_name="playerok_listing_rules.xlsx",
             )
         except AccessDenied as error:
@@ -3366,7 +3641,17 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             return Reply("Сейчас идёт подключение аккаунта. Завершите его или отправьте /cancel.")
         tid = int(telegram_id)
         expires = self.repo.clock() + DIALOG_TTL
-        first = {"edit": "item", "price": "item", "cost": "deal", "age": "days", "bulk": "ids",
+        if kind == "cost":
+            try:
+                binding = await asyncio.to_thread(ctx.scope.manual_cost_binding, ctx.telegram_id,
+                                                  ctx.team_role, ctx.plan.value, ctx.is_owner)
+                sales = await asyncio.to_thread(build_costing_sales_list, ctx.scope)
+            except DealCostScopeChanged:
+                self._dialog.pop(tid, None)
+                return Reply(_COST_SCOPE_CHANGED)
+            self._dialog[tid] = _Dialog(kind, "deal", expires, {"binding": binding})
+            return self._dialog_reply(f"{self._cost_store_label(binding)}\n\n{sales}\n\n💵 Пришлите ID сделки из списка.")
+        first = {"edit": "item", "price": "item", "age": "days", "bulk": "ids",
                  "arule": "phrase", "ptext": "text", "cdadd": "item", "cdall": "payload",
                  "cdname": "phrase", "cdlimit": "item", "autotask": "interval",
                  "wdfee": "wd", "costdef": "value", "recreate_ack": "item"}[kind]
@@ -3379,7 +3664,7 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
                    "cdlimit": "🔢 Лимит выдач\nПришлите ID товара (или * для общего шаблона).",
                    "autotask": "⏱ Новое расписание перевыставления EXPIRED\nКак часто проверять товары? Интервал от 15 до 1440 минут.",
                    "bulk": "🧰 Массовое изменение до 50 своих карточек\nПришлите ID через запятую, пробел или с новой строки. Сначала будет предпросмотр; изменения — только после отдельного подтверждения.",
-                   "costdef": "💵 Общая себестоимость — для всех продаж, где своя не указана.\nПришлите число (например 150) или off, чтобы убрать. Себестоимость товара или сделки важнее общей.",
+                   "costdef": "💵 Общая себестоимость — настройка защитной цены, не пересчёт истории продаж.\nПришлите число (например 150) или off, чтобы убрать. Для истории укажите себестоимость сделки или выбранного товара.",
                    "wdfee": "🏦 Комиссия вывода зависит от карты и страны. Пришлите процент (например 3 или 1.5); 0 — без комиссии.",
                    "recreate_ack": "⚠️ Снятие блокировки неизвестной операции\nПришлите ID СТАРОЙ карточки. Продолжить можно только после проверки на Playerok: копии (черновика) не должно быть."}
         if kind in prompts:
@@ -3387,9 +3672,6 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         if kind in ("edit", "price"):
             title = "✏️ Изменить карточку" if kind == "edit" else "💲 Изменить цену"
             return self._dialog_reply(f"{title}\nПришлите полный ID товара из строки 🆔 в разделе «📋 Список».")
-        if kind == "cost":
-            sales = await asyncio.to_thread(self.profit_sales, telegram_id)
-            return self._dialog_reply(f"{sales.text}\n\n💵 Пришлите ID сделки из списка.")
         current = expiry_days_from_settings(await asyncio.to_thread(ctx.scope.get_settings))
         presets = tuple((f"{n} дн.", f"m:dlg:pick:{n}") for n in (3, 7, 10, 15, 20, 29))
         return self._dialog_reply(
@@ -3416,6 +3698,9 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
             return self._dialog_reply("Пришлите текстом значение.")
         state.expires = self.repo.clock() + DIALOG_TTL
         kind, step = state.kind, state.step
+
+        if kind == "cost":
+            return await asyncio.to_thread(self._cost_dialog_input, tid, state, value)
 
         if kind == "catalog_search":
             if len(value) < 2 or len(value) > 100:
@@ -3660,12 +3945,10 @@ class BotService(AccountOpsMixin, ExcelOpsMixin, BuyerOpsMixin, AnalyticsOpsMixi
         elif kind == "price":
             reply = await self.price_set(tid, f"{state.data['id']} {value}")
         else:
-            reply = await asyncio.to_thread(self.set_deal_cost, tid, state.data["id"], value)
+            self._dialog.pop(tid, None)
+            return Reply("Диалог устарел. Откройте меню заново.")
         if reply.text.startswith("✅"):
             self._dialog.pop(tid, None)
-            amount = value.replace(",", ".")
-            if kind == "cost" and state.data.get("pk") and state.data.get("item_id") and re.fullmatch(r"\d{1,12}(\.\d{1,6})?", amount):
-                return Reply(reply.text, (("📌 Для всех продаж этого товара", f"m:profit:cost_item:{state.data['pk']}_{amount}"),))
             return reply
         return self._dialog_reply(reply.text + "\n\nПришлите значение ещё раз или нажмите «Отмена».")
 

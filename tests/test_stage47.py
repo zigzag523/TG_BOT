@@ -141,7 +141,8 @@ class TestDefaultTemplate(ServiceBase):
         self.secrets = EncryptedFileSecretStore(Path(self.tmp.name) / "s47", Fernet.generate_key().decode())
 
     def test_default_fallback_own_priority_and_stock(self):
-        cd, ctx = CustomerDelivery(self.secrets, self.repo), self.perms.authorize(A, Feature.AUTO_DELIVERY)
+        self.connect_test_account(A)
+        cd, ctx = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager()), self.perms.authorize(A, Feature.AUTO_DELIVERY)
 
         class C:
             sent = []
@@ -156,13 +157,15 @@ class TestDefaultTemplate(ServiceBase):
             await cd.add_item(ctx, C(), "*", "GENERAL")
             await cd.add_item(ctx, C(), "own", "OWN")
             await cd.set_limit(ctx, "*", 2)
-            res = [await cd.handle(ctx, C(), DEALS[d]) for d in ("d1", "d2", "d3", "d4")]
+            client = C()
+            self.cache_delivery_client(cd.manager, ctx, client)
+            res = [await cd.handle(ctx, client, DEALS[d]) for d in ("d1", "d2", "d3", "d4")]
             self.assertEqual(res, ["sent", "sent", "sent", "no_stock"])      # лимит общего шаблона списывается только им
         run(go())
         self.assertEqual(C.sent, ["GENERAL", "OWN", "GENERAL"])
 
     def test_template_add_caches_owned_item_name_for_miniapp(self):
-        cd = CustomerDelivery(self.secrets, self.repo)
+        cd = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager())
         ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
 
         class Client:
@@ -177,7 +180,7 @@ class TestDefaultTemplate(ServiceBase):
         self.assertEqual([row["id"] for row in cached], ["owned-item-1"])
 
     def test_add_many_dedup_and_bad_id(self):
-        cd, ctx = CustomerDelivery(self.secrets, self.repo), self.perms.authorize(A, Feature.AUTO_DELIVERY)
+        cd, ctx = CustomerDelivery(self.secrets, self.repo, perms=self.perms, manager=self.delivery_manager()), self.perms.authorize(A, Feature.AUTO_DELIVERY)
 
         class C:
             async def get_item(self, i):
@@ -216,10 +219,10 @@ class TestDefaultCost(ServiceBase):
         self.assertEqual(sorted(r["profit"] for r in rows.values()), [70.0, 170.0])
         self.assertEqual(scope.apply_item_costs({"y": 50.0}, 30.0), 1)          # товар важнее общей
         self.assertEqual(sorted(r["profit"] for r in scope.list_profit()), [70.0, 150.0])
-        self.assertEqual(scope.apply_item_costs({"y": 50.0}, 40.0), 1)          # смена общей трогает только «общие»
-        self.assertEqual(sorted(r["profit"] for r in scope.list_profit()), [60.0, 150.0])
-        self.assertEqual(scope.clear_default_costs(), 1)
-        self.assertEqual(len(scope.list_profit()), 1)
+        self.assertEqual(scope.apply_item_costs({"y": 50.0}, 40.0), 0)          # история не переоценивается
+        self.assertEqual(sorted(r["profit"] for r in scope.list_profit()), [70.0, 150.0])
+        self.assertEqual(scope.clear_default_costs(), 0)
+        self.assertEqual(len(scope.list_profit()), 2)
 
     def test_clear_default_costs_is_scoped_to_selected_account(self):
         self.give(A, Plan.PRO)
@@ -233,8 +236,8 @@ class TestDefaultCost(ServiceBase):
         second_scope.record_deal("stage47-deal-2", "CONFIRMED", "Item 2", 200, success_at="2026-11-30T10:00:00Z")
         self.assertEqual(first_scope.apply_item_costs({}, 20), 1)
         self.assertEqual(second_scope.apply_item_costs({}, 30), 1)
-        self.assertEqual(first_scope.clear_default_costs(), 1)
-        self.assertEqual(first_scope.list_profit(), [])
+        self.assertEqual(first_scope.clear_default_costs(), 0)
+        self.assertEqual(first_scope.list_profit()[0]["cost_price"], 20)
         self.assertEqual(second_scope.list_profit()[0]["cost_price"], 30)
 
     def test_service_command(self):

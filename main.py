@@ -34,7 +34,7 @@ if _missing_modules:
         "Не копируйте только main.py и bot/service.py."
     )
 
-from core.instance_lock import acquire_instance_lock
+from core.instance_lock import acquire_database_lock, acquire_instance_lock
 from bootstrap_env import ensure_env, load_env_file
 from telegram_bootstrap import create_validated_bot
 from config import Config
@@ -69,9 +69,10 @@ from playerok.listener import ListenerManager
 from playerok.mock import MockPlayerokService
 from bot.service import BOT_VERSION, BotService
 from bot.miniapp.server import start_server as start_miniapp_server
-from bot.miniapp.tunnel import CloudflareQuickTunnel
+from bot.miniapp.tunnel import CloudflareQuickTunnel, supervise_quick_tunnel
 from core import logsafe
 from core.backup import make_backup
+from core.restore_quarantine import assert_unquarantined
 from core.maintenance import run_retention
 from core.ratelimit import RateLimiter
 
@@ -90,6 +91,13 @@ async def main() -> None:
     logsafe.install()
     logging.getLogger("httpx").setLevel(logging.WARNING)       # в URL-ах запросов не должно быть секретов
     env_path = Path(os.getenv("PA_ENV_FILE", ".env"))
+    smoke_root = None
+    if "PA_ISOLATED_MOCK_UI" in os.environ:
+        from playerok.mock_ui import validate_smoke_launch
+        try:
+            smoke_root = validate_smoke_launch(os.environ, env_path)
+        except (OSError, ValueError) as error:
+            sys.exit(str(error))
     try:
         added = ensure_env(env_path, interactive=sys.stdin.isatty())
     except ValueError as error:
@@ -98,10 +106,19 @@ async def main() -> None:
         print("В .env добавлено: " + ", ".join(added) + "\nСДЕЛАЙТЕ резервную копию PA_SECRET_ENCRYPTION_KEY и LICENSE_PEPPER "
               "ОТДЕЛЬНО от базы: без них сохранённые доступы клиентов и выданные коды восстановить нельзя.")
     load_env_file(env_path)
+    if "PA_ISOLATED_MOCK_UI" in os.environ and smoke_root is None:
+        sys.exit("Use tools/run_mock_ui.py; isolated UI cannot be enabled from an existing .env.")
     try:
         config = Config.from_env()
     except (KeyError, ValueError) as error:
         sys.exit(f"Ошибка конфигурации ({type(error).__name__}). Нужны OWNER_TELEGRAM_ID и LICENSE_PEPPER; см. .env.example")
+    # Serialize the actual DB as well as the project, including custom paths.
+    # Keep the handle for the entire main coroutine (before network/bootstrap).
+    try:
+        _database_lock_handle = acquire_database_lock(config.db_path)
+        assert_unquarantined(config.db_path)
+    except (RuntimeError, OSError) as error:
+        sys.exit(str(error))
     if not config.telegram_bot_token:
         sys.exit("TG_BOT_TOKEN не задан.")
     for warning in storage_hardening_warnings(config):
@@ -143,17 +160,26 @@ async def main() -> None:
     users, licenses = UserService(repo, perms, config), LicenseService(repo, perms, config)
     # Фоновые owner-задачи запускаются до первого /start владельца. Создаём запись
     # владельца заранее; существующий status=blocked намеренно не разблокируем.
-    users.register(config.owner_telegram_id)
-    manager = ConnectionManager(
-        repo, secret_store,
-        PlayerokClientFactory(
-            min_request_interval=config.playerok_min_request_interval,
-            read_retry_attempts=4,
-            gate=ApiGate(config.playerok_global_min_interval),
-        ),
-        config,
-    )
+    owner_user = users.register(config.owner_telegram_id)
     mock = MockPlayerokService(db, config.mock_mode, repo.now_iso)
+    procurement_sandbox = None
+    if smoke_root is not None:
+        from playerok.mock_auto import AutoDemo
+        from playerok.mock_ui import IsolatedMockManager
+        manager = IsolatedMockManager(repo, secret_store, mock, config, owner_user.id)
+        await manager.seed(perms.authorize_basic(config.owner_telegram_id))
+        procurement_sandbox = AutoDemo(perms, manager)
+        log.info("Изолированный Mini App: только синтетический магазин, ключи Playerok заблокированы.")
+    else:
+        manager = ConnectionManager(
+            repo, secret_store,
+            PlayerokClientFactory(
+                min_request_interval=config.playerok_min_request_interval,
+                read_retry_attempts=4,
+                gate=ApiGate(config.playerok_global_min_interval),
+            ),
+            config,
+        )
 
     from bot.telegram_style import button_visuals, custom_emoji_entities
     from bot.keyboards.callbacks import BuyerActionCb
@@ -163,9 +189,16 @@ async def main() -> None:
         await bot.send_message(telegram_id, text, entities=entities or None, disable_notification=silent)
 
     async def notify_actions(telegram_id: int, text: str, actions, silent: bool = False) -> None:
+        from bot.notification_buttons import notification_deal_button
         rows = []
         for label, action, ref in actions:
             raw_ref = str(ref)
+            if action == "open_deal":
+                button = notification_deal_button(label, service.mini_app_url, raw_ref,
+                                                  config.mini_app_notification_links)
+                if button:
+                    rows.append([button])
+                continue
             if len(f"b:{action}:{raw_ref}".encode("utf-8")) > 64:
                 continue
             callback = BuyerActionCb(action=action, ref=raw_ref).pack()
@@ -190,8 +223,8 @@ async def main() -> None:
 
     delivery = AutoDelivery(repo, secret_store, config, notify=notify)
     auto_replies = AutoReplies()
-    customer_delivery = CustomerDelivery(secret_store, repo, notify=notify)
-    auto_confirm = AutoConfirm()
+    customer_delivery = CustomerDelivery(secret_store, repo, notify=notify, perms=perms, manager=manager)
+    auto_confirm = AutoConfirm(customer_delivery)
     relist = RelistService(repo)
     pricing = PricingService(repo)
     recreate = RecreateService()
@@ -203,10 +236,12 @@ async def main() -> None:
     listing_schedule = ListingScheduleService(repo, secret_store, notify=notify)
     digest = DigestService(repo, notify=notify)
     listeners = ListenerManager(repo, manager, perms, notify=notify, delivery=delivery,
-                                notifier=EventNotifier(notify, send_actions=notify_actions), auto_replies=auto_replies,
+                                notifier=EventNotifier(notify, send_actions=notify_actions,
+                                                       issue_deal_ref=lambda ctx, deal_id: service.issue_notification_deal_ref(ctx, deal_id)),
+                                auto_replies=auto_replies,
                                 customer_delivery=customer_delivery, auto_confirm=auto_confirm,
                                 item_sync=ItemSync(), plugin_manager=plugin_manager,
-                                event_workflows=event_workflows)
+                                event_workflows=event_workflows, procurement_sandbox=procurement_sandbox)
     service = BotService(repo, perms, users, licenses, manager, config, mock=mock,
                          listeners=listeners, delivery=delivery, relist=relist,
                          auto_replies=auto_replies, customer_delivery=customer_delivery,
@@ -341,9 +376,9 @@ async def main() -> None:
                 try:
                     await listing_schedule.run_due(ctx, client, connection_id, tz)
                 except ClientAuthError:
-                    await manager.on_auth_error(ctx, connection_id)
-                    log.warning("listing rules: Playerok auth rejected; reconnect required user_id=%s connection_id=%s",
-                                ctx.user_id, connection_id)
+                    if await manager.on_auth_error(ctx, connection_id, source_client=client):
+                        log.warning("listing rules: Playerok auth rejected; reconnect required user_id=%s connection_id=%s",
+                                    ctx.user_id, connection_id)
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001
@@ -421,7 +456,7 @@ async def main() -> None:
                     try:
                         await auto_replies.send_buyer_reminder(ctx, client, deal)
                     except ClientAuthError:
-                        await manager.on_auth_error(ctx, connection_id)
+                        await manager.on_auth_error(ctx, connection_id, source_client=client)
                         break
                     except asyncio.CancelledError:
                         raise
@@ -522,44 +557,13 @@ async def main() -> None:
     miniapp_runner = None
     cloudflare_tunnel = None
     miniapp_ready_task: asyncio.Task | None = None
-    tunnel_watch_task: asyncio.Task | None = None
 
-    async def watch_cloudflare_tunnel(tunnel: CloudflareQuickTunnel) -> None:
-        """Сбрасывает устаревший URL, если cloudflared завершился после старта."""
-        process = tunnel.process
-        if process is None:
-            return
-        try:
-            code = await process.wait()
-        except asyncio.CancelledError:
-            raise
-        if tunnel.process is not process:
-            return
-        service.mini_app_url = ""
-        log.error("Mini App Cloudflare Tunnel завершился (код %s); адрес Mini App сброшен", code)
+    async def announce_mini_app_ready(_url: str) -> None:
+        """Сообщить владельцу, когда публичный адрес действительно доступен."""
         try:
             await bot.send_message(
                 config.owner_telegram_id,
-                "⚠️ Туннель Mini App остановился. Перезапустите бота и отправьте /start, "
-                "чтобы получить новый адрес приложения.",
-            )
-        except Exception as error:  # noqa: BLE001
-            log.warning("Mini App tunnel exit notify failed: %s", type(error).__name__)
-
-    async def announce_mini_app_ready(tunnel: CloudflareQuickTunnel, url: str) -> None:
-        """Кнопка Mini App доступна сразу; в фоне дожидаемся DNS и сообщаем владельцу, что адрес готов."""
-        service.mini_app_url = url
-        ready = await tunnel.wait_until_ready()
-        if not ready:
-            log.warning(
-                "Mini App: адрес %s ещё не резолвится после ожидания; если окно не открылось — нажмите «Обновить» позже",
-                url.removeprefix("https://"),
-            )
-            return
-        try:
-            await bot.send_message(
-                config.owner_telegram_id,
-                "✅ Адрес Mini App уже доступен в DNS. Отправьте /start и нажмите «Открыть приложение». "
+                "✅ Мини-приложение доступно. Отправьте /start и нажмите «Открыть приложение». "
                 "Если окно было открыто раньше и показало ошибку загрузки — нажмите «Обновить».",
             )
         except Exception as error:  # noqa: BLE001 — уведомление не должно ронять бота
@@ -578,30 +582,18 @@ async def main() -> None:
             if miniapp_runner is None:
                 log.warning("Mini App отключён из-за ошибки локального сервера; Telegram-бот продолжает работу")
                 use_quick_tunnel = False
+                service.mini_app_url = ""
             elif use_quick_tunnel:
                 cloudflare_tunnel = CloudflareQuickTunnel()
-                try:
-                    tunnel_url = await cloudflare_tunnel.start(
-                        f"http://127.0.0.1:{config.mini_app_port}"
-                    )
-                except Exception as error:  # noqa: BLE001 — бот должен запуститься и без туннеля
-                    log.error("Mini App Cloudflare Tunnel не запущен: %s: %s", type(error).__name__, str(error)[:220])
-                    service.mini_app_url = ""
-                    await cloudflare_tunnel.stop()
-                    cloudflare_tunnel = None
-                    if miniapp_runner is not None:
-                        await miniapp_runner.cleanup()
-                        miniapp_runner = None
-                else:
-                    # Адрес Quick Tunnel появляется в DNS Cloudflare с задержкой (минуты).
-                    # Кнопку показываем сразу, а в фоне ждём готовности DNS и пишем владельцу.
-                    miniapp_ready_task = asyncio.create_task(
-                        announce_mini_app_ready(cloudflare_tunnel, tunnel_url),
-                        name="miniapp-ready-announce",
-                    )
-                    tunnel_watch_task = asyncio.create_task(
-                        watch_cloudflare_tunnel(cloudflare_tunnel), name="cloudflare-tunnel-watch",
-                    )
+                miniapp_ready_task = asyncio.create_task(
+                    supervise_quick_tunnel(
+                        cloudflare_tunnel,
+                        f"http://127.0.0.1:{config.mini_app_port}",
+                        lambda url: setattr(service, "mini_app_url", url),
+                        announce_mini_app_ready,
+                    ),
+                    name="miniapp-tunnel-supervisor",
+                )
             else:
                 service.mini_app_url = config.mini_app_url
         else:
@@ -615,9 +607,6 @@ async def main() -> None:
             ),
         )
     finally:
-        if tunnel_watch_task is not None and not tunnel_watch_task.done():
-            tunnel_watch_task.cancel()
-            await asyncio.gather(tunnel_watch_task, return_exceptions=True)
         if startup_recovery_task is not None and not startup_recovery_task.done():
             startup_recovery_task.cancel()
             await asyncio.gather(startup_recovery_task, return_exceptions=True)

@@ -5,6 +5,8 @@ import asyncio
 import csv
 import io
 import json
+import hashlib
+import hmac
 import logging
 import re
 import secrets
@@ -15,11 +17,13 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from config import Config
-from core.listing_safety import QUANTITY_ITEM_NOTICE, QuantityItemError
+from core.listing_safety import LISTING_POLICY_NOTICE, ListingPolicyError, PROMOTION_NOTICE, QUANTITY_ITEM_NOTICE, QuantityItemError
 from core.connections import ClientAuthError, ClientForbidden, ClientRateLimited, ConnectionNotFound
 from core.identifiers import is_uuid
-from core.permissions import AccessDenied
-from modules.plugin_manager import PluginError
+from core.permissions import AccessDenied, Feature
+from core.stock_identity import StockLot
+from modules.plugin_manager import PluginError, normalize_kosell_cap
+from modules.partner_catalogs import PartnerCatalogError
 from core.ratelimit import RateLimiter
 
 from .auth import MiniAppAuthError, validate_init_data
@@ -35,9 +39,48 @@ MINIAPP_REQUEST_TIMEOUT_SECONDS = 60.0
 # POST is used to enqueue this read-only report; it does not mutate Playerok listings/deals.
 READ_ONLY_POST_PATHS = frozenset({"/api/analytics/jobs"})
 
+# Match the service-level checks; Excel mode is determined from its server-side
+# confirmation metadata, and analytics may include further entitled reports.
+JOB_FEATURES = {
+    "analytics": (Feature.ITEMS_LIST,),
+    "deal_problem_report": (Feature.RECONCILE,),
+    "promotion_purchase": (Feature.EDIT_ITEMS,),
+    "bulk_edit": (Feature.BULK_MANAGE,),
+    "bulk_promotion": (Feature.EDIT_ITEMS,),
+    "competitor_batch": (Feature.COMPETITOR_PRICES, Feature.EDIT_ITEMS),
+    "relist": (Feature.RELIST_EXPIRED,),
+    "recreate": (Feature.RECREATE_ITEMS,),
+    "plugin_kosell_operation_retry": (Feature.PLUGINS,),
+    "plugin_kosell_rent": (Feature.PLUGINS,),
+    "kosell_fulfillment_retry": (Feature.PLUGINS, Feature.AUTO_DELIVERY),
+    "kosell_offline_subscription_purchase": (Feature.PLUGINS,),
+    "kosell_offline_fulfillment_retry": (Feature.PLUGINS, Feature.AUTO_DELIVERY),
+    "plugin_kosell_extend": (Feature.PLUGINS,),
+    "plugin_kosell_terminate": (Feature.PLUGINS,),
+    "kosell_rotate_password": (Feature.PLUGINS,),
+    "kosell_full_logout": (Feature.PLUGINS,),
+}
+EXCEL_JOB_FEATURES = {
+    "create": Feature.EXCEL_IMPORT_LISTING, "rules": Feature.EXCEL_IMPORT_LISTING,
+    "edit": Feature.EDIT_ITEMS, "recreate": Feature.RECREATE_ITEMS,
+}
+# Provider-only jobs can work without a Playerok connection; fulfillment cannot.
+USER_SCOPED_JOB_ACTIONS = frozenset(
+    action for action, features in JOB_FEATURES.items() if features == (Feature.PLUGINS,)
+)
+
 
 class MiniAppJobLimitError(Exception):
     """The user or server has reached the bounded background-job capacity."""
+
+
+class MiniAppJobConflictError(Exception):
+    """A previous request key cannot safely be interpreted as this request."""
+
+
+def _blocked_listing_job(action: str, required_features: str | None) -> bool:
+    # Legacy Excel jobs without an exact edit scope cannot safely be replayed.
+    return action == "recreate" or (action == "excel_listing" and required_features != Feature.EDIT_ITEMS.value)
 
 
 class MiniAppJobManager:
@@ -60,14 +103,14 @@ class MiniAppJobManager:
         self._clock = clock
         self.store = store
         self._jobs: dict[str, dict] = {}
-        self._idempotency: dict[tuple[int, str, str], str] = {}
+        self._idempotency: dict[tuple[int, str, int | None, str], str] = {}
         self._tasks: set[asyncio.Task] = set()
         self._last_store_prune = 0.0
 
     def _remove(self, job_id: str) -> None:
         job = self._jobs.pop(job_id, None)
         if job is not None and job.get("idempotency_key"):
-            self._idempotency.pop((job["telegram_id"], job["action"], job["idempotency_key"]), None)
+            self._idempotency.pop((job["telegram_id"], job["action"], job["connection_id"], job["idempotency_key"]), None)
 
     def _prune(self, now: float) -> None:
         for job_id, job in list(self._jobs.items()):
@@ -90,9 +133,13 @@ class MiniAppJobManager:
             self._remove(oldest_id)
 
     def start(self, telegram_id: int, action: str, runner, *, idempotency_key: str = "",
-              timeout_seconds: float | None = None) -> dict:
+              timeout_seconds: float | None = None, connection_id: int | None = None,
+              user_id: int | None = None, request_hash: str | None = None,
+              required_features: str | None = None) -> dict:
         telegram_id = int(telegram_id)
         action = str(action).strip()
+        if _blocked_listing_job(action, required_features):
+            raise ListingPolicyError()
         idempotency_key = str(idempotency_key or "")
         if telegram_id <= 0 or not action or len(action) > 64 or not callable(runner):
             raise ValueError("Invalid background job parameters")
@@ -106,28 +153,48 @@ class MiniAppJobManager:
             if not 0 < timeout_seconds <= 3600:
                 raise ValueError("Background job timeout must be between 0 and 3600 seconds")
 
+        if idempotency_key and request_hash is None:
+            raise MiniAppJobConflictError("Невозможно подтвердить соответствие запроса ключу. Повтор не запущен.")
+        if request_hash is not None and (not re.fullmatch(r"[a-f0-9]{64}", request_hash)
+                                         or (user_id is not None and not required_features)):
+            raise ValueError("Invalid scoped job identity")
+
+        def reuse(existing_id, existing):
+            if (existing.get("connection_id") != connection_id
+                    or existing.get("request_hash") != request_hash
+                    or (user_id is not None and existing.get("user_id") != user_id)
+                    or existing.get("required_features") != required_features):
+                raise MiniAppJobConflictError("Ключ уже связан с другим или неподтверждённым запросом. Проверьте состояние операции.")
+            return {"job_id": existing_id, "status": existing["status"], "reused": True}
+
         now = self._clock()
         self._prune(now)
-        key = (telegram_id, action, idempotency_key) if idempotency_key else None
+        key = (telegram_id, action, connection_id, idempotency_key) if idempotency_key else None
         if key is not None and key in self._idempotency:
             existing_id = self._idempotency[key]
             existing = self._jobs.get(existing_id)
             if existing is not None:
-                return {"job_id": existing_id, "status": existing["status"], "reused": True}
+                return reuse(existing_id, existing)
         for job_id, job in self._jobs.items():
             if (not idempotency_key and job["telegram_id"] == telegram_id and
-                    job["action"] == action and job["status"] == "running"):
-                return {"job_id": job_id, "status": "running", "reused": True}
+                    job["action"] == action and job["status"] == "running"
+                    and job["connection_id"] == connection_id and job["user_id"] == user_id
+                    and job["request_hash"] == request_hash and job["required_features"] == required_features):
+                return reuse(job_id, job)
         # Устойчивое хранилище: повтор запроса после рестарта возвращает существующее задание,
         # а не запускает торговую мутацию второй раз. Разные idempotency_key не схлопываются.
         if self.store is not None:
             stored = None
             if idempotency_key:
-                stored = self.store.find_by_idempotency(telegram_id, action, idempotency_key)
+                if request_hash is not None and self.store.has_unverified_key(telegram_id, action, idempotency_key):
+                    raise MiniAppJobConflictError("Старое задание требует ручной сверки; повтор не запущен.")
+                stored = self.store.find_by_idempotency(telegram_id, action, idempotency_key,
+                                                        connection_id=connection_id)
             else:
-                stored = self.store.find_running(telegram_id, action)
+                stored = self.store.find_running(telegram_id, action, connection_id=connection_id,
+                                                 request_hash=request_hash, user_id=user_id)
             if stored is not None:
-                return {"job_id": stored["job_id"], "status": stored["status"], "reused": True}
+                return reuse(stored["job_id"], stored)
 
         if self.store is not None:
             active_global, active_user = self.store.count_running_pair(telegram_id)
@@ -144,16 +211,22 @@ class MiniAppJobManager:
 
         job_id = secrets.token_urlsafe(18)
         if self.store is not None and not self.store.create(
-            job_id, telegram_id, action, idempotency_key=idempotency_key
+            job_id, telegram_id, action, idempotency_key=idempotency_key,
+            connection_id=connection_id, user_id=user_id, request_hash=request_hash,
+            required_features=required_features,
         ):
-            stored = self.store.find_by_idempotency(telegram_id, action, idempotency_key)
+            if request_hash is not None and self.store.has_unverified_key(telegram_id, action, idempotency_key):
+                raise MiniAppJobConflictError("Старое задание требует ручной сверки; повтор не запущен.")
+            stored = self.store.find_by_idempotency(telegram_id, action, idempotency_key,
+                                                    connection_id=connection_id)
             if stored is not None:
-                return {"job_id": stored["job_id"], "status": stored["status"], "reused": True}
+                return reuse(stored["job_id"], stored)
             raise MiniAppJobLimitError("Не удалось зарегистрировать фоновую операцию. Повторите позже.")
         self._jobs[job_id] = {
             "telegram_id": int(telegram_id), "action": action, "status": "running",
             "created_mono": now, "created_at": time.time(), "result": None,
-            "idempotency_key": idempotency_key,
+            "idempotency_key": idempotency_key, "connection_id": connection_id, "user_id": user_id,
+            "request_hash": request_hash, "required_features": required_features,
         }
         if key is not None:
             self._idempotency[key] = job_id
@@ -178,6 +251,14 @@ class MiniAppJobManager:
                 log.warning("miniapp_job_heartbeat_failed exception=%s", type(error).__name__)
 
     async def _execute(self, job_id: str, runner, timeout_seconds: float | None = None) -> None:
+        job = self._jobs.get(job_id)
+        if not job or job.get("status") != "running":
+            return
+        if _blocked_listing_job(job["action"], job.get("required_features")):
+            # Do not turn an unknown historical outcome into a known failure.
+            job.update(status="interrupted", result=job.get("result") or {"message": LISTING_POLICY_NOTICE})
+            self._persist(job_id, "interrupted", job["result"], error_code="listing_policy")
+            return
         heartbeat = (asyncio.create_task(self._heartbeat(job_id), name=f"miniapp-heartbeat:{job_id[:8]}")
                      if self.store is not None else None)
         try:
@@ -229,17 +310,20 @@ class MiniAppJobManager:
         except Exception as error:  # noqa: BLE001
             log.warning("miniapp_job_persist_failed status=%s exception=%s", status, type(error).__name__)
 
-    def recent_for_user(self, telegram_id: int, limit: int = 10) -> list[dict]:
+    def recent_for_user(self, telegram_id: int, limit: int = 10, *, authorize=None) -> list[dict]:
         """Метаданные фоновых заданий только текущего пользователя, без результатов и payload."""
         bounded = min(20, max(1, int(limit)))
         if self.store is not None:
             try:
-                return self.store.recent(telegram_id, bounded)
+                rows = self.store.recent(telegram_id, bounded, include_context=authorize is not None)
+                return [{"job_id": row["job_id"], "action": str(row["action"])[:32],
+                         "status": row["status"], "created_at": row["created_at"]}
+                        for row in rows if authorize is None or authorize(row)]
             except Exception as error:  # noqa: BLE001 — память остаётся резервным источником
                 log.warning("miniapp_job_recent_failed exception=%s", type(error).__name__)
         rows = [
             (job_id, job) for job_id, job in self._jobs.items()
-            if job["telegram_id"] == int(telegram_id)
+            if job["telegram_id"] == int(telegram_id) and (authorize is None or authorize(job))
         ]
         rows.sort(key=lambda row: row[1]["created_mono"], reverse=True)
         return [{
@@ -249,9 +333,11 @@ class MiniAppJobManager:
             "created_at": int(job["created_at"]),
         } for job_id, job in rows[:bounded]]
 
-    def get(self, telegram_id: int, job_id: str) -> dict | None:
+    def get(self, telegram_id: int, job_id: str, *, authorize=None) -> dict | None:
         job = self._jobs.get(str(job_id))
         if job is not None and job["telegram_id"] == int(telegram_id):
+            if authorize is not None and not authorize(job):
+                return None
             return {"job_id": str(job_id), "status": job["status"], "result": job["result"]}
         if self.store is not None:
             # Задание могло быть создано до рестарта процесса.
@@ -260,7 +346,7 @@ class MiniAppJobManager:
             except Exception as error:  # noqa: BLE001
                 log.warning("miniapp_job_lookup_failed exception=%s", type(error).__name__)
                 return None
-            if stored is not None:
+            if stored is not None and (authorize is None or authorize(stored)):
                 return {"job_id": stored["job_id"], "status": stored["status"], "result": stored["result"]}
         return None
 
@@ -302,6 +388,11 @@ def create_app(config: Config, service) -> web.Application:
 
     @web.middleware
     async def security_middleware(request: web.Request, handler):
+        if not config.mock_mode and request.path in {
+                "/api/procurement/mock/preview", "/api/procurement/mock/execute",
+                "/api/procurement/mock/status", "/api/procurement/mock/reconcile",
+                "/api/procurement/mock/history"}:
+            return web.Response(status=404)
         request[IDENTITY_KEY] = None
         response: web.StreamResponse
         if request.path.startswith("/api/"):
@@ -380,6 +471,10 @@ def create_app(config: Config, service) -> web.Application:
             return web.json_response({"error": "access_denied", "message": str(error)[:180]}, status=403)
         except MiniAppJobLimitError as error:
             return web.json_response({"error": "job_capacity_reached", "message": str(error)[:180]}, status=429)
+        except MiniAppJobConflictError as error:
+            return web.json_response({"error": "job_request_conflict", "message": str(error)[:180]}, status=409)
+        except PartnerCatalogError as error:
+            return web.json_response({"error": error.code, "message": str(error)}, status=error.status)
         except PluginError as error:
             status = error.status or (429 if error.code == "rate_limited" else 502)
             body = {"error": error.code, "message": str(error)[:240]}
@@ -440,6 +535,18 @@ def create_app(config: Config, service) -> web.Application:
             )
         except (ValueError, TypeError, QuantityItemError) as error:
             messages = {
+                "invalid_stock_variant": "Укажите точные коды платформы, региона, номинала и валюты для товара и партии. Неизвестный вариант требует сверки.",
+                "stock_variant_mismatch": "Варианты товара и партии или сохранённая привязка различаются. Импорт отменён.",
+                "stock_variant_required": "У этого товара включён контроль варианта. Подтвердите характеристики товара и партии.",
+                "invalid_stock_expiry": "Нужен точный ID товара и будущий срок UTC до секунды, бессрочность или неизвестный срок.",
+                "stock_expiry_busy": "Сначала проверьте незавершённые выдачи и резервы. Контроль срока не включён.",
+                "stock_expiry_required": "Для этого склада уже включён контроль срока. Выберите срок активации партии.",
+                "invalid_stock_cost": "Укажите себестоимость от 0 до 99 999 999,99 ₽ с точностью до копейки или оставьте поле пустым.",
+                "stock_scope_changed": "Проверьте активный магазин и обновите список шаблонов перед импортом.",
+                "stock_duplicate": "В магазине уже была такая позиция. Весь список отклонён. Удалите повторы из файла.",
+                "stock_history_incomplete": "Импорт остановлен. Старая история склада требует ручной сверки администратором.",
+                "stock_key_unavailable": "Импорт остановлен. Администратору нужно восстановить исходный ключ проверки склада.",
+                "invalid_delivery_stock_import": "Обновите страницу, проверьте магазин и список позиций.",
                 "invalid_buyer_paid_reply": "Введите текст автоответа длиной до 1500 символов.",
                 "buyer_paid_reply_text_required": "Введите текст, чтобы включить автоответ.",
                 "buyer_paid_reply_policy": "Уберите внешние контакты, ссылки и предложения оплаты вне Playerok.",
@@ -508,7 +615,123 @@ def create_app(config: Config, service) -> web.Application:
     def identity(request: web.Request):
         return request[IDENTITY_KEY]
 
-    async def json_body(request: web.Request, *, max_bytes: int = 65_536) -> dict:
+    def job_features_valid(action: str, required: tuple[Feature, ...]) -> bool:
+        if action == "excel_listing":
+            return len(required) == 1 and required[0] in EXCEL_JOB_FEATURES.values()
+        if action == "analytics":
+            return (required and required[0] == Feature.ITEMS_LIST
+                    and len(set(required)) == len(required)
+                    and set(required) <= {Feature.ITEMS_LIST, Feature.SALES_STATS, Feature.PROFIT})
+        return action in JOB_FEATURES and required == JOB_FEATURES[action]
+
+    def authorize_job(telegram_id: int, action: str, required: tuple[Feature, ...]):
+        if not job_features_valid(action, required):
+            raise AccessDenied("job_scope_unknown", "Права задания не подтверждены.")
+        permissions = service.perms
+        ctx = permissions.authorize_basic(telegram_id)
+        if ctx.team_role == "analyst" and action != "analytics":
+            raise AccessDenied("team_role_restricted", "Роль аналитика разрешает только просмотр данных.")
+        expected = (ctx.user_id, ctx.scope.connection_id)
+        if expected[1] is None and action not in USER_SCOPED_JOB_ACTIONS:
+            raise AccessDenied("job_connection_required", "Сначала выберите аккаунт Playerok.")
+        if expected[1] is not None:
+            connection = ctx.scope.get_connection(expected[1])
+            if connection is None or connection.status == "disabled":
+                raise AccessDenied("job_connection_changed", "Подключение недоступно.")
+        for feature in required:
+            checked = permissions.authorize(telegram_id, feature, audit=False)
+            if (checked.user_id, checked.scope.connection_id) != expected:
+                raise AccessDenied("job_scope_changed", "Активный аккаунт изменился.")
+        if action == "analytics" and Feature.SALES_STATS in required and (
+                ctx.scope.get_settings().get("stats_visible", True) is False):
+            raise AccessDenied("job_stats_hidden", "Статистика скрыта в настройках аккаунта.")
+        return expected
+
+    def analytics_features(telegram_id: int) -> tuple[Feature, ...]:
+        permissions = service.perms
+        ctx = permissions.authorize_basic(telegram_id)
+        features = [Feature.ITEMS_LIST]
+        if (permissions.allows(ctx, Feature.SALES_STATS)
+                and ctx.scope.get_settings().get("stats_visible", True) is not False):
+            features.append(Feature.SALES_STATS)
+        if permissions.allows(ctx, Feature.PROFIT):
+            features.append(Feature.PROFIT)
+        return tuple(features)
+
+    def job_access(telegram_id: int, job: dict) -> bool:
+        # The actual bot always has a repository. A lightweight in-memory
+        # adapter without one has no persisted user/account authorization state.
+        if getattr(service, "repo", None) is None:
+            return True
+        try:
+            if not job.get("request_hash") or not job.get("required_features") or job.get("user_id") is None:
+                return False  # legacy context cannot be inferred safely
+            required = tuple(Feature(value) for value in job["required_features"].split(","))
+            actual = authorize_job(telegram_id, job["action"], required)
+            return actual == (job["user_id"], job.get("connection_id"))
+        except (AccessDenied, ValueError, TypeError, KeyError, AttributeError):
+            return False
+        except Exception as error:
+            log.warning("miniapp_job_access_failed exception=%s", type(error).__name__)
+            return False
+
+    async def start_job(request: web.Request, telegram_id: int, action: str, runner, *,
+                        idempotency_key: str = "", timeout_seconds: float | None = None) -> dict:
+        # Bind the validated JSON and exact resource path without persisting the
+        # request body. A keyed digest also avoids disclosure of low-entropy text.
+        raw = await request.read()
+        payload = json.loads(raw) if raw else None
+        encoded = json.dumps([request.method, request.path_qs, payload],
+                             sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        request_hash = hmac.new(config.telegram_bot_token.encode("utf-8"), encoded, hashlib.sha256).hexdigest()
+        if getattr(service, "repo", None) is None:
+            if _blocked_listing_job(action, None):
+                raise ListingPolicyError()
+            return jobs.start(telegram_id, action, runner, idempotency_key=idempotency_key,
+                              timeout_seconds=timeout_seconds, request_hash=request_hash)
+        if jobs.store is None:
+            raise PermissionError("Хранилище фоновых операций недоступно. Повтор не запущен.")
+
+        basic = service.perms.authorize_basic(telegram_id)
+        if action == "excel_listing":
+            prior = jobs.store.find_by_idempotency(telegram_id, action, idempotency_key,
+                                                   connection_id=basic.scope.connection_id)
+            if prior is not None:
+                if prior.get("request_hash") != request_hash or not prior.get("required_features"):
+                    raise MiniAppJobConflictError("Подтверждение уже связано с другим или старым заданием.")
+                required = tuple(Feature(value) for value in prior["required_features"].split(","))
+            else:
+                refs = basic.scope.get_settings().get("excel_pending_confirmations") or {}
+                meta = refs.get(idempotency_key) if isinstance(refs, dict) else None
+                if (not isinstance(meta, dict) or meta.get("telegram_id") != telegram_id
+                        or meta.get("connection_id") != basic.scope.connection_id
+                        or meta.get("mode") not in EXCEL_JOB_FEATURES):
+                    raise AccessDenied("job_scope_unknown", "Подтверждение не найдено или подключение изменилось.")
+                required = (EXCEL_JOB_FEATURES[meta["mode"]],)
+        elif action == "analytics":
+            required = analytics_features(telegram_id)
+        else:
+            required = JOB_FEATURES.get(action, ())
+        owner_id, connection_id = authorize_job(telegram_id, action, required)
+        if (owner_id, connection_id) != (basic.user_id, basic.scope.connection_id):
+            raise AccessDenied("job_scope_changed", "Активный аккаунт изменился.")
+        required_text = ",".join(feature.value for feature in required)
+        if _blocked_listing_job(action, required_text):
+            raise ListingPolicyError()
+
+        async def scoped_runner():
+            # No await between this recheck and entry into the existing service
+            # runner; that service still enforces its own action permissions.
+            if (authorize_job(telegram_id, action, required) != (owner_id, connection_id)
+                    or (action == "analytics" and analytics_features(telegram_id) != required)):
+                raise AccessDenied("job_scope_changed", "Активный аккаунт или права изменились.")
+            return await runner()
+
+        return jobs.start(telegram_id, action, scoped_runner, idempotency_key=idempotency_key,
+                          timeout_seconds=timeout_seconds, connection_id=connection_id, user_id=owner_id,
+                          request_hash=request_hash, required_features=required_text)
+
+    async def json_body(request: web.Request, *, max_bytes: int = 65_536, unique_fields=False) -> dict:
         if request.content_type != "application/json":
             raise ValueError("json_required")
         if request.content_length is not None and request.content_length > max_bytes:
@@ -517,7 +740,12 @@ def create_app(config: Config, service) -> web.Application:
         if len(raw) > max_bytes:
             raise ValueError("request_too_large")
         try:
-            body = json.loads(raw)
+            def unique_object(pairs):
+                if len(dict(pairs)) != len(pairs):
+                    raise ValueError("duplicate_field")
+                return dict(pairs)
+
+            body = json.loads(raw, object_pairs_hook=unique_object if unique_fields else None)
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise ValueError("invalid_json") from None
         if not isinstance(body, dict):
@@ -554,9 +782,28 @@ def create_app(config: Config, service) -> web.Application:
 
     app.on_cleanup.append(close_balances)
 
+    from .gtd_catalogue import gtd_catalogue_enabled, register_gtd_catalogue
+    from .bulkepin_catalogue import register_bulkepin_catalogue
+    from .resellcodes_catalogue import register_resellcodes_catalogue
+    from .topix_catalogue import register_topix_catalogue
+    from .foxreload_catalogue import foxreload_catalogue_enabled, register_foxreload_catalogue
+    from .g2bulk_account import g2bulk_account_enabled, register_g2bulk_account
+    owner_probe_enabled = config.mock_mode is False
+    credit_enabled = owner_probe_enabled and getattr(config, "manual_procurement_credit", False) is True
+
+    def active_system_owner(telegram_id: int) -> bool:
+        if not owner_probe_enabled or telegram_id != config.owner_telegram_id:
+            return False
+        try:
+            service.perms.require_owner(telegram_id)
+        except AccessDenied:
+            return False
+        return True
+
     async def bootstrap(request: web.Request) -> web.Response:
         current = identity(request)
         dashboard = await asyncio.to_thread(service.miniapp_dashboard, current.telegram_id)
+        owner = await asyncio.to_thread(active_system_owner, current.telegram_id)
         refresh = getattr(service, "miniapp_refresh_dashboard_balance", None)
         active = next((row["id"] for row in dashboard.get("connections", []) if row.get("active")), None)
         key = (current.telegram_id, active)
@@ -564,12 +811,45 @@ def create_app(config: Config, service) -> web.Application:
             task = asyncio.create_task(refresh_home_balance(refresh, current.telegram_id))
             balance_tasks[key] = task
             task.add_done_callback(lambda _: balance_tasks.pop(key, None))
+        can_request_mapping = (owner_probe_enabled and dashboard.get("can_manage_connections") is True
+                               and dashboard.get("active_connection_status") == "active"
+                               and {"plugins","items_list","profit","auto_delivery"}.issubset(dashboard.get("features") or []))
         return web.json_response({
             "user": {
                 "first_name": current.first_name,
                 "last_name": current.last_name,
                 "username": current.username,
                 "language_code": current.language_code,
+                "can_manual_procurement_credit": owner and credit_enabled,
+                "can_check_yupay_roblox_catalog": owner,
+                "can_read_procurement_orders": owner_probe_enabled and dashboard.get("can_manage_connections") is True,
+                "can_check_procurement_payment": owner_probe_enabled and dashboard.get("can_manage_connections") is True
+                    and dashboard.get("active_connection_status") == "active" and "sales_stats" in (dashboard.get("features") or []),
+                "can_request_procurement_mapping": can_request_mapping,
+                "can_read_foxreload_products": foxreload_catalogue_enabled(config, service)
+                    and dashboard.get("can_manage_connections") is True
+                    and dashboard.get("active_connection_status") == "active"
+                    and "plugins" in (dashboard.get("features") or []),
+                "can_read_g2bulk_account": g2bulk_account_enabled(config, service)
+                    and dashboard.get("can_manage_connections") is True
+                    and dashboard.get("active_connection_status") == "active"
+                    and "plugins" in (dashboard.get("features") or []),
+                "can_read_topix_games": gtd_catalogue_enabled(config, service)
+                    and dashboard.get("can_manage_connections") is True
+                    and dashboard.get("active_connection_status") == "active"
+                    and "plugins" in (dashboard.get("features") or []),
+                "can_read_resellcodes_giftcards": gtd_catalogue_enabled(config, service)
+                    and dashboard.get("can_manage_connections") is True
+                    and dashboard.get("active_connection_status") == "active"
+                    and "plugins" in (dashboard.get("features") or []),
+                "can_read_bulkepin_giftcards": gtd_catalogue_enabled(config, service)
+                    and dashboard.get("can_manage_connections") is True
+                    and dashboard.get("active_connection_status") == "active"
+                    and "plugins" in (dashboard.get("features") or []),
+                "can_read_gtd_giftcards": gtd_catalogue_enabled(config, service)
+                    and dashboard.get("can_manage_connections") is True
+                    and dashboard.get("active_connection_status") == "active"
+                    and "plugins" in (dashboard.get("features") or []),
             },
             "dashboard": dashboard,
         })
@@ -578,7 +858,9 @@ def create_app(config: Config, service) -> web.Application:
         current = identity(request)
         result = await service.miniapp_operations(current.telegram_id)
         # Задания существуют только в текущем процессе; содержимое результата и параметры скрыты.
-        result["jobs"] = jobs.recent_for_user(current.telegram_id)
+        result["jobs"] = jobs.recent_for_user(
+            current.telegram_id, authorize=lambda job: job_access(current.telegram_id, job)
+        )
         return web.json_response(result)
 
     async def items(request: web.Request) -> web.Response:
@@ -592,6 +874,62 @@ def create_app(config: Config, service) -> web.Application:
             raise ValueError("invalid page")
         result = await service.miniapp_items(current.telegram_id, status=status, page=page)
         return web.json_response(result)
+
+    async def bound_catalog_page(request: web.Request) -> web.Response:
+        keys = set(request.query)
+        if ("connection_id" not in keys or not keys <= {"connection_id", "status", "favorites_only"}
+                or any(len(request.query.getall(key)) != 1 for key in keys)):
+            raise ValueError("invalid_catalog_page")
+        current = identity(request)
+        connection_id = int(request.query["connection_id"])
+        favorite = request.query.get("favorites_only", "false")
+        if favorite not in {"true", "false"}:
+            raise ValueError("invalid_favorites_only")
+        return web.json_response(await service.miniapp_bound_catalog_page(
+            current.telegram_id, connection_id, status=request.query.get("status", "ALL"),
+            favorites_only=favorite == "true"))
+
+    async def catalog_saved_views(request: web.Request) -> web.Response:
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_connection_id")
+        current = identity(request)
+        connection_id = int(request.query["connection_id"])
+        if request.method == "POST":
+            check_write_origin(request)
+            payload = await json_body(request, max_bytes=1024)
+            result = await service.miniapp_catalog_saved_view_set(current.telegram_id, connection_id, payload)
+        else:
+            result = await service.miniapp_catalog_saved_views(current.telegram_id, connection_id)
+        return web.json_response(result)
+
+    async def cost_package(request: web.Request) -> web.Response:
+        actor = identity(request)
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_connection_id")
+        connection_id = int(request.query["connection_id"])
+        text = None
+        if request.method == "POST":
+            check_write_origin(request)
+            payload = await json_body(request, max_bytes=65536)
+            if set(payload) != {"package_text"} or not isinstance(payload["package_text"], str):
+                raise ValueError("invalid_cost_package")
+            text = payload["package_text"]
+        result = await service.miniapp_cost_package(actor.telegram_id, connection_id, text)
+        return web.json_response(result, headers={"Cache-Control":"no-store, private"})
+
+    async def cached_items(request: web.Request) -> web.Response:
+        current = identity(request)
+        if set(request.query) != {"q", "connection_id"} or len(request.query) != 2:
+            raise ValueError("invalid_catalog_query")
+        try:
+            connection_id = int(request.query["connection_id"])
+        except ValueError:
+            raise ValueError("invalid_catalog_query") from None
+        query = request.query["q"]
+        if connection_id <= 0 or len(query) > 128 or len(" ".join(query.split())) < 2:
+            raise ValueError("invalid_catalog_query")
+        return web.json_response(await service.miniapp_cached_items(
+            current.telegram_id, query=query, connection_id=connection_id))
 
     async def item_organization(request: web.Request) -> web.Response:
         current = identity(request)
@@ -643,7 +981,7 @@ def create_app(config: Config, service) -> web.Application:
         # Run it outside the HTTP request so WebView/proxy timeouts cannot cancel it.
         check_write_origin(request)
         current = identity(request)
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id,
             "analytics",
             lambda: service.miniapp_analytics(current.telegram_id),
@@ -660,6 +998,45 @@ def create_app(config: Config, service) -> web.Application:
         if days not in {7, 30, 90}:
             raise ValueError("invalid_period")
         return web.json_response(await service.miniapp_financials(current.telegram_id, days))
+
+    async def sku_economics(request: web.Request) -> web.Response:
+        actor = identity(request)
+        if set(request.query) - {"days", "connection_id", "compare"} or any(
+                len(request.query.getall(key, [])) != 1 for key in request.query):
+            raise ValueError("invalid_sku_query")
+        try:
+            days = int(request.query.get("days", "30"))
+            connection_id = int(request.query.get("connection_id", "0"))
+        except (TypeError, ValueError):
+            raise ValueError("invalid_sku_query") from None
+        compare = request.query.get("compare", "0")
+        if compare not in ("0", "1"):
+            raise ValueError("invalid_sku_query")
+        return web.json_response(await service.miniapp_sku_economics(actor.telegram_id, days, connection_id, compare=compare == "1"))
+
+    async def shared_prices(request: web.Request) -> web.Response:
+        return web.json_response(service.shared_catalog.prices(identity(request).telegram_id))
+
+    async def shared_sources(request: web.Request) -> web.Response:
+        return web.json_response(service.shared_catalog.registry(identity(request).telegram_id))
+
+    async def configure_shared_source(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        body = await json_body(request, max_bytes=512)
+        service.shared_catalog.configure(identity(request).telegram_id, request.match_info["source"], body)
+        return web.Response(status=204)
+
+    async def owner_portfolio(request: web.Request) -> web.Response:
+        actor = identity(request)
+        if set(request.query) != {"days"} or len(request.query.getall("days", [])) != 1:
+            raise ValueError("invalid_portfolio_query")
+        try:
+            days = int(request.query["days"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_portfolio_query") from None
+        if days not in (7, 30, 90):
+            raise ValueError("invalid_portfolio_query")
+        return web.json_response(await service.miniapp_owner_portfolio(actor.telegram_id, days))
 
     async def account_analytics(request: web.Request) -> web.Response:
         current = identity(request)
@@ -744,6 +1121,24 @@ def create_app(config: Config, service) -> web.Application:
         return web.json_response(await service.miniapp_buyers(
             current.telegram_id, limit=limit, offset=offset, sort=sort))
 
+    async def notification_target(request: web.Request) -> web.Response:
+        current = identity(request)
+        values = request.query.getall("ref", [])
+        result = (await service.miniapp_notification_target(current.telegram_id, values[0])
+                  if set(request.query) == {"ref"} and len(values) == 1 else {"available": False})
+        return web.json_response(result, headers={"Cache-Control": "no-store, private"})
+
+    async def buyer_cohorts(request: web.Request) -> web.Response:
+        current = identity(request)
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_connection_id")
+        try:
+            cid = int(request.query["connection_id"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("invalid_connection_id") from None
+        return web.json_response(await service.miniapp_buyer_cohorts(current.telegram_id, cid),
+                                 headers={"Cache-Control": "no-store, private"})
+
     async def buyer_conversation(request: web.Request) -> web.Response:
         current = identity(request)
         cid = int(request.query.get("connection_id", ""))
@@ -776,6 +1171,46 @@ def create_app(config: Config, service) -> web.Application:
         if cursor is not None and len(cursor) > 512:
             raise ValueError("invalid_review_cursor")
         return web.json_response(await service.miniapp_seller_reviews(current.telegram_id, cursor))
+
+    async def seller_review_quality(request: web.Request) -> web.Response:
+        current = identity(request)
+        try:
+            connection_id = int(request.query["connection_id"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("invalid_connection_id") from None
+        return web.json_response(await service.miniapp_review_quality(current.telegram_id, connection_id))
+
+    async def seller_calendar(request: web.Request) -> web.Response:
+        current = identity(request)
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_connection_id")
+        try:
+            connection_id = int(request.query["connection_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_connection_id") from None
+        if request.method == "POST":
+            check_write_origin(request)
+            payload = await json_body(request)
+            result = await service.miniapp_seller_calendar_set(current.telegram_id, connection_id, payload)
+        else:
+            result = await service.miniapp_seller_calendar(current.telegram_id, connection_id)
+        return web.json_response(result)
+
+    async def sku_review_journal(request: web.Request) -> web.Response:
+        current = identity(request)
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_connection_id")
+        try:
+            connection_id = int(request.query["connection_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_connection_id") from None
+        if request.method == "POST":
+            check_write_origin(request)
+            payload = await json_body(request)
+            result = await service.miniapp_sku_journal_set(current.telegram_id, connection_id, payload)
+        else:
+            result = await service.miniapp_sku_journal(current.telegram_id, connection_id)
+        return web.json_response(result)
 
     async def seller_transactions(request: web.Request) -> web.Response:
         current = identity(request)
@@ -810,7 +1245,7 @@ def create_app(config: Config, service) -> web.Application:
                 or not 16 <= len(body["request_id"]) <= 100):
             raise ValueError("invalid_deal_problem")
         request_id = body["request_id"]
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "deal_problem_report",
             lambda: service.miniapp_report_deal_problem(
                 current.telegram_id, request.match_info.get("deal_id", ""), body["description"],
@@ -832,6 +1267,12 @@ def create_app(config: Config, service) -> web.Application:
             current.telegram_id, request.match_info.get("item_id", ""), status_id
         ))
 
+    async def deny_paid_promotion(telegram_id: int, action: str) -> web.Response:
+        # Even starting a job can replay a historical success.
+        if getattr(service, "repo", None) is not None:
+            await asyncio.to_thread(authorize_job, telegram_id, action, JOB_FEATURES[action])
+        return web.json_response({"error": "promotion_unavailable", "message": PROMOTION_NOTICE,
+                                  "purchase_available": False}, status=409)
     async def item_promotion_purchase(request: web.Request) -> web.Response:
         check_write_origin(request)
         current = identity(request)
@@ -843,13 +1284,7 @@ def create_app(config: Config, service) -> web.Application:
         if (not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token)
                 or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100):
             raise ValueError("invalid_promotion_purchase")
-        return web.json_response(jobs.start(
-            current.telegram_id, "promotion_purchase",
-            lambda: service.miniapp_promotion_purchase(
-                current.telegram_id, request.match_info.get("item_id", ""), token, request_id
-            ),
-            idempotency_key=request_id
-        ), status=202)
+        return await deny_paid_promotion(current.telegram_id, "promotion_purchase")
 
     async def chat_send_image(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -891,6 +1326,16 @@ def create_app(config: Config, service) -> web.Application:
         # 403 — явный отказ Playerok: отправки не было, клиент показывает причину.
         status = 403 if result.get("status") == "refused" else 202
         return web.json_response(result, status=status)
+
+    async def multi_store_inbox(request: web.Request) -> web.Response:
+        actor=identity(request)
+        if set(request.query)!={"connection_id"}:
+            raise ValueError("invalid_inbox_stores")
+        raw=request.query.getall("connection_id")
+        if not 2<=len(raw)<=3 or not all(re.fullmatch(r"[1-9][0-9]{0,18}",value) for value in raw):
+            raise ValueError("invalid_inbox_stores")
+        result=await service.miniapp_multi_store_inbox(actor.telegram_id,[int(value) for value in raw])
+        return web.json_response(result,headers={"Cache-Control":"no-store, private"})
 
     async def chats(request: web.Request) -> web.Response:
         current = identity(request)
@@ -960,6 +1405,31 @@ def create_app(config: Config, service) -> web.Application:
         body = await json_body(request)
         return web.json_response(await service.miniapp_premium_estimate(current.telegram_id, body))
 
+    async def business_risks(request: web.Request) -> web.Response:
+        current = identity(request)
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id", [])) != 1:
+            raise ValueError("invalid_business_risk_query")
+        try:
+            connection_id = int(request.query["connection_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_business_risk_query") from None
+        return web.json_response(await service.miniapp_business_risks(current.telegram_id, connection_id))
+
+    async def observed_deal_worklist(request: web.Request) -> web.Response:
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_connection_id")
+        current = identity(request)
+        return web.json_response(await service.miniapp_observed_deal_worklist(
+            current.telegram_id, int(request.query["connection_id"])))
+
+    async def deal_evidence(request: web.Request) -> web.Response:
+        if set(request.query) != {"connection_id", "deal_id"} or any(
+                len(request.query.getall(key)) != 1 for key in request.query):
+            raise ValueError("invalid_deal_evidence")
+        actor = identity(request)
+        return web.json_response(await service.miniapp_deal_evidence(
+            actor.telegram_id, int(request.query["connection_id"]), request.query["deal_id"]))
+
     async def deal_deadlines(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(await service.miniapp_deal_deadlines(current.telegram_id))
@@ -998,7 +1468,11 @@ def create_app(config: Config, service) -> web.Application:
 
     async def seller_intelligence(request: web.Request) -> web.Response:
         current = identity(request)
-        return web.json_response(await service.miniapp_seller_intelligence(current.telegram_id))
+        raw = request.query.get("connection_id", "")
+        if (set(request.query) != {"connection_id"} or len(request.query.getall("connection_id", [])) != 1
+                or not raw.isascii() or not raw.isdecimal() or not 1 <= len(raw) <= 16 or int(raw) <= 0):
+            raise ValueError("invalid_forecast_query")
+        return web.json_response(await service.miniapp_seller_intelligence(current.telegram_id, int(raw)))
 
     async def bulk_preview(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -1018,7 +1492,7 @@ def create_app(config: Config, service) -> web.Application:
         token = body.get("confirmation_token")
         if set(body) != {"confirmation_token"} or not isinstance(token, str) or not 16 <= len(token) <= 64:
             raise ValueError("invalid_bulk_confirmation")
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "bulk_edit", lambda: service.miniapp_bulk_confirm(current.telegram_id, token),
             idempotency_key=token,
         ), status=202)
@@ -1043,11 +1517,22 @@ def create_app(config: Config, service) -> web.Application:
                 or not isinstance(status_id, str) or not status_id or len(status_id) > 128
                 or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100):
             raise ValueError("invalid_bulk_promotion_confirmation")
-        return web.json_response(jobs.start(
-            current.telegram_id, "bulk_promotion",
-            lambda: service.miniapp_bulk_promotion_confirm(current.telegram_id, token, status_id, request_id),
-            idempotency_key=request_id,
-        ), status=202)
+        return await deny_paid_promotion(current.telegram_id, "bulk_promotion")
+
+    async def key_lifecycle_get(request: web.Request) -> web.Response:
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id")) != 1:
+            raise ValueError("invalid_key_lifecycle")
+        actor=identity(request)
+        return web.json_response(await service.miniapp_key_lifecycle(actor.telegram_id,int(request.query["connection_id"])))
+
+    async def key_lifecycle_set(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        actor=identity(request)
+        body=await json_body(request)
+        if set(body) != {"connection_id","generation","revision","mode","expiry_date"}:
+            raise ValueError("invalid_key_lifecycle")
+        cid=body.pop("connection_id")
+        return web.json_response(await service.miniapp_key_lifecycle(actor.telegram_id,cid,body))
 
     async def account_key(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -1119,6 +1604,14 @@ def create_app(config: Config, service) -> web.Application:
     async def delivery_state(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(await service.miniapp_delivery_state(current.telegram_id))
+
+    async def delivery_stock_observed(request: web.Request) -> web.Response:
+        current = identity(request)
+        try:
+            connection_id = int(request.query["connection_id"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("invalid_connection_id") from None
+        return web.json_response(await service.miniapp_stock_observed(current.telegram_id, connection_id))
 
     async def delivery_auto_pause(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -1277,7 +1770,7 @@ def create_app(config: Config, service) -> web.Application:
                 or not isinstance(request_id, str) or not 16 <= len(request_id) <= 100
                 or not all(ch.isalnum() or ch in "_-" for ch in request_id)):
             raise ValueError("invalid_competitor_batch")
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "competitor_batch",
             lambda: service.miniapp_competitor_apply_batch(current.telegram_id, watch_ids),
             idempotency_key=request_id), status=202)
@@ -1394,7 +1887,7 @@ def create_app(config: Config, service) -> web.Application:
         token = body.get("confirmation_token")
         if set(body) != {"confirmation_token"} or not isinstance(token, str) or not 8 <= len(token) <= 32:
             raise ValueError("invalid_listing_confirmation")
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "excel_listing",
             lambda: service.miniapp_excel_listing_confirm(current.telegram_id, token),
             idempotency_key=token), status=202)
@@ -1403,10 +1896,13 @@ def create_app(config: Config, service) -> web.Application:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request, max_bytes=2_050_000)
-        if set(body) != {"item_id", "entries"} or not isinstance(body.get("item_id"), str) \
+        if set(body) - {"lot"} != {"item_id", "entries", "connection_id"} or type(body.get("connection_id")) is not int \
+                or body["connection_id"] <= 0 or not isinstance(body.get("item_id"), str) \
                 or not isinstance(body.get("entries"), str) or len(body["entries"]) > 2_000_000:
             raise ValueError("invalid_delivery_stock_import")
-        result = await service.miniapp_delivery_stock_import(current.telegram_id, body["item_id"], body["entries"])
+        options = {"lot": StockLot.parse(body["lot"])} if "lot" in body else {}
+        result = await service.miniapp_delivery_stock_import(current.telegram_id, body["item_id"], body["entries"],
+                                                             body["connection_id"], **options)
         return web.json_response(result, status=201)
 
     async def delivery_stock_clear(request: web.Request) -> web.Response:
@@ -1456,7 +1952,7 @@ def create_app(config: Config, service) -> web.Application:
         token = body.get("confirmation_token")
         if not isinstance(token, str) or not 20 <= len(token) <= 128:
             raise ValueError("invalid_confirmation_token")
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "relist", lambda: service.miniapp_relist_run(current.telegram_id, token),
             idempotency_key=token), status=202)
 
@@ -1472,7 +1968,7 @@ def create_app(config: Config, service) -> web.Application:
         token = body.get("confirmation_token")
         if not isinstance(token, str) or not 20 <= len(token) <= 128:
             raise ValueError("explicit_confirmation_required")
-        return web.json_response(jobs.start(
+        return web.json_response(await start_job(request,
             current.telegram_id, "recreate", lambda: service.miniapp_recreate_confirm(current.telegram_id, token),
             idempotency_key=token), status=202)
 
@@ -1511,6 +2007,17 @@ def create_app(config: Config, service) -> web.Application:
             raise ValueError("invalid_yupay_disconnect")
         return web.json_response(service.miniapp_plugin_disconnect(current.telegram_id, "yupay_reseller"))
 
+    async def owner_yupay_evidence(request: web.Request) -> web.Response:
+        current = identity(request)
+        check_write_origin(request)
+        service.perms.require_owner(current.telegram_id)
+        if request.query:
+            raise ValueError("unexpected_query")
+        body = await json_body(request, max_bytes=256, unique_fields=True)
+        if body != {"action": "check_my_saved_yupay_roblox_catalog_only"}:
+            raise ValueError("explicit_owner_action_required")
+        return web.json_response(await service.miniapp_owner_yupay_evidence(current.telegram_id))
+
     async def plugin_yupay_me(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(await service.miniapp_plugin_yupay_me(current.telegram_id))
@@ -1518,8 +2025,22 @@ def create_app(config: Config, service) -> web.Application:
     async def plugin_yupay_catalog(request: web.Request) -> web.Response:
         current = identity(request)
         force_refresh = request.query.get("refresh") == "1"
+        game = request.query.get("game")
+        if game is not None:
+            from modules.provider_comparison import SUPPORTED_GAMES
+            from modules.yupay_catalog import CATALOGUE_GAME
+            if game != CATALOGUE_GAME and game not in SUPPORTED_GAMES:
+                raise ValueError("unknown_game")
         return web.json_response(await service.miniapp_plugin_yupay_catalog(
-            current.telegram_id, force_refresh=force_refresh))
+            current.telegram_id, force_refresh=force_refresh, **({"game": game} if game else {})))
+
+    async def plugin_yupay_estimate(request: web.Request) -> web.Response:
+        current = identity(request)
+        check_write_origin(request)
+        if request.query:
+            raise ValueError("unexpected_query")
+        body = await json_body(request, max_bytes=2048, unique_fields=True)
+        return web.json_response(await service.miniapp_plugin_yupay_estimate(current.telegram_id, body))
 
     async def plugin_foxreload_connect(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -1603,6 +2124,46 @@ def create_app(config: Config, service) -> web.Application:
         return web.json_response(await service.miniapp_plugin_g2bulk_catalog(
             current.telegram_id, force_refresh=force_refresh))
 
+    async def steam_gifts(request: web.Request) -> web.Response:
+        actor = identity(request).telegram_id
+        detail = "appid" in request.match_info
+        if len(request.query) != len(set(request.query)) or (detail and request.query):
+            raise ValueError("invalid_parameters")
+        params = {"appid": request.match_info["appid"]} if detail else dict(request.query)
+        return web.json_response(await service.miniapp_steam_gifts(actor, "detail" if detail else "search", params))
+
+    async def steamru_catalog(request: web.Request, family: str) -> web.Response:
+        actor = identity(request).telegram_id
+        detail = "appid" in request.match_info
+        if len(request.query) != len(set(request.query)) or (detail and set(request.query) != {"shop"}):
+            raise ValueError("invalid_parameters")
+        params = dict(request.query)
+        if detail:
+            params["appid"] = request.match_info["appid"]
+        return web.json_response(await service.miniapp_steamru_gifts(actor, "detail" if detail else "search", params, family=family))
+
+    async def steamru_gifts(request: web.Request) -> web.Response:
+        return await steamru_catalog(request, "gifts")
+
+    async def steamru_keys(request: web.Request) -> web.Response:
+        return await steamru_catalog(request, "keys")
+
+    async def plugin_supplier_item(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        return web.json_response(await service.miniapp_supplier_item(current.telegram_id, await json_body(request)))
+
+    async def plugin_refresh_prices(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        return web.json_response(await service.miniapp_refresh_prices(current.telegram_id, await json_body(request)))
+
+    async def plugin_comparison_catalog(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        return web.json_response(await service.miniapp_comparison_catalog(
+            current.telegram_id, await json_body(request)))
+
     async def plugin_provider_comparison(request: web.Request) -> web.Response:
         current = identity(request)
         game = request.query.get("game", "PUBG Mobile")
@@ -1660,7 +2221,7 @@ def create_app(config: Config, service) -> web.Application:
         operation_key = str(request.match_info.get("operation_key", ""))
         if not is_uuid(operation_key):
             raise ValueError("invalid_plugin_operation_key")
-        return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_operation_retry",
+        return web.json_response(await start_job(request, current.telegram_id, "plugin_kosell_operation_retry",
             lambda: service.miniapp_plugin_kosell_operation_retry(current.telegram_id, operation_key),
             idempotency_key=operation_key), status=202)
 
@@ -1702,15 +2263,16 @@ def create_app(config: Config, service) -> web.Application:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if set(body) != {"confirmation_token", "request_id"}:
+        if set(body) != {"confirmation_token", "request_id", "max_price"}:
             raise ValueError("invalid_kosell_rent")
         if (not isinstance(body["confirmation_token"], str)
                 or not re.fullmatch(r"[a-f0-9]{32}", body["confirmation_token"])
                 or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_rent")
-        return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_rent",
+        cap = normalize_kosell_cap(body["max_price"])
+        return web.json_response(await start_job(request, current.telegram_id, "plugin_kosell_rent",
             lambda: service.miniapp_plugin_kosell_rent(current.telegram_id, body["confirmation_token"],
-                                                       body["request_id"]),
+                                                       body["request_id"], cap),
             idempotency_key=body["request_id"]), status=202)
 
     async def plugin_kosell_fulfillment_retry(request: web.Request) -> web.Response:
@@ -1722,7 +2284,7 @@ def create_app(config: Config, service) -> web.Application:
         deal_id = str(request.match_info.get("deal_id", ""))
         if not 1 <= len(deal_id) <= 160 or any(ch in deal_id for ch in ("/", "\\", "\x00")):
             raise ValueError("invalid_kosell_fulfillment_deal")
-        return web.json_response(jobs.start(current.telegram_id, "kosell_fulfillment_retry",
+        return web.json_response(await start_job(request, current.telegram_id, "kosell_fulfillment_retry",
             lambda: service.miniapp_plugin_kosell_fulfillment_retry(current.telegram_id, deal_id),
             idempotency_key=deal_id), status=202)
 
@@ -1786,7 +2348,7 @@ def create_app(config: Config, service) -> web.Application:
         quote_id, request_id = str(body.get("quote_id") or ""), body.get("request_id")
         if not 1 <= len(quote_id) <= 200 or not is_uuid(request_id):
             raise ValueError("invalid_kosell_offline_purchase")
-        return web.json_response(jobs.start(current.telegram_id, "kosell_offline_subscription_purchase",
+        return web.json_response(await start_job(request, current.telegram_id, "kosell_offline_subscription_purchase",
             lambda: service.miniapp_plugin_kosell_offline_purchase(current.telegram_id, quote_id, request_id),
             idempotency_key=request_id), status=202)
 
@@ -1832,7 +2394,7 @@ def create_app(config: Config, service) -> web.Application:
         deal_id = str(request.match_info.get("deal_id", ""))
         if not 1 <= len(deal_id) <= 160 or any(ch in deal_id for ch in ("/", "\\", "\x00")):
             raise ValueError("invalid_kosell_offline_fulfillment_deal")
-        return web.json_response(jobs.start(current.telegram_id, "kosell_offline_fulfillment_retry",
+        return web.json_response(await start_job(request, current.telegram_id, "kosell_offline_fulfillment_retry",
             lambda: service.miniapp_plugin_kosell_offline_fulfillment_retry(current.telegram_id, deal_id),
             idempotency_key=deal_id), status=202)
 
@@ -1913,16 +2475,17 @@ def create_app(config: Config, service) -> web.Application:
         check_write_origin(request)
         current = identity(request)
         body = await json_body(request)
-        if set(body) != {"confirmation_token", "request_id"}:
+        if set(body) != {"confirmation_token", "request_id", "max_price"}:
             raise ValueError("invalid_kosell_extend")
         if (not isinstance(body["confirmation_token"], str)
                 or not re.fullmatch(r"[a-f0-9]{32}", body["confirmation_token"])
                 or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_extend")
         rental_uid = valid_rental_uid(request)
-        return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_extend",
+        cap = normalize_kosell_cap(body["max_price"])
+        return web.json_response(await start_job(request, current.telegram_id, "plugin_kosell_extend",
             lambda: service.miniapp_plugin_kosell_extend(current.telegram_id, body["confirmation_token"],
-                                                          body["request_id"]),
+                                                          body["request_id"], cap, expected_rental_uid=rental_uid),
             idempotency_key=body["request_id"]), status=202)
 
     async def plugin_kosell_terminate(request: web.Request) -> web.Response:
@@ -1935,7 +2498,7 @@ def create_app(config: Config, service) -> web.Application:
         if not is_uuid(request_id):
             raise ValueError("invalid_kosell_terminate")
         rental_uid = valid_rental_uid(request)
-        return web.json_response(jobs.start(current.telegram_id, "plugin_kosell_terminate",
+        return web.json_response(await start_job(request, current.telegram_id, "plugin_kosell_terminate",
             lambda: service.miniapp_plugin_kosell_terminate(current.telegram_id, rental_uid, request_id),
             idempotency_key=request_id), status=202)
 
@@ -1952,7 +2515,7 @@ def create_app(config: Config, service) -> web.Application:
                 or not isinstance(body.get("request_id"), str) or not is_uuid(body["request_id"])):
             raise ValueError("invalid_kosell_rotate_password")
         rental_uid = valid_rental_uid(request)
-        return web.json_response(jobs.start(current.telegram_id, "kosell_rotate_password",
+        return web.json_response(await start_job(request, current.telegram_id, "kosell_rotate_password",
             lambda: service.miniapp_plugin_kosell_rotate_password(
                 current.telegram_id, rental_uid, body["request_id"], confirm=True),
             idempotency_key=body["request_id"]), status=202)
@@ -1969,7 +2532,7 @@ def create_app(config: Config, service) -> web.Application:
         if set(body) != {"confirm", "request_id"} or body.get("confirm") is not True or not isinstance(body.get("request_id"), str) or not is_uuid(body["request_id"]):
             raise ValueError("explicit_kosell_full_logout_confirmation_required")
         rental_uid = valid_rental_uid(request)
-        return web.json_response(jobs.start(current.telegram_id, "kosell_full_logout",
+        return web.json_response(await start_job(request, current.telegram_id, "kosell_full_logout",
             lambda: service.miniapp_plugin_kosell_full_logout(current.telegram_id, rental_uid, body["request_id"]),
             idempotency_key=body["request_id"]), status=202)
 
@@ -2005,6 +2568,15 @@ def create_app(config: Config, service) -> web.Application:
     async def automation_history(request: web.Request) -> web.Response:
         current = identity(request)
         return web.json_response(await service.miniapp_automation_history(current.telegram_id))
+
+    async def workflow_preview(request: web.Request) -> web.Response:
+        check_write_origin(request)
+        current = identity(request)
+        body = await json_body(request, max_bytes=16_384)
+        if set(body) != {"connection_id", "settings", "sample"}:
+            raise ValueError("invalid_automation_payload")
+        return web.json_response(await service.miniapp_workflow_preview(
+            current.telegram_id, body["connection_id"], body["settings"], body["sample"]))
 
     async def automation_create(request: web.Request) -> web.Response:
         check_write_origin(request)
@@ -2139,7 +2711,8 @@ def create_app(config: Config, service) -> web.Application:
 
     async def job_status(request: web.Request) -> web.Response:
         current = identity(request)
-        result = jobs.get(current.telegram_id, request.match_info["job_id"])
+        result = jobs.get(current.telegram_id, request.match_info["job_id"],
+                          authorize=lambda job: job_access(current.telegram_id, job))
         if result is None:
             return web.json_response({"error": "job_not_found", "message": "Задание не найдено."}, status=404)
         return web.json_response(result)
@@ -2165,6 +2738,16 @@ def create_app(config: Config, service) -> web.Application:
         if body:
             raise ValueError("invalid_test_notification_payload")
         return web.json_response(await service.miniapp_send_test_notification(current.telegram_id))
+
+    async def support_snapshot(request: web.Request) -> web.Response:
+        actor = identity(request)
+        if set(request.query) != {"connection_id"} or len(request.query.getall("connection_id", [])) != 1:
+            raise ValueError("invalid_support_query")
+        try:
+            connection_id = int(request.query["connection_id"])
+        except (TypeError, ValueError):
+            raise ValueError("invalid_support_query") from None
+        return web.json_response(await service.miniapp_support_snapshot(actor.telegram_id, connection_id))
 
     async def diagnostics(request: web.Request) -> web.Response:
         current = identity(request)
@@ -2205,12 +2788,16 @@ def create_app(config: Config, service) -> web.Application:
             ("Ожидают подтверждения", sales.get("waiting_count")),
             ("Сумма в ожидании", sales.get("waiting_total")),
             ("Возвраты, количество", refunds.get("count")),
-            ("Возвраты, сумма", refunds.get("amount")),
-            ("Отмены, количество", cancellations.get("count")),
-            ("Отмены, сумма", cancellations.get("amount")),
+            ("Сделки с возвратом, сохранённая сумма", refunds.get("amount")),
+            ("Фактическая сумма возвратов", None),
+            ("Неудачные сделки, количество", cancellations.get("count")),
+            ("Неудачные сделки, сохранённая сумма", cancellations.get("amount")),
             ("Себестоимость", profit.get("recorded_cost")),
             ("Валовая прибыль", profit.get("gross_profit")),
             ("Комиссия", profit.get("commission")),
+            ("Зачислено по учтённым сделкам", profit.get("revenue_net")),
+            ("Учтено в чистой прибыли, шт.", profit.get("net_count")),
+            ("Из них с неизвестной комиссией, шт.", profit.get("net_only_count")),
             ("Чистая прибыль по учтённым сделкам", profit.get("net_profit")),
             ("Продажи без себестоимости", profit.get("missing_cost")),
             ("Продажи без цены", sales.get("missing_price_count")),
@@ -2232,12 +2819,21 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/bootstrap", bootstrap)
     app.router.add_get("/api/operations", operations)
     app.router.add_get("/api/diagnostics", diagnostics)
+    app.router.add_get("/api/diagnostics/support", support_snapshot)
     app.router.add_post("/api/diagnostics/connection", connection_diagnostic)
     app.router.add_get("/api/notifications", notifications)
     app.router.add_post("/api/notifications", notifications_update)
     app.router.add_post("/api/notifications/test", notifications_test)
     app.router.add_get("/api/export/finance.csv", export_financial_summary)
     app.router.add_get("/api/items", items)
+    app.router.add_get("/api/items/bound-page", bound_catalog_page)
+
+    app.router.add_get("/api/items/saved-views", catalog_saved_views)
+    app.router.add_post("/api/items/saved-views", catalog_saved_views)
+
+    app.router.add_get("/api/items/cost-package", cost_package)
+    app.router.add_post("/api/items/cost-package", cost_package)
+    app.router.add_get("/api/items/cached-search", cached_items)
     app.router.add_get("/api/items/organization", item_organization)
     app.router.add_patch("/api/items/{item_id}/organization", item_organization_save)
     for action in ("preview", "confirm"):
@@ -2247,7 +2843,13 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/analytics", analytics)
     app.router.add_post("/api/analytics/jobs", analytics_start)
     app.router.add_get("/api/finance", finance)
+    app.router.add_get("/api/finance/sku", sku_economics)
     app.router.add_get("/api/analytics/accounts", account_analytics)
+    if config.mock_mode:
+        app.router.add_get("/api/shared-catalog/prices", shared_prices)
+        app.router.add_get("/api/shared-catalog/sources", shared_sources)
+        app.router.add_put("/api/shared-catalog/sources/{source}", configure_shared_source)
+    app.router.add_get("/api/analytics/portfolio", owner_portfolio)
     app.router.add_get("/api/items/{item_id}/review", card_review)
     app.router.add_get("/api/items/{item_id}/testimonial-stats", item_testimonial_stats)
     app.router.add_post("/api/items/{item_id}/draft-preview", card_draft_preview)
@@ -2265,18 +2867,26 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_patch("/api/auto-replies/{index}", auto_reply_rule_toggle)
     app.router.add_delete("/api/auto-replies/{index}", auto_reply_rule_remove)
     app.router.add_get("/api/buyers", buyers)
+    app.router.add_get("/api/buyers/cohorts", buyer_cohorts)
+    app.router.add_get("/api/notification-target", notification_target)
     app.router.add_get("/api/buyers/{buyer_id}/conversation", buyer_conversation)
     app.router.add_get("/api/buyers/{buyer_id}/paid-reply", buyer_paid_reply)
     app.router.add_patch("/api/buyers/{buyer_id}/paid-reply", buyer_paid_reply)
     app.router.add_patch("/api/buyers/{buyer_id}", buyer_profile)
     app.router.add_get("/api/seller/account", seller_account)
     app.router.add_get("/api/seller/reviews", seller_reviews)
+    app.router.add_get("/api/seller/review-quality", seller_review_quality)
+    app.router.add_get("/api/seller/calendar", seller_calendar)
+    app.router.add_post("/api/seller/calendar", seller_calendar)
+    app.router.add_get("/api/seller/sku-review-journal", sku_review_journal)
+    app.router.add_post("/api/seller/sku-review-journal", sku_review_journal)
     app.router.add_get("/api/seller/transactions", seller_transactions)
     app.router.add_get("/api/deals/{deal_id}/problem-templates", deal_problem_templates)
     app.router.add_post("/api/deals/{deal_id}/problem", deal_problem_report)
     app.router.add_get("/api/items/{item_id}/promotion-options", item_promotion_options)
     app.router.add_post("/api/items/{item_id}/promotion/preview", item_promotion_preview)
     app.router.add_post("/api/items/{item_id}/promotion/purchase", item_promotion_purchase)
+    app.router.add_get("/api/chats/store-preview", multi_store_inbox)
     app.router.add_get("/api/chats", chats)
     app.router.add_get("/api/chats/{chat_id}", chat_detail)
     app.router.add_post("/api/chats/{chat_id}/messages", chat_send)
@@ -2287,12 +2897,17 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/compliance/review", compliance_review)
     app.router.add_post("/api/premium/estimate", premium_estimate)
     app.router.add_get("/api/seller-tools/deadlines", deal_deadlines)
+    app.router.add_get("/api/seller-tools/worklist", observed_deal_worklist)
+    app.router.add_get("/api/seller-tools/business-risks", business_risks)
+    app.router.add_get("/api/seller-tools/deal-evidence", deal_evidence)
     app.router.add_get("/api/seller-tools/heatmap", sales_heatmap)
     app.router.add_post("/api/items/promotion/bulk/preview", bulk_promotion_preview)
     app.router.add_post("/api/items/promotion/bulk/confirm", bulk_promotion_confirm)
     app.router.add_post("/api/bulk/preview", bulk_preview)
     app.router.add_post("/api/bulk/confirm", bulk_confirm)
     app.router.add_post("/api/accounts/key", account_key)
+    app.router.add_get("/api/accounts/key-lifecycle", key_lifecycle_get)
+    app.router.add_post("/api/accounts/key-lifecycle", key_lifecycle_set)
     app.router.add_post("/api/accounts/active", account_switch)
     app.router.add_get("/api/team", team_state)
     app.router.add_get("/api/team/invites", team_invites)
@@ -2300,6 +2915,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/team", team_add)
     app.router.add_delete("/api/team/{member_id}", team_remove)
     app.router.add_get("/api/delivery", delivery_state)
+    app.router.add_get("/api/delivery/stock/observed", delivery_stock_observed)
     app.router.add_patch("/api/delivery/auto-pause", delivery_auto_pause)
     app.router.add_post("/api/delivery/templates", delivery_save)
     app.router.add_patch("/api/delivery/templates/toggle", delivery_toggle)
@@ -2323,6 +2939,44 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/actions/price", price_set)
     app.router.add_post("/api/actions/relist/preview", relist_preview)
     app.router.add_post("/api/actions/relist/run", relist_start)
+    if config.mock_mode:
+        from database.shared_catalog import SQLiteSharedCatalog
+        from modules.procurement_preview import preview
+        from playerok.mock_procurement import MockProcurement
+        from playerok.manual_procurement import Conflict, manual_request, verified_client
+
+        async def procurement_preview(request: web.Request) -> web.Response:
+            check_write_origin(request)
+            body = await json_body(request, max_bytes=1024)
+            ctx = service.perms.authorize(identity(request).telegram_id, Feature.PLUGINS)
+            published = SQLiteSharedCatalog(service.perms.repo.db).snapshot()
+            data = preview(ctx, body, int(service.perms.repo.clock().timestamp()), published)
+            if data["recommended"] and getattr(service, "connections", None):
+                try:
+                    client = verified_client(service, ctx)
+                    await MockProcurement(service.perms, service.connections, {}).balance(ctx, client)
+                except (AccessDenied, PermissionError):
+                    pass
+                else:
+                    data["can_submit"] = True
+            return web.json_response(data)
+
+        async def procurement_manual(request: web.Request) -> web.Response:
+            check_write_origin(request)
+            body = await json_body(request, max_bytes=1024)
+            ctx = service.perms.authorize(identity(request).telegram_id, Feature.PLUGINS)
+            try:
+                data = await manual_request(service, ctx, body, request.match_info["action"])
+            except Conflict as error:
+                return web.json_response({"error": "manual_conflict", "message": str(error)}, status=409)
+            except LookupError:
+                raise web.HTTPNotFound() from None
+            return web.json_response(data)
+
+        app.router.add_post("/api/procurement/mock/{action:execute|status|reconcile|history}", procurement_manual)
+
+        app.router.add_post("/api/procurement/mock/preview", procurement_preview)
+
     app.router.add_post("/api/actions/recreate/preview", recreate_preview)
     app.router.add_post("/api/actions/recreate/confirm", recreate_confirm)
     app.router.add_post("/api/actions/recreate/cancel", recreate_cancel)
@@ -2332,6 +2986,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/plugins/yupay/disconnect", plugin_yupay_disconnect)
     app.router.add_get("/api/plugins/yupay/me", plugin_yupay_me)
     app.router.add_get("/api/plugins/yupay/catalog", plugin_yupay_catalog)
+    app.router.add_post("/api/plugins/yupay/catalog/estimate", plugin_yupay_estimate)
     app.router.add_post("/api/plugins/foxreload/connect", plugin_foxreload_connect)
     app.router.add_post("/api/plugins/foxreload/disconnect", plugin_foxreload_disconnect)
     app.router.add_get("/api/plugins/foxreload/me", plugin_foxreload_me)
@@ -2343,7 +2998,24 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_get("/api/plugins/resellcodes/catalog", plugin_resellcodes_catalog)
     app.router.add_get("/api/plugins/resellcodes/catalog/{category_id}/offers", plugin_resellcodes_category_offers)
     app.router.add_get("/api/plugins/g2bulk/catalog", plugin_g2bulk_catalog)
+    app.router.add_get("/api/plugins/g2bulk/steam-gifts", steam_gifts, allow_head=False)
+    app.router.add_get("/api/plugins/g2bulk/steam-gifts/{appid}", steam_gifts, allow_head=False)
+    app.router.add_get("/api/plugins/steamru/steam-gifts", steamru_gifts, allow_head=False)
+    app.router.add_get("/api/plugins/steamru/steam-gifts/{appid}", steamru_gifts, allow_head=False)
+    app.router.add_get("/api/plugins/steamru/steam-keys", steamru_keys, allow_head=False)
+    app.router.add_get("/api/plugins/steamru/steam-keys/{appid}", steamru_keys, allow_head=False)
+    app.router.add_post("/api/plugins/comparison/item", plugin_supplier_item)
+    app.router.add_post("/api/plugins/comparison/refresh", plugin_refresh_prices)
+    app.router.add_post("/api/plugins/comparison/catalog", plugin_comparison_catalog)
     app.router.add_get("/api/plugins/comparison", plugin_provider_comparison)
+    from .connected_catalogue import register_connected_catalogue
+    register_connected_catalogue(app, service, identity)
+    register_gtd_catalogue(app, config, service, identity)
+    register_bulkepin_catalogue(app, config, service, identity)
+    register_resellcodes_catalogue(app, config, service, identity)
+    register_topix_catalogue(app, config, service, identity)
+    register_foxreload_catalogue(app, config, service, identity)
+    register_g2bulk_account(app, config, service, identity, check_write_origin, json_body)
     app.router.add_post("/api/plugins/kosell/disconnect", plugin_kosell_disconnect)
     app.router.add_get("/api/plugins/operations", plugin_operations)
     app.router.add_post("/api/plugins/operations/{operation_key}/retry", plugin_operation_retry)
@@ -2385,6 +3057,7 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_post("/api/plugins/kosell/{rental_uid}/rockstar-code", plugin_kosell_rockstar_code)
     app.router.add_get("/api/automations", automations)
     app.router.add_post("/api/automations", automation_create)
+    app.router.add_post("/api/automations/workflow-preview", workflow_preview)
     app.router.add_patch("/api/automations/{task_id}", automation_change)
     app.router.add_delete("/api/automations/{task_id}", automation_delete)
     app.router.add_get("/api/automations/history", automation_history)
@@ -2399,6 +3072,26 @@ def create_app(config: Config, service) -> web.Application:
     app.router.add_patch("/api/listing-rules/{task_id}", listing_rule_change)
     app.router.add_delete("/api/listing-rules/{task_id}", listing_rule_delete)
     app.router.add_get("/api/jobs/{job_id}", job_status)
+    if config.mock_mode is True:
+        from .procurement_sandbox import register_auto_demo
+        register_auto_demo(app, config, service, identity, check_write_origin, json_body)
+    elif owner_probe_enabled:
+        app.router.add_post("/api/admin/procurement/yupay/roblox-check", owner_yupay_evidence)
+        from .procurement_balance import register_procurement_balance
+        register_procurement_balance(app, service, identity)
+        from .procurement_operator import register_operator_funding
+        register_operator_funding(app, config, service, identity, check_write_origin, json_body)
+        from .procurement_preview import register_checkout_preview
+        register_checkout_preview(app, config, service, identity, check_write_origin, json_body)
+        from .procurement_evidence import register_procurement_evidence
+        register_procurement_evidence(app, config, service, identity, check_write_origin, json_body)
+        from .procurement_mapping import register_procurement_mapping
+        register_procurement_mapping(app, config, service, identity, check_write_origin, json_body)
+        from .procurement_rule_setup import register_procurement_rule_setup
+        register_procurement_rule_setup(app, config, service, identity, check_write_origin, json_body)
+        if credit_enabled:
+            from .procurement_credit import register_manual_credit
+            register_manual_credit(app, config, service, identity, check_write_origin, json_body)
     app.router.add_static("/static/", str(STATIC_DIR), show_index=False, follow_symlinks=False)
     return app
 

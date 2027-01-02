@@ -14,7 +14,16 @@ class ProviderSpec:
     public_read_only: bool = False
 
 
+COMPARISON_PROVIDERS = tuple(
+    ProviderSpec(key, title, "Цены только для чтения в сравнении поставщиков.",
+                 "digital_goods", ("catalog_read", "comparison"))
+    for key, title in (("ogpixelpay", "OGPixelPay"), ("shop2topup", "SHOP2TOPUP"), ("gamesdrop", "GamesDrop"),
+                       ("bulkepin", "Bulk Epin"), ("gtd", "Game TopUp Distribution"), ("steamru", "Steam.ru"),
+                       ("topix", "Topix"), ("digiflazz", "Digiflazz"), ("reloadly", "Reloadly"))
+)
+
 PROVIDERS = (
+    *COMPARISON_PROVIDERS,
     ProviderSpec(
         "kosell_rentals",
         "KOSell Rentals",
@@ -25,7 +34,7 @@ PROVIDERS = (
     ProviderSpec(
         "yupay_reseller",
         "YuPay Reseller",
-        "Оптовый каталог и цены PUBG Mobile, Mobile Legends, Free Fire и Roblox (только чтение).",
+        "Оптовый каталог пополнений и фиксированных ваучеров, цены аккаунта (только чтение).",
         "digital_goods",
         ("balance_read", "catalog_read"),
     ),
@@ -39,14 +48,14 @@ PROVIDERS = (
     ProviderSpec(
         "resellcodes_rest",
         "ReSellCodes REST",
-        "Каталог PUBG Mobile, Mobile Legends, Free Fire и Roblox с USD-ценами, регионами и режимами выдачи (только чтение).",
+        "Каталог пополнений и подарочных карт, USD-цены, регионы и способы выдачи (только чтение).",
         "digital_goods",
         ("profile_read", "balance_read", "catalog_read", "stock_read"),
     ),
     ProviderSpec(
         "g2bulk_public",
         "G2Bulk Public Catalog",
-        "Публичный каталог игровых номиналов без API-ключа; только чтение цен.",
+        "Публичный каталог игровых номиналов и ваучеров без API-ключа; только чтение цен.",
         "digital_goods",
         ("catalog_read",),
         True,

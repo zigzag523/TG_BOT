@@ -12,11 +12,26 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from bot.service import BotService
+from core.permissions import Feature
 from database.models import Plan
 from modules.customer_delivery import CustomerDelivery
 from playerok.client import PlayerokClientFactory
 from tests.base import A, Base
 from tests.test_connect_flow import KEY
+
+
+class MemorySecrets:
+    """Keep the large synthetic pool in memory for the read benchmark."""
+    def __init__(self):
+        self.entries = {}
+
+    def put(self, uid, value):
+        ref = str(len(self.entries))
+        self.entries[uid, ref] = value
+        return ref
+
+    def get(self, ref, uid):
+        return self.entries[uid, ref]
 
 
 class TestReadPerformance(Base):
@@ -27,13 +42,14 @@ class TestReadPerformance(Base):
         self.scope_ = scope = self.scope(A)
         self.service = service = object.__new__(BotService)
         service.repo, service.perms = self.repo, self.perms
-        service.customer_delivery = CustomerDelivery(None, self.repo)
+        service.customer_delivery = CustomerDelivery(MemorySecrets(), self.repo, perms=self.perms, manager=self.delivery_manager())
+        ctx = self.perms.authorize(A, Feature.AUTO_DELIVERY)
         service._ctx = self.perms.authorize_basic
         self.calls = []
         for index in range(40):
             key = f"name:product-{index}"
             scope.set_customer_delivery_item(key, "fixture")
-            scope.customer_delivery_stock_add(key, ["fixture"] * 80)
+            asyncio.run(service.customer_delivery.add_stock(ctx, key, [f"fixture-{index}-{n}" for n in range(80)]))
             watch = scope.competitor_watch_add(str(index), key, 100)
             with self.db.tx() as c:
                 c.executemany(
@@ -43,8 +59,9 @@ class TestReadPerformance(Base):
                 )
         other = scope.bind(self.connect_test_account(A, "other"))
         other.set_customer_delivery_item("name:product-0", "fixture")
-        other.customer_delivery_stock_add("name:product-0", ["private"])
+        asyncio.run(service.customer_delivery.add_stock(ctx.for_connection(other.connection_id), "name:product-0", ["private"]))
         other.competitor_watch_add("0", "other", 999)
+        self.scope_.set_active_connection(self.shop)
 
     async def measure(self, label, read):
         connect = self.db._connect
@@ -80,6 +97,9 @@ class TestReadPerformance(Base):
             self.assertEqual(stock_ids, list(range(start, start - 50, -1)))
         self.assertNotIn("fixture", repr(delivery))
         self.assertEqual(len(watches["items"]), 40)
+        self.assertEqual(watches["comparison_connection_id"], self.shop)
+        self.assertEqual(watches["comparison_as_of"], self.repo.now_iso())
+        self.assertNotIn("other", repr(watches["items"]))
         for watch in watches["items"]:
             self.assertEqual([point["price"] for point in watch["history"]], list(range(129, 141)))
         client = await PlayerokClientFactory().create(KEY)

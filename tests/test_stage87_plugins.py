@@ -208,7 +208,8 @@ class TestPluginManagerStage87(Base):
             calls = 0
             rent = fake_rent
         fake = Fake()
-        self.plugins._kosell = lambda ctx: fake
+        self.ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
+        self.plugins._kosell = lambda ctx, **kwargs: fake
         first = asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "11111111-1111-4111-8111-111111111111"))
         second = asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "11111111-1111-4111-8111-111111111111"))
         self.assertEqual(fake.calls, 1)
@@ -223,6 +224,7 @@ class TestPluginManagerStage87(Base):
         connection_id = self.connect_test_account(A, "kosell-auto-fulfill")
         self.repo.save_kosell_mapping(self.ctx.user_id, connection_id, "listing-1", 123, 24, "RUB")
         ctx = self.perms.authorize(A, Feature.PLUGINS).for_connection(connection_id)
+        ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
         ctx.scope.record_deal("deal-1", "PAID", "Rental item", 100, item_id="listing-1",
                               paid_at="2026-12-01T12:00:00Z", buyer_id="buyer-1")
         class Provider:
@@ -235,11 +237,14 @@ class TestPluginManagerStage87(Base):
             async def credentials(self, rental_uid):
                 return {"credentials": {"login": "test-login", "password": "test-password"}}
         provider = Provider()
-        self.plugins._kosell = lambda ctx: provider
+        self.plugins._kosell = lambda ctx, **kwargs: provider
         sent = []
         class Playerok:
+            def verified_account_id(self):
+                return "kosell-auto-fulfill"
+
             async def get_deal(self, deal_id):
-                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+                return dict(deal, id=deal_id)
 
             async def send_message(self, chat_id, text):
                 sent.append((chat_id, text))
@@ -291,23 +296,27 @@ class TestPluginManagerStage87(Base):
         connection_id = self.connect_test_account(A, "kosell-auto-unknown")
         self.repo.save_kosell_mapping(self.ctx.user_id, connection_id, "listing-2", 123, 24, "RUB")
         ctx = self.perms.authorize(A, Feature.PLUGINS).for_connection(connection_id)
+        ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
         ctx.scope.record_deal("deal-2", "PAID", "Rental item", 100, item_id="listing-2",
                               paid_at="2026-12-01T12:00:00Z", buyer_id="buyer-2")
         class Provider:
             async def rent(self, *args): return {"rental_uid": "rental-unknown", "status": "ready"}
             async def delivery(self, *args): return {"status": "ready"}
             async def credentials(self, *args): return {"login": "login", "password": "password"}
-        self.plugins._kosell = lambda ctx: Provider()
+        self.plugins._kosell = lambda ctx, **kwargs: Provider()
         class Playerok:
+            def verified_account_id(self):
+                return "kosell-auto-unknown"
+
             async def get_deal(self, deal_id):
-                return {"id": deal_id, "direction": "OUT", "status": "PAID"}
+                return dict(deal, id=deal_id)
 
             calls = 0
             async def send_message(self, chat_id, text):
                 self.calls += 1
                 raise RuntimeError("send result uncertain")
         playerok = Playerok()
-        deal = {"direction": "OUT", "status": "PAID", "item_id": "listing-2", "playerok_deal_id": "deal-2", "chat_id": "chat-2"}
+        deal = {"direction": "OUT", "status": "PAID", "item_id": "listing-2", "playerok_deal_id": "deal-2", "chat_id": "chat-2", "buyer_id": "buyer-2"}
         first = asyncio.run(self.plugins.kosell_auto_fulfill(ctx, playerok, deal))
         second = asyncio.run(self.plugins.kosell_auto_fulfill(ctx, playerok, deal))
         self.assertEqual(first["status"], "unknown")
@@ -317,22 +326,43 @@ class TestPluginManagerStage87(Base):
     def test_unknown_rent_retries_with_same_provider_idempotency_key(self):
         class Fake:
             calls = 0
-            async def rent(self, product_id, hours, currency, operation_key):
+            async def rent(self, product_id, hours, currency, operation_key, *, max_price):
+                assert max_price == "100"
                 self.calls += 1
                 if self.calls == 1:
                     raise PluginError("network_unknown")
                 return {"rental_uid": "r-123", "status": "ready"}
         fake = Fake()
-        self.plugins._kosell = lambda ctx: fake
+        self.ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
+        self.plugins._kosell = lambda ctx, **kwargs: fake
         key = "22222222-2222-4222-8222-222222222222"
         with self.assertRaises(PluginError):
-            asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", key))
+            asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", key, max_price="100"))
         with self.assertRaises(PluginError) as unresolved:
-            asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "44444444-4444-4444-8444-444444444444"))
+            asyncio.run(self.plugins.kosell_rent(self.ctx, 12, 24, "RUB", "44444444-4444-4444-8444-444444444444", max_price="100"))
         self.assertEqual(unresolved.exception.code, "unresolved_same_rent")
         result = asyncio.run(self.plugins.kosell_retry_operation(self.ctx, key))
         self.assertEqual(fake.calls, 2)
         self.assertEqual(result["rental_uid"], "r-123")
+
+    def test_old_and_rotated_rent_retry_never_reaches_provider(self):
+        from modules.plugin_manager import kosell_connection_revision
+        self.ctx.scope.save_plugin_connection("kosell_rentals", "a" * 32)
+        revision = kosell_connection_revision(self.ctx)
+        old = "88888888-8888-4888-8888-888888888888"
+        bound = "99999999-9999-4999-8999-999999999999"
+        self.repo.begin_plugin_operation(self.ctx.user_id, "kosell_rentals", old, "rent:12:24:RUB")
+        self.repo.begin_plugin_operation(self.ctx.user_id, "kosell_rentals", bound, f"rent:13:24:RUB:{revision}:100")
+        self.ctx.scope.save_plugin_connection("kosell_rentals", "b" * 32)
+        def forbidden(*args, **kwargs):
+            self.fail("An unbound retry must not resolve or call the provider")
+        self.plugins._kosell = forbidden
+        with self.assertRaises(PluginError) as legacy:
+            asyncio.run(self.plugins.kosell_retry_operation(self.ctx, old))
+        self.assertEqual(legacy.exception.code, "operation_not_supported")
+        with self.assertRaises(PluginError) as rotated:
+            asyncio.run(self.plugins.kosell_retry_operation(self.ctx, bound))
+        self.assertEqual(rotated.exception.code, "connection_changed")
 
 
 class TestPluginMigrationStage87(Base):

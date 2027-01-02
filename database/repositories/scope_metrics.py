@@ -58,7 +58,12 @@ class ScopeMetricsMixin:
             row = c.execute(
                 "SELECT MAX(collected_at) AS collected_at, COUNT(*) AS items,"
                 " CASE WHEN COUNT(views)=COUNT(*) THEN SUM(views) END AS views,"
-                " CASE WHEN COUNT(deals)=COUNT(*) THEN SUM(deals) END AS deals"
+                " CASE WHEN COUNT(deals)=COUNT(*) THEN SUM(deals) END AS deals,"
+                " COUNT(views) AS views_known_count, COUNT(deals) AS deals_known_count,"
+                " SUM(views) AS views_observed_sum, SUM(deals) AS deals_observed_sum,"
+                " COUNT(CASE WHEN views IS NOT NULL AND deals IS NOT NULL THEN 1 END) AS paired_known_count,"
+                " SUM(CASE WHEN views IS NOT NULL AND deals IS NOT NULL THEN views END) AS paired_views_sum,"
+                " SUM(CASE WHEN views IS NOT NULL AND deals IS NOT NULL THEN deals END) AS paired_deals_sum"
                 " FROM item_metric_snapshots WHERE user_id=? AND connection_id=?"
                 " AND collected_at=(SELECT MAX(collected_at) FROM item_metric_snapshots"
                 " WHERE user_id=? AND connection_id=?)",

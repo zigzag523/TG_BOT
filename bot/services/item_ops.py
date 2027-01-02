@@ -19,11 +19,13 @@ from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
 from bot.formatting import fmt_money as _fmt_money
 from bot.replies import GENERIC_ERROR, Reply
 from bot.safe_value import safe_metric_int as _safe_metric_int
-from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
+from core.listing_safety import PROMOTION_NOTICE, QUANTITY_ITEM_NOTICE, is_quantity_item, QuantityItemError
 from core.connections import (ClientAuthError, ClientError, ClientForbidden, ClientNotSent, ClientRateLimited,
                               ClientTransientError, ClientValidationError)
 from core.permissions import AccessDenied, Feature
+from database.repository import DealCostScopeChanged
 from modules.customer_delivery import norm_name
+from modules.item_sync import enrich_missing_metric_pairs
 from modules.excel import MAX_ROWS as EXCEL_MAX_ROWS, ITEM_STATUSES
 
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
@@ -181,6 +183,43 @@ class ItemOpsMixin:
                 cursor = next_cursor
         return data or {"items": [], "has_next": False, "end_cursor": None, "total": None}
 
+    async def miniapp_cached_items(self, telegram_id: int, *, query: str, connection_id: int) -> dict:
+        """Local-only results never participate in live catalog mutations."""
+        if (type(connection_id) is not int or not 1 <= connection_id < 2**63
+                or not isinstance(query, str) or len(query) > 128
+                or len(" ".join(query.split())) < 2 or any(ord(ch) < 32 for ch in query)):
+            raise ValueError("invalid_catalog_query")
+
+        def scope():
+            ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST, audit=False)
+            connection = ctx.scope.get_connection(connection_id)
+            if (ctx.scope.connection_id != connection_id or connection is None
+                    or connection.user_id != ctx.user_id or connection.status != "active"
+                    or not connection.credentials_ref or not str(connection.playerok_account_id or "").strip()):
+                raise AccessDenied("catalog_connection_changed", "Выберите проверенный аккаунт Playerok.")
+            return ctx, connection
+
+        ctx, connection = await asyncio.to_thread(scope)
+        # Staff still see the existing authorized search projection. The new
+        # store-wide observation breakdown awaits explicit staff store grants.
+        result = await asyncio.to_thread(ctx.scope.items_cache_search_snapshot, query,
+                                         include_observations=ctx.team_role is None)
+        current, current_connection = await asyncio.to_thread(scope)
+        if ((current.user_id, current.telegram_id, current.team_role, current.scope.connection_id)
+                != (ctx.user_id, ctx.telegram_id, ctx.team_role, connection_id)
+                or current_connection.playerok_account_id != connection.playerok_account_id
+                or current_connection.credentials_ref != connection.credentials_ref):
+            raise AccessDenied("catalog_connection_changed", "Активный аккаунт изменился.")
+        # Even genuinely recent row observations cannot establish completeness.
+        result.update({"connection_id": connection_id, "coverage": "unknown", "source": "local_cache"})
+        for item in result["items"]:
+            try:
+                price = float(item["price"])
+                item["price"] = round(price, 2) if math.isfinite(price) else None
+            except (TypeError, ValueError, OverflowError):
+                item["price"] = None
+        return result
+
     async def miniapp_items(self, telegram_id: int, *, status: str = "ALL", page: int = 1) -> dict:
         """Read-only paginated own-items data for Mini App. Search is applied client-side to this page."""
         status = str(status or "ALL").strip().upper()
@@ -223,6 +262,7 @@ class ItemOpsMixin:
                 "name": str(item.get("name") or "Без названия")[:180],
                 "status": str(item.get("status") or "UNKNOWN")[:40].upper(),
                 "price": price_value,
+                "photo_url": item.get("photo_url"),
                 **({"quantity_listing": True} if is_quantity_item(item) else {}),
                 "views": _safe_metric_int(item.get("views_counter")),
                 "deals": _safe_metric_int(item.get("deals_counter")),
@@ -244,6 +284,109 @@ class ItemOpsMixin:
             "status": status,
             "search_scope": "page",
         }
+    def _bound_catalog_read_context(self, telegram_id: int, connection_id: int):
+        ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST)
+        if ctx.team_role is not None:
+            raise AccessDenied("team_store_grant_required", "Доступ сотрудников к магазину пока недоступен.")
+        ctx = ctx.for_connection(connection_id)
+        row = ctx.scope.get_connection(connection_id)
+        if (row is None or row.user_id != ctx.user_id or row.status != "active"
+                or not row.credentials_ref or not str(row.playerok_account_id or "").strip()):
+            raise AccessDenied("store_unverified", "Требуется проверенный магазин.")
+        return ctx, row
+
+    async def miniapp_bound_catalog_page(self, telegram_id: int, connection_id: int,
+                                         *, status: str = "ALL", favorites_only: bool = False) -> dict:
+        """One warm, explicit-store page for display only (#29 partial).
+
+        No implicit active selector, cache upsert, connection recovery, or action IDs.
+        """
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        if not isinstance(status, str) or status not in {"ALL", *ITEM_STATUSES}:
+            raise ValueError("invalid_item_status")
+        if type(favorites_only) is not bool:
+            raise ValueError("invalid_favorites_only")
+        ctx, row = await asyncio.to_thread(self._bound_catalog_read_context, telegram_id, connection_id)
+        client = self.connections.verified_cached_client(ctx, row)
+
+        def recheck(current_ctx, current_row):
+            if (current_ctx.user_id != ctx.user_id or current_ctx.telegram_id != ctx.telegram_id
+                    or current_row.credentials_ref != row.credentials_ref
+                    or current_row.playerok_account_id != row.playerok_account_id
+                    or self.connections.verified_cached_client(current_ctx, current_row) is not client):
+                raise AccessDenied("store_changed", "Магазин изменился. Повторите запрос.")
+
+        data = await client.list_my_items(None if status == "ALL" else status, None, 24)
+        current_ctx, current_row = await asyncio.to_thread(
+            self._bound_catalog_read_context, telegram_id, connection_id)
+        recheck(current_ctx, current_row)
+        raw = data.get("items")
+        if not isinstance(raw, list) or len(raw) > 24 or type(data.get("has_next")) is not bool:
+            raise ValueError("invalid_catalog_page")
+        ids = []
+        for item in raw:
+            if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                    or not 1 <= len(item["id"]) <= 128):
+                raise ValueError("invalid_catalog_page")
+            if item.get("owner_id") and item["owner_id"] != row.playerok_account_id:
+                raise AccessDenied("store_mismatch", "Магазин изменился. Повторите запрос.")
+            if status != "ALL" and item.get("status") != status:
+                raise ValueError("invalid_catalog_page")
+            ids.append(item["id"])
+        favorites = await asyncio.to_thread(current_ctx.scope.catalog_page_favorites, ids)
+        final_ctx, final_row = await asyncio.to_thread(
+            self._bound_catalog_read_context, telegram_id, connection_id)
+        recheck(final_ctx, final_row)
+        items = []
+        for item in raw:
+            favorite = item["id"] in favorites
+            if favorites_only and not favorite:
+                continue
+            name = item.get("name")
+            item_status = item.get("status")
+            items.append({"name": (name if isinstance(name, str) and name else "Без названия")[:180],
+                          "status": item_status if isinstance(item_status, str) and item_status in ITEM_STATUSES else "UNKNOWN",
+                          "favorite": favorite})
+        return {"version": 1, "connection_id": connection_id, "status": status,
+                "favorites_only": favorites_only, "items": items, "page": 1, "page_size": 24,
+                "loaded_count": len(raw), "has_next": data["has_next"],
+                "coverage": "first_page_only", "read_only": True}
+
+    async def miniapp_cost_package(self, telegram_id: int, connection_id: int, package_text: str | None = None) -> dict:
+        """Read-only local portability; never calls Playerok or applies changes."""
+        from modules.cost_package import build_cost_package, parse_cost_package, preview_cost_package
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+
+        def binding():
+            ctx = self.perms.authorize(telegram_id, Feature.PROFIT, audit=False)
+            # Reuse the verified selected-store binding added for peer comparison.
+            selection = ctx.scope.competitor_comparison_binding() if ctx.team_role is None else None
+            if selection is None or ctx.scope.connection_id != connection_id or selection[0] != connection_id:
+                raise AccessDenied("cost_package_scope_changed", "Выберите проверенный собственный магазин.")
+            row=ctx.scope.get_connection(connection_id)
+            if (row is None or row.status!="active" or row.playerok_account_id!=selection[1]
+                    or row.credentials_ref!=selection[2]):
+                raise AccessDenied("cost_package_scope_changed", "Выберите проверенный собственный магазин.")
+            return ctx, (ctx.user_id,ctx.telegram_id,ctx.plan,selection,row.updated_at)
+
+        def read():
+            ctx, original = binding()
+            if package_text is None:
+                result = build_cost_package(ctx.scope.cost_package_rows(), self.repo.now_iso())
+            else:
+                items = parse_cost_package(package_text)
+                cached, defaults = ctx.scope.cost_package_preview_rows([row["item_id"] for row in items])
+                result = {"items":preview_cost_package(items,cached,defaults),
+                          "coverage":"local_cache_unknown", "read_only":True}
+            _, current = binding()
+            if current != original:
+                raise AccessDenied("cost_package_scope_changed","Магазин или права изменились. Повторите запрос.")
+            return {"connection_id":connection_id,**result}
+
+        return await asyncio.to_thread(read)
+
     @staticmethod
     def _rub_cost(value) -> float:
         text = str(value).strip().replace(",", ".")
@@ -281,32 +424,65 @@ class ItemOpsMixin:
         ctx = await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.PROFIT)
         rows = self._local_preview(ctx, "cost", token=token)
         await asyncio.to_thread(ctx.scope.apply_cost_preview, rows)
-        await asyncio.to_thread(self._apply_costs, ctx)
-        return {"saved": len(rows)}
+        corrected = await asyncio.to_thread(ctx.scope.apply_item_costs,
+                                            {row["id"]: row["cost_price"] for row in rows}, selected_only=True)
+        return {"saved": len(rows), "corrected_sales": corrected}
+
+    def _current_item_cost_context(self, telegram_id: int, binding: dict):
+        """Fail closed if the authorized shop or grant changed since request admission."""
+        try:
+            ctx, current = self._cost_context(telegram_id)
+            if current != binding:
+                raise DealCostScopeChanged
+            return ctx
+        except (DealCostScopeChanged, AccessDenied):
+            raise ValueError("stale_preview") from None
+
+    def _commit_item_cost(self, telegram_id: int, binding: dict, item_key: str,
+                          amount: float | None) -> tuple[bool, int]:
+        # Reauthorize in the actual synchronous writer. The repository also
+        # rechecks the binding inside the write lock before changing any rows.
+        ctx = self._current_item_cost_context(telegram_id, binding)
+        try:
+            return ctx.scope.set_verified_item_cost(binding, item_key, amount)
+        except DealCostScopeChanged:
+            raise ValueError("stale_preview") from None
 
     async def miniapp_item_cost_set(self, telegram_id: int, item_id: str, cost_price) -> dict:
         """Себестоимость собственной карточки в текущем аккаунте; None очищает значение."""
-        ctx, _connection_id, client = await self._api(telegram_id, Feature.PROFIT)
         item_key = str(item_id or "").strip()
         if not item_key or len(item_key) > 128 or any(ch.isspace() for ch in item_key):
             raise ValueError("Некорректный ID карточки.")
-        # Получение через read-port гарантирует, что карточка принадлежит активному аккаунту.
+        amount = None if cost_price is None or cost_price == "" else self._rub_cost(cost_price)
+        try:
+            _, binding = await asyncio.to_thread(self._cost_context, telegram_id)
+        except DealCostScopeChanged:
+            raise ValueError("stale_preview") from None
+        if binding["connection_id"] is None:
+            raise ValueError("stale_preview")
+        ctx, connection_id, client = await self._api(telegram_id, Feature.PROFIT)
+        # Bind the actual client context to the pre-await actor/store. The
+        # selected store and grant can change while the client is acquired.
+        if (ctx.user_id != binding["user_id"] or ctx.scope.user_id != binding["user_id"]
+                or ctx.scope.connection_id != binding["connection_id"] or connection_id != binding["connection_id"]
+                or ctx.telegram_id != binding["actor"] or ctx.team_role != binding["role"]
+                or ctx.plan is None or ctx.plan.value != binding["plan"] or ctx.is_owner != binding["service_owner"]):
+            raise ValueError("stale_preview")
+        await asyncio.to_thread(self._current_item_cost_context, telegram_id, binding)
+        # The read port verifies ownership; no marketplace writes.
         item = await client.get_item(item_key)
-        if item.get("id") != item_key or _connection_id != ctx.scope.connection_id:
+        if not isinstance(item, dict) or item.get("id") != item_key:
             raise ValueError("invalid_cost_batch")
-        if cost_price is None or cost_price == "":
-            changed = await asyncio.to_thread(ctx.scope.clear_catalog_item_cost_default, item_key)
-            message = "Себестоимость удалена." if changed else "Для этой карточки себестоимость не была задана."
+        changed, corrected = await asyncio.to_thread(self._commit_item_cost, telegram_id, binding, item_key, amount)
+        if amount is None:
+            message = "Настройка себестоимости удалена; история продаж сохранена." if changed else "Для этой карточки себестоимость не была задана."
         else:
-            amount = self._rub_cost(cost_price)
-            await asyncio.to_thread(ctx.scope.set_catalog_item_cost_default, item_key, amount, amount, "RUB")
-            message = "Себестоимость сохранена для этой карточки и будет учитываться в расчёте прибыли."
-        await asyncio.to_thread(self._apply_costs, ctx)
-        await asyncio.to_thread(ctx.scope.log, "miniapp_item_cost", "ok", f"item_id={item_key};set={cost_price is not None and cost_price != ''}")
-        return {"success": True, "cost_price": None if cost_price is None or cost_price == "" else amount,
-                "message": message}
+            message = (f"Себестоимость сохранена для карточки; обновлено продаж без ручной себестоимости: {corrected}. "
+                       "Для новых продаж нужна подтверждённая дата сделки.")
+        return {"success": True, "cost_price": amount, "message": message}
+
     async def miniapp_bulk_promotion_preview(self, telegram_id: int, item_ids: list[str]) -> dict:
-        """Build a one-time paid-promotion preview for up to 50 owned active cards."""
+        """Estimate common tariffs for up to 50 active cards without issuing a token."""
         if not isinstance(item_ids, list) or not 1 <= len(item_ids) <= 50:
             raise ValueError("Выберите от 1 до 50 карточек.")
         ids = [str(value).strip() for value in item_ids]
@@ -314,7 +490,7 @@ class ItemOpsMixin:
                 or len(set(ids)) != len(ids)):
             raise ValueError("ID карточек должны быть непустыми и уникальными.")
 
-        ctx, connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
+        _ctx, _connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
         per_item: dict[str, dict[str, dict[str, Any]]] = {}
         item_names: dict[str, str] = {}
         for item_id in ids:
@@ -371,29 +547,13 @@ class ItemOpsMixin:
         if not available.is_finite() or available < 0:
             raise ValueError("Playerok вернул некорректный доступный баланс.")
 
-        now = time.monotonic()
-        for token, old in list(self._miniapp_bulk_promotion_pending.items()):
-            if old.get("expires", 0) <= now or old.get("telegram_id") == int(telegram_id):
-                self._miniapp_bulk_promotion_pending.pop(token, None)
-        token = secrets.token_hex(16)
-        self._miniapp_bulk_promotion_pending[token] = {
-            "telegram_id": int(telegram_id), "user_id": int(ctx.user_id),
-            "connection_id": int(connection_id), "item_ids": ids, "item_names": item_names,
-            "per_item": {item_id: {option_id: format(row["price"], "f")
-                                   for option_id, row in options.items()}
-                         for item_id, options in per_item.items()},
-            "choices": {choice["id"]: choice for choice in choices},
-            "expires": now + 300,
-        }
-        while len(self._miniapp_bulk_promotion_pending) > 100:
-            self._miniapp_bulk_promotion_pending.pop(next(iter(self._miniapp_bulk_promotion_pending)))
-        return {"ready": True, "confirmation_token": token, "count": len(ids),
+        return {"ready": False, "purchase_available": False, "count": len(ids),
                 "available_balance": format(available, "f"), "options": choices,
-                "note": "Это платное разовое продвижение. Ничего не списано до отдельного подтверждения."}
+                "note": PROMOTION_NOTICE}
+
     async def miniapp_bulk_promotion_confirm(
         self, telegram_id: int, token: str, priority_status_id: str, request_id: str,
     ) -> dict:
-        """Revalidate the whole batch and available balance, then charge selected cards once each."""
         token = str(token or "").strip()
         priority_status_id = str(priority_status_id or "").strip()
         request_id = str(request_id or "").strip()
@@ -402,92 +562,9 @@ class ItemOpsMixin:
                 or any(ch.isspace() for ch in priority_status_id)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{16,100}", request_id)):
             raise ValueError("Некорректное подтверждение массового продвижения.")
-        pending = self._miniapp_bulk_promotion_pending.get(token)
-        if not pending or pending.get("telegram_id") != int(telegram_id):
-            raise ValueError("Предпросмотр истёк или принадлежит другому пользователю. Создайте его заново.")
-        self._miniapp_bulk_promotion_pending.pop(token, None)  # consume before first await; no double-click replay
-        if time.monotonic() > pending.get("expires", 0):
-            raise ValueError("Предпросмотр истёк. Создайте его заново.")
-        choice = pending.get("choices", {}).get(priority_status_id)
-        if not isinstance(choice, dict):
-            raise ValueError("Выбранный тариф отсутствует в предпросмотре. Создайте его заново.")
-        ctx, connection_id, client = await self._api(telegram_id, Feature.EDIT_ITEMS)
-        if (int(ctx.user_id) != int(pending.get("user_id", -1))
-                or int(connection_id) != int(pending.get("connection_id", -1))):
-            raise ValueError("Активный аккаунт Playerok изменился после предпросмотра. Создайте его заново.")
+        await asyncio.to_thread(self.perms.authorize, telegram_id, Feature.EDIT_ITEMS, audit=False)
+        raise ValueError(PROMOTION_NOTICE)
 
-        validated_prices: dict[str, Decimal] = {}
-        for item_id in pending["item_ids"]:
-            item = await client.get_item(item_id)
-            if str(item.get("status") or "").upper() != "APPROVED":
-                raise ValueError(f"Карточка «{pending['item_names'].get(item_id, item_id)}» больше не активна. Ничего не куплено.")
-            page = await client.get_promotion_options(item_id)
-            option = next((row for row in page.get("options", [])
-                           if isinstance(row, dict) and str(row.get("id") or "") == priority_status_id), None)
-            if option is None or option.get("is_free"):
-                raise ValueError("Тариф изменился или больше недоступен. Ничего не куплено; создайте предпросмотр заново.")
-            try:
-                price = Decimal(str(option.get("price") or ""))
-            except (InvalidOperation, TypeError, ValueError):
-                raise ValueError("Playerok вернул некорректную цену. Ничего не куплено.") from None
-            expected = Decimal(str(pending["per_item"][item_id][priority_status_id]))
-            if not price.is_finite() or price <= 0 or price != expected:
-                raise ValueError("Цена продвижения изменилась после предпросмотра. Ничего не куплено; обновите расчёт.")
-            validated_prices[item_id] = price
-            await asyncio.sleep(0.05)
-        total = sum(validated_prices.values(), Decimal("0"))
-        if total != Decimal(str(choice["total_price"])):
-            raise ValueError("Итоговая сумма изменилась. Ничего не куплено; создайте предпросмотр заново.")
-        balance = await client.get_balance()
-        try:
-            available = Decimal(str(balance.get("available") or "0"))
-        except (InvalidOperation, TypeError, ValueError):
-            raise ValueError("Не удалось проверить баланс. Ничего не куплено.") from None
-        if not available.is_finite() or available < total:
-            raise ValueError(f"Недостаточно баланса Playerok. Нужно {total} ₽, доступно {available} ₽. Ничего не куплено.")
-        if not await asyncio.to_thread(ctx.scope.claim_event, "miniapp_bulk_promotion", request_id):
-            return {"status": "duplicate", "message": "Этот пакет уже обрабатывался. Проверьте карточки и историю кошелька перед повтором."}
-
-        succeeded: list[str] = []
-        failed: list[str] = []
-        unknown = False
-        for index, item_id in enumerate(pending["item_ids"]):
-            try:
-                result = await client.purchase_promotion(item_id, priority_status_id)
-            except ClientNotSent as error:
-                failed.append(f"{pending['item_names'].get(item_id, item_id)}: запрос не отправлен ({type(error).__name__})")
-                await asyncio.to_thread(ctx.scope.log, "miniapp_bulk_promotion", "not_sent",
-                                        f"item={item_id};{type(error).__name__}")
-                break
-            except Exception as error:  # noqa: BLE001 — исход списания неизвестен; никогда не продолжаем пакет
-                unknown = True
-                failed.append(f"{pending['item_names'].get(item_id, item_id)}: исход неизвестен ({type(error).__name__})")
-                await asyncio.to_thread(ctx.scope.log, "miniapp_bulk_promotion", "unknown",
-                                        f"item={item_id};{type(error).__name__}")
-                break
-            status = str(result.get("status") or "unknown")
-            if status == "confirmed":
-                succeeded.append(item_id)
-                await asyncio.to_thread(ctx.scope.log, "miniapp_bulk_promotion", "confirmed",
-                                        f"item={item_id};price={validated_prices[item_id]}")
-            else:
-                unknown = True
-                failed.append(f"{pending['item_names'].get(item_id, item_id)}: Playerok не подтвердил списание/продвижение")
-                await asyncio.to_thread(ctx.scope.log, "miniapp_bulk_promotion", "unknown", f"item={item_id}")
-                break
-            if index + 1 < len(pending["item_ids"]):
-                await asyncio.sleep(self.api_pause)
-        remaining = len(pending["item_ids"]) - len(succeeded) - len(failed)
-        status = "confirmed" if len(succeeded) == len(pending["item_ids"]) else "unknown" if unknown else "partial"
-        if status == "confirmed":
-            message = f"Продвижение подтверждено для {len(succeeded)} карточек. Списано {sum(validated_prices[item_id] for item_id in succeeded)} ₽."
-        else:
-            message = (f"Продвижение завершено частично: {len(succeeded)} из {len(pending['item_ids'])}. "
-                       f"Следующие карточки не тронуты: {remaining}. "
-                       + ("По последней операции исход неизвестен — проверьте Playerok и кошелёк до любых повторов." if unknown
-                          else "Пакет остановлен после ошибки; проверьте результат перед новым запуском."))
-        return {"status": status, "message": message, "succeeded": len(succeeded),
-                "failed": failed, "remaining": remaining}
     async def miniapp_bulk_preview(self, telegram_id: int, item_ids: list[str], field: str, value: str) -> dict:
         if not isinstance(item_ids, list) or not 1 <= len(item_ids) <= 50 \
                 or any(not isinstance(item_id, str) for item_id in item_ids):
@@ -509,21 +586,24 @@ class ItemOpsMixin:
         completed = reply.text.startswith("🧰 Массовая операция завершена:")
         return {"success": completed, "message": reply.text[:3000]}
     def cost_item_apply(self, telegram_id: int, arg: str) -> Reply:
-        """Запоминает себестоимость для товара: проставляется в продажи без своей записи и в будущие продажи."""
+        """Запоминает себестоимость товара и явно применяет её к имеющимся продажам."""
         try:
             ctx = self.perms.authorize(telegram_id, Feature.PROFIT)
+            if ctx.scope.connection_id is None:
+                return Reply("Выберите аккаунт Playerok для изменения себестоимости товара.")
             pk, _, raw = (arg or "").partition("_")
             ref = ctx.scope.get_deal_ref(int(pk))
             amount = Decimal(raw)
-            if ref is None or not ref["item_id"] or not amount.is_finite() or amount < 0 or amount > Decimal("1000000000000"):
+            if ref is None or not ref["item_id"] or not amount.is_finite() or amount < 0 or amount >= Decimal("1000000000000"):
                 raise ValueError
             settings = ctx.scope.get_settings()
             costs = dict(settings.get("cost_by_item") or {})
             if len(costs) >= 500 and ref["item_id"] not in costs:
                 return Reply("Слишком много товаров с запомненной себестоимостью.")
+            ctx.scope.set_catalog_item_cost_default(ref["item_id"], float(amount), float(amount), "RUB")
             costs[str(ref["item_id"])] = float(amount)
             ctx.scope.update_settings({"cost_by_item": costs})
-            done = ctx.scope.apply_item_costs(costs, settings.get("cost_default"))
+            done = ctx.scope.apply_item_costs({str(ref["item_id"]): float(amount)}, selected_only=True)
             ctx.scope.log("cost_item_set", "ok", f"applied={done}")
         except AccessDenied as error:
             return Reply(f"🚫 {error}")
@@ -531,7 +611,7 @@ class ItemOpsMixin:
             return Reply("Не удалось сохранить. Откройте «🧾 Продажи и себестоимость» заново.")
         name = " ".join(str(ref["item_name"] or "").split())[:50]
         return Reply(f"✅ Для «{name}» запомнила себестоимость {_fmt_money(float(amount))}.\n"
-                     f"Проставлено в продажах без себестоимости: {done}. Новые продажи этого товара посчитаются сами.")
+                     f"Проставлено в продажах выбранного товара без ручной себестоимости: {done}. В новых продажах без записанной себестоимости укажите её отдельно.")
     async def items_list(self, telegram_id: int, status: str = "ALL", page: str | int = 1) -> Reply:
         status = (status or "ALL").strip().upper()
         if status != "ALL" and not ITEM_STATUS_RE.fullmatch(status):
@@ -1000,6 +1080,7 @@ class ItemOpsMixin:
                 client = await self.connections.get_client(ctx, connection_id)
                 items = await self._fetch_all_items(client, None)
                 if items:
+                    await enrich_missing_metric_pairs(client, items)
                     await asyncio.to_thread(ctx.scope.save_item_metric_snapshots, items)
             except asyncio.CancelledError:
                 raise
@@ -1007,3 +1088,35 @@ class ItemOpsMixin:
                 continue
             except Exception as error:
                 log.warning("item_metrics_snapshot: %s", type(error).__name__)
+
+
+    def _catalog_saved_view_context(self, telegram_id: int, connection_id: int):
+        if type(connection_id) is not int or not 1 <= connection_id < 2**63:
+            raise ValueError("invalid_connection_id")
+        ctx = self.perms.authorize(telegram_id, Feature.ITEMS_LIST)
+        # Store-specific team grants are not yet available (#29/#44).
+        if ctx.team_role is not None:
+            raise AccessDenied("team_store_grant_required", "Личные виды сотрудников пока недоступны.")
+        return ctx.for_connection(connection_id)
+
+    async def miniapp_catalog_saved_views(self, telegram_id: int, connection_id: int) -> dict:
+        ctx = await asyncio.to_thread(self._catalog_saved_view_context, telegram_id, connection_id)
+        slots = await asyncio.to_thread(ctx.scope.catalog_saved_views, ctx.telegram_id)
+        return {"version": 1, "connection_id": connection_id, "slots": slots}
+
+    async def miniapp_catalog_saved_view_set(self, telegram_id: int, connection_id: int,
+                                             payload: dict) -> dict:
+        if set(payload) != {"version", "slot", "revision", "status", "favorites_only"}:
+            raise ValueError("invalid_saved_view")
+        version, slot, revision = (payload[key] for key in ("version", "slot", "revision"))
+        status, favorites = payload["status"], payload["favorites_only"]
+        if (type(version) is not int or version != 1 or type(slot) is not int or not 1 <= slot <= 5
+                or type(revision) is not int or not 0 <= revision < 2**63 - 1
+                or not ((status is None and favorites is None) or
+                        (isinstance(status, str) and status in {"ALL", *ITEM_STATUSES}
+                         and type(favorites) is bool))):
+            raise ValueError("invalid_saved_view")
+        ctx = await asyncio.to_thread(self._catalog_saved_view_context, telegram_id, connection_id)
+        saved = await asyncio.to_thread(
+            ctx.scope.catalog_saved_view_set, ctx.telegram_id, slot, revision, status, favorites)
+        return {"version": 1, "connection_id": connection_id, "saved": saved}

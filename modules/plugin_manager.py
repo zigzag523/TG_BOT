@@ -11,18 +11,25 @@ import time
 import weakref
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 
 import httpx
 
 from core.deal_safety import QUANTITY_REVIEW, requires_manual_delivery
 from core.permissions import UserContext
+from core.provider_owner import supplier_owner_guard
 from core.identifiers import is_uuid
 from core.connections import SecretStore
 from core.secret_store import SecretStoreError
 from plugins.contracts import ProviderPlugin
+from plugins.g2bulk_steam import SteamGifts
+from plugins.g2bulk_fields import enrich_topups
+from modules.steamru_gifts import SteamRuGifts
+from modules.platform_vouchers import GIFT_QUERIES, brand_of
 from plugins.registry import registry as provider_registry
+from plugins.procurement_readiness import public_procurement_readiness
+from modules.partner_catalogs import PROVIDERS as PARTNERS, scoped_key
 
 KOSell_BASE_URL = "https://ru.kosell.store/api/v1"
 
@@ -65,6 +72,47 @@ class PluginError(RuntimeError):
                  retry_after: int | None = None):
         super().__init__(message)
         self.code, self.status, self.retry_after = code, status, retry_after
+
+
+def _kosell_store_revision(ctx: UserContext, row: dict | None, *, bound_background: bool) -> str:
+    """Bind credentials to a concrete store, without retiming operation UUIDs."""
+    row = row if row is not None else ctx.scope.get_plugin_connection("kosell_rentals")
+    if not row or row.get("status") != "active" or not row.get("secret_ref"):
+        raise PluginError("not_connected", "Сначала подключите KOSell API ключ.")
+    if not bound_background:
+        selected = ctx.scope.get_settings().get("active_connection_id")
+        if selected is not None and selected != ctx.scope.connection_id:
+            raise PluginError("connection_changed", "Активный магазин изменился.")
+    store = ctx.scope.get_connection(ctx.scope.connection_id) if ctx.scope.connection_id is not None else None
+    if ctx.scope.connection_id is not None and store is None:
+        raise PluginError("connection_changed", "Магазин больше недоступен.")
+    if bound_background and (ctx.scope.user_id != ctx.user_id or row.get("user_id") != ctx.user_id
+            or not store or store.user_id != ctx.user_id or store.status != "active"
+            or not store.playerok_account_id or not store.credentials_ref):
+        raise PluginError("connection_changed", "Подключение магазина больше не подтверждено.")
+    identity = [ctx.user_id, ctx.scope.connection_id, getattr(store, "playerok_account_id", None),
+                getattr(store, "credentials_ref", None), row["secret_ref"]]
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+
+
+def kosell_connection_revision(ctx: UserContext, row: dict | None = None) -> str:
+    """Manual UI binding: the selected store must still match."""
+    return _kosell_store_revision(ctx, row, bound_background=False)
+
+
+def _kosell_background_revision(ctx: UserContext, row: dict | None = None) -> str:
+    """Scheduler/listener binding: exact bound authenticated store, not the UI selection."""
+    return _kosell_store_revision(ctx, row, bound_background=True)
+
+
+def normalize_kosell_cap(value: str) -> str:
+    """Explicit maximum debit in the selected wallet. Never round up."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,4})?", value):
+        raise ValueError("Укажите максимальное списание (до 4 десятичных знаков).")
+    amount = Decimal(value)
+    if amount <= 0:
+        raise ValueError("Максимальное списание должно быть больше нуля.")
+    return format(amount.normalize(), "f")
 
 
 def _catalog_entry_fresh(entry: Any, *, minutes: int) -> bool:
@@ -130,6 +178,10 @@ class YuPayClient:
             raise PluginError("invalid_response", "YuPay вернул неожиданный формат ответа.")
         return data
 
+    async def roblox_evidence(self) -> dict:
+        from modules.yupay_readiness import inspect_catalog
+        return await inspect_catalog(self._api_key)
+
     async def me(self) -> dict:
         data = await self._get("/merchant/v1/me")
         return {key: data.get(key) for key in ("balance_usd", "merchant_id", "status", "title")}
@@ -160,6 +212,19 @@ class YuPayClient:
             normalized_brands.append(normalized_brand)
         return {"brands": normalized_brands}
 
+    async def catalog_v2(self, *, game: str, prior=None) -> dict:
+        from modules.yupay_catalog import read_catalog
+        from modules.yupay_readiness import _Unavailable
+        try:
+            return await read_catalog(self._api_key, self.base_url, self.timeout, game, prior=prior)
+        except _Unavailable as exc:
+            code = "auth_failed" if str(exc) == "access_denied" else str(exc)
+            raise PluginError(code, "Каталог YuPay недоступен.") from exc
+        except (TimeoutError, httpx.HTTPError) as exc:
+            raise PluginError("network_error", "YuPay временно недоступен.") from exc
+        except (ValueError, RecursionError, OverflowError) as exc:
+            raise PluginError("invalid_catalog", "Не удалось подтвердить каталог YuPay.") from exc
+
 
 class YuPayProviderPlugin(ProviderPlugin):
     """ProviderPlugin adapter exposing strictly read-only YuPay actions."""
@@ -174,6 +239,8 @@ class YuPayProviderPlugin(ProviderPlugin):
 
     async def execute(self, ctx: UserContext, action: str, payload: dict[str, Any],
                       operation_key: str) -> dict[str, Any]:
+        if action == "catalog_read" and isinstance(payload, dict) and set(payload) == {"game", "prior"}:
+            return await self._client_factory(ctx).catalog_v2(game=payload["game"], prior=payload["prior"])
         if payload not in ({}, None):
             raise PluginError("read_only", "YuPay поддерживает только чтение каталога и профиля.")
         client = self._client_factory(ctx)
@@ -195,7 +262,14 @@ def _provider_game_name_matches(game: str, value: Any) -> bool:
         if {"pc", "steam", "desktop", "new", "state"} & tokens:
             return False
         return "pubg" in tokens or compact in {"pubgm", "pubgmobile"}
-    return game.casefold() in value.casefold()
+    aliases = {
+        "Mobile Legends": ("mobile legends", "mlbb", "мобильные легенды"),
+        "Free Fire": ("free fire", "фри фаер", "фри файер"),
+        "Roblox": ("roblox", "robux", "роблокс", "робукс", "робуксы"),
+        "Genshin Impact": ("genshin impact", "геншин импакт", "genshin"),
+    }
+    words = " " + re.sub(r"[^\w]+", " ", value.casefold()).replace("_", " ").strip() + " "
+    return any(" " + alias + " " in words for alias in aliases.get(game, (game.casefold(),)))
 
 
 FOXRELOAD_BASE_URL = "https://public-api.foxreload.com"
@@ -231,6 +305,7 @@ class FoxReloadClient:
         self._api_key = api_key.strip()
         self.base_url = base_url.rstrip("/")
         self.timeout = float(timeout)
+        self.before_send = None
 
     async def _get(self, path: str, *, params: dict[str, Any] | None = None) -> Any:
         if not path.startswith("/api/") or ".." in path:
@@ -238,6 +313,8 @@ class FoxReloadClient:
         # FoxReload documents an edge limit of 5 requests/second per IP.
         # The limiter is shared across users/clients because the provider sees one server IP.
         await _foxreload_wait_global_rate_slot()
+        if self.before_send is not None:
+            self.before_send()
         try:
             client = _shared_http_client(timeout=self.timeout, follow_redirects=False)
             response = await client.get(
@@ -356,11 +433,30 @@ class FoxReloadClient:
         ):
             # A provider may expose the canonical root as "PUBG" without "Mobile".
             roots = await self._categories_by_name("PUBG")
-        # Some FoxReload accounts return no category rows for a game-name filter.
-        # Fall back to the documented root tree, then expand only matching game roots.
+        def matching_nodes(nodes: list[dict[str, Any]], remaining: int = 3) -> list[dict[str, Any]]:
+            matches = []
+            for node in nodes:
+                name = node.get("name") or node.get("slug")
+                context = " ".join(str(v) for v in (name, node.get("slug"),
+                    *(node.get("tags") if isinstance(node.get("tags"), list) else [])) if v)
+                if (node.get("id") or node.get("slug")) and name and _provider_game_name_matches(game, context):
+                    matches.append(node)
+                    continue  # The selected game root owns its nested categories.
+                children = node.get("children", node.get("items", []))
+                if remaining and isinstance(children, list):
+                    matches.extend(matching_nodes([child for child in children if isinstance(child, dict)], remaining - 1))
+            return matches
+
+        roots = matching_nodes(roots)
+        # Stored name filtering can return an unrelated folder or no rows; the
+        # documented tree supports depth 1..3. Look inside generic folders rather
+        # than assuming every game is a root. Never treat a generic folder as a game.
         if not roots:
             tree = await self._get("/api/categories/tree", params={"depth": 1})
-            roots = self._category_rows(tree)
+            roots = matching_nodes(self._category_rows(tree))
+        if not roots:
+            tree = await self._get("/api/categories/tree", params={"depth": 3})
+            roots = matching_nodes(self._category_rows(tree))
         rows: list[dict[str, Any]] = []
         seen: set[str] = set()
 
@@ -490,13 +586,24 @@ class FoxReloadProviderPlugin(ProviderPlugin):
 
 
 G2BULK_BASE_URL = "https://api.g2bulk.com"
-G2BULK_TARGET_GAMES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("PUBG Mobile", ("pubg mobile", "pubg", "pubgm")),
-    ("Mobile Legends", ("mobile legends", "mlbb")),
-    ("Free Fire", ("freefire", "free fire")),
-    ("Roblox", ("roblox",)),
-    ("Genshin Impact", ("genshin impact",)),
-)
+G2BULK_CATALOG_SCHEMA = 3
+
+
+def _g2bulk_game(name):
+    # Reuse the comparison's edition-aware identity, not a broad brand substring.
+    from modules.provider_comparison import normalize_game
+    target = normalize_game(name)
+    if target == "PUBG Mobile" and not _provider_game_name_matches(target, name):
+        return None
+    return target
+
+
+def _g2bulk_documented_usd(*currencies):
+    """The documented exact amount/unit_price fields are USD; conflicts fail closed."""
+    if any(value is not None and (not isinstance(value, str) or value.strip().upper() != "USD")
+           for value in currencies):
+        raise PluginError("currency_conflict", "Валюта цены G2Bulk не соответствует документации USD.")
+    return "USD"
 
 
 class G2BulkClient:
@@ -570,11 +677,17 @@ class G2BulkClient:
             if not parsed_price.is_finite() or parsed_price < 0:
                 raise PluginError("invalid_products", "G2Bulk вернул продукт с некорректной ценой.")
             category = categories_by_id.get(str(product.get("category_id")), {})
-            category_title = product.get("category_title") or product.get("category_name") or category.get("title")
-            normalized = {**product, "unit_price": format(parsed_price, "f")}
+            category_title = product.get("category_title") or product.get("category_name") or category.get("title") or category.get("name")
+            normalized = {**product, "unit_price": format(parsed_price, "f"),
+                          "api_unit_price": product.get("unit_price") is not None,
+                          "category_region": category.get("region") or category.get("country")}
             if category_title and not normalized.get("category_title"):
                 normalized["category_title"] = str(category_title)
             product_currency = product.get("currency") or products_currency
+            # Only the actual documented unit_price is USD. Legacy fallback
+            # price/amount fields retain their previous currency semantics.
+            if normalized["api_unit_price"]:
+                product_currency = _g2bulk_documented_usd(product.get("currency"), products_currency)
             if product_currency:
                 normalized["currency"] = str(product_currency).upper()
             normalized_products.append(normalized)
@@ -588,10 +701,7 @@ class G2BulkClient:
                 continue
             if not isinstance(name, str) or not name.strip():
                 continue
-            folded = name.casefold()
-            target = next((label for label, aliases in G2BULK_TARGET_GAMES
-                           if (_provider_game_name_matches(label, name) if label == "PUBG Mobile"
-                               else any(alias in folded for alias in aliases))), None)
+            target = _g2bulk_game(name)
             if target is None or code in seen_codes:
                 continue
             seen_codes.add(code)
@@ -600,8 +710,11 @@ class G2BulkClient:
             if not isinstance(catalogues, list):
                 raise PluginError("invalid_catalogue", "G2Bulk вернул некорректный список номиналов.")
             game_info = catalogue_response.get("game")
-            game_info = game_info if isinstance(game_info, dict) else {}
-            catalogue_currency = (catalogue_response.get("currency") or game_info.get("currency"))
+            if (not isinstance(game_info, dict) or game_info.get("code") != code
+                    or _g2bulk_game(game_info.get("name")) != target):
+                raise PluginError("game_mismatch", "G2Bulk вернул каталог другой игры.")
+            catalogue_currency = _g2bulk_documented_usd(catalogue_response.get("currency"),
+                                                        game_info.get("currency"))
             offers: list[dict[str, Any]] = []
             for item in catalogues:
                 if not isinstance(item, dict):
@@ -613,16 +726,22 @@ class G2BulkClient:
                     raise PluginError("invalid_catalogue", "G2Bulk вернул некорректную цену.")
                 if not parsed_amount.is_finite() or parsed_amount < 0:
                     raise PluginError("invalid_catalogue", "G2Bulk вернул некорректную цену.")
-                offer_currency = item.get("currency") or catalogue_currency
+                offer_currency = _g2bulk_documented_usd(item.get("currency"), catalogue_currency)
                 normalized_item = {**item, "amount": format(parsed_amount, "f")}
                 if offer_currency:
                     normalized_item["currency"] = str(offer_currency).upper()
                 offers.append(normalized_item)
+            # A conflicting game-level restriction must not be lost when
+            # projecting the catalogue to the cached comparison snapshot.
+            regions = [row["region"] for row in (game, game_info, catalogue_response) if "region" in row]
+            for offer in offers:
+                if any(not isinstance(region, str) or region != offer.get("region") for region in regions):
+                    offer["region"] = None
             matched.append({"target_game": target, "code": code,
                             "name": str(game_info.get("name") or name),
                             "currency": str(catalogue_currency).upper() if catalogue_currency else None,
                             "catalogues": offers})
-        return {"catalog_schema_version": 2, "games": matched, "game_count": len(matched),
+        return {"catalog_schema_version": G2BULK_CATALOG_SCHEMA, "games": matched, "game_count": len(matched),
                 "sku_count": sum(len(game["catalogues"]) for game in matched),
                 "categories": categories, "category_count": len(categories),
                 "products": normalized_products, "product_count": len(normalized_products),
@@ -635,6 +754,9 @@ class G2BulkPublicProviderPlugin(ProviderPlugin):
     key = "g2bulk_public"
     title = "G2Bulk Public Catalog"
 
+    def __init__(self, *, fields_transport=None):
+        self.fields_transport = fields_transport
+
     async def health(self, ctx: UserContext) -> dict[str, Any]:
         return {"public_catalog": True, "credentials_required": False}
 
@@ -642,7 +764,9 @@ class G2BulkPublicProviderPlugin(ProviderPlugin):
                       operation_key: str) -> dict[str, Any]:
         if payload not in ({}, None) or action != "catalog_read":
             raise PluginError("read_only", "G2Bulk доступен только для чтения публичного каталога.")
-        return await G2BulkClient().game_catalog()
+        catalog = await G2BulkClient().game_catalog()
+        await enrich_topups(catalog["games"], self.fields_transport)
+        return catalog
 
 
 RESELLCODES_BASE_URL = "https://resell.codes/api/v1"
@@ -679,7 +803,7 @@ async def _resellcodes_wait_rate_slot(account_fingerprint: str) -> None:
 
 
 class ReSellCodesClient:
-    """Read-only ReSellCodes adapter for game top-ups and Roblox gift-card offers."""
+    """Read-only ReSellCodes adapter for game top-ups and gift-card offers."""
 
     def __init__(self, api_key: str, *, base_url: str = RESELLCODES_BASE_URL, timeout: float = 20.0):
         if not isinstance(api_key, str) or not re.fullmatch(r"rsc_live_[0-9a-fA-F]{48}", api_key.strip()):
@@ -689,12 +813,16 @@ class ReSellCodesClient:
         self.base_url = base_url.rstrip("/")
         self.timeout = float(timeout)
 
-    async def _get(self, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def _get(self, path: str, *, params: dict[str, Any] | None = None,
+                   before_send: Callable[[], None] | None = None) -> dict[str, Any]:
         if not path.startswith("/") or ".." in path or path.startswith("//"):
             raise PluginError("invalid_endpoint", "Недопустимый адрес ReSellCodes API.")
         await _resellcodes_wait_rate_slot(self._account_fingerprint)
         try:
             client = _shared_http_client(timeout=self.timeout, follow_redirects=False)
+            # The account rate slot can await while credentials or grants change.
+            if before_send is not None:
+                before_send()
             response = await client.get(
                 f"{self.base_url}{path}", params=params,
                 headers={"Authorization": f"Bearer {self._api_key}", "Accept": "application/json"},
@@ -807,18 +935,20 @@ class ReSellCodesClient:
                     })
             return rows
         if family == "gift_cards":
-            if game != "Roblox":
-                raise ValueError("Gift-card каталог поддерживается только для Roblox.")
-            categories = await self._list_all("/gift-cards/categories", query="Roblox")
-            rows = []
-            for category in categories:
-                category_id, name = category.get("category_id"), category.get("name")
-                if (isinstance(category_id, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,120}", category_id)
-                        and isinstance(name, str) and "roblox" in name.casefold()):
-                    rows.append({"category_id": category_id, "game": "Roblox", "brand": "Roblox",
-                                 "name": name, "region": None, "variant": "gift_card_code",
-                                 "fulfillment_type": "gift_card_code"})
-            return rows
+            if game not in GIFT_QUERIES:
+                raise ValueError("Неизвестный бренд подарочных карт.")
+            rows = {}
+            for query in GIFT_QUERIES[game]:
+                for category in await self._list_all("/gift-cards/categories", query=query):
+                    category_id, name = category.get("category_id"), category.get("name")
+                    if not isinstance(name, str) or not isinstance(category_id, str) or not re.fullmatch(
+                            r"[A-Za-z0-9._-]{1,120}", category_id):
+                        continue
+                    if ("roblox" in name.casefold() if game == "Roblox" else brand_of(name) == game):
+                        rows[category_id] = {"category_id": category_id, "game": game, "brand": game,
+                                             "name": name, "region": category.get("region"),
+                                             "variant": "gift_card_code", "fulfillment_type": "gift_card_code"}
+            return list(rows.values())
         raise ValueError("Неизвестный тип каталога ReSellCodes.")
 
     async def category_offers(self, category_id: str, *, family: str = "topups") -> dict[str, Any]:
@@ -850,7 +980,9 @@ class ReSellCodesClient:
                 offer_id = row.get("card_id")
                 if not isinstance(offer_id, str) or not offer_id:
                     raise PluginError("invalid_catalog", "Gift-card ReSellCodes не содержит card_id.")
-                normalized.append({"offer_id": offer_id, "name": str(row.get("name") or offer_id),
+                evidence = {key: row[key] for key in ("region", "country", "face_value", "face_currency",
+                            "value_currency", "type", "fulfillment_type", "delivery_type") if key in row}
+                normalized.append({**evidence, "offer_id": offer_id, "name": str(row.get("name") or offer_id),
                                    "price_usd": self._price_usd(row.get("price_usd")),
                                    "stock": row.get("stock"), "min_quantity": row.get("min_quantity"),
                                    "max_quantity": row.get("max_quantity")})
@@ -1049,6 +1181,13 @@ class KOSellClient:
         except ValueError:
             data = {}
         if response.status_code >= 400:
+            if response.status_code == 409 and isinstance(data, dict):
+                detail = data.get("detail")
+                remote = data.get("code") or (detail.get("code") if isinstance(detail, dict) else detail)
+                if remote == "price_changed":
+                    raise PluginError("price_changed", "Цена превысила подтверждённый лимит. По контракту KOSell списания нет.", status=409)
+                if remote == "idempotency_conflict":
+                    raise PluginError("idempotency_conflict", "UUID уже использован. Сверьте операцию в KOSell.", status=409)
             code = data.get("detail", data.get("code", "request_rejected")) if isinstance(data, dict) else "request_rejected"
             code = re.sub(r"[^A-Za-z0-9_.-]", "_", str(code))[:80] or "request_rejected"
             raise PluginError(code, "KOSell отклонил запрос.", status=response.status_code)
@@ -1083,14 +1222,18 @@ class KOSellClient:
             raise ValueError("Некорректный товар или длительность аренды.")
         return await self._request("POST", "/rental/calculate-price", body={"product_id": int(product_id), "hours": int(hours)})
 
-    async def rent(self, product_id: int, hours: int, currency: str, operation_key: str) -> dict:
+    async def rent(self, product_id: int, hours: int, currency: str, operation_key: str, *, max_price: str | None = None) -> dict:
         if currency not in {"RUB", "USD"} or int(product_id) <= 0 or not 1 <= int(hours) <= 720:
             raise ValueError("Некорректные параметры аренды.")
         if not is_uuid(operation_key):
             raise ValueError("operation_key должен быть UUID.")
-        return await self._request("POST", "/rental/rent", body={"product_id": int(product_id),
-            "duration_hours": int(hours), "currency": currency, "verify_before_issue": True},
-            idempotency_key=operation_key)
+        body = {"product_id": int(product_id), "duration_hours": int(hours),
+                "currency": currency, "verify_before_issue": True}
+        if max_price is not None:
+            body["max_price"] = normalize_kosell_cap(max_price)
+            return await self._request("POST", "/rental/rent-capped", body=body, idempotency_key=operation_key)
+        # Legacy auto-rental path is unchanged by the manual cap feature.
+        return await self._request("POST", "/rental/rent", body=body, idempotency_key=operation_key)
 
     async def active_rentals(self) -> dict:
         return await self._request("GET", "/rental/active")
@@ -1106,11 +1249,18 @@ class KOSellClient:
             raise ValueError("Продление должно быть от 1 до 720 часов.")
         return await self._request("POST", "/rental/calculate-extend-price", body={"rental_uid": str(rental_uid), "hours": int(hours)})
 
-    async def extend(self, rental_uid: str, hours: int, currency: str) -> dict:
+    async def extend(self, rental_uid: str, hours: int, currency: str, *,
+                     max_price: str | None = None, operation_key: str | None = None) -> dict:
         if currency not in {"RUB", "USD"} or not 1 <= int(hours) <= 720:
             raise ValueError("Некорректные параметры продления.")
-        return await self._request("POST", f"/rental/{quote(str(rental_uid), safe='')}/extend",
-                                   body={"hours": int(hours), "currency": currency})
+        body = {"hours": int(hours), "currency": currency}
+        path = f"/rental/{quote(str(rental_uid), safe='')}"
+        if max_price is not None or operation_key is not None:
+            if not is_uuid(operation_key):
+                raise ValueError("Для продления с лимитом нужен UUID.")
+            body["max_price"] = normalize_kosell_cap(max_price)
+            return await self._request("POST", f"{path}/extend-once", body=body, idempotency_key=operation_key)
+        return await self._request("POST", f"{path}/extend", body=body)
 
     async def terminate(self, rental_uid: str) -> dict:
         return await self._request("POST", f"/rental/{quote(str(rental_uid), safe='')}/terminate")
@@ -1261,13 +1411,20 @@ class PluginManager:
         self.notify = notify
         self.yupay_provider: ProviderPlugin = YuPayProviderPlugin(self._yupay)
         self.foxreload_provider: ProviderPlugin = FoxReloadProviderPlugin(self._foxreload)
+        self.steam_gifts: ProviderPlugin = SteamGifts()
+        self.steamru_gifts = SteamRuGifts(secrets)
         self.g2bulk_provider: ProviderPlugin = G2BulkPublicProviderPlugin()
         self.resellcodes_provider: ProviderPlugin = ReSellCodesProviderPlugin(self._resellcodes)
 
     def list_for_user(self, ctx: UserContext) -> list[dict]:
         connected = {row["plugin_key"]: row for row in ctx.scope.list_plugin_connections()}
+        for provider in PARTNERS:
+            row = connected.get(scoped_key(ctx.scope, provider))
+            if row and row["status"] == "active":
+                connected[provider] = row
         return [{"key": spec.key, "title": spec.title, "description": spec.description,
-                 "capabilities": list(spec.capabilities), "connected": spec.public_read_only or spec.key in connected,
+                 "capabilities": list(spec.capabilities), "connected": not spec.public_read_only and spec.key in connected,
+                 "procurement_readiness": public_procurement_readiness(spec.key),
                  "status": "public_read_only" if spec.public_read_only else connected.get(spec.key, {}).get("status", "disconnected")}
                 for spec in PLUGIN_SPECS]
 
@@ -1296,26 +1453,51 @@ class PluginManager:
                 pass
         return {"connected": True, "plugin": "kosell_rentals", "balance": balance}
 
-    async def connect_yupay(self, ctx: UserContext, api_key: str) -> dict:
+    def _require_yupay_owner(self, ctx):
+        # Seller's own identity, not just the global service owner or an operator
+        # with a delegated PLUGINS grant.
+        actor = self.repo.find_user_by_telegram_id(ctx.telegram_id)
+        if ctx.team_role or not actor or actor.id != ctx.user_id or actor.status != "active":
+            raise PluginError("owner_required", "Управлять ключом YuPay может только владелец магазина.", status=403)
+
+    @staticmethod
+    def _yupay_context_identity(ctx):
+        return (ctx.user_id, ctx.telegram_id, ctx.team_role, ctx.scope.connection_id)
+
+    async def connect_yupay(self, ctx: UserContext, api_key: str, *, reauthorize) -> dict:
+        self._require_yupay_owner(ctx)
         api_key = str(api_key or "").strip()
         if not 8 <= len(api_key) <= 512 or not api_key.startswith("ypk_") or any(ch.isspace() for ch in api_key):
             raise ValueError("Некорректный API-ключ YuPay: ожидается формат ypk_…")
-        ref = self.secrets.put(ctx.user_id, api_key)
-        try:
-            client = YuPayClient(self.secrets.get(ref, ctx.user_id))
-            profile = await client.me()
-            catalog = await client.catalog()
-        except Exception:
-            self.secrets.delete(ref, ctx.user_id)
-            raise
         previous_row = ctx.scope.get_plugin_connection("yupay_reseller")
         previous = previous_row.get("secret_ref") if previous_row else None
+
+        def check_actor():
+            current = reauthorize()
+            self._require_yupay_owner(current)
+            if self._yupay_context_identity(current) != self._yupay_context_identity(ctx):
+                raise PluginError("connection_changed", "Контекст магазина изменился.", status=409)
+            if ctx.scope.get_plugin_connection("yupay_reseller") != previous_row:
+                raise PluginError("connection_changed", "Подключение YuPay изменилось.", status=409)
+
+        # Validate only the proposed key via reads; leave the old secret and
+        # snapshots untouched until one atomic compare-and-swap commits.
+        client = YuPayClient(api_key)
+        profile = await client.me()
+        check_actor()
+        catalog = await client.catalog()
+        check_actor()
+        ref = self.secrets.put(ctx.user_id, api_key)
         try:
-            ctx.scope.save_plugin_connection("yupay_reseller", ref, "{}")
-        except Exception:
-            self.secrets.delete(ref, ctx.user_id)
+            sync = ctx.scope.replace_yupay_connection(ctx.telegram_id, previous, ref, catalog)
+        except BaseException:
+            current = ctx.scope.get_plugin_connection("yupay_reseller")
+            if not current or current["secret_ref"] != ref:
+                try:
+                    self.secrets.delete(ref, ctx.user_id)
+                except SecretStoreError:
+                    pass
             raise
-        await _catalog_cache_save(ctx.scope, "yupay_reseller", catalog)
         if previous and previous != ref:
             try:
                 self.secrets.delete(previous, ctx.user_id)
@@ -1324,7 +1506,6 @@ class PluginManager:
         product_count = sum(len(product.get("skus", [])) for brand in catalog["brands"]
                             if isinstance(brand, dict) for product in brand.get("products", [])
                             if isinstance(product, dict) and isinstance(product.get("skus", []), list))
-        sync = await _catalog_cache_get(ctx.scope, "yupay_reseller") or {}
         ctx.scope.log("plugin_yupay_connect", "ok", f"brands={len(catalog['brands'])};skus={product_count}")
         return {"connected": True, "plugin": "yupay_reseller", "profile": profile,
                 "brands": len(catalog["brands"]), "skus": product_count,
@@ -1348,50 +1529,141 @@ class PluginManager:
             raise PluginError("secret_unavailable", "API-ключ YuPay недоступен; переподключите интеграцию.") from exc
         return YuPayClient(key)
 
-    async def yupay_me(self, ctx: UserContext) -> dict:
-        return await self.yupay_provider.health(ctx)
+    async def owner_yupay_evidence(self, ctx: UserContext) -> dict:
+        from modules.yupay_readiness import unknown
+        if not ctx.is_owner or ctx.team_role or ctx.scope.user_id != ctx.user_id:
+            return unknown("owner_required")
+        row = ctx.scope.get_plugin_connection("yupay_reseller")
+        if not row or row["user_id"] != ctx.user_id or row["status"] != "active":
+            return unknown("owner_connection_missing")
+        try:
+            client = self._yupay(ctx)
+        except (PluginError, ValueError, OSError):
+            return unknown("owner_secret_unavailable")
+        if row != ctx.scope.get_plugin_connection("yupay_reseller"):
+            return unknown("connection_changed")
+        result = await client.roblox_evidence()
+        if row != ctx.scope.get_plugin_connection("yupay_reseller"):
+            return unknown("connection_changed")
+        return result
 
-    async def yupay_catalog(self, ctx: UserContext, *, force_refresh: bool = False) -> dict:
+    @staticmethod
+    def _yupay_revision(ctx):
+        row = ctx.scope.get_plugin_connection("yupay_reseller")
+        if not row or row.get("status") != "active":
+            raise PluginError("not_connected", "Сначала подключите YuPay API-ключ.")
+        return row["secret_ref"]
+
+    @classmethod
+    def _check_yupay_revision(cls, ctx, expected):
+        try:
+            matches = cls._yupay_revision(ctx) == expected
+        except PluginError:
+            matches = False
+        if not matches:
+            raise PluginError("connection_changed", "Подключение YuPay изменилось; откройте каталог повторно.", status=409)
+
+    async def yupay_me(self, ctx: UserContext) -> dict:
+        self._require_yupay_owner(ctx)
+        expected = self._yupay_revision(ctx)
+        result = await self.yupay_provider.health(ctx)
+        self._check_yupay_revision(ctx, expected)
+        return result
+
+    def _reauthorize_yupay_read(self, ctx, reauthorize):
+        if reauthorize is not None and self._yupay_context_identity(reauthorize()) != self._yupay_context_identity(ctx):
+            raise PluginError("connection_changed", "Контекст магазина изменился; откройте каталог повторно.", status=409)
+
+    async def yupay_catalog(self, ctx: UserContext, *, force_refresh: bool = False, game: str | None = None,
+                            reauthorize=None) -> dict:
+        if game is not None:
+            return await self._yupay_game_catalog(ctx, game, force_refresh=force_refresh, reauthorize=reauthorize)
+        expected = self._yupay_revision(ctx)
         cached = await _catalog_cache_get(ctx.scope, "yupay_reseller")
+        self._check_yupay_revision(ctx, expected)
+        self._reauthorize_yupay_read(ctx, reauthorize)
         if cached and cached.get("last_success_at"):
             try:
                 updated = datetime.fromisoformat(str(cached["last_success_at"]).replace("Z", "+00:00"))
                 fresh = datetime.now(timezone.utc) - updated < timedelta(minutes=10)
             except (TypeError, ValueError):
                 fresh = False
-            if fresh and not force_refresh and isinstance(cached.get("payload"), dict):
+            if (fresh and not force_refresh and cached.get("sync_status") == "ok"
+                    and isinstance(cached.get("payload"), dict) and cached["payload"].get("credential_bound") is True):
                 return {**cached["payload"], "sync": self._yupay_sync_meta(cached), "cached": True}
         try:
             catalog = await self.yupay_provider.execute(ctx, "catalog_read", {}, "read-only")
         except PluginError as error:
-            failed = await _catalog_cache_error(ctx.scope, "yupay_reseller", error.code)
+            self._check_yupay_revision(ctx, expected)
+            self._reauthorize_yupay_read(ctx, reauthorize)
+            failed = await asyncio.to_thread(ctx.scope.mark_provider_catalog_sync_error, "yupay_reseller", error.code,
+                                             expected_ref=expected)
+            self._check_yupay_revision(ctx, expected)
             ctx.scope.log("plugin_yupay_catalog_sync", "fail", error.code)
-            if failed.get("last_success_at") and isinstance(failed.get("payload"), dict):
+            if (failed.get("last_success_at") and isinstance(failed.get("payload"), dict)
+                    and failed["payload"].get("credential_bound") is True):
                 return {**failed["payload"], "sync": self._yupay_sync_meta(failed), "stale": True}
             raise
-        saved = await _catalog_cache_save(ctx.scope, "yupay_reseller", catalog)
+        self._check_yupay_revision(ctx, expected)
+        self._reauthorize_yupay_read(ctx, reauthorize)
+        catalog = {**catalog, "credential_bound": True}
+        saved = await asyncio.to_thread(ctx.scope.save_provider_catalog_cache, "yupay_reseller", catalog,
+                                       expected_ref=expected)
+        self._check_yupay_revision(ctx, expected)
         brand_count = len(catalog.get("brands", []))
         sku_count = sum(len(product.get("skus", [])) for brand in catalog["brands"]
                         for product in brand.get("products", []))
         ctx.scope.log("plugin_yupay_catalog_sync", "ok", f"brands={brand_count};skus={sku_count}")
         return {**catalog, "sync": self._yupay_sync_meta(saved)}
 
-    async def connect_foxreload(self, ctx: UserContext, api_key: str) -> dict:
+    async def _yupay_game_catalog(self, ctx, game, *, force_refresh=False, reauthorize=None):
+        from modules.yupay_catalog import game_cache_key
+        key = game_cache_key(game)
+        row = ctx.scope.get_plugin_connection("yupay_reseller")
+        if not row or row["status"] != "active":
+            raise PluginError("not_connected", "Сначала подключите YuPay API-ключ.")
+        def check_revision():
+            self._reauthorize_yupay_read(ctx, reauthorize)
+            current = ctx.scope.get_plugin_connection("yupay_reseller")
+            if not current or current["status"] != "active" or current["secret_ref"] != row["secret_ref"]:
+                raise PluginError("connection_changed", "Подключение YuPay изменилось; откройте каталог повторно.")
+        cached = await _catalog_cache_get(ctx.scope, key) or {}
+        check_revision()
+        if not force_refresh and _catalog_entry_fresh({"loaded_at": cached.get("last_success_at")},
+                minutes=1 if (cached.get("payload") or {}).get("partial") else 10) and cached.get("sync_status") == "ok":
+            return {**cached["payload"], "sync": self._yupay_sync_meta(cached), "cached": True}
+        try:
+            result = await self.yupay_provider.execute(ctx, "catalog_read",
+                {"game": game, "prior": cached.get("payload")}, "read-only")
+            check_revision()
+            saved = await asyncio.to_thread(ctx.scope.save_provider_catalog_cache, key, result,
+                                            expected_ref=row["secret_ref"])
+        except PluginError as error:
+            check_revision()
+            failed = await asyncio.to_thread(ctx.scope.mark_provider_catalog_sync_error, key, error.code,
+                                             expected_ref=row["secret_ref"])
+            if failed.get("last_success_at") and isinstance(failed.get("payload"), dict):
+                check_revision()
+                return {**failed["payload"], "sync": self._yupay_sync_meta(failed), "stale": True}
+            raise
+        check_revision()
+        return {**result, "sync": self._yupay_sync_meta(saved)}
+
+    async def connect_foxreload(self, ctx: UserContext, api_key: str, *, reauthorize) -> dict:
+        guard = supplier_owner_guard(ctx, reauthorize)
         api_key = str(api_key or "").strip()
         if not 8 <= len(api_key) <= 512 or any(ch.isspace() for ch in api_key):
             raise ValueError("Некорректный API-ключ FoxReload.")
-        ref = self.secrets.put(ctx.user_id, api_key)
-        try:
-            profile = await FoxReloadClient(self.secrets.get(ref, ctx.user_id)).me()
-            if profile.get("isActive") is False:
-                raise PluginError("account_inactive", "Аккаунт FoxReload не активен.")
-        except Exception:
-            self.secrets.delete(ref, ctx.user_id)
-            raise
         previous_row = ctx.scope.get_plugin_connection("foxreload_rest")
         previous = previous_row.get("secret_ref") if previous_row else None
+        profile = await FoxReloadClient(api_key).me()
+        guard()
+        if profile.get("isActive") is False:
+            raise PluginError("account_inactive", "Аккаунт FoxReload не активен.")
+        ref = self.secrets.put(ctx.user_id, api_key)
         try:
-            ctx.scope.save_plugin_connection("foxreload_rest", ref, "{}")
+            ctx.scope.save_plugin_connection("foxreload_rest", ref, "{}", expected_ref=previous,
+                                             reauthorize=guard)
         except Exception:
             self.secrets.delete(ref, ctx.user_id)
             raise
@@ -1403,18 +1675,47 @@ class PluginManager:
         ctx.scope.log("plugin_foxreload_connect", "ok", "profile_verified_read_only")
         return {"connected": True, "plugin": "foxreload_rest", "profile": profile}
 
-    def _foxreload(self, ctx: UserContext) -> FoxReloadClient:
+    @staticmethod
+    def _foxreload_ref(ctx, expected=None):
         row = ctx.scope.get_plugin_connection("foxreload_rest")
-        if row is None or row["status"] != "active":
+        ref = row.get("secret_ref") if row and row["status"] == "active" else None
+        if expected is not None and ref != expected:
+            raise PluginError("connection_changed", "Подключение FoxReload изменилось.", status=409)
+        if not ref:
             raise PluginError("not_connected", "Сначала подключите API-ключ FoxReload.")
+        return ref
+
+    async def _foxreload_snapshot(self, ctx):
+        ref = self._foxreload_ref(ctx)
+        cached = await _catalog_cache_get(ctx.scope, "foxreload_rest") or {}
+        self._foxreload_ref(ctx, ref)
+        return ref, cached
+
+    async def _foxreload_publish(self, ctx, ref, value, *, failed=False):
+        write = ctx.scope.mark_provider_catalog_sync_error if failed else ctx.scope.save_provider_catalog_cache
         try:
-            key = self.secrets.get(row["secret_ref"], ctx.user_id)
+            result = await asyncio.to_thread(write, "foxreload_rest", value, expected_ref=ref)
+        except ValueError:
+            self._foxreload_ref(ctx, ref)
+            raise
+        self._foxreload_ref(ctx, ref)
+        return result
+
+    def _foxreload(self, ctx: UserContext, expected=None) -> FoxReloadClient:
+        ref = self._foxreload_ref(ctx, expected)
+        try:
+            key = self.secrets.get(ref, ctx.user_id)
         except SecretStoreError as exc:
             raise PluginError("secret_unavailable", "API-ключ FoxReload недоступен; переподключите интеграцию.") from exc
-        return FoxReloadClient(key)
+        client = FoxReloadClient(key)
+        client.before_send = lambda: self._foxreload_ref(ctx, ref)
+        return client
 
     async def foxreload_me(self, ctx: UserContext) -> dict:
-        return await self.foxreload_provider.health(ctx)
+        ref = self._foxreload_ref(ctx)
+        profile = await self._foxreload(ctx, ref).me()
+        self._foxreload_ref(ctx, ref)
+        return profile
 
     @staticmethod
     def _foxreload_sync_meta(cache: dict | None) -> dict[str, Any]:
@@ -1427,33 +1728,33 @@ class PluginManager:
     async def foxreload_catalog(self, ctx: UserContext, *, game: str | None = None,
                                 force_refresh: bool = False) -> dict:
         supported_games = [label for label, _ in FOXRELOAD_GAME_QUERIES]
-        cached = await _catalog_cache_get(ctx.scope, "foxreload_rest") or {}
-        payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         if game is None:
             return {"supported_games": supported_games, "categories": [],
-                    "sync": self._foxreload_sync_meta(cached)}
+                    "sync": self._foxreload_sync_meta(await _catalog_cache_get(ctx.scope, "foxreload_rest"))}
         if game not in supported_games:
             raise ValueError("Выбранная игра не поддерживается FoxReload.")
+        ref, cached = await self._foxreload_snapshot(ctx)
+        payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         categories_map = payload.get("categories_by_game") if isinstance(payload.get("categories_by_game"), dict) else {}
         entry = categories_map.get(game) if isinstance(categories_map.get(game), dict) else None
-        if (entry and entry.get("tree_schema_version") == 2 and not force_refresh
+        if (entry and entry.get("tree_schema_version") == 3 and not force_refresh
                 and _catalog_entry_fresh(entry, minutes=10)):
             return {"game": game, "categories": entry.get("categories", []),
                     "sync": self._foxreload_sync_meta(cached), "cached": True}
         try:
-            categories = await self._foxreload(ctx).categories_for_game(game)
+            categories = await self._foxreload(ctx, ref).categories_for_game(game)
         except PluginError as error:
-            failed = await _catalog_cache_error(ctx.scope, "foxreload_rest", error.code)
+            failed = await self._foxreload_publish(ctx, ref, error.code, failed=True)
             ctx.scope.log("plugin_foxreload_categories_sync", "fail", error.code)
             if entry:
                 return {"game": game, "categories": entry.get("categories", []), "stale": True,
                         "sync": self._foxreload_sync_meta(failed)}
             raise
-        categories_map[game] = {"categories": categories, "tree_schema_version": 2,
+        categories_map[game] = {"categories": categories, "tree_schema_version": 3,
                                 "loaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         payload["categories_by_game"] = categories_map
         payload.setdefault("products_by_category", {})
-        saved = await _catalog_cache_save(ctx.scope, "foxreload_rest", payload)
+        saved = await self._foxreload_publish(ctx, ref, payload)
         ctx.scope.log("plugin_foxreload_categories_sync", "ok", f"game={game};categories={len(categories)}")
         return {"game": game, "categories": categories, "sync": self._foxreload_sync_meta(saved)}
 
@@ -1461,7 +1762,7 @@ class PluginManager:
                                            force_refresh: bool = False) -> dict:
         if not isinstance(category_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", category_id):
             raise ValueError("Некорректный ID категории FoxReload.")
-        cached = await _catalog_cache_get(ctx.scope, "foxreload_rest") or {}
+        ref, cached = await self._foxreload_snapshot(ctx)
         payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         category_meta = None
         for entry in (payload.get("categories_by_game", {}) or {}).values():
@@ -1479,7 +1780,7 @@ class PluginManager:
                 and _catalog_entry_fresh(saved_entry, minutes=10)):
             return {**saved_entry.get("data", {}), "sync": self._foxreload_sync_meta(cached), "cached": True}
         try:
-            data = await self._foxreload(ctx).products_for_selected_category(
+            data = await self._foxreload(ctx, ref).products_for_selected_category(
                 category_id, game=str(category_meta["game"]), category_name=str(category_meta.get("path") or category_meta["name"]))
             # Enrich descendant products with their actual nested category metadata.
             category_index: dict[str, dict[str, Any]] = {}
@@ -1506,7 +1807,7 @@ class PluginManager:
                 })
             data["products"] = enriched_products
         except PluginError as error:
-            failed = await _catalog_cache_error(ctx.scope, "foxreload_rest", error.code)
+            failed = await self._foxreload_publish(ctx, ref, error.code, failed=True)
             ctx.scope.log("plugin_foxreload_products_sync", "fail", error.code)
             if saved_entry and isinstance(saved_entry.get("data"), dict):
                 return {**saved_entry["data"], "stale": True, "sync": self._foxreload_sync_meta(failed)}
@@ -1514,7 +1815,7 @@ class PluginManager:
         products_cache[category_id] = {"data": data, "metadata_schema_version": 2,
                                        "loaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         payload["products_by_category"] = products_cache
-        saved = await _catalog_cache_save(ctx.scope, "foxreload_rest", payload)
+        saved = await self._foxreload_publish(ctx, ref, payload)
         ctx.scope.log("plugin_foxreload_products_sync", "ok",
                       f"category={category_id};products={data.get('product_count', 0)}")
         return {**data, "sync": self._foxreload_sync_meta(saved)}
@@ -1528,7 +1829,7 @@ class PluginManager:
                 fresh = datetime.now(timezone.utc) - updated < timedelta(minutes=5)
             except (TypeError, ValueError):
                 fresh = False
-            payload_version_ok = isinstance(cached.get("payload"), dict) and cached["payload"].get("catalog_schema_version") == 2
+            payload_version_ok = isinstance(cached.get("payload"), dict) and cached["payload"].get("catalog_schema_version") == G2BULK_CATALOG_SCHEMA
             if payload_version_ok and fresh:
                 result = {**cached["payload"], "sync": self._foxreload_sync_meta(cached), "cached": True}
                 if force_refresh:
@@ -1547,22 +1848,21 @@ class PluginManager:
                       f"games={catalog.get('game_count', 0)};skus={catalog.get('sku_count', 0)}")
         return {**catalog, "sync": self._foxreload_sync_meta(saved)}
 
-    async def connect_resellcodes(self, ctx: UserContext, api_key: str) -> dict:
+    async def connect_resellcodes(self, ctx: UserContext, api_key: str, *, reauthorize) -> dict:
+        guard = supplier_owner_guard(ctx, reauthorize)
         api_key = str(api_key or "").strip()
         if not re.fullmatch(r"rsc_live_[0-9a-fA-F]{48}", api_key):
             raise ValueError("Некорректный API-ключ ReSellCodes.")
-        ref = self.secrets.put(ctx.user_id, api_key)
-        try:
-            profile = await ReSellCodesClient(self.secrets.get(ref, ctx.user_id)).me()
-            if str(profile.get("status", "")).upper() != "ACTIVE":
-                raise PluginError("account_inactive", "Аккаунт ReSellCodes не активен.")
-        except Exception:
-            self.secrets.delete(ref, ctx.user_id)
-            raise
         previous_row = ctx.scope.get_plugin_connection("resellcodes_rest")
         previous = previous_row.get("secret_ref") if previous_row else None
+        profile = await ReSellCodesClient(api_key).me()
+        guard()
+        if str(profile.get("status", "")).upper() != "ACTIVE":
+            raise PluginError("account_inactive", "Аккаунт ReSellCodes не активен.")
+        ref = self.secrets.put(ctx.user_id, api_key)
         try:
-            ctx.scope.save_plugin_connection("resellcodes_rest", ref, "{}")
+            ctx.scope.save_plugin_connection("resellcodes_rest", ref, "{}", expected_ref=previous,
+                                             reauthorize=guard)
         except Exception:
             self.secrets.delete(ref, ctx.user_id)
             raise
@@ -1574,12 +1874,36 @@ class PluginManager:
         ctx.scope.log("plugin_resellcodes_connect", "ok", "profile_verified_read_only")
         return {"connected": True, "plugin": "resellcodes_rest", "profile": profile}
 
-    def _resellcodes(self, ctx: UserContext) -> ReSellCodesClient:
+    @staticmethod
+    def _resellcodes_ref(ctx, expected=None):
         row = ctx.scope.get_plugin_connection("resellcodes_rest")
-        if row is None or row["status"] != "active":
+        ref = row.get("secret_ref") if row and row["status"] == "active" else None
+        if expected is not None and ref != expected:
+            raise PluginError("connection_changed", "Подключение ReSellCodes изменилось.", status=409)
+        if not ref:
             raise PluginError("not_connected", "Сначала подключите API-ключ ReSellCodes.")
+        return ref
+
+    async def _resellcodes_snapshot(self, ctx):
+        ref = self._resellcodes_ref(ctx)
+        cached = await _catalog_cache_get(ctx.scope, "resellcodes_rest") or {}
+        self._resellcodes_ref(ctx, ref)
+        return ref, cached
+
+    async def _resellcodes_publish(self, ctx, ref, value, *, failed=False):
+        write = ctx.scope.mark_provider_catalog_sync_error if failed else ctx.scope.save_provider_catalog_cache
         try:
-            key = self.secrets.get(row["secret_ref"], ctx.user_id)
+            result = await asyncio.to_thread(write, "resellcodes_rest", value, expected_ref=ref)
+        except ValueError:
+            self._resellcodes_ref(ctx, ref)
+            raise
+        self._resellcodes_ref(ctx, ref)
+        return result
+
+    def _resellcodes(self, ctx: UserContext, expected=None) -> ReSellCodesClient:
+        ref = self._resellcodes_ref(ctx, expected)
+        try:
+            key = self.secrets.get(ref, ctx.user_id)
         except SecretStoreError as exc:
             raise PluginError("secret_unavailable", "API-ключ ReSellCodes недоступен; переподключите интеграцию.") from exc
         return ReSellCodesClient(key)
@@ -1601,14 +1925,16 @@ class PluginManager:
         supported_games = [game_name for game_name, _ in RESELLCODES_GAME_QUERIES]
         if family not in {"topups", "gift_cards"}:
             raise ValueError("Некорректный тип каталога ReSellCodes.")
+        if family == "gift_cards":
+            supported_games = list(GIFT_QUERIES)
         if game is None:
             return {"currency": "USD", "supported_games": supported_games,
                     "supported_families": ["topups", "gift_cards"], "categories": [],
                     "sync": self._resellcodes_sync_meta(await _catalog_cache_get(ctx.scope, "resellcodes_rest"))}
-        if game not in supported_games or (family == "gift_cards" and game != "Roblox"):
+        if game not in supported_games:
             raise ValueError("Выбранная игра не поддерживается каталогом ReSellCodes.")
 
-        cached = await _catalog_cache_get(ctx.scope, "resellcodes_rest") or {}
+        ref, cached = await self._resellcodes_snapshot(ctx)
         payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         category_key = f"{family}:{game}"
         categories_cache = payload.get("categories_by_game") if isinstance(payload.get("categories_by_game"), dict) else {}
@@ -1619,9 +1945,9 @@ class PluginManager:
                     "sync": self._resellcodes_sync_meta(cached), "cached": True}
 
         try:
-            categories = await self._resellcodes(ctx).categories_for_game(game, family=family)
+            categories = await self._resellcodes(ctx, ref).categories_for_game(game, family=family)
         except PluginError as error:
-            failed = await _catalog_cache_error(ctx.scope, "resellcodes_rest", error.code)
+            failed = await self._resellcodes_publish(ctx, ref, error.code, failed=True)
             ctx.scope.log("plugin_resellcodes_categories_sync", "fail", error.code)
             previous = categories_cache.get(category_key) if isinstance(categories_cache, dict) else None
             if isinstance(previous, dict):
@@ -1636,7 +1962,7 @@ class PluginManager:
         }
         payload["categories_by_game"] = categories_cache
         payload.setdefault("offers_by_category", {})
-        saved = await _catalog_cache_save(ctx.scope, "resellcodes_rest", payload)
+        saved = await self._resellcodes_publish(ctx, ref, payload)
         ctx.scope.log("plugin_resellcodes_categories_sync", "ok", f"game={game};categories={len(categories)}")
         return {"currency": "USD", "game": game, "family": family,
                 "categories": categories, "sync": self._resellcodes_sync_meta(saved)}
@@ -1647,7 +1973,7 @@ class PluginManager:
             raise ValueError("Некорректный тип каталога ReSellCodes.")
         if not isinstance(category_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", category_id):
             raise ValueError("Некорректный ID категории ReSellCodes.")
-        cached = await _catalog_cache_get(ctx.scope, "resellcodes_rest") or {}
+        ref, cached = await self._resellcodes_snapshot(ctx)
         payload = cached.get("payload") if isinstance(cached.get("payload"), dict) else {}
         category_meta = None
         by_game = payload.get("categories_by_game", {})
@@ -1656,7 +1982,8 @@ class PluginManager:
                 if not isinstance(entry, dict):
                     continue
                 category_meta = next((row for row in entry.get("categories", [])
-                                      if isinstance(row, dict) and row.get("category_id") == category_id), None)
+                                      if isinstance(row, dict) and row.get("category_id") == category_id
+                                      and (row.get("fulfillment_type") == "gift_card_code") == (family == "gift_cards")), None)
                 if category_meta:
                     break
         if not category_meta or (family == "gift_cards") != (category_meta.get("fulfillment_type") == "gift_card_code"):
@@ -1670,9 +1997,9 @@ class PluginManager:
                     "sync": self._resellcodes_sync_meta(cached), "cached": True}
 
         try:
-            offers = await self._resellcodes(ctx).category_offers(category_id, family=family)
+            offers = await self._resellcodes(ctx, ref).category_offers(category_id, family=family)
         except PluginError as error:
-            failed = await _catalog_cache_error(ctx.scope, "resellcodes_rest", error.code)
+            failed = await self._resellcodes_publish(ctx, ref, error.code, failed=True)
             ctx.scope.log("plugin_resellcodes_offers_sync", "fail", error.code)
             if cached_entry and isinstance(cached_entry.get("data"), dict):
                 return {**cached_entry["data"], "category": category_meta, "stale": True,
@@ -1682,13 +2009,25 @@ class PluginManager:
         offers_cache[cache_key] = {"data": offers,
                                    "loaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
         payload["offers_by_category"] = offers_cache
-        saved = await _catalog_cache_save(ctx.scope, "resellcodes_rest", payload)
+        saved = await self._resellcodes_publish(ctx, ref, payload)
         ctx.scope.log("plugin_resellcodes_offers_sync", "ok",
                       f"category={category_id};offers={len(offers.get('offers', []))}")
         return {**offers, "category": category_meta, "sync": self._resellcodes_sync_meta(saved)}
 
-    def disconnect(self, ctx: UserContext, plugin_key: str) -> bool:
-        row = ctx.scope.delete_plugin_connection(plugin_key)
+    def disconnect(self, ctx: UserContext, plugin_key: str, *, reauthorize=None) -> bool:
+        if plugin_key == "yupay_reseller":
+            self._require_yupay_owner(ctx)
+            previous = ctx.scope.get_plugin_connection(plugin_key)
+            row = ctx.scope.delete_yupay_connection(ctx.telegram_id, previous["secret_ref"] if previous else None)
+        elif plugin_key in {"resellcodes_rest", "foxreload_rest"}:
+            if reauthorize is None:
+                raise ValueError("Необходимо проверить права владельца.")
+            guard = supplier_owner_guard(ctx, reauthorize)
+            previous = ctx.scope.get_plugin_connection(plugin_key)
+            row = ctx.scope.delete_plugin_connection(plugin_key,
+                expected_ref=previous["secret_ref"] if previous else None, reauthorize=guard)
+        else:
+            row = ctx.scope.delete_plugin_connection(plugin_key)
         if row:
             try:
                 self.secrets.delete(row["secret_ref"], ctx.user_id)
@@ -1702,10 +2041,14 @@ class PluginManager:
                 ctx.scope.log("plugin_resellcodes_disconnect", "ok", "credentials_removed")
         return bool(row)
 
-    def _kosell(self, ctx: UserContext) -> KOSellClient:
+    def _kosell(self, ctx: UserContext, *, expected_revision: str | None = None,
+                bound_background: bool = False) -> KOSellClient:
         row = ctx.scope.get_plugin_connection("kosell_rentals")
         if row is None or row["status"] != "active":
             raise PluginError("not_connected", "Сначала подключите KOSell API ключ.")
+        revision = _kosell_background_revision if bound_background else kosell_connection_revision
+        if expected_revision is not None and revision(ctx, row) != expected_revision:
+            raise PluginError("connection_changed", "Подключение KOSell или магазин изменились. Ничего не отправлено.")
         try:
             key = self.secrets.get(row["secret_ref"], ctx.user_id)
         except SecretStoreError as exc:
@@ -1781,10 +2124,19 @@ class PluginManager:
         return await self._kosell(ctx).quote(product_id, hours)
 
     async def kosell_rent(self, ctx: UserContext, product_id: int, hours: int, currency: str,
-                           operation_key: str) -> dict:
-        action = f"rent:{int(product_id)}:{int(hours)}:{currency}"
+                           operation_key: str, *, expected_revision: str | None = None,
+                           max_price: str | None = None) -> dict:
+        cap = normalize_kosell_cap(max_price) if max_price is not None else None
+        if not is_uuid(operation_key):
+            raise ValueError("operation_key должен быть UUID.")
+        revision = kosell_connection_revision(ctx)
+        if expected_revision is not None and revision != expected_revision:
+            raise PluginError("connection_changed", "Подключение KOSell или магазин изменились.")
+        base_action = f"rent:{int(product_id)}:{int(hours)}:{currency}"
+        action = f"{base_action}:{revision}" + (f":{cap}" if cap is not None else "")
         pending = await asyncio.to_thread(self.repo.list_plugin_operations, ctx.user_id, "kosell_rentals", 100)
-        if any(op.get("action") == action and op.get("status") in {"started", "unknown"}
+        if any((op.get("action") == base_action or str(op.get("action")).startswith(base_action + ":"))
+               and op.get("status") in {"started", "unknown"}
                and op.get("operation_key") != operation_key for op in pending):
             raise PluginError("unresolved_same_rent", "Есть аренда с неизвестным исходом для этих параметров. Сначала проверьте её с прежним UUID в журнале.")
         row, created = await asyncio.to_thread(self.repo.begin_plugin_operation, ctx.user_id, "kosell_rentals", operation_key, action)
@@ -1793,9 +2145,12 @@ class PluginManager:
         if not created and row["status"] == "failed":
             raise PluginError("previous_failed", "Эта попытка завершилась ошибкой. Создайте новый UUID для новой аренды.")
         try:
-            result = await self._kosell(ctx).rent(product_id, hours, currency, operation_key)
+            provider = self._kosell(ctx, expected_revision=revision)
+            result = await provider.rent(product_id, hours, currency, operation_key,
+                                         **({"max_price": cap} if cap is not None else {}))
         except PluginError as exc:
-            state = "unknown" if exc.code in {"network_unknown", "upstream_error", "rate_limited"} else "failed"
+            state = "unknown" if exc.code in {"network_unknown", "upstream_error", "rate_limited",
+                                             "idempotency_conflict", "invalid_response"} else "failed"
             self.repo.finish_plugin_operation(ctx.user_id, "kosell_rentals", operation_key, state,
                                              {"error_code": exc.code, "status": exc.status})
             raise
@@ -1813,9 +2168,12 @@ class PluginManager:
         if row is None or row["status"] not in {"started", "unknown"}:
             raise PluginError("operation_not_retryable", "Повторная проверка доступна только для started/unknown операции.")
         parts = str(row["action"]).split(":")
-        if len(parts) != 4 or parts[0] != "rent":
-            raise PluginError("operation_not_supported", "Для этого действия безопасное повторное выполнение не поддерживается.")
-        return await self.kosell_rent(ctx, int(parts[1]), int(parts[2]), parts[3], operation_key)
+        if len(parts) != 6 or parts[0] != "rent":
+            raise PluginError("operation_not_supported", "Старая операция без проверенного лимита. Сверьте её в KOSell вручную.")
+        if parts[4] != kosell_connection_revision(ctx):
+            raise PluginError("connection_changed", "Подключение KOSell или магазин изменились; не повторяйте старую операцию.")
+        return await self.kosell_rent(ctx, int(parts[1]), int(parts[2]), parts[3], operation_key,
+                                     expected_revision=parts[4], max_price=normalize_kosell_cap(parts[5]))
 
     async def kosell_active(self, ctx: UserContext) -> dict:
         return await self._kosell(ctx).active_rentals()
@@ -1832,20 +2190,40 @@ class PluginManager:
         return await self._kosell(ctx).extend_quote(rental_uid, hours)
 
     async def kosell_extend(self, ctx: UserContext, rental_uid: str, hours: int, currency: str,
-                            operation_key: str) -> dict:
-        action = f"extend:{rental_uid}:{int(hours)}:{currency}"
+                            operation_key: str, *, expected_revision: str | None = None,
+                            max_price: str | None = None) -> dict:
+        cap = normalize_kosell_cap(max_price) if max_price is not None else None
+        if not is_uuid(operation_key):
+            raise ValueError("operation_key должен быть UUID.")
+        revision = kosell_connection_revision(ctx)
+        if expected_revision is not None and revision != expected_revision:
+            raise PluginError("connection_changed", "Подключение KOSell или магазин изменились.")
+        base_action = f"extend:{rental_uid}:{int(hours)}:{currency}"
+        action = f"{base_action}:{revision}" + (f":{cap}" if cap is not None else "")
+        pending = await asyncio.to_thread(self.repo.list_plugin_operations, ctx.user_id, "kosell_rentals", 100)
+        if any((op.get("action") == base_action or str(op.get("action")).startswith(base_action + ":"))
+               and op.get("status") in {"started", "unknown"}
+               and op.get("operation_key") != operation_key for op in pending):
+            raise PluginError("unresolved_same_extension", "Есть продление с неизвестным исходом. Сверьте аренду в KOSell.")
         row, created = await asyncio.to_thread(self.repo.begin_plugin_operation, ctx.user_id, "kosell_rentals", operation_key, action)
         if not created and row["status"] == "succeeded":
             return json.loads(row["result_json"] or "{}") | {"reused": True}
         if not created and row["status"] in {"started", "unknown"}:
             raise PluginError("unknown_operation", "Продление уже запущено или имеет неизвестный исход. Сверьте аренду в KOSell.")
         try:
-            result = await self._kosell(ctx).extend(rental_uid, hours, currency)
+            provider = self._kosell(ctx, expected_revision=revision)
+            result = await provider.extend(rental_uid, hours, currency,
+                                           **({"max_price": cap, "operation_key": operation_key} if cap is not None else {}))
         except PluginError as exc:
             await asyncio.to_thread(self.repo.finish_plugin_operation, ctx.user_id, "kosell_rentals", operation_key,
-                                    "unknown" if exc.code in {"network_unknown", "upstream_error", "rate_limited"} else "failed",
+                                    "unknown" if exc.code in {"network_unknown", "upstream_error", "rate_limited",
+                                                              "idempotency_conflict", "invalid_response"} else "failed",
                                     {"error_code": exc.code, "status": exc.status})
             raise
+        if cap is not None and str(result.get("rental_uid") or result.get("uid") or "") != str(rental_uid):
+            await asyncio.to_thread(self.repo.finish_plugin_operation, ctx.user_id, "kosell_rentals", operation_key,
+                                    "unknown", {"error_code": "rental_uid_missing_or_changed"})
+            raise PluginError("invalid_response", "KOSell не подтвердил аренду при продлении. Сверьте статус вручную.")
         safe = {key: result[key] for key in ("rental_uid", "rental_number", "status", "expires_at", "price", "currency") if key in result}
         await asyncio.to_thread(self.repo.finish_plugin_operation, ctx.user_id, "kosell_rentals", operation_key, "succeeded", safe)
         return safe
@@ -2041,16 +2419,19 @@ class PluginManager:
         return "", ""
 
     async def _kosell_offline_deliver(self, ctx: UserContext, playerok_client, row: dict,
-                                     issue_id: int) -> dict:
+                                     issue_id: int, provider, revision: str, *, bound_background=False) -> dict:
         connection_id = int(row["connection_id"])
         deal_id = str(row["playerok_deal_id"])
-        provider = self._kosell(ctx)
         issue_data = {}
         details_error = ""
         try:
             issue_data = await provider.offline_issue_details(issue_id, str(row["buyer_ref"]))
         except PluginError as error:
             details_error = error.code
+        if self._offline_explicit_issue_id(issue_data) not in (None, issue_id):
+            await asyncio.to_thread(self.repo.update_kosell_offline_fulfillment,
+                ctx.user_id, connection_id, deal_id, "unknown", error_code="account_issue_mismatch")
+            return {"status": "unknown", "reason": "account_issue_mismatch", "issue_id": issue_id}
         login, password = self._offline_credentials(issue_data)
         if not login or not password:
             # KOSell exposes current credentials through /offline/games/{id}/account;
@@ -2080,6 +2461,9 @@ class PluginManager:
             return {"status": "unknown", "reason": "credentials_shape_unknown", "issue_id": issue_id}
         message = (f"🎮 Ваш аккаунт\nЛогин: {login}\nПароль: {password}\n\n"
                    "Для Steam Guard напишите продавцу. Данные доступа не пересылайте третьим лицам.")
+        saved = await asyncio.to_thread(self.repo.get_kosell_offline_fulfillment, ctx.user_id, connection_id, deal_id)
+        if not saved or saved.get("issue_id") != issue_id:
+            return {"status": "unknown", "reason": "receipt_changed"}
         claimed = await asyncio.to_thread(self.repo.claim_kosell_offline_fulfillment_send,
                                            ctx.user_id, connection_id, deal_id, issue_id)
         if not claimed:
@@ -2087,8 +2471,12 @@ class PluginManager:
                                                ctx.user_id, connection_id, deal_id)
             return {"status": "duplicate" if current and current.get("status") == "sent" else "unknown",
                     "reason": "delivery_send_already_claimed", "issue_id": issue_id}
+        blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, receipt=issue_id, sending=True,
+                                                bound_background=bound_background)
+        if blocked:
+            return blocked
         try:
-            await playerok_client.send_message(str(row["chat_id"]), message)
+            await playerok_client.send_message(row["chat_id"], message)
         except Exception as error:  # send outcome is ambiguous; credentials are never auto-sent twice
             await asyncio.to_thread(self.repo.update_kosell_offline_fulfillment,
                 ctx.user_id, connection_id, deal_id, "unknown", issue_id=issue_id,
@@ -2109,22 +2497,138 @@ class PluginManager:
         return {"status": "sent", "issue_id": issue_id, "deal_id": deal_id}
 
     @staticmethod
-    async def _kosell_deal_block(playerok_client, deal_id: str) -> dict | None:
-        fresh = await playerok_client.get_deal(deal_id)
-        if requires_manual_delivery(fresh):
-            return {"status": "needs_review", "reason": QUANTITY_REVIEW}
-        if fresh.get("direction") != "OUT" or fresh.get("status") != "PAID":
-            return {"status": "skipped", "reason": "not_paid_outgoing"}
-        return None
+    def _kosell_revision(ctx, *, bound_background=False):
+        try:
+            return (_kosell_background_revision if bound_background else kosell_connection_revision)(ctx)
+        except PluginError:
+            return None
+
+    @staticmethod
+    def _kosell_buyer_ref(ctx, buyer_id):
+        digest = hashlib.sha256(f"{ctx.user_id}:{ctx.scope.connection_id}:{buyer_id}".encode()).hexdigest()
+        return f"po_{digest[:48]}"
+
+    @staticmethod
+    def _kosell_operation_key(ctx, paid, mapping, chat_id, revision):
+        # Bind the existing unique per-deal row to the original payment, SKU and
+        # credentials across restarts. Never replace an existing provider UUID.
+        identity = ["kosell-v2", ctx.user_id, ctx.scope.connection_id, revision,
+                    paid.playerok_deal_id, paid.item_id, paid.buyer_id, chat_id,
+                    paid.id, paid.paid_at, mapping]
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(identity, sort_keys=True)))
+
+    @staticmethod
+    def _kosell_matches(deal, paid, chat_id, account):
+        if not isinstance(deal, dict) or deal.get("direction") != "OUT" or deal.get("status") != "PAID":
+            return False
+        if requires_manual_delivery(deal):
+            return False
+        for expected, names in (
+            (paid.playerok_deal_id, ("id", "playerok_deal_id", "deal_id")),
+            (paid.item_id, ("item_id", "itemId")),
+            (paid.buyer_id, ("buyer_id", "buyerId")),
+            (chat_id, ("chat_id", "chatId")),
+        ):
+            values = [deal[name] for name in names if name in deal]
+            if (not isinstance(expected, str) or not expected.strip() or expected != expected.strip()
+                    or not values or any(value != expected for value in values)):
+                return False
+        return all(deal[name] == account for name in ("account_id", "playerok_account_id") if name in deal)
+
+    async def _kosell_new_destination(self, ctx, client, deal, paid, chat_id):
+        # Reject incomplete events before reserving the unique destination in the queue.
+        try:
+            store = await asyncio.to_thread(ctx.scope.get_connection, ctx.scope.connection_id)
+            account = client.verified_account_id()
+            if not store or store.status != "active" or account != store.playerok_account_id:
+                return False
+            fresh = await client.get_deal(paid.playerok_deal_id)
+            return (account and self._kosell_matches(deal, paid, chat_id, account)
+                    and self._kosell_matches(fresh, paid, chat_id, account))
+        except Exception:
+            return False
+
+    def _kosell_current(self, ctx, client, row, fresh, event, revision, *, bound_background=False):
+        from core.permissions import Feature, FEATURE_MIN_PLAN
+
+        uid, cid = ctx.user_id, ctx.scope.connection_id
+        required = {Feature.PLUGINS, Feature.AUTO_DELIVERY}
+        if cid is None or ctx.scope.user_id != uid or not required <= ctx.enabled_features:
+            return False
+        user = self.repo.get_user(uid)
+        if not user or user.status != "active":
+            return False
+        if ctx.team_role:
+            member = self.repo.find_team_member_by_telegram_id(ctx.telegram_id)
+            if (not member or member["owner_user_id"] != uid or member["role"] != ctx.team_role
+                    or ctx.team_role == "analyst"):
+                return False
+        elif user.telegram_id != ctx.telegram_id:
+            return False
+        if not ctx.is_owner:
+            sub = self.repo.current_subscription(uid)
+            if not sub or any(f.value not in sub.enabled_features or sub.plan.rank < FEATURE_MIN_PLAN[f].rank
+                              for f in required):
+                return False
+        store = ctx.scope.get_connection(cid)
+        if (not store or store.status != "active" or store.user_id != uid or not store.credentials_ref
+                or not store.playerok_account_id or client.verified_account_id() != store.playerok_account_id
+                or (_kosell_background_revision if bound_background else kosell_connection_revision)(ctx) != revision):
+            return False
+        deal_id, item_id = row["playerok_deal_id"], row["playerok_item_id"]
+        paid = ctx.scope.get_deal_by_playerok_id(deal_id)
+        if (not paid or paid.user_id != uid or paid.status != "PAID" or not paid.paid_at_verified
+                or not paid.paid_at or paid.item_id != item_id or paid.playerok_deal_id != deal_id
+                or not self._kosell_matches(fresh, paid, row["chat_id"], store.playerok_account_id)
+                or (event is not None and not self._kosell_matches(event, paid, row["chat_id"], store.playerok_account_id))):
+            return False
+        offline = "buyer_ref" in row
+        lookup = self.repo.get_kosell_offline_mapping if offline else self.repo.get_kosell_mapping
+        mapping = lookup(uid, cid, item_id)
+        if (not mapping or not mapping["enabled"] or not mapping["updated_at"]
+                or mapping["updated_at"] > paid.paid_at or mapping["playerok_item_id"] != item_id
+                or row["kosell_product_id"] != mapping["kosell_product_id"]
+                or row["operation_key"] != self._kosell_operation_key(ctx, paid, mapping, row["chat_id"], revision)):
+            return False
+        if offline:
+            return row["buyer_ref"] == self._kosell_buyer_ref(ctx, paid.buyer_id)
+        return all(row[k] == mapping[k] for k in ("duration_hours", "currency")) and row["buyer_id"] == paid.buyer_id
+
+    async def _kosell_deal_block(self, ctx, client, row, revision, *, event=None, receipt=None, sending=False,
+                                 bound_background=False):
+        offline = "buyer_ref" in row
+        get = self.repo.get_kosell_offline_fulfillment if offline else self.repo.get_kosell_fulfillment
+        update = self.repo.update_kosell_offline_fulfillment if offline else self.repo.update_kosell_fulfillment
+        key = (ctx.user_id, ctx.scope.connection_id, row["playerok_deal_id"])
+        field = "issue_id" if offline else "rental_uid"
+        current = None
+        statuses = {"sending"} if sending else ({"issued", "rented", "waiting"} if receipt else {"started", "unknown"})
+        try:
+            fresh = await client.get_deal(key[2])
+            current = await asyncio.to_thread(get, *key)
+            if (current and current["status"] in statuses and current.get(field) == receipt
+                    and all(current[k] == row[k] for k in ("id", "operation_key", "chat_id", "playerok_item_id"))
+                    and await asyncio.to_thread(self._kosell_current, ctx, client, current, fresh, event, revision,
+                                                bound_background=bound_background)):
+                return None
+        except Exception:
+            # No cached destination on a failed read. Cancellation still propagates.
+            pass
+        reason = "destination_unverified"
+        if receipt:
+            if current is None:
+                current = await asyncio.to_thread(get, *key)
+            if current and current.get(field) == receipt and current["status"] in statuses:
+                await asyncio.to_thread(update, *key, "unknown", error_code=reason)
+            return {"status": "unknown", "reason": reason, field: receipt}
+        return {"status": "needs_review", "reason": reason}
 
     async def kosell_offline_resume_fulfillment(self, ctx: UserContext, playerok_client,
                                                 deal_id: str, *, created: bool = False) -> dict:
-        blocked = await self._kosell_deal_block(playerok_client, deal_id)
-        if blocked:
-            return blocked
         return await self._resume_verified_offline(ctx, playerok_client, deal_id, created=created)
 
-    async def _resume_verified_offline(self, ctx: UserContext, playerok_client, deal_id: str, *, created: bool) -> dict:
+    async def _resume_verified_offline(self, ctx: UserContext, playerok_client, deal_id: str, *, created: bool, event=None,
+                                       bound_background=False) -> dict:
         connection_id = ctx.scope.connection_id
         if connection_id is None:
             return {"status": "skipped", "reason": "playerok_connection_missing"}
@@ -2138,7 +2642,11 @@ class PluginManager:
         if row["status"] == "sending" or (row["status"] == "unknown" and issue_id is not None):
             return {"status": "unknown", "reason": "previous_delivery_outcome_requires_manual_check", "issue_id": issue_id}
 
-        provider = self._kosell(ctx)
+        revision = self._kosell_revision(ctx, bound_background=bound_background)
+        blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, event=event, receipt=issue_id, bound_background=bound_background)
+        if blocked:
+            return blocked
+        provider = self._kosell(ctx, expected_revision=revision, bound_background=bound_background)
         if issue_id is None:
             try:
                 if not created:
@@ -2150,6 +2658,10 @@ class PluginManager:
                             ctx.user_id, connection_id, deal_id, "unknown", error_code="attempt_state_unknown")
                         return {"status": "unknown", "reason": "provider_attempt_state_unknown"}
                 if issue_id is None:
+                    if not created:
+                        blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, event=event, bound_background=bound_background)
+                        if blocked:
+                            return blocked
                     issued = await provider.offline_issue(int(row["kosell_product_id"]), str(row["buyer_ref"]),
                                                           str(row["operation_key"]))
                     if issued.get("committed") is False:
@@ -2176,7 +2688,11 @@ class PluginManager:
                 return {"status": "unknown", "reason": "provider_response_missing_issue_id"}
             await asyncio.to_thread(self.repo.update_kosell_offline_fulfillment,
                 ctx.user_id, connection_id, deal_id, "issued", issue_id=issue_id)
-        return await self._kosell_offline_deliver(ctx, playerok_client, row, issue_id)
+            blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, receipt=issue_id, bound_background=bound_background)
+            if blocked:
+                return blocked
+        return await self._kosell_offline_deliver(ctx, playerok_client, row, issue_id, provider, revision,
+                                                  bound_background=bound_background)
 
     async def kosell_offline_auto_fulfill(self, ctx: UserContext, playerok_client, deal: dict) -> dict:
         """Issue one KOSell Offline account for one verified paid Playerok buyer."""
@@ -2203,21 +2719,22 @@ class PluginManager:
         if mapping.get("updated_at", "") > paid.paid_at:
             return {"status": "skipped", "reason": "mapping_created_after_payment"}
 
-        blocked = await self._kosell_deal_block(playerok_client, deal_id)
-        if blocked:
-            return blocked
         # Opaque stable customer namespace; no Playerok buyer ID is stored in this fulfillment record.
-        buyer_digest = hashlib.sha256(f"{ctx.user_id}:{connection_id}:{buyer_id}".encode()).hexdigest()[:48]
-        buyer_ref = f"po_{buyer_digest}"
-        operation_key = str(uuid.uuid5(uuid.NAMESPACE_URL,
-            f"playerok-assistant:kosell-offline:{ctx.user_id}:{connection_id}:{deal_id}"))
+        buyer_ref = self._kosell_buyer_ref(ctx, buyer_id)
+        revision = self._kosell_revision(ctx, bound_background=True)
+        if not revision:
+            return {"status": "needs_review", "reason": "connection_unverified"}
+        existing = await asyncio.to_thread(self.repo.get_kosell_offline_fulfillment, ctx.user_id, connection_id, deal_id)
+        if not existing and not await self._kosell_new_destination(ctx, playerok_client, deal, paid, chat_id):
+            return {"status": "needs_review", "reason": "destination_unverified"}
+        operation_key = self._kosell_operation_key(ctx, paid, mapping, chat_id, revision)
         row, created = await asyncio.to_thread(self.repo.begin_kosell_offline_fulfillment,
             ctx.user_id, connection_id, deal_id, item_id, chat_id, buyer_ref, mapping, operation_key)
         if row["status"] == "failed":
             return {"status": "failed", "error_code": row.get("error_code", "")}
         if row["status"] in {"sending", "unknown"} and row.get("issue_id"):
             return {"status": "unknown", "reason": "previous_delivery_outcome_requires_manual_check"}
-        return await self._resume_verified_offline(ctx, playerok_client, deal_id, created=created)
+        return await self._resume_verified_offline(ctx, playerok_client, deal_id, created=created, event=dict(deal), bound_background=True)
 
     async def kosell_auto_fulfill(self, ctx: UserContext, playerok_client, deal: dict) -> dict:
         """Fulfill a mapped PAID Playerok order with KOSell; safe on replay and startup history sync."""
@@ -2253,12 +2770,14 @@ class PluginManager:
                     or (offline_mapping and offline_mapping.get("enabled"))):
                 return {"status": "skipped", "reason": "mapping_created_after_payment"}
             return {"status": "not_mapped"}
-        blocked = await self._kosell_deal_block(playerok_client, deal_id)
-        if blocked:
-            return blocked
         mapping = rental_mapping
-        operation_key = str(uuid.uuid5(uuid.NAMESPACE_URL,
-            f"playerok-assistant:kosell:{ctx.user_id}:{connection_id}:{deal_id}"))
+        revision = self._kosell_revision(ctx, bound_background=True)
+        if not revision:
+            return {"status": "needs_review", "reason": "connection_unverified"}
+        existing = await asyncio.to_thread(self.repo.get_kosell_fulfillment, ctx.user_id, connection_id, deal_id)
+        if not existing and not await self._kosell_new_destination(ctx, playerok_client, deal, paid_record, chat_id):
+            return {"status": "needs_review", "reason": "destination_unverified"}
+        operation_key = self._kosell_operation_key(ctx, paid_record, mapping, chat_id, revision)
         row, created = await asyncio.to_thread(self.repo.begin_kosell_fulfillment, ctx.user_id, connection_id,
                                                deal_id, item_id, chat_id, buyer_id, mapping, operation_key)
         if row["status"] == "sent":
@@ -2267,12 +2786,15 @@ class PluginManager:
             return {"status": "failed", "error_code": row.get("error_code", "")}
         if row["status"] == "sending" or (row["status"] == "unknown" and row.get("rental_uid")):
             return {"status": "unknown", "reason": "previous_delivery_outcome_unknown"}
-        provider = self._kosell(ctx)
-        rental_uid = str(row.get("rental_uid") or "")
+        rental_uid = row.get("rental_uid")
+        blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, event=deal, receipt=rental_uid, bound_background=True)
+        if blocked:
+            return blocked
+        provider = self._kosell(ctx, expected_revision=revision, bound_background=True)
         if row["status"] in {"started", "unknown"} and not rental_uid:
             try:
                 rent_result = await provider.rent(int(row["kosell_product_id"]), int(row["duration_hours"]),
-                                                 str(row["currency"]), operation_key)
+                                                 str(row["currency"]), row["operation_key"])
             except PluginError as error:
                 state = "unknown" if error.code in {"network_unknown", "upstream_error", "rate_limited"} else "failed"
                 await asyncio.to_thread(self.repo.update_kosell_fulfillment, ctx.user_id, connection_id, deal_id,
@@ -2290,6 +2812,9 @@ class PluginManager:
                 return {"status": "unknown", "reason": "provider_response_missing_rental_uid"}
             await asyncio.to_thread(self.repo.update_kosell_fulfillment, ctx.user_id, connection_id, deal_id,
                                     "rented", rental_uid=rental_uid)
+            blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, receipt=rental_uid, bound_background=True)
+            if blocked:
+                return blocked
         delivery_data = {}
         ready = False
         for attempt in range(5):
@@ -2314,6 +2839,10 @@ class PluginManager:
             await asyncio.to_thread(self.repo.update_kosell_fulfillment, ctx.user_id, connection_id, deal_id,
                                     "waiting", rental_uid=rental_uid, error_code=error.code)
             return {"status": "waiting", "error_code": error.code}
+        if credential_data.get("rental_uid", rental_uid) != rental_uid:
+            await asyncio.to_thread(self.repo.update_kosell_fulfillment, ctx.user_id, connection_id, deal_id,
+                                    "unknown", error_code="rental_uid_mismatch")
+            return {"status": "unknown", "reason": "rental_uid_mismatch", "rental_uid": rental_uid}
         source = credential_data.get("credentials") or credential_data.get("account") or credential_data
         if not isinstance(source, dict):
             source = {}
@@ -2331,14 +2860,20 @@ class PluginManager:
         message = (f"🎮 Аренда подготовлена\nСрок: {int(row['duration_hours'])} ч.\n"
                    f"Логин: {login}\nПароль: {password}\n\n"
                    "Для кода Steam Guard обратитесь к продавцу. Не меняйте пароль без согласования срока аренды.")
+        saved = await asyncio.to_thread(self.repo.get_kosell_fulfillment, ctx.user_id, connection_id, deal_id)
+        if not saved or saved.get("rental_uid") != rental_uid:
+            return {"status": "unknown", "reason": "receipt_changed"}
         claimed = await asyncio.to_thread(self.repo.claim_kosell_fulfillment_send,
                                            ctx.user_id, connection_id, deal_id, rental_uid)
         if not claimed:
             current = await asyncio.to_thread(self.repo.get_kosell_fulfillment, ctx.user_id, connection_id, deal_id)
             return {"status": "duplicate" if current and current.get("status") == "sent" else "unknown",
                     "reason": "delivery_send_already_claimed", "rental_uid": rental_uid}
+        blocked = await self._kosell_deal_block(ctx, playerok_client, row, revision, receipt=rental_uid, sending=True, bound_background=True)
+        if blocked:
+            return blocked
         try:
-            await playerok_client.send_message(chat_id, message)
+            await playerok_client.send_message(row["chat_id"], message)
         except Exception as error:  # noqa: BLE001 — send outcome may be unknown; never auto-send credentials twice
             await asyncio.to_thread(self.repo.update_kosell_fulfillment, ctx.user_id, connection_id, deal_id,
                                     "unknown", rental_uid=rental_uid, error_code=type(error).__name__)

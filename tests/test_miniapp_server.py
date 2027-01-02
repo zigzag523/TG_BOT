@@ -16,6 +16,7 @@ from openpyxl import load_workbook
 
 from bot.miniapp.server import MiniAppJobManager, create_app
 from config import Config
+from core.listing_safety import ListingPolicyError
 from modules.excel import build_import_template_workbook
 
 
@@ -48,6 +49,10 @@ class FakeService:
     async def miniapp_items(self, telegram_id: int, *, status: str = "ALL", page: int = 1):
         self.calls.append(("items", telegram_id, status, page))
         return {"items": [], "page": page, "status": status}
+
+    async def miniapp_cached_items(self, telegram_id, *, query, connection_id):
+        self.calls.append(("cached_items", telegram_id, query, connection_id))
+        return {"items": [], "coverage": "unknown", "connection_id": connection_id}
 
     async def miniapp_listing_catalog_obtaining(self, telegram_id: int, category_id: str, mode: str = "create"):
         self.calls.append(("listing_obtaining", telegram_id, category_id, mode))
@@ -231,8 +236,8 @@ class FakeService:
         self.calls.append(("sales_heatmap", telegram_id, days))
         return {"days": days, "sales_count": 0, "hours": [], "weekdays": []}
 
-    async def miniapp_seller_intelligence(self, telegram_id: int):
-        self.calls.append(("seller_intelligence", telegram_id))
+    async def miniapp_seller_intelligence(self, telegram_id: int, connection_id: int):
+        self.calls.append(("seller_intelligence", telegram_id, connection_id))
         return {"forecast": {"available": False}, "insights": [], "engine": "rules_v1"}
 
     async def miniapp_bulk_preview(self, telegram_id: int, item_ids: list[str], field: str, value: str):
@@ -277,8 +282,8 @@ class FakeService:
         self.calls.append(("delivery_remove", telegram_id, item_id))
         return {"removed": True}
 
-    async def miniapp_delivery_stock_import(self, telegram_id: int, item_id: str, entries: str):
-        self.calls.append(("delivery_stock_import", telegram_id, item_id, len(entries)))
+    async def miniapp_delivery_stock_import(self, telegram_id: int, item_id: str, entries: str, connection_id: int):
+        self.calls.append(("delivery_stock_import", telegram_id, item_id, len(entries), connection_id))
         return {"saved": True, "added": len([x for x in entries.splitlines() if x.strip()])}
 
     async def miniapp_delivery_stock_remove(self, telegram_id: int, stock_id: int):
@@ -307,7 +312,7 @@ class FakeService:
 
     async def miniapp_recreate_preview(self, telegram_id: int):
         self.calls.append(("recreate_preview", telegram_id))
-        return {"can_confirm": True, "confirmation_token": "recreate-token-for-tests-long-enough", "message": "Preview"}
+        return {"can_confirm": False, "confirmation_token": "", "message": "Preview"}
 
     async def miniapp_recreate_confirm(self, telegram_id: int, confirmation_token: str):
         self.calls.append(("recreate_confirm", telegram_id, confirmation_token))
@@ -393,11 +398,11 @@ class FakeService:
 
     async def miniapp_listing_preview(self, telegram_id: int, payload: dict):
         self.calls.append(("listing_preview", telegram_id, payload))
-        return {"confirmation_token": "a-long-enough-listing-preview-token", "sample_names": ["Example"]}
+        return {"can_confirm": False, "sample_names": ["Example"]}
 
     async def miniapp_listing_confirm(self, telegram_id: int, confirmation_token: str):
         self.calls.append(("listing_confirm", telegram_id, confirmation_token))
-        return {"created": True}
+        raise ListingPolicyError()
 
     async def miniapp_change_listing_rule(self, telegram_id: int, task_id: int, action: str):
         self.calls.append(("listing_change", telegram_id, task_id, action))
@@ -427,20 +432,25 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn('data-view="delivery"', body)
         self.assertIn('data-view="plugins"', body)
         self.assertIn('id="more-backdrop"', body)
-        self.assertIn("styles.css?v=149", body)
-        self.assertIn('type="module" src="/static/app.js?v=146"', body)
-        self.assertIn("app.js?v=146", body)
+        self.assertIn("styles.css?v=316", body)
+        self.assertIn('type="module" src="/static/app.js?v=330"', body)
+        self.assertIn("app.js?v=330", body)
         self.assertIn('data-view="wallet"', body)
         self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
 
     async def test_es_modules_are_served_as_javascript(self):
         for path in ("/static/app.js", "/static/js/core.js", "/static/js/screens/items.js",
-                     "/static/js/studio.js", "/static/js/theme-init.js"):
+                     "/static/js/studio.js", "/static/js/theme-init.js", "/static/js/display-prefs.js",
+                     "/static/js/screens/operations.js", "/static/js/workflow-preview.js"):
             response = await self.client.get(path)
             self.assertEqual(response.status, 200, path)
             self.assertIn("javascript", response.headers.get("Content-Type", ""), path)
         body = await (await self.client.get("/static/js/core.js")).text()
         self.assertIn("export const state", body)
+        entry = await (await self.client.get("/static/app.js")).text()
+        operations = await (await self.client.get("/static/js/screens/operations.js")).text()
+        self.assertIn("screens/operations.js?v=266", entry)
+        self.assertIn("workflow-preview.js?v=266", operations)
 
     async def test_workspace_navigation_covers_every_rendered_section(self):
         static_dir = Path(__file__).resolve().parents[1] / "bot" / "miniapp" / "static"
@@ -606,7 +616,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
             return {"success": True, "secret": "must-not-leak"}
 
         started = manager.start(777, "relist", runner)
-        manager.start(888, "recreate", runner)
+        manager.start(888, "analytics", runner)
         rows = manager.recent_for_user(777)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["job_id"], started["job_id"])
@@ -622,6 +632,17 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.calls[-1], ("items", 777, "APPROVED", 3))
         bad = await self.client.get("/api/items?page=1000", headers=headers)
         self.assertEqual(bad.status, 400)
+
+    async def test_cached_items_endpoint_uses_signed_identity(self):
+        headers = {"Authorization": "tma " + signed_init_data()}
+        response = await self.client.get("/api/items/cached-search?q=abc&connection_id=1", headers=headers)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.service.calls[-1], ("cached_items", 777, "abc", 1))
+        for path in ("/api/items/cached-search?q=a&connection_id=1",
+                     "/api/items/cached-search?q=abc&connection_id=0",
+                     "/api/items/cached-search?q=abc&connection_id=1&telegram_id=999"):
+            self.assertEqual((await self.client.get(path, headers=headers)).status, 400)
+        self.assertEqual((await self.client.get("/api/items/cached-search?q=abc&connection_id=1")).status, 401)
 
     async def test_analytics_endpoint_uses_verified_identity(self):
         response = await self.client.get(
@@ -814,20 +835,21 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("chat_send_image", 777, "chat-a", b"\x89PNG\r\n\x1a\nmock-png-data",
                        "image/png", "Проверьте скриншот", "0123456789abcdef"), self.service.calls)
 
-    async def test_promotion_purchase_requires_same_origin_and_uses_verified_identity(self):
+    async def test_promotion_purchase_requires_same_origin_and_blocks_success_replay(self):
         signed = {"Authorization": "tma " + signed_init_data(777)}
         payload = {"confirmation_token": "f" * 32, "request_id": "a" * 32}
         denied = await self.client.post("/api/items/item-1/promotion/purchase", headers=signed, json=payload)
         self.assertEqual(denied.status, 403)
         self.assertFalse(any(call[0] == "promotion_purchase" for call in self.service.calls))
         origin = str(self.client.make_url("/").origin())
-        accepted = await self.client.post("/api/items/item-1/promotion/purchase",
-                                          headers={**signed, "Origin": origin}, json=payload)
-        self.assertEqual(accepted.status, 202)
-        job = await accepted.json()
-        self.assertTrue(job.get("job_id"))
-        self.assertEqual(self.service.calls[-1],
-                         ("promotion_purchase", 777, "item-1", "f" * 32, "a" * 32))
+        with patch.object(MiniAppJobManager, "start", return_value={"status": "succeeded", "job_id": "old"}) as start:
+            blocked = await self.client.post("/api/items/item-1/promotion/purchase",
+                                             headers={**signed, "Origin": origin}, json=payload)
+        start.assert_not_called()
+        self.assertEqual(blocked.status, 409)
+        body = await blocked.json()
+        self.assertFalse(body["purchase_available"])
+        self.assertNotIn("job_id", body)
         injected = await self.client.post("/api/items/item-1/promotion/purchase",
                                           headers={**signed, "Origin": origin},
                                           json={**payload, "telegram_id": 999})
@@ -961,10 +983,13 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(invalid.status, 400)
 
     async def test_seller_intelligence_uses_verified_identity(self):
-        response = await self.client.get("/api/seller-intelligence?telegram_id=999", headers={
-            "Authorization": "tma " + signed_init_data()})
+        headers = {"Authorization": "tma " + signed_init_data()}
+        response = await self.client.get("/api/seller-intelligence?connection_id=4", headers=headers)
         self.assertEqual(response.status, 200)
-        self.assertEqual(self.service.calls[-1], ("seller_intelligence", 777))
+        self.assertEqual(self.service.calls[-1], ("seller_intelligence", 777, 4))
+        for query in ("", "?telegram_id=999&connection_id=4", "?connection_id=4&connection_id=8", "?connection_id=0"):
+            invalid = await self.client.get("/api/seller-intelligence" + query, headers=headers)
+            self.assertEqual(invalid.status, 400)
 
     async def test_link_and_cost_preview_require_signed_actor_and_origin(self):
         from unittest.mock import AsyncMock
@@ -1030,18 +1055,14 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
 
         confirm_payload = {"confirmation_token": "a" * 32, "priority_status_id": "premium",
                            "request_id": "r" * 32}
-        confirm = await self.client.post("/api/items/promotion/bulk/confirm",
-            headers={**signed, "Origin": origin}, json=confirm_payload)
-        self.assertEqual(confirm.status, 202)
-        job_id = (await confirm.json())["job_id"]
-        for _ in range(20):
-            status = await self.client.get(f"/api/jobs/{job_id}", headers=signed)
-            body = await status.json()
-            if body.get("status") != "running":
-                break
-            await asyncio.sleep(0.01)
-        self.assertEqual(body["status"], "succeeded")
-        self.assertIn(("bulk_promotion_confirm", 777, "a" * 32, "premium", "r" * 32), self.service.calls)
+        with patch.object(MiniAppJobManager, "start", return_value={"status": "succeeded", "job_id": "old"}) as start:
+            blocked = await self.client.post("/api/items/promotion/bulk/confirm",
+                                             headers={**signed, "Origin": origin}, json=confirm_payload)
+        start.assert_not_called()
+        self.assertEqual(blocked.status, 409)
+        body = await blocked.json()
+        self.assertFalse(body["purchase_available"])
+        self.assertNotIn("job_id", body)
 
     async def test_delivery_template_endpoints_require_origin_and_exact_payload(self):
         origin = str(self.client.make_url("/").origin())
@@ -1079,13 +1100,13 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         headers = {"Authorization": "tma " + signed_init_data(), "Origin": origin}
         entries = "\n".join(f"UNIQUE-KEY-{index:05d}" for index in range(6000))
         uploaded = await self.client.post("/api/delivery/stock/import", headers=headers,
-            json={"item_id": "*", "entries": entries})
+            json={"item_id": "*", "connection_id": 42, "entries": entries})
         self.assertEqual(uploaded.status, 201)
-        self.assertEqual(self.service.calls[-1], ("delivery_stock_import", 777, "*", len(entries)))
+        self.assertEqual(self.service.calls[-1], ("delivery_stock_import", 777, "*", len(entries), 42))
 
         calls_before_oversized = len(self.service.calls)
         oversized = await self.client.post("/api/delivery/stock/import", headers=headers,
-            json={"item_id": "*", "entries": "X" * 2_000_001})
+            json={"item_id": "*", "connection_id": 42, "entries": "X" * 2_000_001})
         self.assertEqual(oversized.status, 400)
         self.assertEqual(len(self.service.calls), calls_before_oversized)
 
@@ -1167,34 +1188,44 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.calls[-1], ("relist_run", 777, token))
 
 
-    async def test_recreate_confirm_requires_preview_token_and_is_idempotent(self):
+    async def test_recreate_confirm_denies_stale_token_without_job(self):
         origin = str(self.client.make_url("/").origin())
         headers = {"Authorization": "tma " + signed_init_data(), "Origin": origin}
         preview = await self.client.post("/api/actions/recreate/preview", headers=headers, json={})
         self.assertEqual(preview.status, 200)
-        token = (await preview.json())["confirmation_token"]
+        self.assertFalse((await preview.json())["confirmation_token"])
+        token = "recreate-token-for-tests-long-enough"
 
         invalid = await self.client.post("/api/actions/recreate/confirm", headers=headers, json={"confirm": True})
         self.assertEqual(invalid.status, 400)
         self.assertEqual(self.service.calls, [("recreate_preview", 777)])
 
-        first = await self.client.post("/api/actions/recreate/confirm", headers=headers,
-                                       json={"confirmation_token": token})
-        self.assertEqual(first.status, 202)
-        first_job = (await first.json())["job_id"]
-        second = await self.client.post("/api/actions/recreate/confirm", headers=headers,
-                                        json={"confirmation_token": token})
-        self.assertEqual(second.status, 202)
-        self.assertEqual((await second.json())["job_id"], first_job)
+        for _ in range(2):
+            response = await self.client.post("/api/actions/recreate/confirm", headers=headers,
+                                              json={"confirmation_token": token})
+            self.assertEqual(response.status, 403)
+            self.assertIn("вручную", (await response.json())["message"])
+        self.assertEqual(self.service.calls, [("recreate_preview", 777)])
 
-        for _ in range(20):
-            result = await self.client.get(f"/api/jobs/{first_job}", headers={"Authorization": "tma " + signed_init_data()})
-            body = await result.json()
-            if body.get("status") != "running":
-                break
-            await asyncio.sleep(0.01)
-        self.assertEqual(body["status"], "succeeded")
-        self.assertEqual(self.service.calls[-1], ("recreate_confirm", 777, token))
+    async def test_legacy_listing_jobs_cannot_start_or_replay(self):
+        from unittest.mock import AsyncMock
+        from core.permissions import Feature
+        for action, feature in (("excel_listing", Feature.EXCEL_IMPORT_LISTING.value),
+                                ("excel_listing", Feature.RECREATE_ITEMS.value),
+                                ("excel_listing", None), ("recreate", Feature.RECREATE_ITEMS.value)):
+            jobs = MiniAppJobManager()
+            runner = AsyncMock()
+            with self.assertRaises(ListingPolicyError):
+                jobs.start(777, action, runner, required_features=feature)
+            self.assertFalse(jobs._jobs)
+            job = {"action": action, "required_features": feature, "status": "running",
+                   "result": {"message": "unknown"}}
+            jobs._jobs["old"] = job
+            for _ in range(2):
+                await jobs._execute("old", runner)
+            self.assertEqual(job["status"], "interrupted")
+            self.assertEqual(job["result"], {"message": "unknown"})
+            runner.assert_not_called()
 
     async def test_listing_rule_api_uses_signed_identity_and_requires_same_origin_for_writes(self):
         signed = {"Authorization": "tma " + signed_init_data()}
@@ -1214,7 +1245,8 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.calls[-1], ("listing_preview", 777, payload))
         confirm = await self.client.post("/api/listing-rules/confirm", headers=write_headers,
                                          json={"confirmation_token": "a-long-enough-listing-preview-token"})
-        self.assertEqual(confirm.status, 201)
+        self.assertEqual(confirm.status, 403)
+        self.assertIn("вручную", (await confirm.json())["message"])
         self.assertEqual(self.service.calls[-1], ("listing_confirm", 777, "a-long-enough-listing-preview-token"))
 
     async def test_listing_rule_change_rejects_invalid_action_and_requires_origin(self):
@@ -1310,6 +1342,9 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(exported.status, 200)
         self.assertIn("text/csv", exported.headers.get("Content-Type", ""))
         self.assertIn("attachment;", exported.headers.get("Content-Disposition", ""))
+        body = await exported.text()
+        self.assertIn("Сделки с возвратом, сохранённая сумма", body)
+        self.assertIn("Фактическая сумма возвратов;недоступно", body)
         self.assertEqual(self.service.calls[-1], ("finance", 777, 90))
         bad = await self.client.get("/api/export/finance.csv?days=31", headers=signed)
         self.assertEqual(bad.status, 400)
@@ -1424,15 +1459,15 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             return {"success": True}
 
-        first = manager.start(777, "relist", runner, idempotency_key="once")
-        second = manager.start(777, "relist", runner, idempotency_key="once")
+        first = manager.start(777, "relist", runner, idempotency_key="once", request_hash=hashlib.sha256(b"once").hexdigest())
+        second = manager.start(777, "relist", runner, idempotency_key="once", request_hash=hashlib.sha256(b"once").hexdigest())
         self.assertEqual(first["job_id"], second["job_id"])
         self.assertTrue(second["reused"])
         self.assertIsNone(manager.get(888, first["job_id"]))
         release.set()
         await asyncio.sleep(0.02)
         self.assertEqual(manager.get(777, first["job_id"])["status"], "succeeded")
-        third = manager.start(777, "relist", runner, idempotency_key="once")
+        third = manager.start(777, "relist", runner, idempotency_key="once", request_hash=hashlib.sha256(b"once").hexdigest())
         self.assertEqual(third["job_id"], first["job_id"])
         await manager.close()
 
@@ -1464,7 +1499,7 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         first = manager.start(777, "relist", runner)
         second = manager.start(777, "bulk", runner)
         with self.assertRaises(MiniAppJobLimitError):
-            manager.start(777, "recreate", runner)
+            manager.start(777, "analytics", runner)
         third = manager.start(888, "relist", runner)
         with self.assertRaises(MiniAppJobLimitError):
             manager.start(999, "relist", runner)
@@ -1476,6 +1511,29 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager.get(888, third["job_id"])["status"], "succeeded")
         await manager.close()
 
+    async def test_job_manager_rejects_remote_listing_before_capacity_or_runner(self):
+        from core.listing_safety import ListingPolicyError
+        from core.permissions import Feature
+        manager = MiniAppJobManager(max_active_per_user=1, max_active_global=1)
+        calls = []
+        async def runner():
+            calls.append("runner")
+            return {"success": True}
+        for action, features in (("recreate", Feature.RECREATE_ITEMS.value),
+                                 ("excel_listing", None),
+                                 ("excel_listing", Feature.EXCEL_IMPORT_LISTING.value),
+                                 ("excel_listing", Feature.EDIT_ITEMS.value + "," + Feature.RECREATE_ITEMS.value)):
+            with self.assertRaises(ListingPolicyError):
+                manager.start(777, action, runner, required_features=features)
+        self.assertEqual(manager.recent_for_user(777), [])
+        self.assertEqual(calls, [])
+        # Explicit edit scope is independent; the synthetic job runs once.
+        job = manager.start(777, "excel_listing", runner, required_features=Feature.EDIT_ITEMS.value)
+        await asyncio.sleep(0.02)
+        self.assertEqual(manager.get(777, job["job_id"])["status"], "succeeded")
+        self.assertEqual(calls, ["runner"])
+        await manager.close()
+
     async def test_job_manager_prunes_old_history_and_idempotency_together(self):
         now = [0.0]
         manager = MiniAppJobManager(max_active_per_user=2, max_active_global=2,
@@ -1484,14 +1542,14 @@ class TestMiniAppServer(unittest.IsolatedAsyncioTestCase):
         async def runner():
             return {"success": True}
 
-        first = manager.start(777, "first", runner, idempotency_key="one")
+        first = manager.start(777, "first", runner, idempotency_key="one", request_hash=hashlib.sha256(b"one").hexdigest())
         await asyncio.sleep(0.01)
         self.assertEqual(manager.get(777, first["job_id"])["status"], "succeeded")
-        second = manager.start(777, "second", runner, idempotency_key="two")
+        second = manager.start(777, "second", runner, idempotency_key="two", request_hash=hashlib.sha256(b"two").hexdigest())
         await asyncio.sleep(0.01)
         self.assertEqual(manager.get(777, second["job_id"])["status"], "succeeded")
         # At capacity, the oldest completed result is discarded before a new job.
-        third = manager.start(777, "third", runner, idempotency_key="three")
+        third = manager.start(777, "third", runner, idempotency_key="three", request_hash=hashlib.sha256(b"three").hexdigest())
         self.assertIsNone(manager.get(777, first["job_id"]))
         await asyncio.sleep(0.01)
         self.assertEqual(manager.get(777, third["job_id"])["status"], "succeeded")

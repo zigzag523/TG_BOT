@@ -11,18 +11,14 @@ import base64
 import json
 import logging
 import re
-import secrets
-from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 
 from bot.dialog_state import DIALOG_TTL, DialogState as _Dialog
 from bot.replies import GENERIC_ERROR, Reply
-from core.listing_safety import QUANTITY_ITEM_NOTICE, is_quantity_item
-from core.connections import (ClientForbidden, ClientItemNotFound, ClientRateLimited,
-                              ClientTransientError, ClientValidationError, ConnectionNotFound)
+from core.listing_safety import LISTING_POLICY_NOTICE, QUANTITY_ITEM_NOTICE, is_quantity_item
+from core.connections import (ClientItemNotFound, ClientTransientError, ConnectionNotFound)
 from core.permissions import AccessDenied, Feature
 from core.secret_store import SecretStoreError
-from database.repository import iso
 from modules.excel import ExcelInputError, extract_playerok_item_ref
 
 log = logging.getLogger("bot.service")   # единый канал BotService (см. docs/TESTING.md)
@@ -130,9 +126,8 @@ class ListingDialogMixin:
             return self._dialog_reply(
                 f"📦 {str(snapshot.get('name') or 'Без названия')[:100]}\n"
                 f"Цена: {snapshot.get('price')} ₽ · фото: {len(snapshot.get('photo_urls') or [])}\n\n"
-                "Что сделать?\n• Одна копия — обычный черновик.\n• Массово — несколько копий сразу или по интервалу."
-                , (("📋 Создать одну копию", "m:listing:copy_one:"),
-                   ("📦 Массово / по расписанию", "m:listing:copy_bulk:"))
+                "Что сделать? Можно сохранить локальный черновик. " + LISTING_POLICY_NOTICE,
+                (("📋 Локальный черновик", "m:listing:copy_one:"),)
             )
         except (ValueError, TypeError):
             return Reply("Некорректный выбор. Откройте список товаров заново.")
@@ -163,202 +158,21 @@ class ListingDialogMixin:
             log.error("listing_copy_one: %s", type(error).__name__)
             return await self._api_error(tid, error)
     async def listing_copy_bulk_start(self, telegram_id: int) -> Reply:
-        tid = int(telegram_id)
-        state = self._dialog.get(tid)
-        if not state or state.kind != "listing_picker" or state.step != "action":
-            return Reply("Выбор товара устарел. Откройте копирование заново.")
-        self._dialog[tid] = _Dialog("listing_bulk", "count", self.repo.clock() + DIALOG_TTL,
-                                    {"connection_id": int(state.data["connection_id"]),
-                                     "snapshot": state.data["snapshot"]})
-        return self._dialog_reply(
-            "📦 МАССОВОЕ КОПИРОВАНИЕ\nСколько копий создавать за один запуск? Введите число от 1 до 50.\n"
-            "Каждая копия будет отдельной новой карточкой в черновиках. Автопубликации пока не будет."
-        )
+        return await self._listing_bulk_confirm_once(telegram_id)
     async def listing_bulk_input(self, telegram_id: int, text: str) -> Reply:
-        tid = int(telegram_id)
-        state = self._dialog.get(tid)
-        if not state or state.kind != "listing_bulk" or not self.dialog_active(tid):
-            return Reply("Диалог массового копирования завершён. Начните его из раздела выставления.")
-        value = str(text or "").strip()
-        if state.step == "count":
-            if not value.isdigit() or not 1 <= int(value) <= 50:
-                return self._dialog_reply("Введите целое число от 1 до 50.")
-            state.data["count"] = int(value)
-            state.step = "interval"
-            state.expires = self.repo.clock() + DIALOG_TTL
-            return self._dialog_reply(
-                f"Количество за запуск: {value}.\nВыберите режим:",
-                (("▶️ Один раз", "m:listing:bulk_interval:0"),
-                 ("⏱ Каждые 15 минут", "m:listing:bulk_interval:15"),
-                 ("⏱ Каждые 30 минут", "m:listing:bulk_interval:30"),
-                 ("⏱ Каждый час", "m:listing:bulk_interval:60"),
-                 ("⏱ Каждые 3 часа", "m:listing:bulk_interval:180"),
-                 ("⏱ Каждые 6 часов", "m:listing:bulk_interval:360"))
-            )
-        return self._dialog_reply("Используйте кнопки выбора периода ниже.")
+        return await self._listing_bulk_confirm_once(telegram_id)
     async def listing_bulk_interval(self, telegram_id: int, value: str) -> Reply:
-        tid = int(telegram_id)
-        state = self._dialog.get(tid)
-        if not state or state.kind != "listing_bulk" or state.step != "interval" or not self.dialog_active(tid):
-            return Reply("Настройка массового копирования устарела. Начните заново.")
-        try:
-            interval = int(value)
-            if interval not in {0, 15, 30, 60, 180, 360}:
-                raise ValueError
-            if interval:
-                self.perms.authorize(tid, Feature.AUTOMATION_REPEAT)
-            ctx, connection_id, _client = await self._api(tid, Feature.EXCEL_IMPORT_LISTING)
-            if connection_id != int(state.data.get("connection_id", 0)):
-                return Reply("Активное подключение изменилось. Начните настройку заново.")
-            snapshot = state.data.get("snapshot")
-            count = int(state.data.get("count", 0))
-            if not isinstance(snapshot, dict) or not 1 <= count <= 50:
-                return Reply("Не удалось восстановить выбранный товар или количество. Начните заново.")
-            state.data["interval"] = interval or None
-            state.step = "confirm"
-            interval_text = "один раз" if not interval else f"каждые {interval} мин, до остановки вручную (максимум 1000 запусков)"
-            state.expires = self.repo.clock() + DIALOG_TTL
-            state.step = "publish"
-            return self._dialog_reply(
-                f"Количество: {count} копий за запуск.\nПериод: {interval_text}.\n\n"
-                "Что делать с каждой созданной карточкой?",
-                (("📝 Оставлять черновиком", "m:listing:bulk_publish:0"),
-                 ("🚀 Сразу выставлять на Playerok", "m:listing:bulk_publish:1"))
-            )
-        except AccessDenied as error:
-            return Reply(f"🚫 {error}")
-        except (TypeError, ValueError):
-            return Reply("Не удалось прочитать настройки. Начните массовое копирование заново.")
-        except Exception as error:
-            log.error("listing_bulk_interval: %s", type(error).__name__)
-            return await self._api_error(tid, error)
+        return await self._listing_bulk_confirm_once(telegram_id)
     async def listing_bulk_publish(self, telegram_id: int, value: str) -> Reply:
-        tid = int(telegram_id)
-        state = self._dialog.get(tid)
-        if not state or state.kind != "listing_bulk" or state.step != "publish" or not self.dialog_active(tid):
-            return Reply("Выбор режима публикации устарел. Начните массовое копирование заново.")
-        if value not in {"0", "1"}:
-            return Reply("Некорректный режим публикации.")
-        try:
-            ctx, connection_id, _client = await self._api(tid, Feature.EXCEL_IMPORT_LISTING)
-            if connection_id != int(state.data.get("connection_id", 0)):
-                return Reply("Активное подключение изменилось. Начните настройку заново.")
-            publish = value == "1"
-            interval = state.data.get("interval")
-            if publish:
-                self.listing_schedule.check_access(ctx, [{
-                    "key": "telegram_bulk", "enabled": True, "publish": True,
-                    "interval_minutes": interval,
-                }])
-            state.data["publish"] = publish
-            state.expires = self.repo.clock() + DIALOG_TTL
-            # Опция Playerok keepInSale применима только к опубликованной карточке.
-            # При режиме черновиков оставляем её выключенной и сразу показываем подтверждение.
-            state.step = "keep_sale"
-            if publish:
-                return self._dialog_reply(
-                    "После продажи оставлять эту карточку активной на Playerok?\n"
-                    "При включении площадка сможет принимать следующие заказы по этому лоту.",
-                    (("✅ Да, оставлять при продаже", "m:listing:bulk_keep_sale:1"),
-                     ("Нет, снимать после продажи", "m:listing:bulk_keep_sale:0"))
-                )
-            return await self.listing_bulk_keep_sale(tid, "0")
-        except AccessDenied as error:
-            return Reply(f"🚫 {error}")
-        except PermissionError as error:
-            return Reply(f"🚫 {error}")
-        except Exception as error:
-            log.error("listing_bulk_publish: %s", type(error).__name__)
-            return await self._api_error(tid, error)
+        return await self._listing_bulk_confirm_once(telegram_id)
     async def listing_bulk_keep_sale(self, telegram_id: int, value: str) -> Reply:
-        tid = int(telegram_id)
-        state = self._dialog.get(tid)
-        if not state or state.kind != "listing_bulk" or state.step != "keep_sale" or not self.dialog_active(tid):
-            return Reply("Настройка массового копирования устарела. Начните заново.")
-        if value not in {"0", "1"}:
-            return Reply("Некорректный выбор опции после продажи.")
-        state.data["keep_in_sale"] = value == "1"
-        state.step = "confirm"
-        snapshot = state.data.get("snapshot") or {}
-        count = int(state.data.get("count", 0))
-        interval = state.data.get("interval")
-        interval_text = "один раз" if not interval else f"каждые {interval} мин, до остановки вручную (максимум 1000 запусков)"
-        publish_text = "сразу выставлять на Playerok" if state.data.get("publish") else "создавать черновики"
-        keep_text = "включено: лот остаётся доступным после продажи" if state.data["keep_in_sale"] else "выключено"
-        state.expires = self.repo.clock() + DIALOG_TTL
-        return self._dialog_reply(
-            f"🔎 ПРОВЕРЬТЕ НАСТРОЙКИ\nТовар: {str(snapshot.get('name') or '')[:80]}\n"
-            f"Копий за запуск: {count}\nПериод: {interval_text}\nДействие: {publish_text}.\n"
-            f"Опция «Оставлять при продаже»: {keep_text}.\n"
-            "При неопределённом ответе Playerok задача остановится, повторный запрос не отправится.",
-            (("✅ Запустить", "m:listing:bulk_confirm:"),)
-        )
+        return await self._listing_bulk_confirm_once(telegram_id)
     async def listing_bulk_confirm(self, telegram_id: int) -> Reply:
-        tid = int(telegram_id)
-        if tid in self._listing_bulk_running:
-            return Reply("⏳ Массовое выставление уже запускается. Дождитесь результата.")
-        self._listing_bulk_running.add(tid)
-        try:
-            return await self._listing_bulk_confirm_once(tid)
-        finally:
-            self._listing_bulk_running.discard(tid)
+        return await self._listing_bulk_confirm_once(telegram_id)
     async def _listing_bulk_confirm_once(self, telegram_id: int) -> Reply:
-        tid = int(telegram_id)
-        state = self._dialog.get(tid)
-        if not state or state.kind != "listing_bulk" or state.step != "confirm" or not self.dialog_active(tid):
-            return Reply("Подтверждение массового копирования устарело или уже обрабатывается. Проверьте «Мои правила».")
-        # Состояние меняется до первого I/O: повторный callback не создаст вторую задачу с новым ключом.
-        state.step = "processing"
-        try:
-            ctx, connection_id, client = await self._api(tid, Feature.EXCEL_IMPORT_LISTING)
-            if connection_id != int(state.data.get("connection_id", 0)):
-                return Reply("Активное подключение изменилось. Задача не создана.")
-            snapshot = state.data.get("snapshot")
-            count = int(state.data.get("count", 0))
-            if not isinstance(snapshot, dict) or not 1 <= count <= 50:
-                return Reply("Не удалось восстановить выбранный товар или количество.")
-            interval = state.data.get("interval")
-            key = "tg_" + secrets.token_hex(8)
-            if is_quantity_item(snapshot):
-                return Reply(QUANTITY_ITEM_NOTICE)
-            base_name = str(snapshot.get("name") or "Копия")[:115].rstrip()
-            rule = {
-                "enabled": True, "key": key,
-                # Не меняем название карточки служебными номерами запуска/копии.
-                # Для различающихся названий пользователь может задать шаблон через Excel.
-                "name": base_name,
-                "description": str(snapshot.get("description") or ""),
-                "game_category_id": str(snapshot.get("category_id") or ""),
-                "obtaining_type_id": str(snapshot.get("obtaining_id") or ""),
-                "price": int(Decimal(str(snapshot.get("price")))), "options": [], "data_fields": [],
-                "variants": None, "quantity": count, "per_run": count, "publish": bool(state.data.get("publish", False)),
-                "interval_minutes": interval, "keep_in_sale": bool(state.data.get("keep_in_sale", False)), "start_at": None, "stop_at": None,
-                "max_runs": 1000 if interval else None, "source_snapshot": snapshot,
-            }
-            results = await self.listing_schedule.apply(ctx, connection_id, [rule])
-            # Первую партию выполняем сразу; следующие — фоновым расписанием.
-            await self.listing_schedule.run_due(ctx, client, connection_id)
-            tasks = await self.listing_schedule.status(ctx)
-            task = next((t for t in tasks if t.settings.get("rule_key") == key
-                         and int(t.settings.get("connection_id", connection_id)) == int(connection_id)), None)
-            st = task.settings if task else {}
-            created = sum(int(h.get("created", 0)) for h in st.get("history", []) if isinstance(h, dict))
-            self._dialog.pop(tid, None)
-            interval_text = "одноразовое" if not interval else f"повтор каждые {interval} мин"
-            return Reply(
-                f"✅ Массовое копирование настроено.\nСоздано карточек в первом запуске: {created}/{count}.\n"
-                f"Режим: {interval_text}.\nПубликация: {'включена' if state.data.get('publish') else 'выключена (черновики)'}.\n"
-                f"Оставлять при продаже: {'включено' if state.data.get('keep_in_sale') else 'выключено'}.\n"
-                f"Метка задачи: {key}\nУправление: раздел «Выставление» → «Мои правила»."
-                , (("📋 Мои правила", "m:listing:rules_status:"),)
-            )
-        except AccessDenied as error:
-            return Reply(f"🚫 {error}")
-        except PermissionError as error:
-            return Reply(f"🚫 {error}")
-        except Exception as error:
-            log.error("listing_bulk_confirm: %s", type(error).__name__)
-            return await self._api_error(tid, error)
+        state = self._dialog.get(int(telegram_id))
+        pending = state.data if state and state.kind == "listing_bulk" else None
+        return self._listing_policy_reply(telegram_id, Feature.EXCEL_IMPORT_LISTING, pending)
     async def listing_start(self, telegram_id: int, *, new: bool = False) -> Reply:
         try:
             ctx, connection_id, _client = await self._api(telegram_id, Feature.EXCEL_IMPORT_LISTING)
@@ -756,153 +570,9 @@ class ListingDialogMixin:
             log.error("listing_photos_done: %s", type(error).__name__)
             return Reply(GENERIC_ERROR)
     async def listing_confirm(self, telegram_id: int, *, force_duplicate: bool = False, publish: bool = False) -> Reply:
-        tid = int(telegram_id)
-        state = self._dialog.get(tid)
-        if not state or state.kind != "listing" or not self.dialog_active(tid):
-            return Reply("Черновик не найден. Откройте «Выставление товаров» и продолжите сохранённый черновик.")
-        try:
-            ctx, connection_id, client = await self._api(tid, Feature.EXCEL_IMPORT_LISTING)
-            draft = await asyncio.to_thread(ctx.scope.listing_draft_get, state.data["draft_id"])
-            if not draft or draft["status"] != "draft" or connection_id != int(draft["connection_id"]):
-                return Reply("Этот черновик уже обрабатывается, закрыт или привязан к другому подключению.")
-            payload = await self._listing_payload(ctx, draft)
-            expected_step = "copy_preview" if payload.get("mode") == "copy" else "preview"
-            if payload.get("step") != expected_step:
-                return Reply("Сначала завершите заполнение и проверьте предпросмотр.")
-            clone_snapshot = payload.get("clone_snapshot") if payload.get("mode") == "copy" else None
-            if is_quantity_item(clone_snapshot):
-                return Reply(QUANTITY_ITEM_NOTICE)
-            fingerprint_payload = payload
-            if isinstance(clone_snapshot, dict):
-                fingerprint_payload = {
-                    "game_category_id": clone_snapshot.get("category_id"),
-                    "obtaining_type_id": clone_snapshot.get("obtaining_id"),
-                    "name": clone_snapshot.get("name"),
-                    "price": clone_snapshot.get("price"),
-                    "description": clone_snapshot.get("description"),
-                    "options": (clone_snapshot.get("attributes") or {}).get("options") or [],
-                    "data_fields": clone_snapshot.get("fields") or [],
-                    "photos": clone_snapshot.get("photo_urls") or [],
-                }
-            fingerprint = self.listing_manager.fingerprint(fingerprint_payload)
-            since = iso(self.repo.clock() - timedelta(hours=24))
-            duplicate = await asyncio.to_thread(ctx.scope.listing_recent_duplicate, fingerprint, since, draft["id"])
-            if duplicate and not force_duplicate:
-                old_id = duplicate.get("playerok_item_id") or "ID не подтверждён"
-                force_action = "force_publish" if publish else "force_confirm"
-                action_label = "⚠️ Всё равно создать и выставить" if publish else "⚠️ Всё равно создать черновик"
-                return Reply(
-                    "⚠️ Похоже, такой товар уже создавался за последние 24 часа.\n"
-                    f"Черновик #{duplicate['id']} · статус: {duplicate['status']} · Playerok ID: {old_id}\n"
-                    "Проверьте список товаров на площадке. Повтор разрешается только отдельным подтверждением.",
-                    ((action_label, f"m:listing:{force_action}:"), ("❌ Отмена", "m:listing:cancel:")),
-                )
-            changed = await asyncio.to_thread(
-                ctx.scope.listing_draft_update, draft["id"], fingerprint=fingerprint,
-                status="creating", expected_status="draft",
-            )
-            if not changed:
-                return Reply("Этот черновик уже был отправлен. Повторная отправка заблокирована.")
-            try:
-                if isinstance(clone_snapshot, dict):
-                    created = await client.create_recreated_item(clone_snapshot)
-                else:
-                    photos = [base64.b64decode(value, validate=True) for value in payload.get("photos", [])]
-                    request = {
-                        "game_category_id": payload["game_category_id"],
-                        "obtaining_type_id": payload["obtaining_type_id"],
-                        "name": payload["name"], "price": int(payload["price"]),
-                        "description": payload.get("description") or "",
-                        "options": payload.get("options") or [],
-                        "data_fields": payload.get("data_fields") or [],
-                        "attachments": photos,
-                    }
-                    created = await client.create_item(request)
-            except ClientValidationError:
-                await asyncio.to_thread(ctx.scope.listing_draft_update, draft["id"], status="draft", safe_error="validation_rejected")
-                raise
-            except (ClientForbidden, ClientRateLimited):
-                await asyncio.to_thread(ctx.scope.listing_draft_update, draft["id"], status="draft", safe_error="request_rejected")
-                raise
-            except Exception:
-                await asyncio.to_thread(ctx.scope.listing_draft_update, draft["id"], status="unknown", safe_error="result_unknown")
-                self._dialog.pop(tid, None)
-                return Reply("⚠️ Playerok не подтвердил создание. Возможен созданный черновик. Проверьте товары на площадке; повторная отправка заблокирована, чтобы не создать дубль.")
-            item_id = str(created.get("id") or "")
-            if not item_id:
-                await asyncio.to_thread(ctx.scope.listing_draft_update, draft["id"], status="unknown", safe_error="missing_item_id")
-                self._dialog.pop(tid, None)
-                return Reply("⚠️ Playerok не вернул ID. Проверьте товары на площадке; повторная отправка заблокирована.")
-            await asyncio.to_thread(
-                ctx.scope.listing_draft_update, draft["id"], status="created", playerok_item_id=item_id,
-                safe_error="",
-            )
-            if payload.get("catalog_source"):
-                try:
-                    await asyncio.to_thread(
-                        ctx.scope.catalog_usage_record,
-                        game_id=str(payload.get("game_id") or ""),
-                        game_name=str(payload.get("game_name") or ""),
-                        category_id=str(payload.get("game_category_id") or ""),
-                        category_name=str(payload.get("category_name") or ""),
-                        obtaining_type_id=str(payload.get("obtaining_type_id") or ""),
-                        obtaining_name=str(payload.get("obtaining_name") or ""),
-                        options=list(payload.get("options") or []),
-                    )
-                except Exception as usage_error:
-                    log.error("catalog_usage_record: %s", type(usage_error).__name__)
-            cost_warning = ""
-            if payload.get("catalog_source") and payload.get("catalog_cost_rub") is not None:
-                try:
-                    cost_args = (
-                        float(payload["catalog_cost_rub"]), float(payload.get("catalog_cost_amount", 0)),
-                        str(payload.get("catalog_cost_currency") or "RUB"),
-                        float(payload["catalog_cost_rate"]) if payload.get("catalog_cost_rate") is not None else None,
-                    )
-                    await asyncio.to_thread(ctx.scope.set_catalog_item_cost_default, item_id, *cost_args)
-                    catalog_cost_key = str(payload.get("catalog_cost_key") or "")
-                    if catalog_cost_key:
-                        await asyncio.to_thread(ctx.scope.set_catalog_item_cost_default, catalog_cost_key, *cost_args)
-                except Exception as cost_error:
-                    cost_warning = "\n⚠️ Карточка создана, но себестоимость не сохранилась. Укажите её в разделе прибыли."
-                    log.error("catalog_item_cost_save: %s", type(cost_error).__name__)
-            publish_result = ""
-            if publish and is_quantity_item(created):
-                publish_result = QUANTITY_ITEM_NOTICE
-            elif publish:
-                try:
-                    free_id = await client.free_priority_status(item_id, payload.get("price") or (clone_snapshot or {}).get("price"))
-                    if not free_id:
-                        publish_result = "⚠️ Бесплатный обычный тариф не найден. Карточка создана как черновик; платные тарифы не выбирал."
-                    else:
-                        await client.publish_item(item_id, free_id)
-                        after_publish = await client.get_item(item_id)
-                        status = str(after_publish.get("status") or "").upper()
-                        if status in {"DRAFT", "CREATED", "UNPUBLISHED"}:
-                            publish_result = "⚠️ Запрос публикации отправлен, но статус пока черновик. Проверь карточку на Playerok; повторно не отправляю."
-                        else:
-                            await asyncio.to_thread(ctx.scope.listing_draft_update, draft["id"], status="published")
-                            publish_result = f"🚀 Публикация подтверждена (статус: {status})."
-                except Exception as error:
-                    # Карточка уже создана; публикацию не повторяем автоматически во избежание дублей.
-                    publish_result = f"⚠️ Карточка создана (ID {item_id}), результат публикации не подтверждён ({type(error).__name__}). Проверь её на Playerok."
-            self._dialog.pop(tid, None)
-            try:
-                await asyncio.to_thread(self.connections.secrets.delete, draft["secret_ref"], ctx.user_id)
-            except SecretStoreError:
-                log.warning("listing_created_secret_cleanup_failed user_id=%s draft_id=%s", ctx.user_id, draft["id"])
-            await asyncio.to_thread(
-                ctx.scope.log, "listing_create", "ok", f"draft_id={draft['id']};item_id={item_id};publish={int(publish)}",
-            )
-            created_name = (clone_snapshot or {}).get("name") or payload.get("name") or "Без названия"
-            if not publish:
-                publish_result = "📝 Черновик подготовлен и создан."
-            return Reply(f"{publish_result}\nНазвание: {created_name}\nID: {item_id}{cost_warning}")
-        except AccessDenied as error:
-            return Reply(f"🚫 {error}")
-        except Exception as error:
-            log.error("listing_confirm: %s", type(error).__name__)
-            return await self._api_error(tid, error)
+        state = self._dialog.get(int(telegram_id))
+        pending = state.data if state and state.kind == "listing" else None
+        return self._listing_policy_reply(telegram_id, Feature.EXCEL_IMPORT_LISTING, pending)
     async def listing_cancel(self, telegram_id: int) -> Reply:
         tid = int(telegram_id)
         state = self._dialog.pop(tid, None)

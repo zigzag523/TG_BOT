@@ -43,8 +43,12 @@ class BuyerPaidReplyTests(ServiceBase, unittest.IsolatedAsyncioTestCase):
 
     def listener(self, *events, ctx=None):
         ctx = ctx or self.ctx
-        manager = ListenerManager(self.repo, SimpleNamespace(get_client=AsyncMock(return_value=self.client)),
-                                  self.perms, auto_replies=AutoReplies(), sync_page_pause=0)
+        connections = SimpleNamespace(
+            get_client=AsyncMock(return_value=self.client),
+            is_current_client=lambda bound, client: bound.scope.connection_id == ctx.scope.connection_id
+            and client is self.client,
+        )
+        manager = ListenerManager(self.repo, connections, self.perms, auto_replies=AutoReplies(), sync_page_pause=0)
 
         async def play_events(_ctx, client, on_deal, _connection_id):
             for event, fresh, chat in events:
@@ -137,6 +141,19 @@ class BuyerPaidReplyTests(ServiceBase, unittest.IsolatedAsyncioTestCase):
         fresh = self.paid("real")
         await self.play(self.event({**fresh, "buyer_id": "", "chat_id": "spoofed"}, fresh=fresh))
         self.client.send_message.assert_awaited_once_with("chat-real", "Личный ответ {buyer_name}")
+
+    async def test_custom_paid_reply_requires_explicit_payment_time(self):
+        await self.set_rule()
+        self.now += timedelta(seconds=5)
+        for i, value in enumerate((None, "not-a-time", "2026-12-10T08:00:00", True)):
+            deal_id = f"unknown-payment-{i}"
+            await self.play(self.event(self.paid(deal_id, paid_at=value)))
+            self.client.send_message.assert_not_awaited()
+            self.assertFalse(self.ctx.scope.has_event("paid_reply", deal_id))
+        # No replay or substitute inference: a separate fresh event carrying an
+        # explicit payment timestamp still follows the normal guarded path.
+        await self.play(self.event(self.paid("known-payment")))
+        self.client.send_message.assert_awaited_once_with("chat-known-payment", "Личный ответ {buyer_name}")
 
     async def test_rule_and_payment_same_second_sends_and_retry_does_not_stick(self):
         await self.set_rule()

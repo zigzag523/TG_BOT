@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from bot.service import BotService, Reply
 from core.permissions import Feature, AccessDenied
@@ -400,6 +401,7 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
                 return {
                     "items": [
                         {"id": "in", "status": "CONFIRMED", "direction": "IN", "value": "10", "fee": None},
+                        {"id": "in", "status": "CONFIRMED", "direction": "IN", "value": "10", "fee": None},
                         {"id": "failed", "status": "FAILED", "direction": "OUT", "value": "75", "fee": "9"},
                         {"id": "pending", "status": "PENDING", "direction": "IN", "value": "91"},
                         {"id": "out", "status": "CONFIRMED", "direction": "OUT", "value": "-20", "fee": "-1"},
@@ -415,6 +417,8 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["page_summary"], {"inflow": "10", "outflow": "20", "fees": "1"})
         self.assertEqual(result["invalid_amount_count"], 0)
         self.assertFalse(result["has_next"])
+        self.assertTrue(result["incomplete"])
+        self.assertEqual(len(result["items"]), 4)
 
     async def test_wallet_forbidden_does_not_fall_back_to_cached_snapshot(self):
         from core.connections import ClientForbidden
@@ -451,7 +455,7 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["stale"])
         self.assertEqual(result["items"][0]["id"], "tx-old")
 
-    async def test_promotion_purchase_checks_price_balance_and_claims_once(self):
+    async def test_promotion_estimate_cannot_authorize_purchase_even_with_stable_price(self):
         service = object.__new__(BotService)
         service._miniapp_promotion_pending = {}
         ctx = SimpleNamespace(user_id=31, scope=SimpleNamespace(
@@ -478,11 +482,16 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
         service._api = api
         preview = await service.miniapp_promotion_preview(777, "item-1", "boost-1")
         self.assertEqual(preview["price"], "25")
-        self.assertRegex(preview["confirmation_token"], r"^[a-f0-9]{32}$")
-        result = await service.miniapp_promotion_purchase(
-            777, "item-1", preview["confirmation_token"], "a" * 32)
-        self.assertEqual(result["status"], "confirmed")
-        self.assertEqual(calls, [("item-1", "boost-1")])
+        self.assertFalse(preview["ready"])
+        self.assertFalse(preview["purchase_available"])
+        self.assertNotIn("confirmation_token", preview)
+        self.assertFalse(service._miniapp_promotion_pending)
+        service.perms = Mock()
+        service._api = AsyncMock(side_effect=AssertionError("No upstream access"))
+        with self.assertRaisesRegex(ValueError, "отключено"):
+            await service.miniapp_promotion_purchase(777, "item-1", "f" * 32, "a" * 32)
+        service.perms.authorize.assert_called_once_with(777, Feature.EDIT_ITEMS, audit=False)
+        self.assertEqual(calls, [])
 
     async def test_promotion_purchase_refuses_when_balance_is_insufficient(self):
         service = object.__new__(BotService)
@@ -504,12 +513,12 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
             await service.miniapp_promotion_preview(777, "item-1", "boost-1")
         self.assertEqual(claimed, [])
 
-    async def test_promotion_purchase_requires_one_shot_preview_matching_everything(self):
+    async def test_consented_quote_drift_cannot_trigger_promotion_with_stale_token(self):
         service = object.__new__(BotService)
         service._miniapp_promotion_pending = {}
         purchases, logs = [], []
         ctx = SimpleNamespace(user_id=31, scope=SimpleNamespace(
-            claim_event=lambda *args: True,
+            claim_event=lambda *args: self.fail("No claim"),
             log=lambda *args: logs.append(args),
         ))
         price = ["25"]
@@ -518,7 +527,7 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
             async def get_item(self, item_id):
                 return {"id": item_id, "status": "APPROVED", "name": "Item"}
             async def get_promotion_options(self, item_id):
-                return {"options": [{"id": "boost-1", "price": price[0], "is_free": False}]}
+                return {"options": [{"id": "boost-1", "price": price[0], "is_free": False}], "purchase_available": True}
             async def get_balance(self):
                 return {"available": "1000"}
             async def purchase_promotion(self, item_id, status_id):
@@ -529,33 +538,22 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
             return ctx, connection[0], client
         service._api = api
         preview = await service.miniapp_promotion_preview(777, "item-1", "boost-1")
-        token = preview["confirmation_token"]
-
-        # No token / legacy payload cannot trigger a purchase.
+        self.assertEqual(preview["price"], "25")
+        self.assertFalse(preview["ready"])
+        self.assertNotIn("confirmation_token", preview)
+        self.assertFalse((await service.miniapp_promotion_options(777, "item-1"))["purchase_available"])
+        token = "f" * 32
+        service._miniapp_promotion_pending[token] = {"telegram_id": 777, "price": "25", "item_id": "item-1"}
+        service.perms = Mock()
         with self.assertRaisesRegex(ValueError, "invalid_promotion_purchase"):
             await service.miniapp_promotion_purchase(777, "item-1", "boost-1", "a" * 32)
-        # Another Telegram identity cannot use this token.
-        with self.assertRaisesRegex(ValueError, "promotion_preview_missing"):
-            await service.miniapp_promotion_purchase(888, "item-1", token, "b" * 32)
-        # Price changed after preview -> nothing charged, token consumed.
-        price[0] = "40"
-        with self.assertRaisesRegex(ValueError, "promotion_price_changed"):
-            await service.miniapp_promotion_purchase(777, "item-1", token, "c" * 32)
+        price[0] = "55"
+        for actor, item_id in [(777, "item-1"), (888, "item-1"), (777, "other")]:
+            with self.assertRaisesRegex(ValueError, "отключено"):
+                await service.miniapp_promotion_purchase(actor, item_id, token, "b" * 32)
         self.assertEqual(purchases, [])
-        # Same token cannot be replayed and price is fresh again for a new preview.
-        price[0] = "25"
-        with self.assertRaisesRegex(ValueError, "promotion_preview_missing"):
-            await service.miniapp_promotion_purchase(777, "item-1", token, "d" * 32)
-        # Wrong object path is rejected.
-        preview2 = await service.miniapp_promotion_preview(777, "item-1", "boost-1")
-        with self.assertRaisesRegex(ValueError, "promotion_preview_mismatch"):
-            await service.miniapp_promotion_purchase(777, "item-2", preview2["confirmation_token"], "e" * 32)
-        # Wrong active Playerok account invalidates the preview.
-        preview3 = await service.miniapp_promotion_preview(777, "item-1", "boost-1")
-        connection[0] = "9"
-        with self.assertRaisesRegex(ValueError, "promotion_preview_stale"):
-            await service.miniapp_promotion_purchase(777, "item-1", preview3["confirmation_token"], "f" * 32)
-        self.assertEqual(purchases, [])
+        self.assertEqual(logs, [])
+        self.assertIn(token, service._miniapp_promotion_pending)
 
     async def test_bulk_promotion_preview_calculates_common_tariff_for_all_cards(self):
         service = object.__new__(BotService)
@@ -580,13 +578,15 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
         service._api = api
 
         preview = await service.miniapp_bulk_promotion_preview(777, ["one", "two"])
-        self.assertTrue(preview["ready"])
+        self.assertFalse(preview["ready"])
+        self.assertFalse(preview["purchase_available"])
+        self.assertNotIn("confirmation_token", preview)
         self.assertEqual(preview["count"], 2)
         self.assertEqual(preview["options"][0]["total_price"], "30")
         self.assertEqual([row["price"] for row in preview["options"][0]["items"]], ["10", "20"])
-        self.assertEqual(len(service._miniapp_bulk_promotion_pending), 1)
+        self.assertFalse(service._miniapp_bulk_promotion_pending)
 
-    async def test_bulk_promotion_confirm_revalidates_and_purchases_all_once(self):
+    async def test_bulk_promotion_confirm_blocks_before_any_claim_or_log(self):
         service = object.__new__(BotService)
         service._miniapp_bulk_promotion_pending = {}
         service.api_pause = 0
@@ -611,14 +611,13 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
         service._api = api
         preview = await service.miniapp_bulk_promotion_preview(777, ["one", "two"])
 
-        result = await service.miniapp_bulk_promotion_confirm(777, preview["confirmation_token"], "premium", "r" * 32)
-        self.assertEqual(result["status"], "confirmed")
-        self.assertEqual(result["succeeded"], 2)
-        self.assertEqual(purchases, [("one", "premium"), ("two", "premium")])
-        self.assertEqual(events, [("miniapp_bulk_promotion", "r" * 32)])
-        self.assertEqual(len(logs), 2)
-        with self.assertRaisesRegex(ValueError, "истёк"):
-            await service.miniapp_bulk_promotion_confirm(777, preview["confirmation_token"], "premium", "s" * 32)
+        self.assertNotIn("confirmation_token", preview)
+        service.perms = Mock()
+        service._api = AsyncMock(side_effect=AssertionError("No upstream access"))
+        with self.assertRaisesRegex(ValueError, "отключено"):
+            await service.miniapp_bulk_promotion_confirm(777, "b" * 32, "premium", "r" * 32)
+        service.perms.authorize.assert_called_once_with(777, Feature.EDIT_ITEMS, audit=False)
+        self.assertEqual((events, logs, purchases), ([], [], []))
 
     async def test_bulk_promotion_confirm_refuses_changed_price_before_any_purchase(self):
         service = object.__new__(BotService)
@@ -641,8 +640,10 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
         service._api = api
         preview = await service.miniapp_bulk_promotion_preview(777, ["one"])
         price["value"] = "15"
-        with self.assertRaisesRegex(ValueError, "Цена продвижения изменилась"):
-            await service.miniapp_bulk_promotion_confirm(777, preview["confirmation_token"], "premium", "t" * 32)
+        service.perms = Mock()
+        self.assertFalse(preview["ready"])
+        with self.assertRaisesRegex(ValueError, "отключено"):
+            await service.miniapp_bulk_promotion_confirm(777, "a" * 32, "premium", "t" * 32)
         self.assertEqual(claimed, [])
         self.assertEqual(purchases, [])
 
@@ -667,8 +668,10 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
         service._api = api
         preview = await service.miniapp_bulk_promotion_preview(777, ["one"])
         balance["available"] = "10"
-        with self.assertRaisesRegex(ValueError, "Недостаточно баланса"):
-            await service.miniapp_bulk_promotion_confirm(777, preview["confirmation_token"], "premium", "u" * 32)
+        service.perms = Mock()
+        self.assertFalse(preview["ready"])
+        with self.assertRaisesRegex(ValueError, "отключено"):
+            await service.miniapp_bulk_promotion_confirm(777, "a" * 32, "premium", "u" * 32)
         self.assertEqual(claimed, [])
         self.assertEqual(purchases, [])
 
@@ -829,26 +832,24 @@ class TestMiniAppWriteService(unittest.IsolatedAsyncioTestCase):
             await service.miniapp_change_automation(777, 7, enabled=False)
         self.assertEqual(service.automation.calls, [])
 
-    async def test_recreate_confirm_token_is_single_use(self):
+    async def test_recreate_confirmation_never_issued_or_consumed(self):
         service = object.__new__(BotService)
-        service._recreate_old_pending = {777: {"user_id": 10, "connection_id": 3}}
-        service._miniapp_recreate_pending = {}
-        confirmed = []
-
-        async def preview(_telegram_id, _limit):
-            return Reply("Preview", (("Confirm", "confirm"),))
-
-        async def confirm(_telegram_id):
-            confirmed.append(True)
-            return Reply("♻️ Пересоздание старых товаров завершено.\n✅ Новая карточка проверена, старая удалена: 1.\n⚠️ Не завершено: 0.\n⏭ Пропущено: 0.")
-
-        service.recreate_old_preview = preview
-        service.recreate_old_confirm = confirm
+        ctx = SimpleNamespace(user_id=10, scope=SimpleNamespace(connection_id=3))
+        service.perms = Mock()
+        service.perms.authorize.return_value = ctx
+        service._miniapp_recreate_pending = {777: {"user_id": 10, "connection_id": 3, "token": "stale"}}
+        service.recreate_old_preview = AsyncMock(return_value=Reply("Preview", (("Confirm", "confirm"),)))
+        service.recreate_old_confirm = AsyncMock()
         result = await service.miniapp_recreate_preview(777)
-        self.assertTrue(result["can_confirm"])
-        self.assertTrue(result["confirmation_token"])
-        completed = await service.miniapp_recreate_confirm(777, result["confirmation_token"])
-        self.assertTrue(completed["success"])
-        self.assertEqual(confirmed, [True])
-        with self.assertRaises(ValueError):
-            await service.miniapp_recreate_confirm(777, result["confirmation_token"])
+        self.assertFalse(result["can_confirm"])
+        self.assertFalse(result["confirmation_token"])
+        for _ in range(2):
+            blocked = await service.miniapp_recreate_confirm(777, "stale")
+            self.assertFalse(blocked["success"])
+            self.assertIn("вручную", blocked["message"])
+        service.perms.authorize.assert_called_with(777, Feature.RECREATE_ITEMS)
+        ctx.scope.connection_id = 4
+        switched = await service.miniapp_recreate_confirm(777, "stale")
+        self.assertIn("недоступны", switched["message"])
+        self.assertEqual(service._miniapp_recreate_pending[777]["token"], "stale")
+        service.recreate_old_confirm.assert_not_called()

@@ -33,6 +33,17 @@ class CompetitorOpsMixin:
     async def miniapp_competitors(self, telegram_id: int) -> dict:
         """Public competitor prices, scoped links to own items and bounded price history."""
         ctx = self.perms.authorize(telegram_id, Feature.COMPETITOR_PRICES)
+        def comparison_binding(current):
+            if getattr(current,"team_role","unknown") is not None:
+                return None
+            reader = getattr(current.scope,"competitor_comparison_binding",None)
+            binding = reader() if callable(reader) else None
+            if binding is None:
+                return None
+            return (current.user_id,current.telegram_id,current.plan,binding)
+
+        original_comparison = await asyncio.to_thread(comparison_binding,ctx)
+        comparison_as_of = self.repo.now_iso() if original_comparison is not None else None
         watches = await asyncio.to_thread(ctx.scope.competitor_watches, 60)
         rules = {int(row["watch_id"]): row for row in await asyncio.to_thread(ctx.scope.competitor_price_rules)}
         linked_item_ids = [str(row.get("own_item_id") or "") for row in rules.values()]
@@ -59,7 +70,20 @@ class CompetitorOpsMixin:
                           "updated_at": rule.get("updated_at")}
                          if rule else None),
             })
+        comparison_connection_id = None
+        if original_comparison is not None:
+            def recheck():
+                try:
+                    latest = self.perms.authorize(telegram_id,Feature.COMPETITOR_PRICES,audit=False)
+                    return comparison_binding(latest)
+                except AccessDenied:
+                    return None
+            if await asyncio.to_thread(recheck) == original_comparison:
+                comparison_connection_id = original_comparison[3][0]
+            else:
+                comparison_as_of = None
         return {"items": items, "count": len(items), "active_count": sum(item["enabled"] for item in items),
+                "comparison_as_of": comparison_as_of, "comparison_connection_id": comparison_connection_id,
                 "note": "Цены берутся из успешных проверок публичных карточек; между циклами изменения могут быть пропущены."}
     async def miniapp_competitor_own_items(self, telegram_id: int, query: str) -> dict:
         """Ищет только свои карточки: свежий полный кэш либо полный проход Playerok."""
@@ -492,14 +516,35 @@ class CompetitorOpsMixin:
                 results.append({"watch_id": watch_id, "success": False, "error": type(error).__name__})
         return {"success": all(row["success"] for row in results), "results": results,
                 "message": "Каждая рекомендация повторно проверена; изменения добавлены только в очередь Pricing."}
-    async def miniapp_seller_intelligence(self, telegram_id: int) -> dict:
-        """Прозрачные рекомендации и консервативный прогноз только по синхронизированным фактам."""
-        ctx, _connection_id, _client = await self._api(telegram_id, Feature.SALES_STATS)
+    async def miniapp_seller_intelligence(self, telegram_id: int, connection_id: int) -> dict:
+        """Local scenario only; pin current verified shop and grant across reads."""
+        if type(connection_id) is not int or connection_id <= 0:
+            raise ValueError("invalid_connection_id")
+
+        def binding():
+            ctx = self.perms.authorize(telegram_id, Feature.SALES_STATS, audit=False)
+            store = ctx.scope.get_connection(connection_id)
+            settings = ctx.scope.get_settings()
+            selected = settings.get("active_connection_id")
+            if (ctx.scope.user_id != ctx.user_id or ctx.scope.connection_id != connection_id
+                    or settings.get("stats_visible", True) is False
+                    or (selected is not None and (type(selected) is not int or selected != connection_id))
+                    or (selected is None and len(ctx.scope.list_connections()) != 1)
+                    or store is None or store.status != "active" or not store.playerok_account_id
+                    or store.playerok_account_id.strip() != store.playerok_account_id
+                    or not store.credentials_ref or not store.credentials_ref.strip()):
+                raise AccessDenied("forecast_connection_changed", "Выберите подтверждённый магазин с доступной статистикой.")
+            return ctx, (ctx.user_id, ctx.team_role, ctx.plan, ctx.is_owner, connection_id,
+                         store.playerok_account_id, store.credentials_ref), settings
+
+        ctx, original, settings = await asyncio.to_thread(binding)
         now = self.repo.clock()
         today = now.astimezone(timezone.utc).date()
-        start_dt = datetime.combine(today - timedelta(days=27), datetime.min.time(), tzinfo=timezone.utc)
+        last_closed = today - timedelta(days=1)
+        start_dt = datetime.combine(today - timedelta(days=28), datetime.min.time(), tzinfo=timezone.utc)
+        closed_end = datetime.combine(today, datetime.min.time(), tzinfo=timezone.utc)
         end_dt = datetime.combine(today + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
-        rows = await asyncio.to_thread(ctx.scope.sales_daily_series, iso(start_dt), iso(end_dt))
+        rows = await asyncio.to_thread(ctx.scope.sales_daily_series, iso(start_dt), iso(closed_end))
         # Не вызываем miniapp_analytics повторно: он заново загружает весь каталог
         # Playerok. Для рекомендаций используем последний локальный снимок карточек.
         metric_summary = await asyncio.to_thread(ctx.scope.item_metric_summary)
@@ -538,13 +583,24 @@ class CompetitorOpsMixin:
             "metrics_stale": bool(metrics_age_seconds is not None and metrics_age_seconds > 86400),
         }
         from modules.seller_intelligence import build_sales_forecast
-        forecast = build_sales_forecast(rows, today, history_days=28)
-        profit_ctx = await asyncio.to_thread(self._optional_feature_context, telegram_id, Feature.PROFIT)
+        forecast = build_sales_forecast(rows, last_closed, history_days=28)
+        def matching_profit_context():
+            profit_ctx = self._optional_feature_context(telegram_id, Feature.PROFIT)
+            if (profit_ctx is None or profit_ctx.user_id != ctx.user_id or profit_ctx.team_role != ctx.team_role
+                    or profit_ctx.plan != ctx.plan or profit_ctx.scope.connection_id != connection_id):
+                return None
+            return profit_ctx
+
+        profit_ctx = await asyncio.to_thread(matching_profit_context)
         profit = None
         if profit_ctx is not None:
             start_7 = iso(datetime.combine(today - timedelta(days=6), datetime.min.time(), tzinfo=timezone.utc))
             profit = await asyncio.to_thread(profit_ctx.scope.period_profit_summary, start_7, iso(end_dt))
-        settings = await asyncio.to_thread(ctx.scope.get_settings)
+            if await asyncio.to_thread(matching_profit_context) is None:
+                profit = None
+        _, latest, _ = await asyncio.to_thread(binding)
+        if original != latest:
+            raise AccessDenied("forecast_connection_changed", "Магазин или разрешения изменились.")
         commission_configured = settings.get("commission_default") in (10, 20) or bool(settings.get("commission_by_item"))
         from modules.seller_intelligence import build_seller_insights
         insights = build_seller_insights(
@@ -552,7 +608,7 @@ class CompetitorOpsMixin:
             expired_count=int(analytics.get("expired_count") or 0),
             commission_configured=commission_configured,
         )
-        return {"forecast": forecast, "insights": insights, "analytics": {
+        return {"connection_id": connection_id, "forecast": forecast, "insights": insights, "analytics": {
             "items_count": analytics.get("items_count"), "views_total": analytics.get("views_total"),
             "conversion_percent": analytics.get("conversion_percent"),
             "high_views_no_deals_count": analytics.get("high_views_no_deals_count"),

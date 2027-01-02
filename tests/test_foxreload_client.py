@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.foxreload_fixture import save_fox
 
 import asyncio
 from typing import Any
@@ -159,7 +160,7 @@ def test_foxreload_manager_connects_with_encrypted_user_scoped_secret_and_discon
 
         from unittest.mock import patch
         with patch("modules.plugin_manager.FoxReloadClient.me", fake_me):
-            result = asyncio.run(manager.connect_foxreload(ctx, "foxreload-private-key-123"))
+            result = asyncio.run(manager.connect_foxreload(ctx, "foxreload-private-key-123", reauthorize=lambda: case.perms.authorize(A, Feature.PLUGINS, audit=False)))
         assert result["connected"] is True
         row = case.repo.get_plugin_connection(ctx.user_id, "foxreload_rest")
         assert row is not None
@@ -167,7 +168,7 @@ def test_foxreload_manager_connects_with_encrypted_user_scoped_secret_and_discon
         other_user = case.repo.find_user_by_telegram_id(B)
         assert other_user is not None
         assert case.repo.get_plugin_connection(other_user.id, "foxreload_rest") is None
-        assert manager.disconnect(ctx, "foxreload_rest") is True
+        assert manager.disconnect(ctx, "foxreload_rest", reauthorize=lambda: case.perms.authorize(A, Feature.PLUGINS, audit=False)) is True
         with pytest.raises(SecretNotFound):
             secrets.get(row["secret_ref"], ctx.user_id)
     finally:
@@ -270,11 +271,11 @@ def test_foxreload_manager_caches_category_tree_and_selected_products() -> None:
                                   "_pa_category": category_name}], "product_count": 1}
 
         with patch("modules.plugin_manager.FoxReloadClient.me", fake_me):
-            asyncio.run(manager.connect_foxreload(ctx, "fox_private_api_key_123"))
+            asyncio.run(manager.connect_foxreload(ctx, "fox_private_api_key_123", reauthorize=lambda: case.perms.authorize(A, Feature.PLUGINS, audit=False)))
         from datetime import datetime, timezone
         fresh = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         # Simulate Stage103 caches: recent timestamps, but no normalized tree metadata version.
-        ctx.scope.save_provider_catalog_cache("foxreload_rest", {
+        save_fox(ctx.scope, {
             "categories_by_game": {"PUBG Mobile": {"categories": [{"id": "cat-pubg",
                 "game": "PUBG Mobile", "name": "Old category row"}], "loaded_at": fresh}},
             "products_by_category": {"cat-pubg": {"data": {"currency": "RUB",
@@ -288,7 +289,7 @@ def test_foxreload_manager_caches_category_tree_and_selected_products() -> None:
             assert categories["categories"][0]["id"] == "cat-pubg"
             assert products["products"][0]["name"] == "60 UC"
             cached = ctx.scope.get_provider_catalog_cache("foxreload_rest")["payload"]
-            assert cached["categories_by_game"]["PUBG Mobile"]["tree_schema_version"] == 2
+            assert cached["categories_by_game"]["PUBG Mobile"]["tree_schema_version"] == 3
             assert cached["products_by_category"]["cat-pubg"]["metadata_schema_version"] == 2
     finally:
         case.tearDown()
@@ -337,3 +338,40 @@ def test_foxreload_game_catalog_accepts_bare_pubg_but_rejects_new_state(monkeypa
     assert {row["id"] for row in result["matched_categories"]} == {"pubg"}
     assert {row["id"] for row in result["products"]} == {"product-pubg"}
     assert searches[:2] == ["PUBG Mobile", "PUBG"]
+
+
+def test_foxreload_discovers_game_inside_generic_folder_after_empty_or_irrelevant_filter(monkeypatch):
+    """Recorded public schema: root tree items with nested children (depth up to 3)."""
+    client = FoxReloadClient("synthetic_key_never_sent")
+    async def roots(self, name):
+        return [{"id":"generic","name":"Игровые пополнения","slug":"games"}]
+    async def tree(self, path, *, params=None):
+        assert path == "/api/categories/tree"
+        if params == {"depth": 1}:
+            return {"items":[{"id":"generic","name":"Игры","slug":"games"}]}
+        if params == {"depth": 3}:
+            return {"items":[{"id":"generic","name":"Игры","children":[
+                {"id":"roblox","name":"Роблокс","slug":"roblox","children":[
+                    {"id":"global","name":"Глобальный","hasProducts":True}
+                ]},{"id":"unrelated","name":"Steam","slug":"steam"}
+            ]}]}
+        if params == {"parentId":"roblox","depth":3}:
+            return {"items":[{"id":"global","name":"Глобальный","hasProducts":True}]}
+        pytest.fail(f"unexpected read {path} params={params}")
+    monkeypatch.setattr(FoxReloadClient, "_categories_by_name", roots)
+    monkeypatch.setattr(FoxReloadClient, "_get", tree)
+    rows = asyncio.run(client.categories_for_game("Roblox"))
+    assert [row["id"] for row in rows] == ["roblox","global"]
+    assert all(row["game"] == "Roblox" for row in rows)
+
+
+def test_foxreload_matches_hyphen_slug_and_localized_game(monkeypatch):
+    client=FoxReloadClient("synthetic_key_never_sent")
+    async def roots(self,name):
+        return [{"id":"ml","name":"Мобильные легенды","slug":"mobile-legends"}]
+    async def tree(self,path,*,params=None):
+        return {"items":[]}
+    monkeypatch.setattr(FoxReloadClient,"_categories_by_name",roots)
+    monkeypatch.setattr(FoxReloadClient,"_get",tree)
+    rows=asyncio.run(client.categories_for_game("Mobile Legends"))
+    assert [row["id"] for row in rows]==["ml"]

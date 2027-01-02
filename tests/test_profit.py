@@ -15,15 +15,15 @@ class TestProfitAccounting(ServiceBase):
         self.sb = self.scope(B)
         self.sa.record_deal(
             "PLAYEROK-SALE-1", "CONFIRMED", "Товар A", 100,
-            success_at="2026-12-01T10:00:00Z",
+            amount_basis="gross", success_at="2026-12-01T10:00:00Z",
         )
         self.sa.record_deal(
             "PLAYEROK-SALE-2", "CONFIRMED", "Товар без себестоимости", 50,
-            success_at="2026-12-01T11:00:00Z",
+            amount_basis="gross", success_at="2026-12-01T11:00:00Z",
         )
         self.sb.record_deal(
             "PLAYEROK-SALE-1", "CONFIRMED", "Товар B", 999,
-            success_at="2026-12-01T10:00:00Z",
+            amount_basis="gross", success_at="2026-12-01T10:00:00Z",
         )
 
     def test_cost_is_saved_and_updated_by_playerok_deal_id(self):
@@ -51,7 +51,8 @@ class TestProfitAccounting(ServiceBase):
         self.now += timedelta(seconds=1)  # период заканчивается после момента возврата
         report = self.svc.profit_report(A, "day").text
         self.assertIn("Валовая прибыль по учтённым сделкам: 70 ₽", report)
-        self.assertIn("Возвраты за период: 1 на 100 ₽", report)
+        self.assertIn("Сделки с возвратом за период: 1 · сохранённая сумма 100 ₽", report)
+        self.assertIn("Фактическая сумма возврата покупателю и возврат комиссии не подтверждены", report)
         self.assertIn("автоматически не вычитаются", report)
 
     def test_costing_list_contains_only_own_sales_and_ids(self):

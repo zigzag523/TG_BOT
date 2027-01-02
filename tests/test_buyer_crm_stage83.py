@@ -182,8 +182,8 @@ class TestBuyerCRMStage83(Base):
         scope.record_deal("d3", "CONFIRMED", "Three", 70, buyer_id="b3", success_at="2026-12-02T00:05:00Z")
         rows = scope.sales_daily_series("2026-12-01T00:00:00Z", "2026-12-03T00:00:00Z")
         self.assertEqual(rows, [
-            {"day": "2026-12-01", "sales_count": 2, "revenue": 150.0, "priced_count": 2},
-            {"day": "2026-12-02", "sales_count": 1, "revenue": 70.0, "priced_count": 1},
+            {"day": "2026-12-01", "sales_count": 2, "revenue": 150.0, "priced_count": 2, "gross_count": 0},
+            {"day": "2026-12-02", "sales_count": 1, "revenue": 70.0, "priced_count": 1, "gross_count": 0},
         ])
 
 
