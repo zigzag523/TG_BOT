@@ -9,9 +9,13 @@ class CreditConflict(Exception):
 
 
 def record_manual_credit(perms, actor, data):
-    config = perms.config
-    if config.manual_procurement_credit is not True or config.mock_mode is not False:
-        raise PermissionError("Ручное пополнение отключено.")
+    def check_config(*, require_current_owner=True):
+        config = perms.config
+        if config.manual_procurement_credit is not True or config.mock_mode is not False:
+            raise PermissionError("Ручное пополнение отключено.")
+        if require_current_owner and config.owner_telegram_id != actor:
+            raise PermissionError("Доступ закрыт.")
+    check_config(require_current_owner=False)
     admin = perms.require_owner(actor)
     if set(data) != {"seller_telegram_id", "amount_minor", "currency", "payment_id", "attestation"}:
         raise ValueError("invalid_fields")
@@ -23,9 +27,11 @@ def record_manual_credit(perms, actor, data):
         raise ValueError("invalid_attestation")
     evidence = "manual:" + payment
     with perms.repo.db.tx(durable=True) as c:
-        # Recheck the system owner and the exact personal seller under BEGIN IMMEDIATE.
+        # Recheck actual current configuration, not the snapshot before
+        # owner authorization or waiting for the durable SQLite write lock.
+        check_config()
         if not c.execute("SELECT 1 FROM users WHERE id=? AND telegram_id=? AND status='active'",
-                         (admin.id, config.owner_telegram_id)).fetchone():
+                         (admin.id, actor)).fetchone():
             raise PermissionError("Доступ закрыт.")
         # A replay is evidence of an already-recorded external payment, not
         # a fresh credit. Return the immutable result even when the store was
@@ -53,6 +59,7 @@ def record_manual_credit(perms, actor, data):
             raise CreditConflict
         if state["status"] == "ready" and state["available_minor"] + state["reserved_minor"] + amount > MAX_MINOR:
             raise CreditConflict
+        check_config()
         entry = c.execute(
             "INSERT INTO procurement_entries(user_id,currency,kind,amount_minor,evidence_ref,"
             "admin_telegram_id,seller_telegram_id,attestation) VALUES (?,'RUB','credit',?,?,?,?,?)",

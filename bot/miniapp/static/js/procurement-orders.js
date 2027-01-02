@@ -2,7 +2,7 @@
 import {api,beginRead,esc,state} from "./core.js?v=266";
 import {rubles,canReadBalance,mountBalance} from "./procurement-balance.js?v=273";
 import {canManageOperator} from "./procurement-operator.js?v=292";
-import {mountPaidOrders} from "./procurement-paid-orders.js?v=324";
+import {mountPaidOrders} from "./procurement-paid-orders.js?v=326";
 import {mountMappingHistory} from "./procurement-mapping-requests.js?v=324";
 import {mountOrderPaymentEvidence,closeOrderPaymentEvidence} from "./screens/procurement_payment_evidence.js?v=320";
 

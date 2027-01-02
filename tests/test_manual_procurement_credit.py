@@ -128,6 +128,32 @@ class ManualCredit(ServiceBase, unittest.IsolatedAsyncioTestCase):
         with self.db.tx(write=False) as c:
             self.assertEqual(c.execute("SELECT count(*) FROM procurement_accounts").fetchone()[0], 0)
 
+    async def test_signed_credit_rechecks_current_owner_and_opt_in_at_durable_write(self):
+        from unittest.mock import patch
+        from database.procurement_credit import record_manual_credit
+        for number,change in enumerate(({"owner_telegram_id":B},{"manual_procurement_credit":False},{"mock_mode":True}),1):
+            with self.subTest(change=change):
+                def credit_with_revoked_config(perms,actor,data):
+                    original=perms.require_owner
+                    config=perms.config
+                    def owner_then_revoke(telegram_id):
+                        user=original(telegram_id)
+                        perms.config=replace(config,**change)
+                        return user
+                    try:
+                        with patch.object(perms,"require_owner",owner_then_revoke):
+                            return record_manual_credit(perms,actor,data)
+                    finally:
+                        perms.config=config
+                with patch("bot.miniapp.procurement_credit.record_manual_credit",side_effect=credit_with_revoked_config):
+                    await self.post(dict(DATA,payment_id=f"REVOKED-{number}"),status=403)
+                with self.db.tx(write=False) as c:
+                    self.assertEqual(c.execute("SELECT COUNT(*) FROM procurement_entries").fetchone()[0],0)
+                    self.assertEqual(c.execute("SELECT COUNT(*) FROM procurement_accounts").fetchone()[0],0)
+        result=await self.post()
+        self.assertEqual(result["status"],"recorded")
+        self.assertEqual(await self.post(),dict(status="already_recorded",entry_id=result["entry_id"]))
+
     async def test_atomic_replay_cross_tenant_and_restart(self):
         responses = await asyncio.gather(*(self.post() for _ in range(6)))
         self.assertEqual(sum(r["status"] == "recorded" for r in responses), 1)

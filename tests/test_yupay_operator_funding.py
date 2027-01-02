@@ -1,5 +1,7 @@
 """Synthetic only: owner attestation and authenticated GET profile, no payment."""
 from dataclasses import replace
+from datetime import timedelta
+from unittest.mock import patch
 import httpx
 
 from core.permissions import AccessDenied
@@ -66,3 +68,43 @@ class TestOperatorFunding(ServiceBase):
             self.svc_funding.inspect(OWNER)
         with self.assertRaisesRegex(ValueError,"funding_not_current"):
             self.svc_funding.current()
+
+    def test_rotated_credential_during_secret_lookup_prevents_profile_get(self):
+        original=self.secrets.get
+        def rotate_during_get(*args,**kwargs):
+            value=original(*args,**kwargs)
+            ref=self.secrets.put(self.scope(OWNER).user_id,"ypk_fixture_rotated")
+            self.scope(OWNER).save_plugin_connection("yupay_reseller",ref)
+            return value
+        with patch.object(self.secrets,"get",rotate_during_get):
+            with self.assertRaisesRegex(ValueError,"operator_changed"):
+                self.svc_funding.inspect(OWNER)
+        self.assertEqual(self.calls,[])
+
+    def test_owner_changed_during_profile_prevents_attestation(self):
+        def changed(request):
+            response=self.handle(request)
+            self.perms.config=replace(self.config,owner_telegram_id=A)
+            return response
+        self.svc_funding.transport_factory=lambda key:YuPayMerchantTransport(key,transport=httpx.MockTransport(changed))
+        with self.assertRaisesRegex(ValueError,"operator_changed"):
+            self.svc_funding.attest(OWNER,self.terms)
+        self.assertEqual(self.calls,[("GET","/merchant/v2/me")])
+        self.perms.config=self.config
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_operator_funding_policies").fetchone()[0],0)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM procurement_entries").fetchone()[0],0)
+
+    def test_confirmation_expiring_during_profile_get_cannot_attest(self):
+        profile=self.svc_funding.inspect(OWNER)
+        self.now+=timedelta(seconds=299)
+        def delayed(request):
+            response=self.handle(request)
+            self.now+=timedelta(seconds=2)
+            return response
+        self.svc_funding.transport_factory=lambda key:YuPayMerchantTransport(key,transport=httpx.MockTransport(delayed))
+        with self.assertRaisesRegex(ValueError,"profile_changed_or_expired"):
+            self.svc_funding.attest(OWNER,self.terms,profile_confirmation=(profile["observed_at"],profile["profile_revision"]))
+        self.assertEqual(self.calls,[("GET","/merchant/v2/me")]*2)
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_operator_funding_policies").fetchone()[0],0)
