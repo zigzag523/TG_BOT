@@ -58,13 +58,13 @@ class PlatformVoucherTests(Base):
         ctx.scope.save_provider_catalog_cache("g2bulk_public", asyncio.run(g2.game_catalog()))
         for game in brands:
             result = compare_cached_provider_catalogs(ctx, game, "RUB")
-            self.assertTrue(result["groups"], (game, result["unmatched"]))
-            group, = result["groups"]
-            self.assertTrue(group["confirmed"], group)
-            self.assertEqual((group["region"], group["nominal"], group["delivery"]),
-                             ("US", "10 USD", "gift_card_code"))
-            self.assertEqual([o["price"] for o in group["offers"]], ["9.15", "9.20"])
-            self.assertTrue(all(o.get("link_ref") for o in group["offers"]))
+            self.assertFalse(result["groups"])
+            rows=result["unmatched"]["G2Bulk"]
+            row=next(r for r in rows if r["region"]=="US" and r["nominal"]=="10 USD" and r["price"]=="9.15")
+            self.assertEqual(row["delivery"],"gift_card_code")
+            self.assertTrue(row["public_reference"])
+            self.assertNotIn("link_ref",row)
+            self.assertTrue(any(r["provider"]=="ReSellCodes" and r["price"]=="9.20" for r in result["standalone_offers"]))
             if game == "PSN":
                 unmatched = {o["source_id"]: o for o in result["unmatched"]["G2Bulk"]}
                 self.assertEqual(unmatched["unknown"]["currency"], "?")
@@ -94,12 +94,10 @@ class PlatformVoucherTests(Base):
             "products": [dict(id="other", category_title="Steam Wallet US", title="10 USD",
                               unit_price="9.1", currency="USD", api_unit_price=True, stock=3)]})
         result = compare_cached_provider_catalogs(ctx, "Steam")
-        candidates = [offer for group in result["groups"] for offer in group["offers"]
-                      if offer["provider"] == "YuPay"]
-        # Every exact pair with a YuPay offer has a dedicated, matching US region.
+        candidates = [offer for offer in result["standalone_offers"] if offer["provider"]=="YuPay"]
         self.assertTrue(any(o["source_id"] == ids[0] for o in candidates), result)
-        self.assertTrue(any(g["confirmed"] and {o["provider"] for o in g["offers"]} == {"YuPay", "G2Bulk"}
-                            for g in result["groups"]), result)
+        self.assertFalse(result["groups"])
+        self.assertTrue(result["unmatched"]["G2Bulk"][0]["public_reference"])
         self.assertFalse(any(o["source_id"] in ids[1:4] for o in candidates))
         reference = {o["source_id"]: o for o in result["unmatched"]["YuPay"]}
         self.assertIn(ids[1], reference)

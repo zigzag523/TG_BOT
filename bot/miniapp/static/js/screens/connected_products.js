@@ -15,6 +15,56 @@ const count=n=>Number.isSafeInteger(n)&&n>=0?n:0;
 const validScope=(data,body)=>data?.shop===body.shop && data.game===body.game && data.page===body.page && data.page_size===20 &&
   data.coverage_complete===false && data.can_submit===false && Array.isArray(data.rows) && data.rows.length<=20 && Array.isArray(data.coverage);
 
+// The backend reports only peers observed in this saved snapshot. It does
+// not yet attest current peer availability or comparable landed costs.
+function validatedPeers(row, coverage, actual) {
+  const peer = row?.peer_comparison;
+  if (!actual || !peer) return null;
+  if (peer.coverage !== "observed_only" || peer.coverage_complete !== false || peer.can_rank !== false
+      || !Number.isSafeInteger(peer.peer_count) || peer.peer_count < 0 || peer.peer_count > providers.size - 1
+      || !Array.isArray(peer.connected_exact_peers) || peer.connected_exact_peers.length !== peer.peer_count)
+    return null;
+  const names = new Set(), refs = new Set();
+  const validRef = value => typeof value === "string" && /^v1-[a-f0-9]{64}$/.test(value);
+  for (const alternative of peer.connected_exact_peers) {
+    if (!alternative || !providers.has(alternative.provider) || alternative.provider === "G2Bulk" || alternative.provider === row.provider
+        || !coverage.some(c => c.provider === alternative.provider && c.credential_verified === true && c.connected === true && c.public !== true)
+        || !validRef(alternative.source_ref) || alternative.source_ref === row.source_ref
+        || names.has(alternative.provider) || refs.has(alternative.source_ref)) return null;
+    names.add(alternative.provider);
+    refs.add(alternative.source_ref);
+  }
+  if (peer.peer_count > 0 && (peer.reason !== "landed_cost_unverified" || !validRef(row.source_ref))) return null;
+  return peer.connected_exact_peers;
+}
+
+export function connectedPeerSummary(row, coverage, actual) {
+  if (!actual || !row?.peer_comparison) return "";
+  const peers = validatedPeers(row, coverage, actual);
+  const unknown = "Сопоставление предложений пока не подтверждено.";
+  if (!peers) return unknown;
+  if (peers.length > 0)
+    return "В этом снимке: точных аналогов у подключённых поставщиков — " + peers.length + ". Итоговая стоимость не подтверждена.";
+  if (row.peer_comparison.reason === "no_confirmed_exact_peer") return "В этом снимке точные аналоги не подтверждены.";
+  if (row.peer_comparison.reason === "ambiguous_peer_group") return "В этом снимке несколько неоднозначных совпадений; сопоставление не подтверждено.";
+  return unknown;
+}
+
+export function connectedPeerOffersMarkup(row, coverage, actual, now=Date.now()) {
+  const peers = validatedPeers(row, coverage, actual);
+  if (!peers?.length) return "";
+  const offers = [...peers].sort((a,b) => a.provider.localeCompare(b.provider)).map(peer => {
+    const stamp = Date.parse(peer.observed_at);
+    const title = typeof peer.title === "string" && peer.title.trim() && peer.title.length <= 240 ? peer.title : null;
+    const price = typeof peer.price === "string" && /^[0-9]{1,12}(?:\.[0-9]{1,10})?$/.test(peer.price)
+      && /[1-9]/.test(peer.price) && typeof peer.currency === "string" && /^[A-Z]{3,8}$/.test(peer.currency)
+      && Number.isFinite(stamp) && stamp <= now ? peer.price + " " + peer.currency : null;
+    if (!title || !price) return "";
+    return `<div class="metric-row"><span>${esc(peer.provider)} · ${esc(title)}<br><small class="muted">Снимок: ${esc(new Date(stamp).toISOString())}</small></span><strong>${esc(price)}</strong></div>`;
+  }).filter(Boolean);
+  return offers.length ? `<details><summary>Цены точных аналогов · ${offers.length}</summary>${offers.join("")}<p class="muted">Сохранённые цены без комиссий и конвертации. Не подтверждают наличие сейчас или итоговую стоимость.</p></details>` : "";
+}
+
 export function connectedProductMarkup(data,body,now=Date.now()){
   if(!validScope(data,body))return '<p class="muted">Ответ не относится к выбранному магазину и игре. Повторите запрос.</p>';
   const coverage=data.coverage.filter(row=>providers.has(row.provider));
@@ -27,7 +77,8 @@ export function connectedProductMarkup(data,body,now=Date.now()){
     const label=actual?statuses.available:ref?statuses.reference:statuses[row.status];
     const price=typeof row.price==="string"&&/^[0-9]{1,12}(?:\.[0-9]{1,10})?$/.test(row.price)&&typeof row.currency==="string"&&/^[A-Z]{3,8}$/.test(row.currency)
       ?(ref?"Справочно: ":"")+esc(row.price)+" "+esc(row.currency):"Цена неизвестна";
-    return `<article class="provider-offer-card"><div class="provider-offer-head"><strong>${esc(row.title||"Товар")}</strong><strong>${price}</strong></div><div class="provider-offer-meta"><span>${esc(row.provider)}</span><span>${esc(label)}</span><span>${esc(row.region||"Регион неизвестен")}</span><span>${esc(row.fulfillment||"Выдача неизвестна")}</span></div><details><summary>Условия и источник</summary><p class="muted">SKU: ${esc(row.sku_id||"не подтверждён")} · категория: ${esc(row.category||"не указана")} · платформа: ${esc(row.platform||"не указана")} · данные: ${esc(row.observed_at||"неизвестно")}</p><p class="muted">${esc(reasons[row.reason]||(ref?"Покупка не подтверждена.":"Только сохранённая цена; не гарантия покупки."))}</p></details></article>`;
+    const peers=connectedPeerSummary(row,coverage,actual);
+    return `<article class="provider-offer-card"><div class="provider-offer-head"><strong>${esc(row.title||"Товар")}</strong><strong>${price}</strong></div><div class="provider-offer-meta"><span>${esc(row.provider)}</span><span>${esc(label)}</span><span>${esc(row.region||"Регион неизвестен")}</span><span>${esc(row.fulfillment||"Выдача неизвестна")}</span></div>${peers?`<small class="muted">${esc(peers)}</small>`:""}${connectedPeerOffersMarkup(row,coverage,actual,now)}<details><summary>Условия и источник</summary><p class="muted">SKU: ${esc(row.sku_id||"не подтверждён")} · категория: ${esc(row.category||"не указана")} · платформа: ${esc(row.platform||"не указана")} · данные: ${esc(row.observed_at||"неизвестно")}</p><p class="muted">${esc(reasons[row.reason]||(ref?"Покупка не подтверждена.":"Только сохранённая цена; не гарантия покупки."))}</p></details></article>`;
   };
   const privateRows=rows.filter(r=>r.public===false&&r.connected===true&&coverage.some(c=>c.provider===r.provider&&c.connected===true&&c.credential_verified===true)),publicRows=rows.filter(r=>r.public===true);
   const coverageHtml=coverage.map(c=>`<div class="metric-row"><span>${esc(c.provider)}<br><small class="muted">${esc(coverageReasons[c.reason]||"Покрытие неизвестно")} · ${esc(c.source_observed_at||"нет даты")}</small></span><strong>${count(c.projected)}${c.truncated?' · неполно':''}</strong></div>${c.truncated?`<p class="muted">Не показано в текущей проекции: ${count(c.projection_gap)}; ограничение справочных строк: ${count(c.reference_cap_omitted)}.</p>`:""}`).join("");

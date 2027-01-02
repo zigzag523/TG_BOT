@@ -83,18 +83,18 @@ class G2BulkFieldsTests(Base):
                                        ("GLOBAL", "Europe", False), ("unknown", "", False)]:
             self.region = region
             self.info["notes"] = note
-            group, = self.load()["groups"]
-            self.assertEqual(group["identity_confirmed"], expected)
-            row, = [r for r in group["offers"] if r["provider"] == "G2Bulk"]
-            self.assertEqual(row["topup_info"]["notes"], note)
-            if not expected:
-                self.assertNotIn("link_ref", row)
+            result=self.load()
+            self.assertFalse(result["groups"])
+            row,=result["unmatched"]["G2Bulk"]
+            self.assertEqual(row["topup_info"]["notes"],note)
+            self.assertEqual(row["region"],"GLOBAL" if expected else None)
+            self.assertTrue(row["public_reference"])
+            self.assertNotIn("link_ref",row)
         # A matching region alone is not evidence of a compatible device.
         self.region, self.info["notes"], self.platform = "GLOBAL", "", None
-        group, = self.load()["groups"]
-        self.assertFalse(group["confirmed"])
-        self.assertFalse(group["identity_confirmed"])
-        self.assertTrue(any("платформа" in reason for reason in group["reasons"]))
+        result=self.load()
+        self.assertFalse(result["groups"])
+        self.assertTrue(result["unmatched"]["G2Bulk"][0]["public_reference"])
 
     def test_game_region_conflict(self):
         self.game_meta["region"] = "Europe"

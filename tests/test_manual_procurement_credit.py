@@ -64,9 +64,11 @@ class ManualCredit(ServiceBase, unittest.IsolatedAsyncioTestCase):
             self.assertIs(user["can_read_bulkepin_giftcards"], gtd)
             self.assertIs(user["can_read_resellcodes_giftcards"], gtd)
             self.assertIs(user["can_read_topix_games"], gtd)
+            self.assertIs(user["can_read_foxreload_products"], gtd)
+            self.assertIs(user["can_read_g2bulk_account"], gtd)
             self.assertEqual(set(user), {
                 "first_name", "last_name", "username", "language_code",
-                "can_manual_procurement_credit", "can_check_yupay_roblox_catalog", "can_check_procurement_payment", "can_read_procurement_orders", "can_request_procurement_mapping", "can_read_gtd_giftcards", "can_read_bulkepin_giftcards", "can_read_resellcodes_giftcards", "can_read_topix_games",
+                "can_manual_procurement_credit", "can_check_yupay_roblox_catalog", "can_check_procurement_payment", "can_read_procurement_orders", "can_request_procurement_mapping", "can_read_gtd_giftcards", "can_read_bulkepin_giftcards", "can_read_resellcodes_giftcards", "can_read_topix_games", "can_read_foxreload_products", "can_read_g2bulk_account",
             })
 
         default = Config.from_env(dict(OWNER_TELEGRAM_ID=str(OWNER), LICENSE_PEPPER="x"*32))

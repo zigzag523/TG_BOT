@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 globalThis.document={getElementById:()=>null};globalThis.window={Telegram:{WebApp:{initData:"signed"}},setTimeout,clearTimeout,localStorage:{getItem:()=>null}};
-const {connectedProductMarkup,mountConnectedProducts}=await import("../../bot/miniapp/static/js/screens/connected_products.js?v=312");
+const {connectedProductMarkup,mountConnectedProducts,connectedPeerSummary,connectedPeerOffersMarkup}=await import("../../bot/miniapp/static/js/screens/connected_products.js?v=327");
 const {applyBootstrap}=await import("../../bot/miniapp/static/js/core.js?v=266");
 const now=Date.now(),body={shop:"7",game:"Roblox",status:"available",page:1,search:""};
 const row={provider:"ReSellCodes",game:body.game,title:"50 Robux",sku_id:"sku",price:"0.85",currency:"USD",status:"available",observed_at:new Date(now).toISOString(),connected:true,public:false,stable_sku:true,can_submit:false};
@@ -51,4 +51,41 @@ test("each cached row expires independently; filter, collapse and remount disarm
    await load();assert.equal(timers.size,1);details.open=false;details.dispatchEvent(new Event("toggle"));assert.equal(timers.size,0);
    await load();assert.equal(timers.size,1);reset();mountConnectedProducts(host);assert.equal(timers.size,0);
  }finally{Date.now=realNow;globalThis.setTimeout=realSet;globalThis.clearTimeout=realClear;globalThis.fetch=realFetch;}
+});
+
+test("observed exact peers explain missing landed price; no stale, ambiguous or malformed count becomes availability",()=>{
+ const own="v1-"+"a".repeat(64),other="v1-"+"b".repeat(64);
+ const peer={coverage:"observed_only",coverage_complete:false,can_rank:false,peer_count:1,reason:"landed_cost_unverified",
+   connected_exact_peers:[{provider:"FoxReload",source_ref:other}]};
+ const linked={...row,source_ref:own,peer_comparison:peer};
+ const sources=[...data.coverage,{provider:"FoxReload",connected:true,credential_verified:true}];
+ const snapshot={...data,rows:[linked],coverage:sources};
+ const html=connectedProductMarkup(snapshot,body,now);
+ assert.match(html,/В этом снимке: точных аналогов у подключённых поставщиков — 1/);
+ assert.match(html,/Итоговая стоимость не подтверждена/);
+ assert.doesNotMatch(html,/Купить|Самый выгодный/);
+ assert.doesNotMatch(connectedProductMarkup(snapshot,body,now+600001),/точных аналогов у/);
+ assert.match(connectedPeerSummary({...linked,peer_comparison:{...peer,peer_count:0,connected_exact_peers:[],reason:"no_confirmed_exact_peer"}},sources,true),/точные аналоги не подтверждены/);
+ assert.match(connectedPeerSummary({...linked,peer_comparison:{...peer,peer_count:0,connected_exact_peers:[],reason:"ambiguous_peer_group"}},sources,true),/неоднозначных совпадений/);
+ for (const invalid of [{...peer,peer_count:2},{...peer,can_rank:true},{...peer,coverage_complete:true},
+   {...peer,connected_exact_peers:[{provider:"ReSellCodes",source_ref:other}]},
+   {...peer,connected_exact_peers:[{provider:"FoxReload",source_ref:"private-header"}]}]){
+   assert.doesNotMatch(connectedPeerSummary({...linked,peer_comparison:invalid},sources,true),/точных аналогов у|private-header/);
+ }
+ assert.doesNotMatch(connectedPeerSummary(linked,data.coverage,true),/точных аналогов у/);
+});
+
+test("exact observed peer prices are visible in product card without cheapest/availability claim",()=>{
+ const own="v1-"+"a".repeat(64),other="v1-"+"b".repeat(64);
+ const offer={provider:"FoxReload",source_ref:other,title:"60 UC",price:"75.01",currency:"RUB",observed_at:new Date(now-300000).toISOString()};
+ const peer={coverage:"observed_only",coverage_complete:false,can_rank:false,peer_count:1,reason:"landed_cost_unverified",connected_exact_peers:[offer]};
+ const linked={...row,source_ref:own,peer_comparison:peer},sources=[...data.coverage,{provider:"FoxReload",connected:true,credential_verified:true}];
+ const html=connectedProductMarkup({...data,rows:[linked],coverage:sources},body,now);
+ assert.match(html,/Цены точных аналогов · 1/);
+ assert.match(html,/FoxReload · 60 UC[\s\S]*75\.01 RUB/);
+ assert.match(html,/Сохранённые цены без комиссий и конвертации/);
+ assert.doesNotMatch(html,/Самый выгодный|Купить|v1-/);
+ for (const bad of [{...offer,price:"0"},{...offer,currency:"<script>"},{...offer,observed_at:"unknown"},{...offer,provider:"G2Bulk"}])
+   assert.equal(connectedPeerOffersMarkup({...linked,peer_comparison:{...peer,connected_exact_peers:[bad]}},sources,true),"");
+ assert.equal(connectedPeerOffersMarkup(linked,sources,false),"");
 });

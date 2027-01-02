@@ -305,6 +305,7 @@ class FoxReloadClient:
         self._api_key = api_key.strip()
         self.base_url = base_url.rstrip("/")
         self.timeout = float(timeout)
+        self.before_send = None
 
     async def _get(self, path: str, *, params: dict[str, Any] | None = None) -> Any:
         if not path.startswith("/api/") or ".." in path:
@@ -312,6 +313,8 @@ class FoxReloadClient:
         # FoxReload documents an edge limit of 5 requests/second per IP.
         # The limiter is shared across users/clients because the provider sees one server IP.
         await _foxreload_wait_global_rate_slot()
+        if self.before_send is not None:
+            self.before_send()
         try:
             client = _shared_http_client(timeout=self.timeout, follow_redirects=False)
             response = await client.get(
@@ -1420,7 +1423,7 @@ class PluginManager:
             if row and row["status"] == "active":
                 connected[provider] = row
         return [{"key": spec.key, "title": spec.title, "description": spec.description,
-                 "capabilities": list(spec.capabilities), "connected": spec.public_read_only or spec.key in connected,
+                 "capabilities": list(spec.capabilities), "connected": not spec.public_read_only and spec.key in connected,
                  "procurement_readiness": public_procurement_readiness(spec.key),
                  "status": "public_read_only" if spec.public_read_only else connected.get(spec.key, {}).get("status", "disconnected")}
                 for spec in PLUGIN_SPECS]
@@ -1704,7 +1707,9 @@ class PluginManager:
             key = self.secrets.get(ref, ctx.user_id)
         except SecretStoreError as exc:
             raise PluginError("secret_unavailable", "API-ключ FoxReload недоступен; переподключите интеграцию.") from exc
-        return FoxReloadClient(key)
+        client = FoxReloadClient(key)
+        client.before_send = lambda: self._foxreload_ref(ctx, ref)
+        return client
 
     async def foxreload_me(self, ctx: UserContext) -> dict:
         ref = self._foxreload_ref(ctx)

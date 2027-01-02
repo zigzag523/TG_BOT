@@ -39,13 +39,14 @@ class G2BulkRoutes(Base):
 
     def test_same_numeric_id_different_game_codes(self):
         a, b = self.game("pubg-a"), self.game("pubg-b", amount="0.72")
-        original = self.compare(a, b)["standalone_offers"]
-        refs = {r["catalog_id"]: r["link_ref"] for r in original}
+        original = self.compare(a, b)["unmatched"]["G2Bulk"]
+        refs = {r["catalog_id"]: r["source_id"] for r in original}
         self.assertEqual(set(refs), {"pubg-a", "pubg-b"})
         self.assertEqual(len(set(refs.values())), 2)
         a["catalogues"][0].update(id=999, amount="0.55")
-        again = self.compare(b, a)["standalone_offers"]
-        self.assertEqual(refs, {r["catalog_id"]: r["link_ref"] for r in again})
+        again = self.compare(b, a)["unmatched"]["G2Bulk"]
+        self.assertEqual(refs, {r["catalog_id"]: r["source_id"] for r in again})
+        self.assertTrue(all(r["public_reference"] and "link_ref" not in r for r in again))
 
     def test_peer_does_not_hide_other_route(self):
         self.peer()
@@ -56,8 +57,8 @@ class G2BulkRoutes(Base):
             self.assertEqual({r["catalog_id"] for r in matched + remaining}, {"pubg-a", "pubg-b"})
             self.assertEqual(len(matched + remaining), 2)
             self.assertEqual(len({r["source_id"] for r in matched + remaining}), 2)
-            if region == "EU":
-                self.assertEqual([r["catalog_id"] for r in remaining], ["pubg-b"])
+            self.assertFalse(matched)
+            self.assertTrue(all(r["public_reference"] for r in remaining))
 
     def test_best_equivalent_route_with_peer_before_or_after_g2bulk(self):
         self.peer()
@@ -75,13 +76,11 @@ class G2BulkRoutes(Base):
                 a, b = self.game(cheap, amount="0.72"), self.game(costly)
                 for games in ((a, b), (b, a)):
                     result = self.compare(*games)
-                    group, = result["groups"]
-                    self.assertTrue(group["confirmed"])
-                    chosen, = [row for row in group["offers"] if row["provider"] == "G2Bulk"]
-                    self.assertEqual((chosen["catalog_id"], chosen["price"]), (cheap, "0.72"))
-                    other, = result["unmatched"]["G2Bulk"]
-                    self.assertEqual((other["catalog_id"], other["price"]), (costly, "0.85"))
-                    self.assertIn(costly, [row["catalog_id"] for row in result["standalone_offers"]])
+                    self.assertFalse(result["groups"])
+                    rows = result["unmatched"]["G2Bulk"]
+                    self.assertEqual({r["catalog_id"]:r["price"] for r in rows}, {cheap:"0.72",costly:"0.85"})
+                    self.assertTrue(all(r["public_reference"] and "link_ref" not in r for r in rows))
+                    self.assertNotIn("G2Bulk",[r["provider"] for r in result["standalone_offers"]])
 
     def test_different_requirements_do_not_resolve_an_ambiguous_pair_by_price(self):
         self.peer()
@@ -114,15 +113,17 @@ class G2BulkRoutes(Base):
             self.assertFalse(self.compare(*entries)["standalone_offers"])
 
     def test_legacy_reference_requires_reselection_before_refresh(self):
-        row, = self.compare(self.game("pubg"))["standalone_offers"]
-        old = dict(row, catalog_family=None, catalog_id=None, source_id="7")
+        from modules.provider_comparison import _g2bulk_topup_id
+        self.compare(self.game("pubg"))
         fields = ("provider", "catalog_id", "catalog_family", "category", "category_slug", "source_id",
                   "game", "product_key", "region", "delivery", "variant", "platform", "currency", "title")
-        payload = json.dumps([old[k] for k in fields], ensure_ascii=False)
-        legacy = "v1-" + hashlib.sha256(payload.encode()).hexdigest()
+        old = dict(provider="G2Bulk",catalog_id=None,catalog_family=None,category="PUBG Mobile",category_slug=None,source_id="7",game="PUBG Mobile",product_key="uc:60",region="GLOBAL",delivery="direct_topup",variant="Auto",platform="mobile",currency="USD",title="60 UC")
+        def ref(row):return "v1-"+hashlib.sha256(json.dumps([row[k] for k in fields],ensure_ascii=False).encode()).hexdigest()
+        legacy=ref(old)
+        current=ref(dict(old,catalog_id="pubg",catalog_family="topups",source_id=_g2bulk_topup_id("pubg","60 UC")))
         manager = AsyncMock()
-        for ref, code in ((legacy, "pubg"), (legacy, "pubg-other"), (row["link_ref"], "pubg-other")):
+        for key, code in ((legacy, "pubg"), (legacy, "pubg-other"), (current, "pubg-other")):
             self.compare(self.game(code))
             with self.assertRaisesRegex(ValueError, "выберите предложение заново"):
-                asyncio.run(_refresh(manager, self.ctx, "PUBG Mobile", ref))
+                asyncio.run(_refresh(manager, self.ctx, "PUBG Mobile", key))
         manager.g2bulk_catalog.assert_not_awaited()

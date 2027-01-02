@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 globalThis.window = {Telegram:{WebApp:{initData:"signed"}},localStorage:{getItem(){return null;}}};
 globalThis.document = {getElementById(){return null;}};
-const {catalogueRows} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=302");
+const {catalogueRows} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=327");
 const now=Date.parse("2027-01-01T00:10:00Z");
 const brand=(name, extra={}, skus=[])=>({name,section:"topups",region:null,loaded_at:"2027-01-01T00:09:30Z",products:[{skus}],...extra});
 const sku=(id,stock,in_stock=true)=>({sku_id:id,name:"Exact SKU",price_usd:"1.25",stock,in_stock});
@@ -25,7 +25,7 @@ test("an errored snapshot cannot assert availability; non-V2 data not promoted",
 });
 
 test("mounted product view uses authenticated GET and only shows confirmed availability by default", async()=>{
-  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=302");
+  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=327");
   class Node extends EventTarget {
     constructor(){super();this.isConnected=true;this.value="";this.innerHTML="";this.textContent="";}
     querySelector(){return null;}
@@ -64,7 +64,7 @@ test("mounted product view uses authenticated GET and only shows confirmed avail
 });
 
 test("late response does not replace current catalogue state and incomplete/stale prices are explicit", async()=>{
-  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=302");
+  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=327");
   class Node extends EventTarget {
     constructor(){super();this.isConnected=true;this.value="";this.innerHTML="";this.textContent="";}
     querySelector(){return null;}
@@ -94,4 +94,25 @@ test("late response does not replace current catalogue state and incomplete/stal
   nodes.search.dispatchEvent(new Event("input"));
   assert.match(nodes.result.innerHTML,/Current product/);
   assert.doesNotMatch(nodes.result.innerHTML,/Old product/);
+});
+
+
+test("product search and connected catalogue precede optional supplier panels",async()=>{
+  const {mountProductCatalogue}=await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=327");
+  const host={innerHTML:"",querySelector:()=>null};
+  for(const connected of [false,true]){
+    // A detached host is sufficient to verify both actual rendered template orders, no supplier I/O.
+    if(connected){
+      const stub={value:"",addEventListener(){},querySelectorAll(){return [];}};
+      host.querySelector=selector=>selector.match(/data-catalogue-(search|status|load|result)/)?stub:null;
+      globalThis.fetch=async()=>({ok:true,json:async()=>({brands:[],catalog_schema_version:2,priority_game:"catalogue"})});
+    }
+    mountProductCatalogue(host,connected,()=>{});
+    const peer=host.innerHTML.indexOf("data-connected-products");
+    assert(peer>=0);
+    for(const provider of ["foxreload-products","topix-games","resellcodes-giftcards","bulkepin-giftcards","gtd-giftcards","g2bulk-account"])
+      assert(host.innerHTML.indexOf("data-"+provider)>peer);
+    if(connected)assert(host.innerHTML.indexOf("data-catalogue-search")<peer);
+  }
+  await new Promise(resolve=>setImmediate(resolve));
 });
