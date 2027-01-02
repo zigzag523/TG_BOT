@@ -135,6 +135,53 @@ def _display_identity(row):
                                      "price","currency","observed_at","variant"))
 
 
+def _peer_coverage(rows, groups):
+    """Project only existing comparator-confirmed peers, never infer or rank a price.
+
+    Every candidate must also survive the connected catalogue's stricter fresh
+    credential, stock and unique reference filters. A public reference or an
+    incomplete group must never be promoted into a comparable alternative.
+    """
+    by_ref = {}
+    counts = Counter(r["source_ref"] for r in rows if r["source_ref"])
+    for row in rows:
+        ref = row["source_ref"]
+        if (ref and counts[ref] == 1 and row["status"] == "available"
+                and row["connected"] is True and row["public"] is False):
+            by_ref[ref] = row
+    memberships = {}
+    for group in groups:
+        if not all(group.get(key) is True for key in ("confirmed", "identity_confirmed", "prices_fresh")):
+            continue
+        refs = tuple(sorted({offer.get("link_ref") for offer in group.get("offers", [])
+                             if offer.get("link_ref") in by_ref}))
+        if len(refs) < 2 or len({by_ref[ref]["provider"] for ref in refs}) != len(refs):
+            continue
+        for ref in refs:
+            memberships.setdefault(ref, set()).add(refs)
+    for row in rows:
+        ref = row["source_ref"]
+        peers = []
+        if ref not in by_ref:
+            reason = "reference_or_unavailable"
+        elif len(memberships.get(ref, ())) > 1:
+            reason = "ambiguous_peer_group"
+        elif ref not in memberships:
+            reason = "no_confirmed_exact_peer"
+        else:
+            # Do not compare through an ambiguous peer, either.
+            group = next(iter(memberships[ref]))
+            peers = [{"provider": by_ref[peer]["provider"], "source_ref": peer,
+                      "title": by_ref[peer].get("title"), "price": by_ref[peer].get("price"),
+                      "currency": by_ref[peer].get("currency"), "observed_at": by_ref[peer].get("observed_at")}
+                     for peer in group if peer != ref
+                     and by_ref[peer]["provider"] != row["provider"]
+                     and len(memberships.get(peer, ())) == 1]
+            reason = "landed_cost_unverified" if peers else "no_confirmed_exact_peer"
+        row["peer_comparison"] = dict(connected_exact_peers=peers, peer_count=len(peers),
+                                      reason=reason, coverage="observed_only", coverage_complete=False, can_rank=False)
+
+
 def _rows_and_coverage(data, game, now):
     groups = data.get("groups", [])
     standalone = data.get("standalone_offers", [])
@@ -198,7 +245,17 @@ def _rows_and_coverage(data, game, now):
             truncated=bool(dropped or omitted_reference or candidates>len(complete_rows)),
             counts={status:source_counts[status] for status in ("available","out","unknown","reference")}))
         output.extend(complete_rows)
+    _peer_coverage(output, groups)
     return output, coverage
+
+
+def _search_match(row, terms):
+    """Search observed display metadata, never infer SKU equivalence from words."""
+    searchable = " ".join(str(row.get(key) or "") for key in (
+        "provider", "title", "category", "sku_id", "catalogue_id", "region",
+        "fulfillment", "quantity", "unit", "platform", "variant", "activation_country",
+    )).casefold()
+    return all(term in searchable for term in terms)
 
 
 def connected_catalogue(ctx, *, shop, game, status="all", search="", page=1, reauthorize, now=None):
@@ -219,10 +276,9 @@ def connected_catalogue(ctx, *, shop, game, status="all", search="", page=1, rea
     rows, coverage = _rows_and_coverage(compared,game,now)
     if _source_bindings(ctx.scope,game) != before or _scope_identity(reauthorize()) != identity:
         raise ValueError("Подключение или снимок изменились. Обновите каталог.")
-    needle=search.strip().casefold()
+    terms = search.casefold().split()
     matched = [row for row in rows if (status=="all" or row["status"]==status)
-               and needle in " ".join(str(row.get(k) or "") for k in
-                    ("provider","title","category","sku_id","region","fulfillment")).casefold()]
+               and _search_match(row, terms)]
     matched.sort(key=lambda row:(row["title"].casefold(),row["provider"],row["sku_id"] or "",row["catalogue_id"] or ""))
     offset=(page-1)*PAGE_SIZE
     return dict(shop=shop,game=game,rows=matched[offset:offset+PAGE_SIZE],coverage=coverage,

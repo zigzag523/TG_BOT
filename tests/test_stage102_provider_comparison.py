@@ -426,10 +426,11 @@ class ProviderComparisonStage102Tests(Base):
         })
         result = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile", "USD")
         self.assertEqual(result["stats"]["G2Bulk"]["currency_assumed"], 1)
-        pair = next(group for group in result["groups"] if any(
-            offer["provider"] == "G2Bulk" for offer in group["offers"]))
-        self.assertFalse(pair["confirmed"])
-        self.assertTrue(any("валюта цены задана вручную" in reason for reason in pair["reasons"]))
+        self.assertFalse(result["groups"])
+        row, = result["unmatched"]["G2Bulk"]
+        self.assertTrue(row["public_reference"])
+        self.assertTrue(row["preview"])
+        self.assertNotIn("link_ref", row)
 
     def test_g2bulk_numeric_pubg_sku_uses_explicit_category_unit_context(self):
         self.ctx.scope.save_provider_catalog_cache("g2bulk_public", {
@@ -480,8 +481,10 @@ class ProviderComparisonStage102Tests(Base):
         })
         result = compare_cached_provider_catalogs(self.ctx, "PUBG Mobile")
         self.assertEqual(result["stats"]["G2Bulk"]["candidates"], 1)
-        self.assertTrue(any({offer["provider"] for offer in group["offers"]} == {"ReSellCodes", "G2Bulk"}
-                            for group in result["groups"]))
+        self.assertFalse(result["groups"])
+        row, = result["unmatched"]["G2Bulk"]
+        self.assertTrue(row["public_reference"])
+        self.assertNotIn("link_ref",row)
 
 
     def test_realistic_660_wow_coins_data_is_not_ranked_without_same_region_and_variant(self):

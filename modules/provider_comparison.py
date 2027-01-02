@@ -1500,6 +1500,11 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
     # consume a peer, receive a link or replace a selectable offer.
     pair_candidates = []
     for offer in selected_candidates:
+        if offer["provider"] == "G2Bulk":
+            # Public catalogue is not authenticated account evidence, even when
+            # the seller separately connects G2Bulk. Keep it as reference only.
+            offer.update(preview=True, public_reference=True)
+            continue
         if offer.get("credential_unverified"):
             # Reference-only: must not consume an eligible peer or receive a ref.
             continue
@@ -1511,7 +1516,7 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
     # The same opaque ID identifies a SKU with or without a comparison peer.
     # No price, client-supplied URL, or guessed currency is part of the identity.
     def link_ref(offer):
-        if (offer.get("credential_unverified") or not offer.get("source_id") or not offer.get("region") or not offer.get("delivery")
+        if (offer.get("public_reference") or offer.get("credential_unverified") or not offer.get("source_id") or not offer.get("region") or not offer.get("delivery")
                 or offer.get("currency_assumed")
                 or (offer["provider"] in ("FoxReload", "ReSellCodes") and not offer.get("catalog_id"))):
             return None
@@ -1581,13 +1586,16 @@ def compare_cached_provider_catalogs(ctx: UserContext, selected_game: str,
                                     "preview": bool(row.get("preview"))} if provider == PARTNERS["gamesdrop"] else
                                    {"reason": ("Обновите каталог: принадлежность снимка текущему подключению не подтверждена."
                                                if row.get("credential_unverified") else
+                                               "Публичный каталог без подтверждённого аккаунтного предложения; только справочно."
+                                               if row.get("public_reference") else
                                                "Обновление каталога не удалось; цена справочная."
                                                if row.get("cache_refresh_failed") else
                                                "Нет подтверждённой пары или не проверены условия цены.")}),
                                 **({"topup_info": row["topup_info"], "catalog_id": row["catalog_id"],
                                     "catalog_family": "topups", "preview": bool(row.get("preview"))}
                                    if _g2bulk_topup(row) else {}),
-                                "region": row["region"], "delivery": row["delivery"]}
+                                "region": row["region"], "delivery": row["delivery"],
+                                **({"public_reference": True, "preview": True} if row.get("public_reference") else {})}
                                for row in unpaired[:40]]
 
     # Rentals are time-based products; report their status separately instead of

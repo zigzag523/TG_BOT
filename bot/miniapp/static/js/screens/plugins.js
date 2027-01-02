@@ -9,7 +9,7 @@ import { mountSteamGifts } from "./steam_gifts.js?v=266";
 import { mountProcurementTest } from "./procurement_test.js?v=266";
 import { bindPriceRefresh } from "./refresh_prices.js?v=270";
 import { initRoster } from "./partner_controls.js?v=304";
-import { mountProcurementCatalogue } from "./product_catalogue.js?v=325";
+import { mountProcurementCatalogue } from "./product_catalogue.js?v=327";
 import { yuPayCheckMarkup, mountYuPayCheck } from "./yupay_check.js?v=270";
 import { partnerFees } from "./supplier_cost.js?v=266";
 import { partnerFeeFields } from "./supplier_fee_fields.js?v=276";
@@ -138,7 +138,7 @@ export async function renderPlugins() {
         return `<div class="metric-row"><span><strong>${esc(plugin.title)}</strong>
           <br><span class="muted">${esc(plugin.description)}</span>
           ${next ? `<br><span class="muted">${esc(next)}</span>` : ""}</span>
-          <span class="tag ${plugin.connected ? "good" : "warn"}">${plugin.connected ? "Подключён" : "Не подключён"}</span></div>`;
+          <span class="tag ${plugin.connected && plugin.status !== "public_read_only" ? "good" : "warn"}">${plugin.status === "public_read_only" ? "Публичный · справочно" : plugin.connected ? "Подключён" : "Не подключён"}</span></div>`;
       }).join("") || '<p class="muted">Список подключений недоступен.</p>';
     const kosell = (data.plugins || []).find((plugin) => plugin.key === "kosell_rentals");
     kosellCanAccess = !pluginAccessError;
@@ -161,8 +161,8 @@ export async function renderPlugins() {
     resellcodesWorkspace.innerHTML = pluginAccessError ? `<div class="muted">Внешние интеграции требуют доступа к разделу плагинов.</div>` : resellcodes && resellcodes.connected
       ? `<div class="section-head"><span class="tag good">ReSellCodes подключён · только GET</span><button id="resellcodes-me" class="btn btn-quiet">Профиль</button><button id="resellcodes-disconnect" class="btn btn-quiet">Отключить</button></div><div id="resellcodes-profile" class="operation-result"></div><div class="toolbar"><select id="resellcodes-family" class="field select-field"><option value="topups">Игровые пополнения</option><option value="gift_cards">Подарочные карты</option></select><select id="resellcodes-game" class="field select-field"><option value="">Выбери игру…</option><option>PUBG Mobile</option><option>Mobile Legends</option><option>Free Fire</option><option>Roblox</option><option>Genshin Impact</option><option data-card disabled hidden>Steam</option><option data-card disabled hidden>PSN</option><option data-card disabled hidden>Xbox</option><option data-card disabled hidden>Nintendo eShop</option></select></div><div class="toolbar"><select id="resellcodes-category" class="field select-field" disabled><option value="">Сначала выбери игру</option></select><button id="resellcodes-refresh" class="btn btn-quiet" disabled>Обновить</button></div><div id="resellcodes-catalog-box" class="operation-result"><div class="muted">Выбери игру — покажу её категории и подкатегории. Номиналы загрузятся отдельно после выбора категории.</div></div>`
       : `<label class="muted">API-ключ ReSellCodes (rsc_live_)<input id="resellcodes-api-key" class="field" type="password" autocomplete="off" maxlength="64" placeholder="rsc_live_ + 48 hex-символов"></label><button id="resellcodes-connect" class="btn">Проверить и подключить</button><div class="muted">Ключ выдаётся в личном кабинете, раздел API. По документации для первого API-вызова нужно пополнить баланс минимум на $3 USDT. Не отправляй ключ в чат.</div><div id="resellcodes-connect-result" class="operation-result"></div>`;
-    g2bulkWorkspace.innerHTML = pluginAccessError ? `<div class="muted">Внешние интеграции требуют доступа к разделу плагинов.</div>` : g2bulk && g2bulk.connected
-      ? `<div class="section-head"><span class="tag good">Публичный каталог · без ключа</span><button id="g2bulk-refresh" class="btn">Обновить каталог</button></div><label class="muted">Фильтр по игре или номиналу<input id="g2bulk-filter" class="field" maxlength="80" placeholder="PUBG Mobile, MLBB, Free Fire…"></label><div id="g2bulk-catalog-box" class="operation-result"><div class="loader"></div></div>`
+    g2bulkWorkspace.innerHTML = pluginAccessError ? `<div class="muted">Внешние интеграции требуют доступа к разделу плагинов.</div>` : g2bulk?.status === "public_read_only"
+      ? `<div class="section-head"><span class="tag warn">Справочный каталог · без ключа</span><button id="g2bulk-refresh" class="btn">Обновить каталог</button></div><label class="muted">Фильтр по игре или номиналу<input id="g2bulk-filter" class="field" maxlength="80" placeholder="PUBG Mobile, MLBB, Free Fire…"></label><div id="g2bulk-catalog-box" class="operation-result"><div class="loader"></div></div>`
       : `<div class="muted">Публичный каталог недоступен в текущей конфигурации.</div>`;
     if (!pluginAccessError) {
       for (const [panel, link] of [[yupayWorkspace, "https://reseller.yupay.uz/docs/reference"],
@@ -294,7 +294,7 @@ export async function renderPlugins() {
         document.getElementById("resellcodes-me")?.addEventListener("click", async () => { const box = document.getElementById("resellcodes-profile"); box.textContent = "Загружаем профиль…"; try { const profile = await api("/api/plugins/resellcodes/me"); box.innerHTML = `<div class="metric-row"><span>Аккаунт</span><strong>${esc(profile.nickname || "ReSellCodes")}</strong></div><div class="metric-row"><span>Статус</span><strong>${esc(profile.status || "—")}</strong></div><div class="metric-row"><span>Баланс USD</span><strong>${esc(profile.balance_usd ?? "—")}</strong></div>`; } catch (error) { box.innerHTML = `<div class="error-panel">${esc(error.message)}</div>`; } });
         document.getElementById("resellcodes-disconnect")?.addEventListener("click", async (event) => { if (!confirm("Отключить ReSellCodes?")) return; event.currentTarget.disabled = true; try { await api("/api/plugins/resellcodes/disconnect", { method: "POST", body: {} }); await renderPlugins(); } catch (error) { toast(error.message); } });
       }
-      if (g2bulk && g2bulk.connected) {
+      if (g2bulk?.status === "public_read_only") {
         document.getElementById("g2bulk-refresh")?.addEventListener("click", () => loadG2BulkCatalog(true));
         document.getElementById("g2bulk-filter")?.addEventListener("input", renderG2BulkCatalog);
         document.getElementById("provider-g2bulk")?.addEventListener("toggle", (event) => {

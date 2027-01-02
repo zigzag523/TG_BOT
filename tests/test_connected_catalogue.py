@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from core.permissions import AccessDenied, Feature
 from database.models import Plan
-from modules.connected_catalogue import connected_catalogue
+from modules.connected_catalogue import connected_catalogue, _peer_coverage
 from modules.partner_catalogs import _cache_key, _row, scoped_key
 from modules.provider_comparison import compare_cached_provider_catalogs
 from tests.base import A, B, Base
@@ -72,6 +72,22 @@ class ConnectedCatalogueTest(Base):
             if row["provider"] in ("Bulk Epin","Topix","Game TopUp Distribution","G2Bulk"):
                 self.assertEqual(row["status"],"reference",row)
                 self.assertIsNone(row["source_ref"])
+        # A product-first row may point to already confirmed exact connected peers,
+        # but fresh API sticker prices alone still do not prove landed cost.
+        rsc_peer = by["ReSellCodes","rsc-60"]["peer_comparison"]
+        fox_peer = by["FoxReload","fox-60"]["peer_comparison"]
+        self.assertEqual(rsc_peer["connected_exact_peers"],
+                         [{"provider":"FoxReload","source_ref":by["FoxReload","fox-60"]["source_ref"],
+                           **{key:by["FoxReload","fox-60"][key] for key in ("title","price","currency","observed_at")}}])
+        self.assertEqual(fox_peer["connected_exact_peers"],
+                         [{"provider":"ReSellCodes","source_ref":by["ReSellCodes","rsc-60"]["source_ref"],
+                           **{key:by["ReSellCodes","rsc-60"][key] for key in ("title","price","currency","observed_at")}}])
+        self.assertEqual(rsc_peer["reason"],"landed_cost_unverified")
+        for row in result["rows"]:
+            self.assertFalse(row["peer_comparison"]["can_rank"])
+            self.assertFalse(row["peer_comparison"]["coverage_complete"])
+            if row["status"] != "available":
+                self.assertEqual(row["peer_comparison"]["peer_count"],0)
         coverage={r["provider"]:r for r in result["coverage"]}
         self.assertTrue(coverage["ReSellCodes"]["credential_verified"])
         self.assertEqual(coverage["Topix"]["coverage"],"partial")
@@ -96,6 +112,18 @@ class ConnectedCatalogueTest(Base):
         with self.assertRaises(ValueError):self.load(page=301)
         with self.assertRaises(ValueError):self.load(search="x"*101)
 
+    def test_product_search_matches_observed_terms_across_fields_before_paging(self):
+        self.rsc([dict(offer_id="rsc-60", name="60 UC", price_usd="0.9", stock=1, platform="mobile"),
+                  dict(offer_id="rsc-120", name="120 UC", price_usd="1.8", stock=0, platform="mobile")])
+        for query in ("GLOBAL 60 UC", "uc   60 MOBILE", "auto rsc-cat 60"):
+            with self.subTest(query=query):
+                result = self.load(search=query, status="available")
+                self.assertEqual([row["sku_id"] for row in result["rows"]], ["rsc-60"])
+                self.assertFalse(result["coverage_complete"])
+        self.assertEqual(self.load(search="60 UC PC", status="available")["rows"], [])
+        self.assertEqual(self.load(search="120 UC", status="available")["rows"], [])
+        self.assertEqual([row["sku_id"] for row in self.load(search="UC 120", status="out")["rows"]], ["rsc-120"])
+
     def test_unbound_old_cache_not_exposed_and_stale_prices_reference(self):
         self.rsc([dict(offer_id="rsc-60",name="60 UC",price_usd="0.9",stock=1,platform="mobile")])
         current=self.scope_a.get_provider_catalog_cache("resellcodes_rest")["payload"]
@@ -108,6 +136,7 @@ class ConnectedCatalogueTest(Base):
         older=self.load(now=self.now+timedelta(minutes=11))
         self.assertEqual(older["rows"][0]["status"],"reference")
         self.assertIsNone(older["rows"][0]["source_ref"])
+        self.assertEqual(older["rows"][0]["peer_comparison"]["peer_count"],0)
 
     def test_scope_isolation_and_same_key_refresh_race(self):
         self.rsc([dict(offer_id="rsc-60",name="60 UC",price_usd="0.9",stock=1,platform="mobile")])
@@ -137,3 +166,25 @@ class ConnectedCatalogueTest(Base):
         self.assertEqual(source["projection_gap"],5)
         self.assertTrue(source["truncated"])
         self.assertFalse(result["coverage_complete"])
+
+    def test_peer_projection_excludes_duplicate_refs_same_vendor_and_ambiguous_groups(self):
+        def row(ref, provider, **changes):
+            return dict(source_ref=ref, provider=provider, status="available", connected=True, public=False) | changes
+
+        def group(*refs, **changes):
+            return dict(confirmed=True, identity_confirmed=True, prices_fresh=True,
+                        offers=[dict(link_ref=ref) for ref in refs]) | changes
+
+        rows = [row("one","FoxReload"),row("same","FoxReload"),row("two","ReSellCodes"),
+                row("three","Topix"),row("dup","Bulk Epin"),row("dup","Bulk Epin"),
+                row("public","G2Bulk",public=True),row("unknown","GTD",status="unknown"),
+                row("foreign","GTD",connected=False)]
+        groups = [group("one","two"),group("one","three"),group("one","same"),
+                  group("same","public","unknown","foreign","dup"),
+                  group("same","two",identity_confirmed=False)]
+        _peer_coverage(rows,groups)
+        by={r["source_ref"]:r["peer_comparison"] for r in rows}
+        self.assertEqual(by["one"]["reason"],"ambiguous_peer_group")
+        self.assertEqual(by["two"]["peer_count"],0)
+        self.assertTrue(all(r["peer_comparison"]["peer_count"]==0 for r in rows))
+        self.assertTrue(all(not r["peer_comparison"]["can_rank"] for r in rows))
