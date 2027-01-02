@@ -194,3 +194,68 @@ def test_item_sale_diagnostic_distinguishes_budget_expiry_before_and_after_dispa
         assert report.item_sale_probe=="read_timeout" and not report.can_submit
         sale.assert_awaited_once()
     asyncio.run(scenario())
+
+
+def test_authenticated_exact_listing_owner_probe_does_not_infer_payment():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    import pytest
+    from core.connections import ClientForbidden
+    from playerok.client import PlayerokClient
+    async def scenario():
+        deal="00000000-0000-4000-8000-000000000002"
+        item="00000000-0000-4000-8000-000000000001"
+        raw={"id":deal,"direction":"OUT","status":"CONFIRMED","item":{"__typename":"MyItem","id":item},
+             "user":{"id":"private-buyer"},"chat":{"id":"private-chat"},"quantity":None}
+        listing={"__typename":"MyItem","id":item,"user":{"id":"private-seller"}}
+        calls=[]
+        async def execute(query,variables,operation_name=None,auth=False):
+            assert auth is True
+            calls.append(operation_name)
+            if operation_name=="Deal":
+                assert variables=={"id":deal}
+                return {"deal":raw}
+            assert operation_name=="Item" and variables=={"id":item}
+            assert "user { id }" in query
+            assert all(key not in query for key in ("description","dataFields","dataMask","paidAt","currency"))
+            return {"item":listing}
+        full_get=AsyncMock()
+        c=PlayerokClient(SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id="private-seller")),
+            graphql=SimpleNamespace(execute=execute),items=SimpleNamespace(get=full_get)),None)
+        await c.whoami()
+        report=await c.get_procurement_paid_evidence_availability(deal,expected_item=None,expected_account="private-seller")
+        assert calls==["Deal","Item"] and report.listing_owner_probe=="matched" and report.listing_owner_exact_match
+        assert not report.exact_own_out_paid and not report.has_explicit_seller_id
+        assert not report.has_explicit_currency and not report.has_explicit_paid_at and not report.can_submit
+        assert "private-" not in repr(report)
+        full_get.assert_not_awaited()
+        listing.pop("user")
+        report=await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="private-seller")
+        assert report.listing_owner_probe=="missing_owner" and not report.listing_owner_exact_match
+        listing["user"]={"id":"other-owner"}
+        with pytest.raises(ValueError,match="paid_evidence_scope"):
+            await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="private-seller")
+        listing["user"]={"id":"private-seller"}
+        listing["id"]="wrong"
+        with pytest.raises(ValueError,match="paid_evidence_scope"):
+            await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="private-seller")
+        listing["id"]=item
+        # Existing explicit owner does not trigger redundant lookup.
+        raw["item"]["user"]={"id":"private-seller"}
+        calls.clear()
+        report=await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="private-seller")
+        assert calls==["Deal"] and report.has_explicit_seller_id and report.listing_owner_probe=="not_checked"
+        del raw["item"]["user"]
+        # Authorization guard is checked after admission, not just before scheduling.
+        count=0
+        async def admission():
+            nonlocal count
+            count+=1
+        c._reserve_api_slot=admission
+        def guard():
+            if count>1: raise ClientForbidden("scope changed")
+        calls.clear()
+        report=await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="private-seller",before_read=guard)
+        assert calls==["Deal"] and report.listing_owner_probe=="forbidden" and not report.listing_owner_exact_match
+    asyncio.run(scenario())

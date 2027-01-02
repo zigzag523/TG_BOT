@@ -12,7 +12,7 @@ const fields = [
   ["has_transaction_operation_sell","Операция продажи SELL"],
   ["has_transaction_status","Статус транзакции известен"],
   ["transaction_status_confirmed","Транзакция подтверждена"],
-  ["has_explicit_seller_id","Явный ID продавца"],
+  ["has_explicit_seller_id","Явный ID продавца в сделке"],
   ["has_explicit_single_quantity","Обычная, не количественная карточка"],
   ["item_sale_exact_join","Точное совпадение в списке продаж"],
   ["item_sale_explicit_paid_at","Дата оплаты в списке продаж"]
@@ -28,6 +28,14 @@ const probeMessages={
   unavailable:"Список продаж временно недоступен. Сведения о самой сделке сохранены в результате проверки.",
   forbidden:"Playerok ограничил доступ к списку продаж. Сведения о самой сделке получены.",
   rate_limited:"Playerok ограничил частоту запросов к списку продаж. Повторите позже."
+};
+const listingOwnerMessages={
+  unavailable:"Отдельная карточка временно недоступна.",
+  forbidden:"Playerok ограничил чтение карточки.",
+  rate_limited:"Playerok ограничил частоту чтения карточки.",
+  no_exact_match:"Точная собственная карточка не подтверждена.",
+  invalid_response:"Формат карточки не подтверждён.",
+  missing_owner:"ID владельца в карточке не указан."
 };
 const transactionFields=[
   ["transaction_detail_exact_join","Точное совпадение транзакции"],
@@ -63,6 +71,9 @@ export function paymentEvidenceMarkup(report) {
     fields.map(([key,label]) => `<div class="metric-row"><span>${esc(label)}</span><strong class="${report[key] ? "good" : "muted"}">${report[key] ? "Есть" : "Не подтверждено"}</strong></div>`).join("") +
     (Object.hasOwn(probeMessages,report.item_sale_probe) ? '<p role="status">'+esc(probeMessages[report.item_sale_probe])+'</p>' : "") +
     (report.item_sale_coverage_partial === true ? '<p class="muted">Проверена только первая страница продаж (до 20 строк). Остальная история не проверена.</p>' : "") +
+    (typeof report.listing_owner_exact_match==="boolean" && report.listing_owner_probe!=="not_checked" ?
+      '<div class="metric-row"><span>Владелец точной карточки совпадает</span><strong class="'+(report.listing_owner_exact_match?"good":"muted")+'">'+(report.listing_owner_exact_match?"Есть":"Не подтверждено")+'</strong></div>'+
+      (Object.hasOwn(listingOwnerMessages,report.listing_owner_probe)?'<p role="status">'+esc(listingOwnerMessages[report.listing_owner_probe])+'</p>':"") : "") +
     (transactionFields.every(([key])=>typeof report[key]==="boolean")?
       ('<details><summary>Дополнительная сверка транзакции</summary>'+
        transactionFields.map(([key,label])=>`<div class="metric-row"><span>${esc(label)}</span><strong class="${report[key]?"good":"muted"}">${report[key]?"Есть":"Не подтверждено"}</strong></div>`).join("")+
