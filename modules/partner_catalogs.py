@@ -47,6 +47,9 @@ class PartnerCatalogError(ValueError):
 
 
 def _catalog_error(provider, error):
+    from modules.topix_rate import TopixRateLimited
+    if isinstance(error, TopixRateLimited):
+        return PartnerCatalogError("provider_rate_limited")
     if isinstance(error, SecretStoreError):
         return PartnerCatalogError("provider_secret_unavailable")
     if isinstance(error, httpx.HTTPStatusError):
@@ -591,10 +594,16 @@ def _topix_game_matches(game, code, display):
     return normalized == game or (normalized is None and code in known.get(game, set()))
 
 
-async def _topix(client, game, key, origin):
+async def _topix(client, game, key, origin, *, before_send=None):
+    from modules.topix_rate import admit_topix_read
     base = "https://api.topix.one/"
     client.headers["Origin"] = origin
-    data = await _read(client, base + "topix_games_data", {"api_key": key})
+    async def limited(path, payload):
+        await admit_topix_read(key)
+        if before_send is not None:
+            before_send()
+        return await _read(client, base + path, payload)
+    data = await limited("topix_games_data", {"api_key": key})
     if str(data.get("code")) != "200" or not isinstance(data.get("info"), dict):
         raise ValueError("invalid_games")
     codes = []
@@ -608,7 +617,7 @@ async def _topix(client, game, key, origin):
     # of the first game code consuming every available result.
     batches = []
     for code, display in codes[:3]:
-        prices = await _read(client, base + "topix_api_denominations",
+        prices = await limited("topix_api_denominations",
                              {"api_key": key, "game": code, "currency": "USD"})
         if "code" in prices or "message" in prices:
             raise ValueError("invalid_prices")
@@ -839,7 +848,19 @@ async def manage_catalog(ctx, secrets, provider, game, action, token="", api_sec
             args = (prior.get("payload", {}).get("rows") or [],)
         async with asyncio.timeout(23), httpx.AsyncClient(
                 **options, timeout=7, follow_redirects=False, trust_env=False) as client:
-            rows = await _READERS[provider](client, game, *args)
+            if provider == "topix":
+                def before_send():
+                    if scope.get_plugin_connection(key) != connection:
+                        raise ValueError("Подключение изменилось.")
+                    if reauthorize is not None:
+                        fresh = reauthorize()
+                        if (fresh.user_id != ctx.user_id or fresh.telegram_id != ctx.telegram_id
+                                or fresh.scope.connection_id != scope.connection_id
+                                or fresh.scope.get_plugin_connection(key) != connection):
+                            raise ValueError("Подключение изменилось.")
+                rows = await _READERS[provider](client, game, *args, before_send=before_send)
+            else:
+                rows = await _READERS[provider](client, game, *args)
         encoded = json.dumps(rows, ensure_ascii=False)
         protected = parts[1:] if provider == "digiflazz" and len(parts[0]) < 8 else parts
         if any(json.dumps(part, ensure_ascii=False)[1:-1] in encoded for part in protected):

@@ -785,6 +785,7 @@ def create_app(config: Config, service) -> web.Application:
     from .gtd_catalogue import gtd_catalogue_enabled, register_gtd_catalogue
     from .bulkepin_catalogue import register_bulkepin_catalogue
     from .resellcodes_catalogue import register_resellcodes_catalogue
+    from .topix_catalogue import register_topix_catalogue
     owner_probe_enabled = config.mock_mode is False
     credit_enabled = owner_probe_enabled and getattr(config, "manual_procurement_credit", False) is True
 
@@ -823,6 +824,10 @@ def create_app(config: Config, service) -> web.Application:
                 "can_check_procurement_payment": owner_probe_enabled and dashboard.get("can_manage_connections") is True
                     and dashboard.get("active_connection_status") == "active" and "sales_stats" in (dashboard.get("features") or []),
                 "can_request_procurement_mapping": can_request_mapping,
+                "can_read_topix_games": gtd_catalogue_enabled(config, service)
+                    and dashboard.get("can_manage_connections") is True
+                    and dashboard.get("active_connection_status") == "active"
+                    and "plugins" in (dashboard.get("features") or []),
                 "can_read_resellcodes_giftcards": gtd_catalogue_enabled(config, service)
                     and dashboard.get("can_manage_connections") is True
                     and dashboard.get("active_connection_status") == "active"
@@ -2998,6 +3003,7 @@ def create_app(config: Config, service) -> web.Application:
     register_gtd_catalogue(app, config, service, identity)
     register_bulkepin_catalogue(app, config, service, identity)
     register_resellcodes_catalogue(app, config, service, identity)
+    register_topix_catalogue(app, config, service, identity)
     app.router.add_post("/api/plugins/kosell/disconnect", plugin_kosell_disconnect)
     app.router.add_get("/api/plugins/operations", plugin_operations)
     app.router.add_post("/api/plugins/operations/{operation_key}/retry", plugin_operation_retry)
