@@ -3,9 +3,9 @@ import { api, beginRead, esc, state } from "../core.js?v=266";
 
 const games=["Roblox","PUBG Mobile","Mobile Legends","Free Fire","Genshin Impact","Steam","PSN","Xbox","Nintendo eShop","Apple iTunes","Google Play"];
 const statuses={available:"В наличии",out:"Нет в наличии",unknown:"Наличие неизвестно",reference:"Справочные цены"};
-const providers=new Set(["ReSellCodes","FoxReload","Topix","Game TopUp Distribution","Bulk Epin","G2Bulk"]);
-const reasons={public_reference:"Публичный источник; не подключён для закупки",identity_or_terms_unverified:"Условия или точный SKU не подтверждены",price_or_currency_unverified:"Цена или валюта неизвестны",price_stale:"Цена устарела",activation_unverified:"Страна активации не подтверждена",stock_unverified:"Остаток неизвестен",out_of_stock:"Нет в наличии"};
-const coverageReasons={game_not_supported:"Игра не поддерживается",public_reference:"Публичные данные",not_connected:"Не подключён",snapshot_unverified:"Снимок не подтверждён",game_limited_cache:"Только сохранённые данные выбранной игры"};
+const providers=new Set(["YuPay","ReSellCodes","FoxReload","Topix","Game TopUp Distribution","Bulk Epin","G2Bulk"]);
+const reasons={exact_equivalence_unverified:"Название не подтверждает точный номинал, состав, регион или аналог; только справочная цена.",public_reference:"Публичный источник; не подключён для закупки",identity_or_terms_unverified:"Условия или точный SKU не подтверждены",price_or_currency_unverified:"Цена или валюта неизвестны",price_stale:"Цена устарела",activation_unverified:"Страна активации не подтверждена",stock_unverified:"Остаток неизвестен",out_of_stock:"Нет в наличии"};
+const coverageReasons={loaded_brand_reference:"Бренды YuPay из сохранённого каталога; сопоставление не подтверждено",not_loaded_or_unverified:"Бренд не загружен или точный SKU не подтверждён",game_not_supported:"Игра не поддерживается",public_reference:"Публичные данные",not_connected:"Не подключён",snapshot_unverified:"Снимок не подтверждён",game_limited_cache:"Только сохранённые данные выбранной игры"};
 const ownShop=dashboard=>{
   if(dashboard?.can_manage_connections!==true || dashboard.active_connection_status!=="active")return null;
   const active=(dashboard.connections||[]).filter(s=>s.active===true);
@@ -82,7 +82,7 @@ export function connectedProductMarkup(data,body,now=Date.now()){
   };
   const privateRows=rows.filter(r=>r.public===false&&r.connected===true&&coverage.some(c=>c.provider===r.provider&&c.connected===true&&c.credential_verified===true)),publicRows=rows.filter(r=>r.public===true);
   const coverageHtml=coverage.map(c=>`<div class="metric-row"><span>${esc(c.provider)}<br><small class="muted">${esc(coverageReasons[c.reason]||"Покрытие неизвестно")} · ${esc(c.source_observed_at||"нет даты")}</small></span><strong>${count(c.projected)}${c.truncated?' · неполно':''}</strong></div>${c.truncated?`<p class="muted">Не показано в текущей проекции: ${count(c.projection_gap)}; ограничение справочных строк: ${count(c.reference_cap_omitted)}.</p>`:""}`).join("");
-  return `<p class="muted">Сохранённые данные только по выбранной игре. Каталог неполный, найдено ${count(data.matched_loaded)}.</p><div class="provider-offer-list">${privateRows.map(card).join("")}</div>${publicRows.length?`<details><summary>Публичные справочные предложения · ${publicRows.length}</summary><div class="provider-offer-list">${publicRows.map(card).join("")}</div></details>`:""}${!rows.length?'<p class="muted">Подходящих загруженных товаров нет. Выберите другой статус или игру.</p>':""}<details><summary>Покрытие поставщиков</summary>${coverageHtml}</details>`;
+  return `<p class="muted">${body.game==="loaded"||body.game.startsWith("loaded:")?"Сохранённые бренды YuPay; сравнение с другими поставщиками пока не подтверждено. Выберите статус «Справочные цены».":"Сохранённые данные только по выбранной игре."} Каталог неполный, найдено ${count(data.matched_loaded)}.</p><div class="provider-offer-list">${privateRows.map(card).join("")}</div>${publicRows.length?`<details><summary>Публичные справочные предложения · ${publicRows.length}</summary><div class="provider-offer-list">${publicRows.map(card).join("")}</div></details>`:""}${!rows.length?'<p class="muted">Подходящих загруженных товаров нет. Выберите другой статус или игру.</p>':""}<details><summary>Покрытие поставщиков</summary>${coverageHtml}</details>`;
 }
 
 const mountedCleanup=new WeakMap();
@@ -94,7 +94,7 @@ export function mountConnectedProducts(host){
   if(!ownShop(state.bootstrap?.dashboard)){
     host.innerHTML='<p class="muted">Каталог подключённых поставщиков доступен владельцу подтверждённого магазина.</p>';return;
   }
-  host.innerHTML=`<details><summary class="section-title">Товары других поставщиков</summary><p class="muted">По сохранённым ценам. Не все товары и не все игры доступны; покупки отключены.</p><div class="toolbar"><label class="field-label">Игра / платформа<select class="field" data-connected-game>${games.map(g=>`<option>${esc(g)}</option>`).join("")}</select></label><label class="field-label">Наличие<select class="field" data-connected-status>${Object.entries(statuses).map(([k,v])=>`<option value="${k}">${v}</option>`).join("")}</select></label></div><div class="toolbar"><input type="search" maxlength="100" class="field" aria-label="Поиск товара" placeholder="Название или SKU" data-connected-search><button class="btn btn-quiet" data-connected-load>Показать</button></div><div data-connected-result role="status" aria-live="polite"></div><div class="provider-pagination"><button class="btn btn-quiet" data-connected-prev disabled>Назад</button><span data-connected-page>1</span><button class="btn btn-quiet" data-connected-next disabled>Далее</button></div></details>`;
+  host.innerHTML=`<details><summary class="section-title">Товары подключённых поставщиков</summary><p class="muted">По сохранённым ценам. Не все товары и не все игры доступны; покупки отключены.</p><div class="toolbar"><label class="field-label">Игра / платформа<select class="field" data-connected-game>${games.map(g=>`<option>${esc(g)}</option>`).join("")}<option value="loaded">Все загруженные бренды YuPay</option></select></label><label class="field-label">Наличие<select class="field" data-connected-status>${Object.entries(statuses).map(([k,v])=>`<option value="${k}">${v}</option>`).join("")}</select></label></div><div class="toolbar"><input type="search" maxlength="100" class="field" aria-label="Поиск товара" placeholder="Название или SKU" data-connected-search><button class="btn btn-quiet" data-connected-load>Показать</button></div><div data-connected-result role="status" aria-live="polite"></div><div class="provider-pagination"><button class="btn btn-quiet" data-connected-prev disabled>Назад</button><span data-connected-page>1</span><button class="btn btn-quiet" data-connected-next disabled>Далее</button></div></details>`;
   const get=k=>host.querySelector("[data-connected-"+k+"]");
   const game=get("game"),status=get("status"),search=get("search"),button=get("load"),result=get("result"),prev=get("prev"),next=get("next"),pageLabel=get("page");
   if(!game||!status||!search||!button||!result||!prev||!next||!pageLabel)return;
@@ -113,6 +113,16 @@ export function mountConnectedProducts(host){
     try{
       const data=await api("/api/plugins/catalogue/connected?"+new URLSearchParams(body));
       if(!same())return;
+      if(body.game==="loaded" || /^loaded:[a-f0-9]{32}$/.test(body.game)){
+        const choices=Array.isArray(data.game_choices)?data.game_choices.filter(c=>typeof c.id==="string"&&/^loaded:[a-f0-9]{32}$/.test(c.id)&&typeof c.title==="string"&&c.title.length<=160&&["topups","vouchers"].includes(c.section)).slice(0,600):[];
+        const options=choices.map(c=>`<option value="${c.id}">${esc(c.title)} · ${c.section==="topups"?"пополнение":"код"}</option>`).join("");
+        if(validScope(data,body)&&game.innerHTML!==undefined){
+          const retained=choices.some(c=>c.id===body.game);
+          game.innerHTML=`${games.map(g=>`<option>${esc(g)}</option>`).join("")}<option value="loaded">Все загруженные бренды YuPay</option>${options}`;
+          game.value=retained?body.game:"loaded";
+          if(!same()){clear();result.textContent="Бренд больше не доступен в текущем снимке; выберите заново.";return;}
+        }
+      }
       pageLabel.textContent=String(page);
       if(validScope(data,body)){prev.disabled=page===1;next.disabled=data.has_more!==true;
         const renderAndSchedule=()=>{
@@ -127,7 +137,8 @@ export function mountConnectedProducts(host){
     }catch(error){if(same())result.textContent="Сохранённый каталог недоступен. Повторите запрос; проверьте подключение.";}
     finally{if(current())button.disabled=false;}
   }
-  for(const field of [game,status,search])field.addEventListener(field===search?"input":"change",clear);
+  game.addEventListener("change",()=>{if(game.value==="loaded"||game.value.startsWith("loaded:"))status.value="reference";clear();});
+  for(const field of [status,search])field.addEventListener(field===search?"input":"change",clear);
   button.addEventListener("click",()=>{page=1;void load();});
   prev.addEventListener("click",()=>{if(page>1){page--;void load();}});
   next.addEventListener("click",()=>{page++;void load();});

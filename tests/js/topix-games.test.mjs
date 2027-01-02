@@ -33,7 +33,7 @@ test("mock or unknown route capability hides Topix even with connected provider"
 });
 
 test("real scoped roster object supports both suppliers without cross-shop flag",async()=>{
- const {cataloguePartnerConnected}=await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=327");
+ const {cataloguePartnerConnected}=await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=329");
  const dashboard={connections:[{id:7,active:true,status:"active"}]};
  const roster={shop:"7",rows:[{key:"gtd",connected:true,status:"active"},{key:"topix",connected:true,status:"active"}]};
  assert.equal(cataloguePartnerConnected(roster,"topix",dashboard),true);

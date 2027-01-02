@@ -99,3 +99,21 @@ class SignedConnectedCatalogue(ServiceBase, unittest.IsolatedAsyncioTestCase):
             return result
         with patch("modules.connected_catalogue.compare_cached_provider_catalogs",side_effect=revoke):
             await self.read(expected=403)
+
+    async def test_signed_dynamic_brand_is_scope_bound_and_reference_only(self):
+        from modules.yupay_catalog import game_cache_key
+        sku="12345678-aaaa-4aaa-8aaa-000000000001"
+        self.seller.save_plugin_connection("yupay_reseller","a"*32)
+        self.seller.save_provider_catalog_cache(game_cache_key("catalogue"),dict(catalog_schema_version=2,priority_game="catalogue",brands=[
+            dict(name="Warspear Online",slug="warspear",section="topups",category_slug="top-ups",loaded_at=self.now.isoformat(),
+                products=[dict(category_slug="top-ups",fulfillment_type="direct_topup",skus=[dict(sku_id=sku,sku_code=sku,name="200 Miracle Coins",kind="fixed",currency="USD",price_usd="1.12")])])]),expected_ref="a"*32)
+        result=await self.read(game="loaded",status="reference",search="Miracle Coins")
+        choice,=result["game_choices"]
+        self.assertEqual(choice["title"],"Warspear Online")
+        row,=result["rows"]
+        self.assertEqual(row["sku_id"],sku)
+        self.assertIsNone(row["source_ref"]);self.assertFalse(row["can_submit"])
+        self.assertEqual((await self.read(game=choice["id"],status="reference"))["rows"][0]["price"],"1.12")
+        await self.read(actor=B,game=choice["id"],expected=403)
+        other=await self.read(actor=B,shop=str(self.other),game="loaded",status="reference")
+        self.assertEqual(other["game_choices"],[]);self.assertEqual(other["rows"],[])

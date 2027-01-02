@@ -188,3 +188,33 @@ class ConnectedCatalogueTest(Base):
         self.assertEqual(by["two"]["peer_count"],0)
         self.assertTrue(all(r["peer_comparison"]["peer_count"]==0 for r in rows))
         self.assertTrue(all(not r["peer_comparison"]["can_rank"] for r in rows))
+
+    def test_loaded_brands_beyond_comparison_allowlist_never_infer_peer_equivalence(self):
+        from modules.yupay_catalog import game_cache_key
+        self.scope_a.save_plugin_connection("yupay_reseller","a"*32)
+        stamp=self.now.isoformat()
+        def brand(name,slug,items):
+            return dict(name=name,slug=slug,section="topups",category_slug="top-ups",region=None,loaded_at=stamp,
+                products=[dict(category_slug="top-ups",fulfillment_type="direct_topup",skus=[dict(
+                    sku_id=ref,sku_code=ref,name=title,kind="fixed",currency="USD",price_usd=price,in_stock=True,available=True)
+                    for ref,title,price in items])])
+        a="12345678-aaaa-4aaa-8aaa-000000000001";b="12345678-aaaa-4aaa-8aaa-000000000002";c="12345678-aaaa-4aaa-8aaa-000000000003"
+        payload=dict(catalog_schema_version=2,priority_game="catalogue",brands=[
+            brand("Warspear Online","warspear",[(a,"200 Miracle Coins","1.12")]),
+            brand("MadOut 2","madout-2",[(b,"100 Gold + 200 Cash","1.25"),(c,"100 Gold","0.67")])])
+        self.scope_a.save_provider_catalog_cache(game_cache_key("catalogue"),payload,expected_ref="a"*32)
+        loaded=self.load(game="loaded",status="reference")
+        self.assertEqual({row["title"] for row in loaded["game_choices"]},{"Warspear Online","MadOut 2"})
+        self.assertEqual({row["sku_id"] for row in loaded["rows"]},{a,b,c})
+        for row in loaded["rows"]:
+            self.assertIsNone(row["source_ref"]);self.assertIsNone(row["unit"]);self.assertIsNone(row["quantity"])
+            self.assertFalse(row["can_submit"]);self.assertFalse(row["stable_sku"])
+            self.assertEqual(row["reason"],"exact_equivalence_unverified")
+        self.assertEqual([row["sku_id"] for row in self.load(game="loaded",status="reference",search="200 Miracle Coins")["rows"]],[a])
+        choice=next(row["id"] for row in loaded["game_choices"] if row["title"]=="MadOut 2")
+        result=self.load(game=choice,status="reference",search="200 Cash")
+        self.assertEqual([row["sku_id"] for row in result["rows"]],[b])
+        self.assertEqual(self.load(game="loaded",status="available")["rows"],[])
+        self.assertEqual(self.load(game="loaded:"+"0"*32,status="reference")["coverage"][0]["reason"],"not_loaded_or_unverified")
+        self.scope_a.save_plugin_connection("yupay_reseller","b"*32)
+        self.assertEqual(self.load(game="loaded",status="reference")["game_choices"],[])

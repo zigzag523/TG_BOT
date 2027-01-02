@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 globalThis.window = {Telegram:{WebApp:{initData:"signed"}},localStorage:{getItem(){return null;}}};
 globalThis.document = {getElementById(){return null;}};
-const {catalogueRows} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=327");
+const {catalogueRows} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=329");
 const now=Date.parse("2027-01-01T00:10:00Z");
 const brand=(name, extra={}, skus=[])=>({name,section:"topups",region:null,loaded_at:"2027-01-01T00:09:30Z",products:[{skus}],...extra});
 const sku=(id,stock,in_stock=true)=>({sku_id:id,name:"Exact SKU",price_usd:"1.25",stock,in_stock});
@@ -25,7 +25,7 @@ test("an errored snapshot cannot assert availability; non-V2 data not promoted",
 });
 
 test("mounted product view uses authenticated GET and only shows confirmed availability by default", async()=>{
-  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=327");
+  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=329");
   class Node extends EventTarget {
     constructor(){super();this.isConnected=true;this.value="";this.innerHTML="";this.textContent="";}
     querySelector(){return null;}
@@ -64,7 +64,7 @@ test("mounted product view uses authenticated GET and only shows confirmed avail
 });
 
 test("late response does not replace current catalogue state and incomplete/stale prices are explicit", async()=>{
-  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=327");
+  const {mountProductCatalogue} = await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=329");
   class Node extends EventTarget {
     constructor(){super();this.isConnected=true;this.value="";this.innerHTML="";this.textContent="";}
     querySelector(){return null;}
@@ -98,7 +98,7 @@ test("late response does not replace current catalogue state and incomplete/stal
 
 
 test("product search and connected catalogue precede optional supplier panels",async()=>{
-  const {mountProductCatalogue}=await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=327");
+  const {mountProductCatalogue}=await import("../../bot/miniapp/static/js/screens/product_catalogue.js?v=329");
   const host={innerHTML:"",querySelector:()=>null};
   for(const connected of [false,true]){
     // A detached host is sufficient to verify both actual rendered template orders, no supplier I/O.
