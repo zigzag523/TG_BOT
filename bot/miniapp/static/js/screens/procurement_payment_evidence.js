@@ -23,6 +23,21 @@ const probeMessages={
   forbidden:"Playerok ограничил доступ к списку продаж. Сведения о самой сделке получены.",
   rate_limited:"Playerok ограничил частоту запросов к списку продаж. Повторите позже."
 };
+const transactionFields=[
+  ["transaction_detail_exact_join","Точное совпадение транзакции"],
+  ["transaction_detail_owner_match","Аккаунт транзакции совпадает"],
+  ["transaction_detail_fee_present","Комиссия указана в транзакции"],
+  ["transaction_detail_explicit_currency","Валюта RUB указана явно в деталях"]
+];
+const transactionMessages={
+  not_checked:"Дополнительная проверка транзакции недоступна.",
+  unavailable:"Детали транзакции временно недоступны. Сведения о сделке сохранены.",
+  forbidden:"Playerok ограничил доступ к деталям транзакции.",
+  rate_limited:"Playerok ограничил частоту чтения деталей транзакции.",
+  no_exact_match:"Детали транзакции не совпали с собственным заказом.",
+  invalid_response:"Формат деталей транзакции не подтверждён."
+};
+
 const errorMessages={
   paid_evidence_deal_unavailable:"Playerok не ответил на запрос сделки. Повторите позже.",
   paid_evidence_scope_unverified:"Не удалось подтвердить собственную сделку в активном магазине. Проверьте выбранный аккаунт.",
@@ -42,6 +57,11 @@ export function paymentEvidenceMarkup(report) {
     fields.map(([key,label]) => `<div class="metric-row"><span>${esc(label)}</span><strong class="${report[key] ? "good" : "muted"}">${report[key] ? "Есть" : "Не подтверждено"}</strong></div>`).join("") +
     (Object.hasOwn(probeMessages,report.item_sale_probe) ? '<p role="status">'+esc(probeMessages[report.item_sale_probe])+'</p>' : "") +
     (report.item_sale_coverage_partial === true ? '<p class="muted">Проверена только первая строка продаж.</p>' : "") +
+    (transactionFields.every(([key])=>typeof report[key]==="boolean")?
+      ('<details><summary>Дополнительная сверка транзакции</summary>'+
+       transactionFields.map(([key,label])=>`<div class="metric-row"><span>${esc(label)}</span><strong class="${report[key]?"good":"muted"}">${report[key]?"Есть":"Не подтверждено"}</strong></div>`).join("")+
+       (Object.hasOwn(transactionMessages,report.transaction_detail_probe)?'<p role="status">'+esc(transactionMessages[report.transaction_detail_probe])+'</p>':"")+
+       '<p class="muted">Даже совпадение ID и суммы не заменяет явное доказательство времени оплаты и валюты.</p></details>'):"") +
     '<p><strong>Автозакупка отключена.</strong> Списаний и выдачи не было.</p>';
 }
 

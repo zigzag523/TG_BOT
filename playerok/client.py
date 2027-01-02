@@ -717,7 +717,8 @@ class PlayerokClient:
         return delay
 
     async def _api_call(self, method, *args, retry_on_rate_limit: bool = True,
-                        _max_attempts: int | None = None, _before_mutation: Callable[[], None] | None = None, **kwargs):
+                        _max_attempts: int | None = None, _before_mutation: Callable[[], None] | None = None,
+                        _before_read: Callable[[], None] | None = None, **kwargs):
         """Единый retry/rate-limit слой; SDK retries отключены в фабрике.
 
         Повторяются только чтения: сетевой сбой, 5xx и один раз 429 после
@@ -728,6 +729,8 @@ class PlayerokClient:
         """
         if _before_mutation is not None and (retry_on_rate_limit or not callable(_before_mutation)):
             raise ValueError("invalid mutation guard")
+        if _before_read is not None and (not retry_on_rate_limit or not callable(_before_read)):
+            raise ValueError("invalid read guard")
         configured_attempts = self._read_retry_attempts if retry_on_rate_limit else 1
         max_attempts = configured_attempts if _max_attempts is None else max(1, int(_max_attempts))
         attempt = 0
@@ -741,6 +744,8 @@ class PlayerokClient:
                 try:
                     if use_read_slot:
                         async with self._read_slots:
+                            if _before_read is not None:
+                                _before_read()
                             result = await method(*args, **kwargs)
                     else:
                         # All awaited admission (write/read locks and rate gate)
@@ -2198,10 +2203,12 @@ class PlayerokClient:
         end = getattr(page, "end_cursor", None)
         return {"raw": raw, "has_next": bool(getattr(page, "has_next_page", False)), "end_cursor": end and str(end)}
 
-    async def get_procurement_paid_evidence_availability(self, deal_id: str, *, expected_item: str | None, expected_account: str):
+    async def get_procurement_paid_evidence_availability(self, deal_id: str, *, expected_item: str | None, expected_account: str,
+                                                         before_read: Callable[[], None] | None = None):
         """Inspect own outgoing deal's documented projection; no invented fields."""
         from dataclasses import replace
-        from playerok.payment_evidence import paid_evidence_availability,with_item_sale,explicit_item_owner_conflict
+        from playerok.payment_evidence import (paid_evidence_availability,with_item_sale,
+                                              with_transaction_detail,explicit_item_owner_conflict)
 
         if (not isinstance(deal_id,str) or not _UUID_RE.fullmatch(deal_id)
                 or (expected_item is not None and (not isinstance(expected_item,str) or not _UUID_RE.fullmatch(expected_item)))
@@ -2213,7 +2220,7 @@ class PlayerokClient:
             raise ValueError("paid_evidence_unavailable")
         # Keep enough of the outer 15s diagnostic budget for the optional sale lookup.
         result=await asyncio.wait_for(self._api_call(execute,_PROCUREMENT_DEAL_EVIDENCE_QUERY,{"id":deal_id},
-                                    operation_name="Deal",auth=True),timeout=10)
+                                    operation_name="Deal",auth=True,_before_read=before_read,_max_attempts=1),timeout=10)
         raw=result.get("deal") if isinstance(result,dict) else None
         item=raw.get("item") if isinstance(raw,dict) else None
         if (self.verified_account_id()!=expected_account or not isinstance(raw,dict)
@@ -2225,30 +2232,47 @@ class PlayerokClient:
             raise ValueError("paid_evidence_scope")
         resolved_item=item["id"]  # only from this authenticated own MyItem
         report=paid_evidence_availability(raw,expected_deal=deal_id,expected_item=resolved_item,expected_account=expected_account)
-        # Documented pinned SDK ItemSale contains paidAt. Request only the
-        # first matching current-status record; historical statuses are
-        # diagnostic corroboration only, not a PAID trigger or settlement proof.
+        # Two bounded optional documented reads. Keep the primary report if
+        # either is temporarily unavailable; authorization failures abort all.
+        # ItemSale limit=1 guarantees one SDK BFF request; no history replay.
         sales=getattr(getattr(self._account,"items",None),"sales",None)
-        if report.exact_own_out and report.deal_status in ("PAID","SENT","CONFIRMED") and report.has_explicit_single_quantity and callable(sales):
-            # A second read must not erase already authenticated facts. Never
-            # retry the optional probe repeatedly or suppress authentication errors.
-            probe=None
+        tx_read=getattr(getattr(self._account,"transactions",None),"get",None)
+        tx=raw.get("transaction")
+        tx_id=tx.get("id") if type(tx) is dict else None
+        async def optional(method,*args,**kwargs):
             try:
-                page=await asyncio.wait_for(
-                    self._api_call(sales,resolved_item,report.deal_status,limit=1,_max_attempts=1),
-                    timeout=3)
+                return await asyncio.wait_for(self._api_call(method,*args,_max_attempts=1,
+                    _before_read=before_read,**kwargs),timeout=3),None
             except ClientForbidden:
-                probe="forbidden"
+                return None,"forbidden"
             except ClientRateLimited:
-                probe="rate_limited"
+                return None,"rate_limited"
             except (ClientTransientError,ClientValidationError,TimeoutError):
-                probe="unavailable"
-            if self.verified_account_id()!=expected_account:
-                raise ValueError("paid_evidence_scope")
-            if probe is not None:
-                report=replace(report,item_sale_probe=probe)
-            else:
-                report=with_item_sale(report,page,raw,expected_deal=deal_id)
+                return None,"unavailable"
+        tasks={}
+        if report.exact_own_out and report.deal_status in ("PAID","SENT","CONFIRMED") and report.has_explicit_single_quantity:
+            if callable(sales):
+                tasks["sale"]=asyncio.create_task(optional(sales,resolved_item,report.deal_status,limit=1))
+            if callable(tx_read) and isinstance(tx_id,str) and _UUID_RE.fullmatch(tx_id) and report.has_transaction_operation_sell:
+                tasks["transaction"]=asyncio.create_task(optional(tx_read,tx_id))
+        if tasks:
+            try:
+                await asyncio.gather(*tasks.values())
+                if self.verified_account_id()!=expected_account:
+                    raise ValueError("paid_evidence_scope")
+                if "sale" in tasks:
+                    page,probe=tasks["sale"].result()
+                    report=(replace(report,item_sale_probe=probe) if probe else
+                            with_item_sale(report,page,raw,expected_deal=deal_id))
+                if "transaction" in tasks:
+                    detail,probe=tasks["transaction"].result()
+                    report=(replace(report,transaction_detail_probe=probe) if probe else
+                            with_transaction_detail(report,detail,raw,expected_account=expected_account))
+            finally:
+                for task in tasks.values():
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks.values(),return_exceptions=True)
         return report
 
     async def get_deal(self, deal_id: str) -> dict:

@@ -4,7 +4,7 @@ globalThis.window={Telegram:{WebApp:{initData:"fixture-signed"}},setTimeout,clea
 globalThis.document={getElementById:()=>null};
 const {state}=await import("../../bot/miniapp/static/js/core.js?v=266");
 const {mappingRequestBody,mappingRequestMarkup}=await import("../../bot/miniapp/static/js/screens/catalogue_mapping_request.js?v=315");
-const {mappingDecision,mappingHistoryCard,validMappingRequest}=await import("../../bot/miniapp/static/js/procurement-mapping-requests.js?v=324");
+const {mappingDecision,mappingHistoryCard,validMappingRequest}=await import("../../bot/miniapp/static/js/procurement-mapping-requests.js?v=328");
 const ITEM="00000000-0000-4000-8000-000000000001";
 const SKU="00000000-0000-4000-8000-000000000002";
 const now=Date.now();

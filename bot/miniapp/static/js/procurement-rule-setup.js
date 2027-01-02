@@ -36,18 +36,34 @@ function canDraft(mapping){
   return state.bootstrap?.user?.can_request_procurement_mapping===true&&mapping?.status==="approved"&&mapping.can_submit===false
     && id.test(mapping.mapping_id||"")&&id.test(mapping.request_id||"")&&rev.test(mapping.revision||"")&&currentShop()===mapping.shop;
 }
-export function ruleFormMarkup(mapping){
+const productKeys=["game","kind","amount","unit","region","platform","fulfillment","variant","terms"];
+const sameProduct=(a,b)=>!!a&&!!b&&productKeys.every(k=>typeof a[k]==="string"&&a[k]===b[k]);
+export function equivalentMappings(mapping,rows=[]){
+  if(!canDraft(mapping)||!Array.isArray(rows))return [];
+  const seen=new Set([mapping.sku_id]);
+  return rows.filter(row=>{
+    if(!canDraft(row)||row.mapping_id===mapping.mapping_id||row.request_id===mapping.request_id||
+       row.item_id!==mapping.item_id||row.shop!==mapping.shop||!sameProduct(row.product,mapping.product)||
+       typeof row.sku_id!=="string"||!row.sku_id||seen.has(row.sku_id))return false;
+    seen.add(row.sku_id);return true;
+  });
+}
+export function ruleFormMarkup(mapping,rows=[]){
   if(!canDraft(mapping))return "";
+  const alternatives=equivalentMappings(mapping,rows);
   return `<details class="comparison-diagnostics procurement-rule-form" data-rule-draft><summary>Настроить условия автозакупки</summary>
     <p class="muted">Сохраняется выключенное правило для этой карточки. Закупка допустима только после подтверждённой оплаты и отдельного включения.</p>
     <div class="toolbar procurement-form-pair"><label class="field-label">Макс. цена закупки, ₽<input class="field" data-rule-field="max_rub" inputmode="decimal"></label><label class="field-label">Мин. прибыль, ₽<input class="field" data-rule-field="min_profit_rub" inputmode="decimal" value="0"></label></div>
     <div class="toolbar procurement-form-pair"><label class="field-label">Бюджет в сутки, ₽<input class="field" data-rule-field="daily_rub" inputmode="decimal"></label><label class="field-label">Заказов в сутки<input class="field" data-rule-field="daily_count" inputmode="numeric"></label></div>
     <label class="field-label">Макс. возраст оплаты, ч<input class="field" data-rule-field="age_hours" inputmode="numeric" value="24"></label>
-    <p class="muted">Пока один проверенный маршрут. При неясном исходе операция остановится.</p>
+    ${alternatives.length?`<fieldset class="comparison-diagnostics"><legend>Другие проверенные варианты этой карточки</legend>
+      <p class="muted">Выберите до пяти дополнительных вариантов из загруженных привязок.</p>
+      ${alternatives.map(x=>`<label class="rub-confirm"><input type="checkbox" data-rule-alternative="${esc(x.mapping_id)}"> ${esc(x.sku_name||x.sku_id)}</label>`).join("")}</fieldset>`:""}
+    <p class="muted">Правило сравнивает только одобренные точные варианты. При неясном исходе операция остановится. Пока без закупок.</p>
     <label class="rub-confirm"><input type="checkbox" data-rule-confirm> Согласен с указанными условиями выключенного правила.</label>
     <button type="button" class="btn" data-rule-save>Сохранить выключенное правило</button><div role="status" data-rule-result></div></details>`;
 }
-export function bindRuleForm(card,mapping,outerCurrent){
+export function bindRuleForm(card,mapping,outerCurrent,rows=[]){
   const host=card.querySelector("[data-rule-draft]");
   if(!host)return;
   const button=host.querySelector("[data-rule-save]");
@@ -59,7 +75,16 @@ export function bindRuleForm(card,mapping,outerCurrent){
   button.onclick=async()=>{
     const terms=ruleTerms(value());
     if(!outerCurrent()||!canDraft(mapping)||!terms||!check.checked){result.textContent="Укажите условия и подтвердите выключенное правило.";return;}
+    const chosen=Array.from(host.querySelectorAll("[data-rule-alternative]:checked"),input=>input.dataset.ruleAlternative);
+    const allowed=equivalentMappings(mapping,rows);
+    const selected=chosen.map(id=>allowed.find(row=>row.mapping_id===id));
+    if(chosen.length>5||new Set(chosen).size!==chosen.length||selected.some(row=>!row)){
+      result.textContent="Выберите не более пяти других подтверждённых вариантов.";return;
+    }
     const body={mapping_request_id:mapping.request_id,mapping_revision:mapping.revision,mapping_id:mapping.mapping_id,terms,confirm:true};
+    if(selected.length)body.alternatives=selected.sort((a,b)=>a.mapping_id.localeCompare(b.mapping_id)).map(row=>({
+      mapping_request_id:row.request_id,mapping_revision:row.revision,mapping_id:row.mapping_id
+    }));
     const request=quoteRequest({body,fingerprint:JSON.stringify(body)},keys);
     if(!request.body){result.textContent=request.reason;return;}
     const current=beginRead(host);
@@ -90,7 +115,8 @@ export function ruleCard(row,admin){
   return `<article class="workflow-step" data-auto-rule="${esc(row.rule_id)}"><strong>${esc(row.product.game)} · ${esc(row.product.amount)} ${esc(row.product.unit)}</strong>
     <p>${esc(states[row.status])} · версия ${row.version}</p>
     ${admin&&Number.isSafeInteger(row.seller_telegram_id)?"<small>Продавец: "+row.seller_telegram_id+"</small>":""}
-    <small>Карточка: ${esc(row.item_id)} · SKU: ${esc(row.sku_ids.join(", "))}</small>
+    <small>Карточка: ${esc(row.item_id)} · Вариантов: ${row.sku_ids.length}</small>
+    <details><summary>Точные SKU</summary><small>${esc(row.sku_ids.join(", "))}</small></details>
     <div class="metric-row"><span>Макс. закупка</span><strong>${rubles(row.terms.max_minor)}</strong></div>
     <div class="metric-row"><span>Мин. прибыль</span><strong>${rubles(row.terms.min_profit_minor)}</strong></div>
     <div class="metric-row"><span>В сутки</span><strong>${rubles(row.terms.daily_minor)} · ${row.terms.daily_count} заказ(ов)</strong></div>

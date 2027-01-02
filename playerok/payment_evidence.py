@@ -53,6 +53,11 @@ class PaidEvidenceAvailability:
     item_sale_exact_join: bool=False
     item_sale_explicit_paid_at: bool=False
     item_sale_coverage_partial: bool=False
+    transaction_detail_probe: str="not_checked"
+    transaction_detail_exact_join: bool=False
+    transaction_detail_owner_match: bool=False
+    transaction_detail_fee_present: bool=False
+    transaction_detail_explicit_currency: bool=False
 
 
 def paid_evidence_availability(raw,*,expected_deal,expected_item,expected_account):
@@ -99,3 +104,27 @@ def with_item_sale(report,page,raw,*,expected_deal):
         return replace(report,item_sale_probe="no_exact_match",item_sale_coverage_partial=partial)
     return replace(report,item_sale_probe="matched",item_sale_exact_join=True,
                    item_sale_explicit_paid_at=_time(sale.get("paidAt")),item_sale_coverage_partial=partial)
+
+def with_transaction_detail(report,transaction,raw,*,expected_account):
+    """Corroborate exact authenticated Transaction GET, not settlement proof.
+
+    Deal transaction ID, operation, status and numeric value must agree.
+    A matching Transaction.user is an additional matching-account fact only.
+    Currency is never inferred from provider/phone region or configured fees.
+    """
+    row=getattr(transaction,"raw",None)
+    primary=raw.get("transaction") if type(raw) is dict else None
+    if type(row) is not dict or type(primary) is not dict:
+        return replace(report,transaction_detail_probe="invalid_response")
+    same=(bool(_id(primary)) and _id(row)==_id(primary) and row.get("operation")==primary.get("operation")=="SELL"
+          and row.get("status")==primary.get("status")
+          and row.get("status") in ("PENDING","PROCESSING","CONFIRMED","ROLLED_BACK","FAILED")
+          and _money(row.get("value")) and _money(primary.get("value"))
+          and Decimal(str(row["value"]))==Decimal(str(primary["value"])))
+    owner=_id(row.get("user"))
+    if not same or owner and owner!=expected_account:
+        return replace(report,transaction_detail_probe="no_exact_match")
+    return replace(report,transaction_detail_probe="matched",transaction_detail_exact_join=True,
+                   transaction_detail_owner_match=owner==expected_account,
+                   transaction_detail_fee_present=_money(row.get("fee")),
+                   transaction_detail_explicit_currency=row.get("currency")=="RUB")

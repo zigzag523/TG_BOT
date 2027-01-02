@@ -3,7 +3,7 @@ import {test} from "node:test";
 globalThis.window={Telegram:{WebApp:{initData:"fixture-signed"}},setTimeout,clearTimeout};
 globalThis.document={getElementById:()=>null};
 const {state}=await import("../../bot/miniapp/static/js/core.js?v=266");
-const {ruleTerms,ruleFormMarkup,ruleCard,reviewRuleBody,validRule,readinessMarkup}=await import("../../bot/miniapp/static/js/procurement-rule-setup.js?v=324");
+const {ruleTerms,ruleFormMarkup,ruleCard,reviewRuleBody,validRule,readinessMarkup,equivalentMappings}=await import("../../bot/miniapp/static/js/procurement-rule-setup.js?v=328");
 const vals={max_rub:"500,50",min_profit_rub:"20",daily_rub:"1000",daily_count:"5",age_hours:"24"};
 const terms={max_minor:50050,min_profit_minor:2000,daily_minor:100000,daily_count:5,max_paid_age_seconds:86400,fallback:"STOP"};
 test("seller must explicitly set valid bounded RUB terms",()=>{
@@ -54,4 +54,21 @@ test("readiness is a fresh scoped quote and budget, never payment or activation"
     assert.match(readinessMarkup({...data,...changed},row,100),/Сведения устарели/);
   }
   assert.match(readinessMarkup(data,row,101),/Сведения устарели/);
+});
+
+test("only explicit equivalent approved mappings of the same card are selectable",()=>{
+  state.bootstrap={user:{can_request_procurement_mapping:true},dashboard:{can_manage_connections:true,active_connection_status:"active",connections:[{id:7,active:true,status:"active"}]}};
+  const primary={status:"approved",can_submit:false,mapping_id:"a".repeat(32),request_id:"b".repeat(32),revision:"c".repeat(64),
+    shop:7,item_id:"card",sku_id:"sku-1",sku_name:"50 Robux",
+    product:{game:"Roblox",kind:"gift_card",amount:"50",unit:"Robux",region:"US",platform:"Roblox",fulfillment:"voucher_code",variant:"standard",terms:"fixture"}};
+  const alternative={...primary,mapping_id:"d".repeat(32),request_id:"e".repeat(32),sku_id:"sku-2",sku_name:"<img src=x>"};
+  const other={...alternative,mapping_id:"f".repeat(32),request_id:"1".repeat(32),sku_id:"sku-3"};
+  assert.deepEqual(equivalentMappings(primary,[primary,alternative,alternative,{...other,item_id:"different"},{...other,shop:8},
+    {...other,product:{...primary.product,region:"EU"}},{...other,product:{...primary.product,amount:"100"}},
+    {...other,status:"pending"},{...other,sku_id:"sku-2"}]),[alternative]);
+  const html=ruleFormMarkup(primary,[alternative,{...other,product:{...primary.product,terms:"different"}}]);
+  assert.match(html,/Другие проверенные варианты/);
+  assert.match(html,/data-rule-alternative="dddddddddddddddddddddddddddddddd"/);
+  assert.match(html,/&lt;img src=x&gt;/);
+  assert.doesNotMatch(html,/<img|data-rule-alternative="ffffffffffffffffffffffffffffffff"/);
 });
