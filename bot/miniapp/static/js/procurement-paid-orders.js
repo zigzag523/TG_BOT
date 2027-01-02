@@ -1,6 +1,6 @@
-/** Read-only exact automatic order ledger; no retry, reveal or provider write. */
+/** Read-only automatic order history; explicit receipt recovery, never order retry or reveal. */
 import {api,beginRead,esc,state} from "./core.js?v=266";
-import {rubles,canReadBalance} from "./procurement-balance.js?v=273";
+import {rubles,canReadBalance,mountBalance} from "./procurement-balance.js?v=273";
 import {canManageOperator} from "./procurement-operator.js?v=292";
 
 const token=/^[A-Za-z0-9_-]{1,128}$/;
@@ -16,17 +16,23 @@ export function validPaidOrder(o,admin=false){
     (o.captured_minor===null||minor(o.captured_minor)&&o.captured_minor>0&&o.captured_minor<=o.cap_minor)&&
     minor(o.held_minor)&&o.held_minor<=o.cap_minor&&minor(o.loss_minor)&&o.loss_minor<=o.cap_minor&&
     Object.hasOwn(financial,o.financial_status)&&Object.hasOwn(receipt,o.provider_status)&&Object.hasOwn(delivery,o.delivery_status)&&
-    typeof o.buyer_reversed==="boolean"&&o.can_submit===false&&o.can_reveal===false;
+    typeof o.buyer_reversed==="boolean"&&o.can_submit===false&&o.can_reveal===false&&
+    typeof o.can_reconcile==="boolean"&&(!o.can_reconcile||!admin&&o.financial_status==="UNKNOWN");
+}
+export function paidRecoveryRequest(o,admin=false){
+  return validPaidOrder(o,admin)&&!admin&&o.can_reconcile&&o.financial_status==="UNKNOWN"
+    ? {order_id:o.order_id,confirm:true}:null;
 }
 export function paidOrderMarkup(o,admin=false){
   if(!validPaidOrder(o,admin))return '<p class="muted">Состояние автоматического заказа не подтверждено.</p>';
-  return `<article class="workflow-step"><strong>${esc(o.game)} · ${esc(o.amount)} ${esc(o.unit)} · ${esc(o.region)}</strong>
+  return `<article class="workflow-step" data-paid-order="${esc(o.order_id)}"><strong>${esc(o.game)} · ${esc(o.amount)} ${esc(o.unit)} · ${esc(o.region)}</strong>
     <div class="metric-row"><span>${esc(financial[o.financial_status])}</span><strong>${rubles(o.captured_minor??o.held_minor)}</strong></div>
     <small>${esc(receipt[o.provider_status])} · Выдача: ${esc(delivery[o.delivery_status])}</small>
     ${o.buyer_reversed?'<p class="muted">Сделка отменена. '+(o.loss_minor?'Расход: '+rubles(o.loss_minor):'Требуется сверка.')+'</p>':""}
     ${admin?'<small>Продавец: '+o.seller_telegram_id+'</small>':'<small>Сделка Playerok: '+esc(o.deal_id)+'</small>'}
     <small>Заказ: ${esc(o.order_id)} · Верхний предел: ${rubles(o.cap_minor)}</small>
-    ${o.financial_status==="UNKNOWN"||["sending","unknown"].includes(o.delivery_status)?'<p class="muted">Не создавайте повторный заказ и не отправляйте код повторно до сверки.</p>':""}</article>`;
+    ${o.financial_status==="UNKNOWN"||["sending","unknown"].includes(o.delivery_status)?'<p class="muted">Не создавайте повторный заказ и не отправляйте код повторно до сверки.</p>':""}
+    ${paidRecoveryRequest(o,admin)?'<button type="button" class="btn btn-quiet" data-paid-recovery>Сверить исход и баланс</button><small>Проверяется уже созданный заказ. Подтверждённый расход или возврат будет учтён, новой закупки не будет.</small><div data-paid-recovery-result role="status"></div>':""}</article>`;
 }
 function mount(box,admin){
   if(!box)return;
@@ -48,6 +54,25 @@ function mount(box,admin){
       if(!Array.isArray(data?.orders)||data.orders.length>20||!data.orders.every(o=>validPaidOrder(o,admin))||
          typeof data.has_more!=="boolean"||(data.has_more?!token.test(data.next_cursor||""):data.next_cursor!==null))throw Error("invalid");
       host.innerHTML=data.orders.map(o=>paidOrderMarkup(o,admin)).join("")||'<p class="muted">Нет сохранённых автозаказов.</p>';
+      Array.from(host.querySelectorAll("[data-paid-order]")).forEach((card,i)=>{
+        const row=data.orders[i],payload=paidRecoveryRequest(row,admin),control=card.querySelector("[data-paid-recovery]");
+        if(!payload||!control)return;
+        const result=card.querySelector("[data-paid-recovery-result]");
+        control.onclick=async()=>{
+          if(!still()||!card.isConnected||control.disabled)return;
+          control.disabled=true;result.textContent="Сверяем ранее созданный заказ…";
+          try{
+            const response=await api(root+"/reconcile",{method:"POST",body:payload});
+            if(!still()||!card.isConnected)return;
+            if(response?.order_id!==row.order_id||!Object.hasOwn(financial,response.financial_status)||
+                response.can_submit!==false||response.can_reveal!==false)throw Error("invalid");
+            mountBalance();
+            await refresh(cursor);
+          }catch(_){
+            if(still()&&card.isConnected)result.textContent="Исход не подтверждён. Обновите журнал. Повторной закупки нет.";
+          }
+        };
+      });
       if(data.has_more){host.insertAdjacentHTML("beforeend",'<button class="btn btn-quiet" data-paid-orders-next>Более ранние</button>');host.querySelector("[data-paid-orders-next]").onclick=()=>refresh(data.next_cursor);}
       if(cursor){host.insertAdjacentHTML("beforeend",'<button class="btn btn-quiet" data-paid-orders-first>Последние</button>');host.querySelector("[data-paid-orders-first]").onclick=()=>refresh();}
     }catch(_){if(still())host.textContent="Не удалось прочитать журнал автозаказов.";}

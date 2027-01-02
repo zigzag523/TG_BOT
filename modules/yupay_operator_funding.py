@@ -59,6 +59,8 @@ class OperatorFunding:
         return owner,row["secret_ref"]
 
     def _current(self,c,owner,ref):
+        require(self.perms.config.mock_mode is False and self.perms.config.owner_telegram_id==owner.telegram_id,
+                "operator_changed")
         require(c.execute("SELECT 1 FROM users u JOIN plugin_connections pc ON pc.user_id=u.id "
                           "WHERE u.id=? AND u.telegram_id=? AND u.status='active' AND pc.plugin_key='yupay_reseller' "
                           "AND pc.secret_ref=? AND pc.status='active'",(owner.id,owner.telegram_id,ref)).fetchone(),
@@ -67,7 +69,14 @@ class OperatorFunding:
     def _profile(self,owner,ref):
         key=self.secrets.get(ref,owner.id)
         with self.transport_factory(key) as transport:
-            return transport.read_profile()
+            # The credential lookup and transport construction may race with
+            # owner replacement, disconnection or credential rotation.
+            with self.repo.db.tx(write=False) as c:
+                self._current(c,owner,ref)
+            profile=transport.read_profile()
+            with self.repo.db.tx(write=False) as c:
+                self._current(c,owner,ref)
+            return profile
 
     @staticmethod
     def _profile_revision(owner, ref, profile, observed_at):
@@ -154,12 +163,16 @@ class OperatorFunding:
             checkpoint=self._checkpoint(c)
             paid_checkpoint=self._paid_checkpoint(c)
         profile=self._profile(owner,ref)
-        if profile_confirmation is not None:
-            observed,revision=profile_confirmation
-            require(type(observed) is int and 0<=now-observed<=300
-                    and type(revision) is str and len(revision)==64
-                    and revision==self._profile_revision(owner,ref,profile,observed),
-                    "profile_changed_or_expired")
+        now=int(self.repo.clock().timestamp())
+        def check_confirmation():
+            if profile_confirmation is not None:
+                observed,revision=profile_confirmation
+                current=int(self.repo.clock().timestamp())
+                require(type(observed) is int and 0<=current-observed<=300
+                        and type(revision) is str and len(revision)==64
+                        and revision==self._profile_revision(owner,ref,profile,observed),
+                        "profile_changed_or_expired")
+        check_confirmation()
         merchant=profile["merchant_id"]
         deposit=usd(profile["balance_usd"],allow_zero=True,cents=False)
         funded=usd(terms.funded_usd,cents=False)
@@ -173,6 +186,7 @@ class OperatorFunding:
         policy_id=uuid.uuid4().hex
         with self.repo.db.tx(durable=True) as c:
             self._current(c,owner,ref)
+            check_confirmation()
             require(self._checkpoint(c)==checkpoint and self._paid_checkpoint(c)==paid_checkpoint,"merchant_orders_changed")
             require(self.repo.clock().timestamp()<terms.expires_at,"funding_expiry")
             prior=c.execute("SELECT * FROM yupay_operator_funding_policies "

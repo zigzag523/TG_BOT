@@ -72,5 +72,20 @@ def list_paid_voucher_orders(perms, actor, *, admin=False, cursor=None):
                 captured_minor=capture,held_minor=p.amount_minor if result.status=="UNKNOWN" else 0,
                 financial_status=result.status,buyer_reversed=result.buyer_reversed,loss_minor=result.loss_minor,
                 provider_status=row["provider_state"],delivery_status=delivery,can_submit=False,can_reveal=False,
+                can_reconcile=not admin and result.status=="UNKNOWN",
                 **({"seller_telegram_id":row["telegram_id"]} if admin else {})))
         return dict(orders=out,has_more=len(rows)>20,next_cursor=rows[19]["order_id"] if len(rows)>20 else None)
+
+
+def reconcile_paid_voucher_order(receipts, actor, body):
+    """Explicit same-seller recovery of an already committed immutable hold.
+
+    No provider order creation, rule activation, artifact reveal or delivery.
+    UNKNOWN remains held without authenticated proof; repeat recovery is safe.
+    """
+    require(type(body) is dict and set(body)=={"order_id","confirm"} and
+            token(body.get("order_id")) and body.get("confirm") is True,"invalid_paid_recovery")
+    order_id=body["order_id"]
+    status=receipts.reconcile(actor,order_id)
+    require(status in ("UNKNOWN","SUCCESS","REFUNDED","DECLINED"),"paid_order_history_unavailable")
+    return dict(order_id=order_id,financial_status=status,can_submit=False,can_reveal=False)

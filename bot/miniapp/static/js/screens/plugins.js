@@ -13,7 +13,7 @@ import { mountProcurementCatalogue } from "./product_catalogue.js?v=325";
 import { yuPayCheckMarkup, mountYuPayCheck } from "./yupay_check.js?v=270";
 import { partnerFees } from "./supplier_cost.js?v=266";
 import { partnerFeeFields } from "./supplier_fee_fields.js?v=276";
-import { closeProcurementOrders, mountProcurementOrders, procurementOrdersMarkup } from "../procurement-orders.js?v=324";
+import { closeProcurementOrders, mountProcurementOrders, procurementOrdersMarkup } from "../procurement-orders.js?v=326";
 
 function kosellMaxPrice(value) {
   const cap = String(value || "").trim().replace(",", ".");

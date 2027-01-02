@@ -11,11 +11,11 @@ import { loadDelivery, renderDelivery } from "./js/screens/delivery.js?v=266";
 import { renderHome } from "./js/screens/home.js?v=266";
 import { loadItems, renderItems } from "./js/screens/items.js?v=266";
 import { renderOperations } from "./js/screens/operations.js?v=266";
-import { renderPlugins } from "./js/screens/plugins.js?v=325";
-import { renderTools } from "./js/screens/tools.js?v=324";
+import { renderPlugins } from "./js/screens/plugins.js?v=326";
+import { renderTools } from "./js/screens/tools.js?v=326";
 import { canReadBalance } from "./js/procurement-balance.js?v=273";
 import { canCredit } from "./js/procurement-credit.js?v=273";
-import { renderWallet } from "./js/screens/wallet.js?v=324";
+import { renderWallet } from "./js/screens/wallet.js?v=326";
 
 import { bindMoreMenu } from "./js/more-menu.js?v=266";
 import { takeNotificationRef, loadNotificationTarget } from "./js/notification-target.js?v=266";

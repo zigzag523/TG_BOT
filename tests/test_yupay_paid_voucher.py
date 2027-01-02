@@ -467,6 +467,65 @@ class TestPaidVoucher(ServiceBase):
                 self.assertEqual(self.balance(),(22300,0,7700))
         asyncio.run(run())
 
+    def test_signed_explicit_paid_receipt_recovery_only_own_existing_hold(self):
+        import asyncio
+        from unittest.mock import patch
+        from aiohttp.test_utils import TestClient,TestServer
+        from bot.miniapp.server import create_app
+        self.claim_hold()
+        root="/api/procurement/yupay/paid-orders"
+        body=dict(order_id=self.terms.order_id,confirm=True)
+        self.calls.clear()
+        async def run():
+            with patch("bot.miniapp.procurement_preview.PaidVoucherReceipts",
+                       side_effect=lambda *args:PaidVoucherReceipts(*args,transport_factory=self.transport)):
+                async with TestClient(TestServer(create_app(self.config,self.svc))) as http:
+                    async def post(actor,expected,payload=body,origin=None):
+                        headers={"Origin":origin or str(http.make_url("/").origin())}
+                        if actor is not None:
+                            headers["Authorization"]="tma "+signed_init_data(actor)
+                        response=await http.post(root+"/reconcile",headers=headers,json=payload)
+                        text=await response.text()
+                        self.assertEqual(response.status,expected,text)
+                        self.assertIn("no-store",response.headers["Cache-Control"])
+                        for private in (CODE,"ypk_fixture_owner_key","remote-1","artifact_ref","target_digest"):
+                            self.assertNotIn(private,text)
+                        return await response.json()
+                    await post(None,401)
+                    await post(B,400)
+                    await post(OWNER,400)
+                    await post(A,403,origin="https://other.invalid")
+                    await post(A,400,payload=body|{"confirm":False})
+                    await post(A,400,payload=body|{"action":"purchase"})
+                    await post(A,400,payload=body|{"order_id":"missing"})
+                    read=await http.get(root,headers={"Authorization":"tma "+signed_init_data(A)})
+                    held=(await read.json())["orders"][0]
+                    self.assertTrue(held["can_reconcile"])
+                    self.assertEqual(self.calls,[])
+                    self.assertEqual(self.balance(),(22000,8000,0))
+                    # Missing receipt cannot settle or release the hold.
+                    self.http_status=404
+                    self.assertEqual((await post(A,200))["financial_status"],"UNKNOWN")
+                    self.assertEqual(self.balance(),(22000,8000,0))
+                    self.http_status=200
+                    result=await post(A,200)
+                    self.assertEqual(result,dict(order_id=self.terms.order_id,financial_status="SUCCESS",can_submit=False,can_reveal=False))
+                    self.assertEqual(self.balance(),(22300,0,7700))
+                    before=list(self.calls)
+                    self.assertEqual(await post(A,200),result)
+                    self.assertEqual(self.calls,before)
+                    self.assertTrue(all(method=="GET" for method,_ in self.calls))
+                    read=await http.get(root,headers={"Authorization":"tma "+signed_init_data(A)})
+                    settled=(await read.json())["orders"][0]
+                    self.assertFalse(settled["can_reconcile"])
+                    admin=await http.get("/api/admin/procurement/yupay/paid-orders",
+                                         headers={"Authorization":"tma "+signed_init_data(OWNER)})
+                    self.assertFalse((await admin.json())["orders"][0]["can_reconcile"])
+                    with self.db.tx(write=False) as c:
+                        self.assertEqual(c.execute("SELECT COUNT(*) FROM procurement_proofs").fetchone()[0],1)
+                        self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_paid_voucher_deliveries").fetchone()[0],0)
+        asyncio.run(run())
+
     def test_same_transaction_changed_verified_credit_cannot_release_original_voucher(self):
         import asyncio
         service,client,reader=self._delivery_fixture()
