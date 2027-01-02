@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 globalThis.document={getElementById:()=>null};globalThis.window={Telegram:{WebApp:{initData:"signed"}},setTimeout,clearTimeout,localStorage:{getItem:()=>null}};
-const {connectedProductMarkup,mountConnectedProducts,connectedPeerSummary,connectedPeerOffersMarkup}=await import("../../bot/miniapp/static/js/screens/connected_products.js?v=327");
+const {connectedProductMarkup,mountConnectedProducts,connectedPeerSummary,connectedPeerOffersMarkup}=await import("../../bot/miniapp/static/js/screens/connected_products.js?v=329");
 const {applyBootstrap}=await import("../../bot/miniapp/static/js/core.js?v=266");
 const now=Date.now(),body={shop:"7",game:"Roblox",status:"available",page:1,search:""};
 const row={provider:"ReSellCodes",game:body.game,title:"50 Robux",sku_id:"sku",price:"0.85",currency:"USD",status:"available",observed_at:new Date(now).toISOString(),connected:true,public:false,stable_sku:true,can_submit:false};
@@ -88,4 +88,14 @@ test("exact observed peer prices are visible in product card without cheapest/av
  for (const bad of [{...offer,price:"0"},{...offer,currency:"<script>"},{...offer,observed_at:"unknown"},{...offer,provider:"G2Bulk"}])
    assert.equal(connectedPeerOffersMarkup({...linked,peer_comparison:{...peer,connected_exact_peers:[bad]}},sources,true),"");
  assert.equal(connectedPeerOffersMarkup(linked,sources,false),"");
+});
+
+test("loaded unknown brands retain exact bundle labels and explain unverified equivalence",()=>{
+ const body={shop:"7",game:"loaded",status:"reference",page:1};
+ const data={shop:"7",game:"loaded",page:1,page_size:20,coverage_complete:false,can_submit:false,matched_loaded:2,
+    coverage:[{provider:"YuPay",connected:true,credential_verified:true,reason:"loaded_brand_reference",projected:2}],
+    rows:["100 Gold + 200 Cash","100 Gold"].map(title=>({provider:"YuPay",game:"loaded",title,status:"reference",can_submit:false,connected:true,public:false,stable_sku:false,region:null,quantity:null,unit:null,source_ref:null,price:"1.25",currency:"USD",reason:"exact_equivalence_unverified"}))};
+ const html=connectedProductMarkup(data,body);
+ assert.match(html,/100 Gold \+ 200 Cash/);assert.match(html,/100 Gold/);assert.match(html,/Справочно: 1.25 USD/);assert.match(html,/сравнение с другими поставщиками пока не подтверждено/);
+ assert.doesNotMatch(html,/Цены точных аналогов|Купить|Самый выгодный/);
 });

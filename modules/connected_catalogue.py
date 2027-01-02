@@ -8,6 +8,7 @@ import re
 from core.permissions import AccessDenied, Feature
 from modules.partner_catalogs import scoped_key, snapshot
 from modules.provider_comparison import MOBILE_GAMES, SUPPORTED_GAMES, compare_cached_provider_catalogs
+from modules.dynamic_connected_catalogue import LOADED, DYNAMIC_ID, snapshot as dynamic_snapshot, project as dynamic_project
 
 SOURCES = (
     ("ReSellCodes", "resellcodes_rest", False),
@@ -260,7 +261,7 @@ def _search_match(row, terms):
 
 def connected_catalogue(ctx, *, shop, game, status="all", search="", page=1, reauthorize, now=None):
     if (not isinstance(shop,str) or not re.fullmatch(r"[1-9][0-9]{0,15}",shop)
-            or not isinstance(game,str) or game not in SUPPORTED_GAMES
+            or not isinstance(game,str) or (game not in SUPPORTED_GAMES and game != LOADED and not DYNAMIC_ID.fullmatch(game))
             or not isinstance(status,str) or status not in STATUSES
             or not isinstance(search,str) or len(search)>100 or search and not search.isprintable()
             or type(page) is not int or not 1 <= page <= 300):
@@ -269,18 +270,28 @@ def connected_catalogue(ctx, *, shop, game, status="all", search="", page=1, rea
     if str(identity[2]) != shop or _scope_identity(reauthorize()) != identity:
         raise AccessDenied("connection_scope", "Выбранный магазин изменился.")
     now = now or datetime.now(timezone.utc)
-    before = _source_bindings(ctx.scope,game)
-    compared = compare_cached_provider_catalogs(ctx,game)
-    if compared.get("shop") != shop or compared.get("game") != game:
-        raise ValueError("Каталог изменился. Обновите раздел.")
-    rows, coverage = _rows_and_coverage(compared,game,now)
-    if _source_bindings(ctx.scope,game) != before or _scope_identity(reauthorize()) != identity:
-        raise ValueError("Подключение или снимок изменились. Обновите каталог.")
+    if game == LOADED or DYNAMIC_ID.fullmatch(game):
+        before = dynamic_snapshot(ctx.scope)
+        choices, rows, meta = dynamic_project(before, game)
+        coverage = [dict(provider="YuPay", connected=meta["connected"], credential_verified=meta["verified"],
+            public=False, supported_game=False, coverage="partial" if rows else "unknown", reason=meta["reason"],
+            projected=len(rows), truncated=meta["truncated"], counts={"reference":len(rows)})]
+        if dynamic_snapshot(ctx.scope) != before or _scope_identity(reauthorize()) != identity:
+            raise ValueError("Подключение или снимок изменились. Обновите каталог.")
+    else:
+        before = _source_bindings(ctx.scope,game)
+        compared = compare_cached_provider_catalogs(ctx,game)
+        if compared.get("shop") != shop or compared.get("game") != game:
+            raise ValueError("Каталог изменился. Обновите раздел.")
+        rows, coverage = _rows_and_coverage(compared,game,now)
+        if _source_bindings(ctx.scope,game) != before or _scope_identity(reauthorize()) != identity:
+            raise ValueError("Подключение или снимок изменились. Обновите каталог.")
+        choices = []
     terms = search.casefold().split()
     matched = [row for row in rows if (status=="all" or row["status"]==status)
                and _search_match(row, terms)]
     matched.sort(key=lambda row:(row["title"].casefold(),row["provider"],row["sku_id"] or "",row["catalogue_id"] or ""))
     offset=(page-1)*PAGE_SIZE
     return dict(shop=shop,game=game,rows=matched[offset:offset+PAGE_SIZE],coverage=coverage,
-                page=page,page_size=PAGE_SIZE,matched_loaded=len(matched),has_more=offset+PAGE_SIZE<len(matched),
+                game_choices=choices, page=page,page_size=PAGE_SIZE,matched_loaded=len(matched),has_more=offset+PAGE_SIZE<len(matched),
                 coverage_complete=False,can_submit=False,freshness_seconds=FRESH_SECONDS)

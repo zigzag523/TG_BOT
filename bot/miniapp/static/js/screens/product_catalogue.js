@@ -9,7 +9,7 @@ import { mountTopixGames } from "./topix_games.js?v=325";
 import { mountResellcodesGiftcards } from "./resellcodes_giftcards.js?v=323";
 import { mountBulkepinGiftcards } from "./bulkepin_giftcards.js?v=322";
 import { mountGtdGiftcards } from "./gtd_giftcards.js?v=321";
-import { mountConnectedProducts } from "./connected_products.js?v=327";
+import { mountConnectedProducts } from "./connected_products.js?v=329";
 import { openCataloguePreview } from "./catalogue_listing_preview.js?v=318";
 import { mappingRequestMarkup, mountMappingRequest } from "./catalogue_mapping_request.js?v=315";
 

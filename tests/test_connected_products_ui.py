@@ -19,7 +19,7 @@ class ConnectedProductsUI(ServiceBase, unittest.IsolatedAsyncioTestCase):
           import {readFileSync} from 'node:fs';
           globalThis.window={Telegram:{WebApp:{initData:'signed'}},localStorage:{getItem:()=>null}};
           globalThis.document={getElementById:()=>null};
-          const {connectedProductMarkup}=await import('./bot/miniapp/static/js/screens/connected_products.js?v=312');
+          const {connectedProductMarkup}=await import('./bot/miniapp/static/js/screens/connected_products.js?v=329');
           const data=JSON.parse(readFileSync(0,'utf8'));
           const now=Date.parse(data.rows[0].observed_at)+1000;
           const html=connectedProductMarkup(data,{shop:data.shop,game:data.game,status:'available',page:1},now);
