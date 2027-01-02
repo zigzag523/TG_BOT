@@ -7,9 +7,11 @@ the platforms permit distribution. No HTTP route or spending is registered.
 from dataclasses import asdict, dataclass
 import asyncio
 import json
+import re
 from uuid import UUID, uuid4
 
 from core.permissions import Feature
+from core.connections import ClientForbidden
 
 from modules.auto_procurement_plan import ProductIdentity, ApprovedRoute, _ref, _revision, _minor
 from modules.auto_procurement_rules import AutoRuleStore, ListingProof, RouteProof, seller_revision, operator_revision
@@ -96,8 +98,18 @@ class IdentityMappings:
         """Read-only missing-field diagnosis, no proof creation or state mutation."""
         ctx,connection,revision=await asyncio.to_thread(self._seller_connection,actor,cid,selected=selected,payment=True)
         client=self.connections.verified_cached_client(ctx,connection)
+        def current_scope():
+            # Executed by the actual adapter after awaited rate/read admission.
+            try:
+                current,conn,newrev=self._seller_connection(actor,cid,selected=selected,payment=True)
+                valid=(current.user_id==ctx.user_id and revision==newrev and
+                       self.connections.verified_cached_client(current,conn) is client)
+            except Exception:
+                raise ClientForbidden("paid_evidence_scope_changed") from None
+            if not valid:
+                raise ClientForbidden("paid_evidence_scope_changed")
         report=await asyncio.wait_for(client.get_procurement_paid_evidence_availability(deal_id,
-                        expected_item=item_id,expected_account=connection.playerok_account_id),timeout=15)
+                        expected_item=item_id,expected_account=connection.playerok_account_id,before_read=current_scope),timeout=15)
         current,conn,newrev=await asyncio.to_thread(self._seller_connection,actor,cid,selected=selected,payment=True)
         require(current.user_id==ctx.user_id and revision==newrev and
                 self.connections.verified_cached_client(current,conn) is client
@@ -115,30 +127,56 @@ class IdentityMappings:
 
     def read_operator_voucher(self,actor,brand,sku):
         """Authenticated exact SKU metadata; not denomination/equivalence proof."""
+        return self.read_operator_vouchers(actor,((brand,sku),))[0]
+
+    def read_operator_vouchers(self,actor,specs):
+        """One authenticated profile and one brand GET per distinct brand.
+
+        Bounded seller-selected exact SKUs only. Recheck operator scope before
+        each request and after reads; no order, stock promise or guessed identity.
+        """
+        require(type(specs) is tuple and 1<=len(specs)<=6 and
+                all(type(x) is tuple and len(x)==2 and type(x[0]) is str
+                    and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,119}",x[0]) and x[0] not in ("orders","check")
+                    and type(x[1]) is str and str(UUID(x[1]))==x[1] for x in specs)
+                and len(set(specs))==len(specs),"sku")
         owner,ref=self._operator(actor)
-        require(type(sku) is str and str(UUID(sku))==sku,"sku")
         key=self.secrets.get(ref,owner.id)
         start=self._now()
+        def current():
+            who,new_ref=self._operator(actor)
+            require(who.id==owner.id and ref==new_ref and 0<=self._now()-start<=60,"operator_connection_changed")
+        brands={}
         with self.transport_factory(key) as t:
+            current()
             profile=t.read_profile()
-            data=t.brand("vouchers",brand)
-        current,current_ref=self._operator(actor)
-        require(current.id==owner.id and current_ref==ref and 0<=self._now()-start<=60,"operator_connection_changed")
+            current()
+            for brand,_ in specs:
+                if brand not in brands:
+                    current()
+                    brands[brand]=(t.brand("vouchers",brand),self._now())
+                    current()
         merchant=profile["merchant_id"]
         require(_ref(merchant),"operator_identity")
-        require(type(data.get("brand")) is dict and _ref(data["brand"].get("region")),"voucher_region")
-        rows=[r for r in data["skus"] if type(r) is dict and r.get("sku_id")==sku]
-        require(len(rows)==1,"sku")
-        row=rows[0]
-        name=row.get("name")
-        require(type(name) is str and 0<len(name)<=256 and name==name.strip() and name.isprintable()
-                and "fields" in row and row["fields"] in (None,[]) and row.get("currency","USD")=="USD"
-                and type(row.get("in_stock")) is bool,"voucher_identity_unverified")
-        stock=row.get("stock")
-        require(stock is None or type(stock) is int and stock>=0,"stock_unverified")
-        return OperatorVoucherRead(owner.id,actor,merchant,operator_revision(owner.id,"yupay_reseller",merchant,ref),
-              brand,sku,name,data["brand"]["region"],self._now(),row["in_stock"] and (stock is None or stock>0),
-              format(usd(row.get("price_usd")),"f"))
+        out=[]
+        for brand,sku in specs:
+            data,observed=brands[brand]
+            require(type(data.get("brand")) is dict and data["brand"].get("slug")==brand
+                    and _ref(data["brand"].get("region")),"voucher_region")
+            rows=[r for r in data["skus"] if type(r) is dict and r.get("sku_id")==sku]
+            require(len(rows)==1,"sku")
+            row=rows[0]
+            name=row.get("name")
+            require(type(name) is str and 0<len(name)<=256 and name==name.strip() and name.isprintable()
+                    and "fields" in row and row["fields"] in (None,[]) and row.get("currency","USD")=="USD"
+                    and type(row.get("in_stock")) is bool,"voucher_identity_unverified")
+            stock=row.get("stock")
+            require(stock is None or type(stock) is int and stock>=0,"stock_unverified")
+            out.append(OperatorVoucherRead(owner.id,actor,merchant,operator_revision(owner.id,"yupay_reseller",merchant,ref),
+                  brand,sku,name,data["brand"]["region"],observed,row["in_stock"] and (stock is None or stock>0),
+                  format(usd(row.get("price_usd")),"f")))
+        current()
+        return tuple(out)
 
     @staticmethod
     def _listing_payload(read):

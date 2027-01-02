@@ -1,7 +1,7 @@
 /** Seller and owner mapping request history; identity verification only. */
 import {api,beginRead,esc,state} from "./core.js?v=266";
 import {canManageOperator} from "./procurement-operator.js?v=292";
-import {ruleFormMarkup,bindRuleForm,mountRuleHistory} from "./procurement-rule-setup.js?v=324";
+import {ruleFormMarkup,bindRuleForm,mountRuleHistory} from "./procurement-rule-setup.js?v=328";
 
 const root="/api/procurement/mapping-requests";
 const adminRoot="/api/admin/procurement/mapping-requests";
@@ -33,7 +33,7 @@ export function mappingDecision(row,kind,values={}){
       distribution_authority_ref:values.distribution_authority_ref,ttl_days:values.ttl_days};
   return null;
 }
-export function mappingHistoryCard(row,admin){
+export function mappingHistoryCard(row,admin,rows=[]){
   if(!validMappingRequest(row))return "<p>Неподтверждённый ответ.</p>";
   return `<article class="workflow-step" data-mapping-request="${esc(row.request_id)}"><strong>${esc(row.sku_name)} · ${esc(labels[row.status])}</strong>
     ${admin&&Number.isSafeInteger(row.seller_telegram_id)?'<p>Продавец: '+row.seller_telegram_id+'</p>':""}
@@ -50,7 +50,7 @@ export function mappingHistoryCard(row,admin){
       <button type="button" class="btn" data-map-decision="approve">Подтвердить совпадение</button>
       <button type="button" class="btn btn-quiet" data-map-decision="decline">Отклонить запрос</button>`:""}
     ${!admin&&row.can_withdraw&&row.status==="pending"?'<button type="button" class="btn btn-quiet" data-map-decision="withdraw">Отозвать запрос</button>':""}
-    ${!admin?ruleFormMarkup(row):""}
+    ${!admin?ruleFormMarkup(row,rows):""}
     ${row.can_revoke?'<button type="button" class="btn btn-quiet" data-map-decision="revoke">Отозвать привязку</button>':""}
     <div data-map-decision-result role="status"></div></article>`;
 }
@@ -95,7 +95,7 @@ function mount(box,admin){
       if(!still())return;
       if(!Array.isArray(data?.requests)||data.requests.length>20||!data.requests.every(validMappingRequest)||
          typeof data.has_more!=="boolean"||(data.has_more?!id.test(data.next_cursor||""):data.next_cursor!==null))throw Error("invalid");
-      list.innerHTML=data.requests.map(row=>mappingHistoryCard(row,admin)).join("")||"<p>Нет запросов на привязку.</p>";
+      list.innerHTML=data.requests.map(row=>mappingHistoryCard(row,admin,data.requests)).join("")||"<p>Нет запросов на привязку.</p>";
       if(data.has_more){
         list.insertAdjacentHTML("beforeend",'<button class="btn btn-quiet" data-map-next>Более ранние</button>');
         list.querySelector("[data-map-next]").onclick=()=>refresh(data.next_cursor);
@@ -104,7 +104,7 @@ function mount(box,admin){
         list.insertAdjacentHTML("beforeend",'<button class="btn btn-quiet" data-map-first>Последние</button>');
         list.querySelector("[data-map-first]").onclick=()=>refresh();
       }
-      Array.from(list.querySelectorAll("[data-mapping-request]")).forEach((card,i)=>{bindDecision(card,data.requests[i],admin,refresh,still);if(!admin)bindRuleForm(card,data.requests[i],still);});
+      Array.from(list.querySelectorAll("[data-mapping-request]")).forEach((card,i)=>{bindDecision(card,data.requests[i],admin,refresh,still);if(!admin)bindRuleForm(card,data.requests[i],still,data.requests);});
     }catch(_){if(still())list.textContent="Не удалось прочитать запросы. Повторите позже.";}
     finally{if(current())button.disabled=false;}
   };

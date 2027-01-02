@@ -25,6 +25,8 @@ from tests.test_yupay_live_contract import SKU
 
 ROOT="/api/procurement/mapping-requests"
 ADMIN="/api/admin/procurement/mapping-requests"
+SKU_ALT="01a042ce-7bf4-7880-83bc-d9688237c93d"
+SKU_DIFFERENT="01a042ce-7bf4-7880-83bc-d9688237c93e"
 
 class TestMappingRequestsHTTP(ServiceBase,IsolatedAsyncioTestCase):
     config_overrides=dict(mock_mode=False,telegram_bot_token=TOKEN,rate_limit_requests=100,manual_procurement_credit=True)
@@ -48,6 +50,9 @@ class TestMappingRequestsHTTP(ServiceBase,IsolatedAsyncioTestCase):
                "products":[{"name":"Roblox","category_slug":"gift-cards","fulfillment_type":"gift_card_code","skus":[
                    {"sku_id":SKU,"sku_code":SKU,"name":"50 Robux","kind":"fixed","currency":"USD","price_usd":"0.80",
                     "in_stock":True,"available":True,"stock":1,"required_fields":[]}]}]}]}
+        skus=cache["brands"][0]["products"][0]["skus"]
+        skus.extend([skus[0]|{"sku_id":SKU_ALT,"sku_code":SKU_ALT,"price_usd":"0.65"},
+                     skus[0]|{"sku_id":SKU_DIFFERENT,"sku_code":SKU_DIFFERENT,"name":"100 Robux","price_usd":"1.25"}])
         self.scope(A).save_provider_catalog_cache(game_cache_key(CATALOGUE_GAME),cache,expected_ref=self.seller_ref)
         async def execute(query,variables,operation_name=None,auth=False):
             self.listing_reads+=1
@@ -64,7 +69,9 @@ class TestMappingRequestsHTTP(ServiceBase,IsolatedAsyncioTestCase):
                     self.on_profile()
                 return httpx.Response(200,json={"merchant_id":"operator-mapping","status":"active","balance_usd":self.deposit})
             return httpx.Response(200,json={"brand":{"slug":"roblox","region":"us"},"skus":[
-                {"sku_id":SKU,"name":self.offer_name,"price_usd":self.offer_price,"in_stock":self.offer_stock>0,"stock":self.offer_stock,"fields":[]}]})
+                {"sku_id":SKU,"name":self.offer_name,"price_usd":self.offer_price,"in_stock":self.offer_stock>0,"stock":self.offer_stock,"fields":[]},
+                {"sku_id":SKU_ALT,"name":"50 Robux","price_usd":"0.65","in_stock":True,"stock":1,"fields":[]},
+                {"sku_id":SKU_DIFFERENT,"name":"100 Robux","price_usd":"1.25","in_stock":True,"stock":1,"fields":[]}]})
         factory=lambda key:YuPayMerchantTransport(key,transport=httpx.MockTransport(provider))
         self.factory=factory
         patcher=patch("bot.miniapp.procurement_mapping.MappingRequests",
@@ -318,6 +325,63 @@ class TestMappingRequestsHTTP(ServiceBase,IsolatedAsyncioTestCase):
         with self.db.tx(write=False) as c:
             self.assertEqual([tuple(r) for r in c.execute("SELECT kind,amount_minor FROM procurement_entries")],[("credit",12000)])
             self.assertEqual(c.execute("SELECT COUNT(*) FROM yupay_paid_voucher_orders").fetchone()[0],0)
+
+    async def test_exact_multi_route_rule_revalidates_all_equivalent_skus_and_shows_cheapest(self):
+        from modules.yupay_operator_funding import OperatorFunding,FundingAttestation
+        requests=[await self.call(ROOT,self.body),
+                  await self.call(ROOT,self.body|{"sku_id":SKU_ALT,"request_key":"synthetic-map-alternative"}),
+                  await self.call(ROOT,self.body|{"sku_id":SKU_DIFFERENT,"request_key":"synthetic-map-other-product",
+                                                "product":self.body["product"]|{"amount":"100"}})]
+        approved=[await self.call(ADMIN+"/approve",self.approval(r),actor=OWNER) for r in requests]
+        def ref(index):
+            return dict(mapping_request_id=requests[index]["request_id"],mapping_revision=requests[index]["revision"],
+                        mapping_id=approved[index]["mapping_id"])
+        path="/api/procurement/rules"
+        review_path="/api/admin/procurement/rules/review"
+        body=ref(0)|dict(alternatives=[ref(1)],request_key="synthetic-multi-route-rule",confirm=True,
+                  terms=dict(max_minor=50000,min_profit_minor=2000,daily_minor=100000,daily_count=5,
+                             max_paid_age_seconds=86400,fallback="STOP"))
+        before=(self.listing_reads,self.provider_reads)
+        await self.call(path,body|{"alternatives":[ref(2)]},status=400)
+        await self.call(path,body|{"alternatives":[ref(0)]},status=400)
+        await self.call(path,body|{"alternatives":[ref(1)]*6},status=400)
+        await self.call(path,body,actor=B,status=400)
+        self.assertEqual((self.listing_reads,self.provider_reads),before)
+        draft=await self.call(path,body)
+        self.assertEqual((self.listing_reads,self.provider_reads),(before[0]+1,before[1]))
+        self.assertFalse(draft["can_submit"])
+        # Identical set irrespective of ordering is an exact replay, no extra I/O.
+        switched=body|ref(1)|{"alternatives":[ref(0)]}
+        self.assertEqual(await self.call(path,switched),draft)
+        self.assertEqual((self.listing_reads,self.provider_reads),(before[0]+1,before[1]))
+        await self.call(path,body|{"alternatives":[]},status=400)
+        owner_view=(await self.call("/api/admin/procurement/rules",actor=OWNER))["rules"][0]
+        self.assertEqual(set(owner_view["sku_ids"]),{SKU,SKU_ALT})
+        review=dict(rule_id=draft["rule_id"],revision=draft["revision"],confirm=True,review_reference="owner-multi-check")
+        reviewed=await self.call(review_path,review,actor=OWNER)
+        self.assertFalse(reviewed["can_submit"])
+        # One own listing read + one merchant profile and one grouped brand read,
+        # not two profile and two brand calls.
+        self.assertEqual((self.listing_reads,self.provider_reads),(before[0]+2,before[1]+2))
+        self.assertEqual(await self.call(review_path,review,actor=OWNER),reviewed)
+        self.assertEqual((self.listing_reads,self.provider_reads),(before[0]+2,before[1]+2))
+        funding=OperatorFunding(self.perms,self.secrets,transport_factory=self.factory)
+        funding.attest(OWNER,FundingAttestation("multi-fixture","6",60000,0,0,0,0,
+                        int(self.now.timestamp())+300,"external_funding_received_and_checked_full_deposit"))
+        ready_path=f"{path}/{draft['rule_id']}/readiness?revision={draft['revision']}"
+        reads=self.provider_reads
+        result=await self.call(ready_path)
+        self.assertEqual([(o["sku_id"],o["total_minor"]) for o in result["offers"]],[(SKU_ALT,6500),(SKU,8000)])
+        self.assertEqual(self.provider_reads-reads,2)
+        self.assertFalse(result["can_submit"])
+        # Revoking either selected route invalidates the exact reviewed rule.
+        await self.call(ROOT+"/revoke",dict(request_id=requests[1]["request_id"],revision=requests[1]["revision"],confirm=True))
+        reads=self.provider_reads
+        await self.call(ready_path,status=400)
+        self.assertEqual(self.provider_reads,reads)
+        with self.db.tx(write=False) as c:
+            self.assertEqual(c.execute("SELECT stopped FROM auto_procurement_rule_slots").fetchone()[0],1)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM procurement_entries").fetchone()[0],0)
 
 
 class TestMappingRequestsUI(TestCase):

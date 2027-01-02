@@ -4,7 +4,7 @@ import {test} from "node:test";
 globalThis.window={Telegram:{WebApp:{initData:"fixture-signed"}},setTimeout,clearTimeout};
 globalThis.document={getElementById:()=>null};
 const {state}=await import("../../bot/miniapp/static/js/core.js?v=266");
-const {mountPaymentEvidence,paymentEvidenceMarkup,parseDealId}=await import("../../bot/miniapp/static/js/screens/procurement_payment_evidence.js?v=320");
+const {mountPaymentEvidence,paymentEvidenceMarkup,parseDealId}=await import("../../bot/miniapp/static/js/screens/procurement_payment_evidence.js?v=328");
 const ITEM="00000000-0000-4000-8000-000000000001";
 const DEAL="00000000-0000-4000-8000-000000000002";
 const report={can_submit:false,exact_own_out:true,exact_own_out_paid:true,deal_status:"PAID",has_explicit_paid_at:false,has_explicit_currency:false,
@@ -84,4 +84,15 @@ test("transient primary failure and optional sales failure have distinct safe ex
   assert.doesNotMatch(result.textContent,/SECRET/);
   assert.match(paymentEvidenceMarkup({...report,item_sale_probe:"unavailable"}),/Список продаж временно недоступен/);
   assert.match(paymentEvidenceMarkup({...report,item_sale_probe:"forbidden"}),/Playerok ограничил доступ/);
+});
+
+test("transaction corroboration is optional, explicit and never a paid authorization",()=>{
+  const detail={...report,transaction_detail_probe:"matched",transaction_detail_exact_join:true,
+    transaction_detail_owner_match:true,transaction_detail_fee_present:true,transaction_detail_explicit_currency:false};
+  const html=paymentEvidenceMarkup(detail);
+  assert.match(html,/Дополнительная сверка транзакции/);
+  assert.match(html,/Комиссия указана/);
+  assert.match(html,/Валюта RUB указана явно/);
+  assert.match(html,/Автозакупка отключена/);
+  assert.match(paymentEvidenceMarkup({...detail,transaction_detail_probe:"unavailable"}),/Детали транзакции временно недоступны/);
 });

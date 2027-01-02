@@ -125,6 +125,19 @@ class TestIdentityMapping(ServiceBase):
         with self.assertRaisesRegex(ValueError,"operator_connection_changed"):
             self.mapping.read_operator_voucher(OWNER,"fixture",SKU)
 
+    def test_batch_exact_routes_stop_before_brand_after_operator_key_rotation(self):
+        alt="01a042ce-7bf4-7880-83bc-d9688237c93d"
+        for specs in ((("fixture",SKU),("fixture",SKU)),(("bad/brand",SKU),),()):
+            with self.assertRaises(ValueError):
+                self.mapping.read_operator_vouchers(OWNER,specs)
+        self.assertEqual(self.provider_calls,[])
+        self.rotate_operator=True
+        with self.assertRaisesRegex(ValueError,"operator_connection_changed"):
+            self.mapping.read_operator_vouchers(OWNER,(("fixture",SKU),("other",alt)))
+        # Existing profile request started while scope was current, but no
+        # brand/SKU request can leave on the revoked credential.
+        self.assertEqual(self.provider_calls,["/merchant/v2/me"])
+
 
     def test_paid_diagnosis_is_bound_and_never_activates(self):
         deal="00000000-0000-4000-8000-000000000002"

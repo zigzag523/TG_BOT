@@ -3,8 +3,8 @@ import {api,beginRead,esc,state} from "./core.js?v=266";
 import {rubles,canReadBalance,mountBalance} from "./procurement-balance.js?v=273";
 import {canManageOperator} from "./procurement-operator.js?v=292";
 import {mountPaidOrders} from "./procurement-paid-orders.js?v=326";
-import {mountMappingHistory} from "./procurement-mapping-requests.js?v=324";
-import {mountOrderPaymentEvidence,closeOrderPaymentEvidence} from "./screens/procurement_payment_evidence.js?v=320";
+import {mountMappingHistory} from "./procurement-mapping-requests.js?v=328";
+import {mountOrderPaymentEvidence,closeOrderPaymentEvidence} from "./screens/procurement_payment_evidence.js?v=328";
 
 const root="/api/procurement/yupay/orders", adminRoot="/api/admin/procurement/yupay/orders";
 const id=/^[a-f0-9]{32}$/, rev=/^[a-f0-9]{64}$/, ref=/^[A-Za-z0-9_-]{1,128}$/;
