@@ -35,7 +35,7 @@ class TestPaidVoucher(ServiceBase):
         self.scope(OWNER).save_plugin_connection("yupay_reseller",self.key_ref)
         record_manual_credit(self.perms,OWNER,dict(seller_telegram_id=A,amount_minor=30000,currency="RUB",
                              payment_id="TEST-PAID",attestation="external_payment_received_and_checked"))
-        self.calls=[];self.deposit="10.00";self.response={};self.http_status=200;self.operator="operator-1"
+        self.calls=[];self.deposit="10.00";self.response={};self.http_status=200;self.operator="operator-1";self.rotate_on_profile=False
         self.transport=lambda key:YuPayMerchantTransport(key,transport=httpx.MockTransport(self.handle))
         self.service=PaidVoucherReceipts(self.perms,self.secrets,transport_factory=self.transport)
         self.funding=OperatorFunding(self.perms,self.secrets,transport_factory=self.transport)
@@ -65,6 +65,9 @@ class TestPaidVoucher(ServiceBase):
         self.calls.append((request.method,request.url.path))
         self.assertEqual(request.method,"GET")
         if request.url.path.endswith("/me"):
+            if self.rotate_on_profile:
+                self.scope(OWNER).save_plugin_connection("yupay_reseller",
+                    self.secrets.put(self.scope(OWNER).user_id,"ypk_fixture_owner_key"))
             return httpx.Response(200,json=PROFILE|{"merchant_id":self.operator,"balance_usd":self.deposit})
         stamp=self.now.isoformat()
         delivered=(self.now+timedelta(seconds=1)).isoformat()
@@ -155,6 +158,28 @@ class TestPaidVoucher(ServiceBase):
         with self.assertRaises(sqlite3.IntegrityError),self.db.tx() as c:
             c.execute("UPDATE yupay_paid_voucher_orders SET sku='forged'")
         self.assertEqual(len(self.calls),1)
+
+    def test_paid_recovery_rotation_during_key_read_or_profile_keeps_hold(self):
+        from unittest.mock import patch
+        self.claim_hold()
+        owner=self.scope(OWNER)
+        original=self.secrets.get
+        def rotate(ref,uid):
+            value=original(ref,uid)
+            if uid==owner.user_id:
+                owner.save_plugin_connection("yupay_reseller",self.secrets.put(uid,"ypk_fixture_owner_key"))
+            return value
+        with patch.object(self.secrets,"get",side_effect=rotate):
+            self.assertEqual(self.service.reconcile(A,self.terms.order_id),"UNKNOWN")
+        self.assertEqual(self.calls,[])
+        self.assertEqual(self.balance(),(22000,8000,0))
+        self.rotate_on_profile=True
+        self.assertEqual(self.service.reconcile(A,self.terms.order_id),"UNKNOWN")
+        self.assertEqual(self.calls,[("GET","/merchant/v2/me")])
+        self.assertEqual(self.balance(),(22000,8000,0))
+        self.rotate_on_profile=False
+        self.assertEqual(self.service.reconcile(A,self.terms.order_id),"SUCCESS")
+        self.assertEqual(self.balance(),(22300,0,7700))
 
     def _delivery_fixture(self,*,settle=True):
         from unittest.mock import AsyncMock,Mock
@@ -348,7 +373,10 @@ class TestPaidVoucher(ServiceBase):
         self.assertGreaterEqual(plan.profit_minor,synthetic.min_profit_minor)
         request=self.terms.request()
         p=self.terms.purchase()
-        ledger=self.service._ledger(p)
+        from core.permissions import PermissionService
+        from modules.yupay_paid_submit import PaidVoucherSubmitter
+        fixture_perms=PermissionService(self.repo,replace(self.config,yupay_live_purchase=True))
+        submitter=PaidVoucherSubmitter(fixture_perms,self.mgr,self.secrets,transport_factory=self.transport)
         provider_calls=[]
         def handle(req):
             provider_calls.append(req.method)
@@ -364,16 +392,15 @@ class TestPaidVoucher(ServiceBase):
                 self.assertEqual(tuple(row),("unknown",p.fingerprint))
                 self.assertEqual(c.execute("SELECT stopped FROM auto_procurement_rule_slots").fetchone()[0],1)
             raise httpx.ReadTimeout("synthetic server committed, response lost",request=req)
-        def claim(exact,balance):
-            self.assertEqual(exact,request)
-            def register(c):
-                self.assertEqual(c.execute("PRAGMA synchronous").fetchone()[0],2)
-                self.service.register(c,self.terms,balance)
-            return ledger.reserve(p,paid_rule=self.terms.claim,after_paid_hold=register)[1]
+        def guard(c):
+            self.assertEqual(c.execute("PRAGMA synchronous").fetchone()[0],2)
+            self.assertTrue(service._local_paid(c,self.rule,paid))
+        def pre_dispatch(c):
+            self.assertTrue(service._local_paid(c,self.rule,paid))
         with YuPayMerchantTransport("ypk_fixture_owner_key",transport=httpx.MockTransport(handle)) as t:
-            self.assertEqual(t.submit_once(request,expected_merchant="operator-1",claim=claim).state,"unknown")
-            self.assertEqual(t.submit_once(request,expected_merchant="operator-1",claim=claim).state,"not_started")
-        self.assertEqual(provider_calls.count("POST"),1)
+            self.assertEqual(submitter._attempt(self.terms,t,before_read=lambda c:None,guard=guard,before_submit=pre_dispatch),"UNKNOWN")
+            self.assertEqual(submitter._attempt(self.terms,t,before_read=lambda c:None,guard=guard,before_submit=pre_dispatch),"UNKNOWN")
+        self.assertEqual(provider_calls,["GET","POST"])
         with self.db.tx(write=False) as c:
             claimed=c.execute("SELECT claimed_at FROM procurement_paid_claims WHERE purchase_id=?",(p.purchase_id,)).fetchone()[0]
         self.now=datetime.fromtimestamp(claimed,timezone.utc)
@@ -454,3 +481,98 @@ class TestPaidVoucher(ServiceBase):
             asyncio.run(service.dispatch(A,self.terms.order_id,self.proof,read_paid=reader))
         client.send_message.assert_not_awaited()
         self.assertEqual(self.balance(),(22300,0,7700))
+
+    def test_actual_internal_submit_entrypoint_is_disabled_even_with_manual_purchase_enabled(self):
+        import asyncio
+        from unittest.mock import AsyncMock,Mock
+        from core.permissions import PermissionService
+        from modules.yupay_paid_submit import PaidVoucherSubmitter
+        # A manual purchase switch cannot activate an automatic rule.
+        perms=PermissionService(self.repo,replace(self.config,yupay_live_purchase=True))
+        provider=Mock(side_effect=AssertionError("disabled automatic rule must not read provider"))
+        submitter=PaidVoucherSubmitter(perms,self.mgr,self.secrets,transport_factory=provider)
+        paid_reader=AsyncMock(side_effect=AssertionError("disabled automatic rule must not read paid event"))
+        expenses=Mock(side_effect=AssertionError("disabled automatic rule must not read expense"))
+        self.assertEqual(asyncio.run(submitter.submit(A,self.rule.rule_id,self.proof,self.terms.deal_id,
+                        read_paid=paid_reader,read_other_cost=expenses)),"DISABLED")
+        provider.assert_not_called();paid_reader.assert_not_awaited();expenses.assert_not_called()
+        self.assertEqual(self.balance(),(30000,0,0))
+
+    def test_actual_submission_bridge_revoked_read_scope_never_reaches_provider_or_hold(self):
+        from core.permissions import PermissionService
+        from modules.yupay_paid_submit import PaidVoucherSubmitter
+        self._delivery_fixture(settle=False)
+        perms=PermissionService(self.repo,replace(self.config,yupay_live_purchase=True))
+        submitter=PaidVoucherSubmitter(perms,self.mgr,self.secrets,transport_factory=self.transport)
+        def stopped(c):
+            raise ValueError("scope revoked before profile")
+        with self.transport("ypk_fixture_owner_key") as t:
+            self.assertEqual(submitter._attempt(self.terms,t,before_read=stopped,
+                          guard=lambda c:None,before_submit=lambda c:None),"NOT_STARTED")
+        self.assertEqual(self.calls,[])
+        self.assertEqual(self.balance(),(30000,0,0))
+        # Revocation during profile I/O also blocks the write claim and POST.
+        def stopped_after_profile(c):
+            if self.calls:
+                raise ValueError("scope revoked during profile")
+        with self.transport("ypk_fixture_owner_key") as t:
+            self.assertEqual(submitter._attempt(self.terms,t,before_read=stopped_after_profile,
+                          guard=lambda c:None,before_submit=lambda c:None),"NOT_STARTED")
+        self.assertEqual([method for method,_ in self.calls],["GET"])
+        self.assertEqual(self.balance(),(30000,0,0))
+
+    def test_actual_submission_bridge_definitive_local_stop_releases_without_post(self):
+        from core.permissions import PermissionService
+        from modules.yupay_paid_submit import PaidVoucherSubmitter
+        self._delivery_fixture(settle=False)
+        perms=PermissionService(self.repo,replace(self.config,yupay_live_purchase=True))
+        submitter=PaidVoucherSubmitter(perms,self.mgr,self.secrets,transport_factory=self.transport)
+        def guard(c):
+            self.assertEqual(c.execute("PRAGMA synchronous").fetchone()[0],2)
+        def stop(c):
+            raise ValueError("synthetic stop at before dispatch")
+        with self.transport("ypk_fixture_owner_key") as t:
+            self.assertEqual(submitter._attempt(self.terms,t,before_read=lambda c:None,guard=guard,before_submit=stop),"DECLINED")
+            self.assertEqual(submitter._attempt(self.terms,t,before_read=lambda c:None,guard=guard,before_submit=stop),"DECLINED")
+        self.assertEqual([method for method,_ in self.calls],["GET"])
+        self.assertEqual(self.balance(),(30000,0,0))
+
+    def test_actual_submission_bridge_immediate_pin_paid_only_after_exact_get(self):
+        from core.permissions import PermissionService
+        from modules.yupay_paid_submit import PaidVoucherSubmitter
+        from tests.test_yupay_live_contract import CREATE
+        self._delivery_fixture(settle=False)
+        perms=PermissionService(self.repo,replace(self.config,yupay_live_purchase=True))
+        submitter=PaidVoucherSubmitter(perms,self.mgr,self.secrets,transport_factory=self.transport)
+        def handle(req):
+            if req.method=="GET":return self.handle(req)
+            with self.db.tx(write=False) as c:
+                claimed=c.execute("SELECT claimed_at FROM procurement_paid_claims").fetchone()[0]
+            self.now=datetime.fromtimestamp(claimed,timezone.utc)
+            return httpx.Response(201,json=CREATE|{"order_id":self.terms.order_id,"created_at":self.now.isoformat()})
+        with YuPayMerchantTransport("ypk_fixture_owner_key",transport=httpx.MockTransport(handle)) as t:
+            self.assertEqual(submitter._attempt(self.terms,t,before_read=lambda c:None,guard=lambda c:None,before_submit=lambda c:None),"UNKNOWN")
+        with self.db.tx(write=False) as c:
+            row=c.execute("SELECT state,remote_ref,artifact_ref FROM yupay_paid_voucher_orders").fetchone()
+            self.assertEqual(tuple(row),("pending","remote-1",None))
+        self.assertEqual(self.balance(),(22000,8000,0))
+        self.assertEqual(submitter.receipts.reconcile(A,self.terms.order_id),"SUCCESS")
+        self.assertEqual(self.balance(),(22300,0,7700))
+
+    def test_actual_submission_bridge_provider_price_refusal_releases_once(self):
+        from core.permissions import PermissionService
+        from modules.yupay_paid_submit import PaidVoucherSubmitter
+        self._delivery_fixture(settle=False)
+        perms=PermissionService(self.repo,replace(self.config,yupay_live_purchase=True))
+        submitter=PaidVoucherSubmitter(perms,self.mgr,self.secrets,transport_factory=self.transport)
+        writes=[]
+        def handle(req):
+            if req.method=="GET":return self.handle(req)
+            writes.append(req.method)
+            return httpx.Response(422,json=dict(type="https://app.yupay.uz/errors/invalid",title="Changed",
+                status=422,code="price_changed",detail="price changed",current_price="0.81"))
+        with YuPayMerchantTransport("ypk_fixture_owner_key",transport=httpx.MockTransport(handle)) as t:
+            self.assertEqual(submitter._attempt(self.terms,t,before_read=lambda c:None,guard=lambda c:None,before_submit=lambda c:None),"DECLINED")
+            self.assertEqual(submitter._attempt(self.terms,t,before_read=lambda c:None,guard=lambda c:None,before_submit=lambda c:None),"DECLINED")
+        self.assertEqual(writes,["POST"])
+        self.assertEqual(self.balance(),(30000,0,0))

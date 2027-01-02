@@ -161,28 +161,47 @@ class PaidVoucherReceipts:
         operator=self.repo.scope(owner.id).get_plugin_connection("yupay_reseller")
         require(operator and operator["status"]=="active" and operator["user_id"]==owner.id
                 and policy["owner_user_id"]==owner.id,"paid_operator_changed")
-        key=self.secrets.get(operator["secret_ref"],owner.id)
+        ref_at_read=operator["secret_ref"]
+        def current(c):
+            # A deliberate rotation before reconciliation is allowed for the
+            # same merchant, but not a rotation during an authenticated read.
+            self._load(c,actor,order_id)
+            require(self.perms.require_owner(self.perms.config.owner_telegram_id).id==owner.id,
+                    "paid_operator_changed")
+            require(c.execute("SELECT 1 FROM users u JOIN plugin_connections pc ON pc.user_id=u.id "
+                              "WHERE u.id=? AND u.telegram_id=? AND u.status='active' AND pc.plugin_key='yupay_reseller' "
+                              "AND pc.status='active' AND pc.secret_ref=?",
+                              (owner.id,owner.telegram_id,ref_at_read)).fetchone(),"paid_operator_changed")
+        def before_read():
+            with self.repo.db.tx(write=False) as c:
+                current(c)
+        key=self.secrets.get(ref_at_read,owner.id)
+        try:
+            before_read()
+        except (ValueError,PermissionError):
+            return "UNKNOWN"
         request=terms.request()
         with self.transport_factory(key) as t:
             if row["state"]=="pending":
                 pin=Pin(**json.loads(row["pin_json"]))
-                obs,code=t.read_private_delivery(request,pin,expected_merchant=terms.merchant_id)
+                obs,code=t.read_private_delivery(request,pin,expected_merchant=terms.merchant_id,before_read=before_read)
             else:
                 pin,obs,code=t.recover_private_delivery(request,expected_merchant=terms.merchant_id,
-                        claimed_at=row["claimed_at"],now=int(self.repo.clock().timestamp()))
+                        claimed_at=row["claimed_at"],now=int(self.repo.clock().timestamp()),before_read=before_read)
         if pin is None:
             return "UNKNOWN"
         encoded=json.dumps(asdict(pin),sort_keys=True,separators=(",",":"))
         if row["state"]=="unknown":
             try:
                 with self.repo.db.tx(durable=True) as c:
+                    current(c)
                     # No retry POST even if another worker pinned/settled meanwhile.
                     c.execute("UPDATE yupay_paid_voucher_orders SET state='pending',remote_ref=?,pin_json=? "
                               "WHERE order_id=? AND fingerprint=? AND state='unknown'",
                               (pin.reference,encoded,p.purchase_id,p.fingerprint))
-                    current=c.execute("SELECT state,pin_json FROM yupay_paid_voucher_orders WHERE order_id=? AND fingerprint=?",
+                    pinned=c.execute("SELECT state,pin_json FROM yupay_paid_voucher_orders WHERE order_id=? AND fingerprint=?",
                                       (p.purchase_id,p.fingerprint)).fetchone()
-                    if not current or current["state"]!="pending" or current["pin_json"]!=encoded:
+                    if not pinned or pinned["state"]!="pending" or pinned["pin_json"]!=encoded:
                         return "UNKNOWN"
             except sqlite3.IntegrityError:
                 return "UNKNOWN"
@@ -199,6 +218,7 @@ class PaidVoucherReceipts:
             ref=self.secrets.put(p.user_id,code)
         try:
             with self.repo.db.tx(durable=True) as c:
+                current(c)
                 changed=c.execute("UPDATE yupay_paid_voucher_orders SET state=?,artifact_ref=?,artifact_digest=?,actual_minor=? "
                                   "WHERE order_id=? AND fingerprint=? AND state='pending' AND pin_json=?",
                                   (obs.state,ref,obs.artifact_digest,actual,p.purchase_id,p.fingerprint,encoded)).rowcount
