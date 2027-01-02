@@ -84,21 +84,25 @@ def paid_evidence_availability(raw,*,expected_deal,expected_item,expected_accoun
     return PaidEvidenceAvailability(**flags,deal_status=status,missing=tuple(k for k,v in flags.items() if not v))
 
 
-def with_item_sale(report,page,raw,*,expected_deal):
-    """Only corroborate a single documented ItemSale sample, never infer a join.
+ITEM_SALE_PAGE_LIMIT=20
 
-    limit=1 is intentional: the query is an explicit diagnostic, not a history
-    scan. An unmatched or partial page must never imply no paid sale exists.
-    """
-    rows=getattr(page,"items",None)
-    partial=getattr(page,"has_next_page",None)
-    if type(rows) is not list or len(rows)>1 or type(partial) is not bool:
+
+def with_item_sale(report,page,raw,*,expected_deal):
+    """Corroborate one bounded authenticated REST page, never infer a join."""
+    rows=page.get("items") if type(page) is dict else None
+    cursor=page.get("nextCursor") if type(page) is dict else None
+    partial=bool(cursor)
+    if (type(rows) is not list or len(rows)>ITEM_SALE_PAGE_LIMIT
+            or (cursor is not None and type(cursor) is not str)
+            or any(type(row) is not dict or not _id(row) for row in rows)):
         return replace(report,item_sale_probe="invalid_response")
     if not rows:
         return replace(report,item_sale_probe="not_found",item_sale_coverage_partial=partial)
-    sale=getattr(rows[0],"raw",None)
+    # Duplicate expected IDs are not reliable even if just one row would match.
+    matches=[row for row in rows if row["id"]==expected_deal]
+    sale=matches[0] if len(matches)==1 else None
     buyer=_id(raw.get("user"))
-    if (type(sale) is not dict or not buyer or sale.get("id")!=expected_deal
+    if (sale is None or not report.exact_own_out or not report.has_explicit_single_quantity or not buyer
             or str(sale.get("status","")).upper()!=report.deal_status or report.deal_status not in ("PAID","SENT","CONFIRMED")
             or _id(sale.get("buyer"))!=buyer or "quantity" not in sale or sale["quantity"] is not None):
         return replace(report,item_sale_probe="no_exact_match",item_sale_coverage_partial=partial)

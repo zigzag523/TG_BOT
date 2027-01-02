@@ -4,7 +4,7 @@ import {test} from "node:test";
 globalThis.window={Telegram:{WebApp:{initData:"fixture-signed"}},setTimeout,clearTimeout};
 globalThis.document={getElementById:()=>null};
 const {state}=await import("../../bot/miniapp/static/js/core.js?v=266");
-const {mountPaymentEvidence,paymentEvidenceMarkup,parseDealId}=await import("../../bot/miniapp/static/js/screens/procurement_payment_evidence.js?v=328");
+const {mountPaymentEvidence,paymentEvidenceMarkup,parseDealId}=await import("../../bot/miniapp/static/js/screens/procurement_payment_evidence.js?v=330");
 const ITEM="00000000-0000-4000-8000-000000000001";
 const DEAL="00000000-0000-4000-8000-000000000002";
 const report={can_submit:false,exact_own_out:true,exact_own_out_paid:true,deal_status:"PAID",has_explicit_paid_at:false,has_explicit_currency:false,
@@ -23,7 +23,7 @@ test("renders only boolean evidence, no purchase or raw upstream values",()=>{
   assert.match(html,/Валюта операции RUB/);
   assert.match(html,/Не подтверждено/);
   assert.match(html,/Автозакупка отключена/);
-  assert.match(html,/только первая строка/);
+  assert.match(html,/только первая страница/);
   assert.doesNotMatch(html,/SECRET/);
   assert.match(paymentEvidenceMarkup({...report,can_submit:true}),/Ответ проверки неполный/);
 });
@@ -84,6 +84,9 @@ test("transient primary failure and optional sales failure have distinct safe ex
   assert.doesNotMatch(result.textContent,/SECRET/);
   assert.match(paymentEvidenceMarkup({...report,item_sale_probe:"unavailable"}),/Список продаж временно недоступен/);
   assert.match(paymentEvidenceMarkup({...report,item_sale_probe:"forbidden"}),/Playerok ограничил доступ/);
+  assert.match(paymentEvidenceMarkup({...report,item_sale_probe:"admission_timeout"}),/свободного слота/);
+  assert.match(paymentEvidenceMarkup({...report,item_sale_probe:"read_timeout"}),/не завершилось/);
+  assert.match(paymentEvidenceMarkup({...report,item_sale_probe:"invalid_response"}),/Формат списка продаж/);
 });
 
 test("transaction corroboration is optional, explicit and never a paid authorization",()=>{
