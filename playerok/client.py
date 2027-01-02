@@ -2208,7 +2208,7 @@ class PlayerokClient:
         """Inspect own outgoing deal's documented projection; no invented fields."""
         from dataclasses import replace
         from playerok.payment_evidence import (paid_evidence_availability,with_item_sale,
-                                              with_transaction_detail,explicit_item_owner_conflict)
+                                              with_transaction_detail,explicit_item_owner_conflict,ITEM_SALE_PAGE_LIMIT)
 
         if (not isinstance(deal_id,str) or not _UUID_RE.fullmatch(deal_id)
                 or (expected_item is not None and (not isinstance(expected_item,str) or not _UUID_RE.fullmatch(expected_item)))
@@ -2234,8 +2234,9 @@ class PlayerokClient:
         report=paid_evidence_availability(raw,expected_deal=deal_id,expected_item=resolved_item,expected_account=expected_account)
         # Two bounded optional documented reads. Keep the primary report if
         # either is temporarily unavailable; authorization failures abort all.
-        # ItemSale limit=1 guarantees one SDK BFF request; no history replay.
-        sales=getattr(getattr(self._account,"items",None),"sales",None)
+        # Direct documented SDK REST transport: one page only, without SDK collect()
+        # silently requesting additional pages to reach a target row count.
+        sales=getattr(getattr(self._account,"rest",None),"get",None)
         tx_read=getattr(getattr(self._account,"transactions",None),"get",None)
         tx=raw.get("transaction")
         tx_id=tx.get("id") if type(tx) is dict else None
@@ -2249,10 +2250,31 @@ class PlayerokClient:
                 return None,"rate_limited"
             except (ClientTransientError,ClientValidationError,TimeoutError):
                 return None,"unavailable"
+        async def optional_sales():
+            from PlayerokAPI.common.endpoints import Service
+            started=False
+            async def read():
+                nonlocal started
+                started=True
+                return await sales(Service.BFF,"/item/{id}/deals",path_params={"id":resolved_item},
+                    params={"status":report.deal_status.lower(),"limit":ITEM_SALE_PAGE_LIMIT,"cursor":None},auth=True)
+            try:
+                return await asyncio.wait_for(self._api_call(read,_max_attempts=1,
+                    _before_read=before_read),timeout=3),None
+            except ClientForbidden:
+                return None,"forbidden"
+            except ClientRateLimited:
+                return None,"rate_limited"
+            except ClientValidationError:
+                return None,"rejected"
+            except TimeoutError:
+                return None,"read_timeout" if started else "admission_timeout"
+            except ClientTransientError:
+                return None,"unavailable"
         tasks={}
         if report.exact_own_out and report.deal_status in ("PAID","SENT","CONFIRMED") and report.has_explicit_single_quantity:
             if callable(sales):
-                tasks["sale"]=asyncio.create_task(optional(sales,resolved_item,report.deal_status,limit=1))
+                tasks["sale"]=asyncio.create_task(optional_sales())
             if callable(tx_read) and isinstance(tx_id,str) and _UUID_RE.fullmatch(tx_id) and report.has_transaction_operation_sell:
                 tasks["transaction"]=asyncio.create_task(optional(tx_read,tx_id))
         if tasks:

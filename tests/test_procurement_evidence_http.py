@@ -9,7 +9,7 @@ from aiohttp.test_utils import TestClient,TestServer
 
 from bot.miniapp.server import create_app
 from database.models import Plan
-from core.connections import ClientTransientError, ClientForbidden, ClientRateLimited, ClientAuthError
+from core.connections import ClientTransientError, ClientForbidden, ClientRateLimited, ClientAuthError, ClientValidationError
 from playerok.client import PlayerokClient
 from tests.base import A,B
 from tests.test_bot_service import ServiceBase
@@ -51,15 +51,18 @@ class TestSignedEvidence(ServiceBase,IsolatedAsyncioTestCase):
                 row=self.scope(A).get_connection(self.cid)
                 self.scope(A).replace_connection_credentials_ref(self.cid,row.credentials_ref,"rotated",verified_id=ACCOUNT)
             return {"deal":self.raw}
-        async def sales(item_id,status,*,limit):
-            self.assertEqual((item_id,status,limit),(ITEM,self.raw["status"],1))
+        self.sale_page={"items":[],"nextCursor":None}
+        async def sales(service,path,*,path_params,params,auth):
+            from PlayerokAPI.common.endpoints import Service
+            self.assertEqual((service,path,path_params,params,auth),(Service.BFF,"/item/{id}/deals",{"id":ITEM},
+                {"status":self.raw["status"].lower(),"limit":20,"cursor":None},True))
             self.sales_calls+=1
             if self.rotate_on_sale:
                 row=self.scope(A).get_connection(self.cid)
                 self.scope(A).replace_connection_credentials_ref(self.cid,row.credentials_ref,"rotated",verified_id=ACCOUNT)
             if self.sale_error:
                 raise self.sale_error
-            return SimpleNamespace(items=[],has_next_page=False)
+            return self.sale_page
         async def transaction(tx_id):
             self.tx_calls+=1
             self.assertEqual(tx_id,self.raw["transaction"]["id"])
@@ -67,7 +70,7 @@ class TestSignedEvidence(ServiceBase,IsolatedAsyncioTestCase):
             from PlayerokAPI.types import Transaction
             return Transaction.from_dict({"id":tx_id,"value":self.raw["transaction"]["value"],"fee":"20",
                                           "operation":"SELL","status":"CONFIRMED","user":{"id":ACCOUNT}})
-        model=PlayerokClient(SimpleNamespace(graphql=SimpleNamespace(execute=execute),items=SimpleNamespace(sales=sales),
+        model=PlayerokClient(SimpleNamespace(graphql=SimpleNamespace(execute=execute),rest=SimpleNamespace(get=sales),
                                               transactions=SimpleNamespace(get=transaction)),None)
         self.cache_delivery_client(self.mgr,self.perms.authorize_basic(A),model)
         self.http=TestClient(TestServer(create_app(self.config,self.svc)))
@@ -154,7 +157,7 @@ class TestSignedEvidence(ServiceBase,IsolatedAsyncioTestCase):
 
     async def test_optional_sales_failure_retains_authenticated_base_flags(self):
         for failure,probe in ((ClientTransientError("private-buyer"),"unavailable"),
-                              (ClientForbidden(),"forbidden"),(ClientRateLimited(),"rate_limited")):
+                              (ClientForbidden(),"forbidden"),(ClientValidationError(),"rejected"),(ClientRateLimited(),"rate_limited")):
             with self.subTest(probe=probe):
                 self.sale_error=failure
                 self.raw["status"]="CONFIRMED"
@@ -166,6 +169,25 @@ class TestSignedEvidence(ServiceBase,IsolatedAsyncioTestCase):
                 self.assertFalse(result["item_sale_exact_join"])
                 self.assertFalse(result["item_sale_explicit_paid_at"])
                 self.assertFalse(result["can_submit"])
+
+    async def test_signed_bounded_historical_sales_page_and_invalid_response(self):
+        self.raw["status"]="CONFIRMED"
+        sale={"id":DEAL,"status":"CONFIRMED","buyer":{"id":"private-buyer"},"quantity":None,
+              "paidAt":"2026-12-01T00:00:00Z"}
+        first={"id":"unrelated-private-sale"}
+        self.sale_page={"items":[first,sale],"nextCursor":"private-cursor"}
+        result=await self.post()
+        self.assertTrue(result["item_sale_exact_join"] and result["item_sale_explicit_paid_at"])
+        self.assertTrue(result["item_sale_coverage_partial"])
+        self.assertFalse(result["can_submit"] or result["exact_own_out_paid"])
+        self.assertNotIn("private-cursor",str(result));self.assertNotIn("unrelated-private-sale",str(result))
+        for rows,probe in (([first],"no_exact_match"),([sale,sale],"no_exact_match"),
+                           ([sale|{"buyer":{"id":"wrong"}}],"no_exact_match"),
+                           ([sale]*21,"invalid_response"),([sale,None],"invalid_response")):
+            self.sale_page["items"]=rows
+            result=await self.post()
+            self.assertEqual(result["item_sale_probe"],probe)
+            self.assertFalse(result["item_sale_exact_join"] or result["can_submit"])
 
     async def test_signed_exact_transaction_detail_preserves_primary_and_never_activates(self):
         tx="00000000-0000-4000-8000-000000000004"

@@ -19,6 +19,12 @@ const fields = [
 ];
 
 const probeMessages={
+  admission_timeout:"Не удалось дождаться свободного слота чтения списка продаж. Повторите позже.",
+  read_timeout:"Чтение списка продаж не завершилось за отведённое время. Повторите позже.",
+  rejected:"Playerok отклонил запрос списка продаж.",
+  invalid_response:"Формат списка продаж не подтверждён.",
+  not_found:"В проверенной странице продаж нет строк.",
+  no_exact_match:"В проверенной странице нет единственного точного совпадения сделки.",
   unavailable:"Список продаж временно недоступен. Сведения о самой сделке сохранены в результате проверки.",
   forbidden:"Playerok ограничил доступ к списку продаж. Сведения о самой сделке получены.",
   rate_limited:"Playerok ограничил частоту запросов к списку продаж. Повторите позже."
@@ -56,7 +62,7 @@ export function paymentEvidenceMarkup(report) {
   return '<div class="metric-row"><span>Статус сделки</span><strong>'+esc(statusLabels[report.deal_status])+'</strong></div><div class="muted">Признаки в ответе API, не разрешение на закупку. Прошлые сделки не считаются новым заказом.</div>' +
     fields.map(([key,label]) => `<div class="metric-row"><span>${esc(label)}</span><strong class="${report[key] ? "good" : "muted"}">${report[key] ? "Есть" : "Не подтверждено"}</strong></div>`).join("") +
     (Object.hasOwn(probeMessages,report.item_sale_probe) ? '<p role="status">'+esc(probeMessages[report.item_sale_probe])+'</p>' : "") +
-    (report.item_sale_coverage_partial === true ? '<p class="muted">Проверена только первая строка продаж.</p>' : "") +
+    (report.item_sale_coverage_partial === true ? '<p class="muted">Проверена только первая страница продаж (до 20 строк). Остальная история не проверена.</p>' : "") +
     (transactionFields.every(([key])=>typeof report[key]==="boolean")?
       ('<details><summary>Дополнительная сверка транзакции</summary>'+
        transactionFields.map(([key,label])=>`<div class="metric-row"><span>${esc(label)}</span><strong class="${report[key]?"good":"muted"}">${report[key]?"Есть":"Не подтверждено"}</strong></div>`).join("")+

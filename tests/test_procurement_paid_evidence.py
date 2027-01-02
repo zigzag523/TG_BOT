@@ -58,7 +58,6 @@ def test_documented_items_sales_exact_match_is_only_timestamp_corroboration():
     import asyncio
     from types import SimpleNamespace
     import pytest
-    from PlayerokAPI.types import ItemSale
     from playerok.client import PlayerokClient
     async def scenario():
         deal="00000000-0000-4000-8000-000000000002"
@@ -74,21 +73,23 @@ def test_documented_items_sales_exact_match_is_only_timestamp_corroboration():
         async def execute(query,variables,operation_name=None,auth=False):
             assert auth and variables=={"id":deal}
             return {"deal":raw}
-        async def sales(item_id,status,*,limit):
-            calls.append((item_id,status,limit))
-            return SimpleNamespace(items=[ItemSale.from_dict(sale)],has_next_page=True)
+        async def sales(service,path,*,path_params,params,auth):
+            from PlayerokAPI.common.endpoints import Service
+            assert service==Service.BFF and path=="/item/{id}/deals" and auth and params["cursor"] is None
+            calls.append((path_params["id"],params["status"],params["limit"]))
+            return {"items":[{"id":"first-other-sale"},sale],"nextCursor":"next-private"}
         c=PlayerokClient(SimpleNamespace(get_me=get_me,graphql=SimpleNamespace(execute=execute),
-            items=SimpleNamespace(sales=sales)),None)
+            rest=SimpleNamespace(get=sales)),None)
         await c.whoami()
         report=await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="seller")
         assert report.item_sale_exact_join and report.item_sale_explicit_paid_at and report.item_sale_coverage_partial
         assert not report.has_explicit_paid_at and not report.has_explicit_currency and not report.can_submit
         assert "private" not in repr(report)
-        assert calls==[(item,"PAID",1)]
+        assert calls==[(item,"paid",20)]
         raw["item"]["user"]={"id":"different-seller"}
         with pytest.raises(ValueError,match="paid_evidence_scope"):
             await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="seller")
-        assert calls==[(item,"PAID",1)]
+        assert calls==[(item,"paid",20)]
         del raw["item"]["user"]
         sale["id"]="different"
         report=await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="seller")
@@ -158,4 +159,38 @@ def test_actual_client_optional_transaction_probe_and_guard_after_rate_admission
         report=await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="seller",before_read=guard)
         assert report.transaction_detail_probe=="forbidden"
         tx_read.assert_not_awaited()
+    asyncio.run(scenario())
+
+
+def test_item_sale_diagnostic_distinguishes_budget_expiry_before_and_after_dispatch():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from playerok.client import PlayerokClient
+    async def scenario():
+        deal="00000000-0000-4000-8000-000000000002"
+        item="00000000-0000-4000-8000-000000000001"
+        raw={"id":deal,"direction":"OUT","status":"PAID","item":{"__typename":"MyItem","id":item},
+             "user":{"id":"buyer"},"chat":{"id":"chat"},"quantity":None}
+        async def stall(*args,**kwargs):
+            await asyncio.Future()
+        sale=AsyncMock(side_effect=stall)
+        c=PlayerokClient(SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id="seller")),
+            graphql=SimpleNamespace(execute=AsyncMock(return_value={"deal":raw})),rest=SimpleNamespace(get=sale)),None)
+        await c.whoami()
+        original=c._reserve_api_slot
+        count=0
+        async def admission():
+            nonlocal count
+            count+=1
+            if count==2: await stall()
+            await original()
+        c._reserve_api_slot=admission
+        report=await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="seller")
+        assert report.item_sale_probe=="admission_timeout" and not report.can_submit
+        sale.assert_not_awaited()
+        c._reserve_api_slot=original
+        report=await c.get_procurement_paid_evidence_availability(deal,expected_item=item,expected_account="seller")
+        assert report.item_sale_probe=="read_timeout" and not report.can_submit
+        sale.assert_awaited_once()
     asyncio.run(scenario())
